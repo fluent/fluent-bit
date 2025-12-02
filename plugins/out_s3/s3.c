@@ -250,11 +250,11 @@ static struct flb_aws_provider_vtable s3_request_provider_vtable = {
 };
 
 /* Snapshot mutable client state while allowing independent network requests. */
-struct flb_http_client *s3_request(struct flb_s3 *ctx,
-                                  int method, const char *uri,
-                                  const char *body, size_t body_size,
-                                  struct flb_aws_header *headers, size_t headers_count,
-                                  int *deferred)
+static struct flb_http_client *s3_request_do(struct flb_s3 *ctx,
+                                             int method, const char *uri,
+                                             const char *body, size_t body_size,
+                                             struct flb_aws_header *headers, size_t headers_count,
+                                             int *deferred, const char *presigned_host)
 {
     uint64_t generation;
     struct flb_aws_client client;
@@ -270,6 +270,10 @@ struct flb_http_client *s3_request(struct flb_s3 *ctx,
     provider.provider_vtable = &s3_request_provider_vtable;
     provider.implementation = ctx;
     client = *ctx->s3_client;
+    if (presigned_host != NULL) {
+        client.host = presigned_host;
+        client.has_auth = FLB_FALSE;
+    }
     if (ctx->uploader_gate_initialized) {
         /* Every uploader retry needs its own admission decision. */
         client.retry_requests = FLB_FALSE;
@@ -296,6 +300,57 @@ struct flb_http_client *s3_request(struct flb_s3 *ctx,
     return response;
 }
 
+struct flb_http_client *s3_request(struct flb_s3 *ctx,
+                                  int method, const char *uri,
+                                  const char *body, size_t body_size,
+                                  struct flb_aws_header *headers, size_t headers_count,
+                                  int *deferred)
+{
+    return s3_request_do(ctx, method, uri, body, body_size, headers, headers_count,
+                         deferred, NULL);
+}
+
+struct flb_http_client *s3_presigned_request(struct flb_s3 *ctx,
+                                            int method, const char *url,
+                                            const char *body, size_t body_size,
+                                            struct flb_aws_header *headers, size_t headers_count,
+                                            int *deferred)
+{
+    int ret;
+    long port_number;
+    char *end;
+    char *scheme = NULL;
+    char *host = NULL;
+    char *port = NULL;
+    char *uri = NULL;
+    struct flb_http_client *response = NULL;
+
+    *deferred = FLB_FALSE;
+    ret = flb_utils_url_split(url, &scheme, &host, &port, &uri);
+    if (ret != 0 || host == NULL || host[0] == '\0' || port == NULL || uri == NULL ||
+        (strcasecmp(scheme, "http") != 0 && strcasecmp(scheme, "https") != 0)) {
+        flb_plg_error(ctx->ins, "Invalid presigned S3 URL");
+        goto cleanup;
+    }
+
+    port_number = strtol(port, &end, 10);
+    if (end == port || *end != '\0' || port_number < 1 || port_number > 65535 ||
+        port_number != ctx->port) {
+        flb_plg_error(ctx->ins, "Invalid or unexpected port in presigned S3 URL");
+        goto cleanup;
+    }
+
+    response = s3_request_do(ctx, method, uri, body, body_size, headers, headers_count,
+                             deferred, host);
+
+cleanup:
+    flb_free(scheme);
+    flb_free(host);
+    flb_free(port);
+    flb_free(uri);
+    return response;
+}
+
 static struct flb_http_client *s3_blob_request(struct flb_s3 *ctx, int method,
                                               const char *uri, const char *body, size_t body_size,
                                               struct flb_aws_header *headers, size_t headers_count,
@@ -305,7 +360,13 @@ static struct flb_http_client *s3_blob_request(struct flb_s3 *ctx, int method,
 
     /* Blob PutObject enters without files_mutex; multipart callers already own it. */
     pthread_mutex_lock(&ctx->files_mutex);
-    response = s3_request(ctx, method, uri, body, body_size, headers, headers_count, deferred);
+    if (ctx->authorization_endpoint_url != NULL) {
+        response = s3_presigned_request(ctx, method, uri, body, body_size,
+                                        headers, headers_count, deferred);
+    }
+    else {
+        response = s3_request(ctx, method, uri, body, body_size, headers, headers_count, deferred);
+    }
     pthread_mutex_unlock(&ctx->files_mutex);
     return response;
 }
@@ -3688,7 +3749,7 @@ static int put_blob_object(struct flb_s3 *ctx,
     int ret;
     int num_headers = 0;
     int deferred = FLB_FALSE;
-    char *final_key;
+    const char *final_key;
     flb_sds_t uri;
     flb_sds_t tmp;
     char final_body_md5[25];
@@ -3767,7 +3828,8 @@ static int put_blob_object(struct flb_s3 *ctx,
              * URI contains bucket name, so we must advance over it
              * to print the object key
              */
-            final_key = uri + strlen(ctx->bucket) + 1;
+            final_key = ctx->authorization_endpoint_url != NULL ?
+                        path : uri + strlen(ctx->bucket) + 1;
             flb_plg_info(ctx->ins, "Successfully uploaded object %s", final_key);
             flb_sds_destroy(uri);
             flb_http_client_destroy(c);

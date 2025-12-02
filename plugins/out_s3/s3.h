@@ -280,6 +280,8 @@ struct flb_http_client *s3_request(struct flb_s3 *ctx,
                                   struct flb_aws_header *headers, size_t headers_count,
                                   int *deferred);
 
+s3_request_fn s3_presigned_request;
+
 int s3_uploader_should_seal(struct flb_s3 *ctx, uint64_t size, size_t append_size);
 int s3_uploader_storage_recover(struct flb_s3 *ctx);
 void s3_uploader_count_rejected(struct flb_s3 *ctx, int delta);
