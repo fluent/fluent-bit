@@ -254,7 +254,8 @@ static struct flb_http_client *s3_request_do(struct flb_s3 *ctx,
                                              int method, const char *uri,
                                              const char *body, size_t body_size,
                                              struct flb_aws_header *headers, size_t headers_count,
-                                             int *deferred, const char *presigned_host)
+                                             int *deferred, const char *presigned_host,
+                                             int presigned_port, struct flb_upstream *upstream)
 {
     uint64_t generation;
     struct flb_aws_client client;
@@ -272,6 +273,8 @@ static struct flb_http_client *s3_request_do(struct flb_s3 *ctx,
     client = *ctx->s3_client;
     if (presigned_host != NULL) {
         client.host = presigned_host;
+        client.port = presigned_port;
+        client.upstream = upstream;
         client.has_auth = FLB_FALSE;
     }
     if (ctx->uploader_gate_initialized) {
@@ -307,7 +310,7 @@ struct flb_http_client *s3_request(struct flb_s3 *ctx,
                                   int *deferred)
 {
     return s3_request_do(ctx, method, uri, body, body_size, headers, headers_count,
-                         deferred, NULL);
+                         deferred, NULL, 0, NULL);
 }
 
 struct flb_http_client *s3_presigned_request(struct flb_s3 *ctx,
@@ -317,6 +320,7 @@ struct flb_http_client *s3_presigned_request(struct flb_s3 *ctx,
                                             int *deferred)
 {
     int ret;
+    int flags = FLB_IO_TCP;
     long port_number;
     char *end;
     char *scheme = NULL;
@@ -324,6 +328,11 @@ struct flb_http_client *s3_presigned_request(struct flb_s3 *ctx,
     char *port = NULL;
     char *uri = NULL;
     struct flb_http_client *response = NULL;
+    struct flb_output_instance *ins = ctx->ins;
+    struct flb_tls *tls = NULL;
+    struct flb_upstream *upstream;
+    struct flb_upstream worker_upstream;
+    struct mk_list *worker_upstreams;
 
     *deferred = FLB_FALSE;
     ret = flb_utils_url_split(url, &scheme, &host, &port, &uri);
@@ -334,16 +343,61 @@ struct flb_http_client *s3_presigned_request(struct flb_s3 *ctx,
     }
 
     port_number = strtol(port, &end, 10);
-    if (end == port || *end != '\0' || port_number < 1 || port_number > 65535 ||
-        port_number != ctx->port) {
-        flb_plg_error(ctx->ins, "Invalid or unexpected port in presigned S3 URL");
+    if (end == port || *end != '\0' || port_number < 1 || port_number > 65535) {
+        flb_plg_error(ins, "Invalid port in presigned S3 URL");
         goto cleanup;
     }
 
+    if (strcasecmp(scheme, "https") == 0) {
+        flags = FLB_IO_TLS;
+        tls = flb_tls_create(FLB_TLS_CLIENT_MODE, ins->tls_verify, ins->tls_debug, host,
+                             ins->tls_ca_path, ins->tls_ca_file, ins->tls_crt_file,
+                             ins->tls_key_file, ins->tls_key_passwd);
+        if (tls == NULL) {
+            flb_plg_error(ins, "Could not create TLS context for presigned S3 URL");
+            goto cleanup;
+        }
+        flb_tls_set_verify_hostname(tls, ins->tls_verify_hostname);
+    }
+
+    /* Keep each signed endpoint and its connections private to this request. */
+    upstream = flb_upstream_create_thread_safe(ins->config, host, (int) port_number, flags, tls);
+    if (upstream == NULL) {
+        goto cleanup;
+    }
+
+    upstream->base.net = ctx->s3_client->upstream->base.net;
+    upstream->base.net.keepalive = FLB_FALSE;
+    flb_stream_disable_keepalive(&upstream->base);
+    flb_stream_disable_async_mode(&upstream->base);
+
+    if (upstream->base.net.proxy_env_ignore && upstream->proxied_host != NULL) {
+        flb_free(upstream->tcp_host);
+        upstream->tcp_host = upstream->proxied_host;
+        upstream->tcp_port = upstream->proxied_port;
+        upstream->proxied_host = NULL;
+        upstream->proxied_port = 0;
+    }
+
+    /* In output workers the lookup uses the current worker's upstream list. */
+    worker_upstreams = flb_upstream_list_get();
+    if (worker_upstreams != NULL) {
+        flb_upstream_queue_init(&worker_upstream.queue);
+        worker_upstream.parent_upstream = upstream;
+        mk_list_add(&worker_upstream.base._head, worker_upstreams);
+    }
+
     response = s3_request_do(ctx, method, uri, body, body_size, headers, headers_count,
-                             deferred, host);
+                             deferred, host, (int) port_number, upstream);
+    flb_upstream_destroy(upstream);
+    if (worker_upstreams != NULL) {
+        mk_list_del(&worker_upstream.base._head);
+    }
 
 cleanup:
+    if (tls != NULL) {
+        flb_tls_destroy(tls);
+    }
     flb_free(scheme);
     flb_free(host);
     flb_free(port);
