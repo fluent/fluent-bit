@@ -3715,7 +3715,7 @@ static int blob_fetch_multipart_abort_pre_signed_url(struct flb_s3 *context,
 
     return blob_fetch_pre_signed_url(context,
             result_url,
-            "/multipart_upload_presigned_url/%s/%s/%s/%s",
+            "/multipart_abort_presigned_url/%s/%s/%s/%s",
             bucket,
             tag,
             valid_path,
