@@ -30,6 +30,48 @@
 #include "cm.h"
 #include "cm_config.h"
 
+/*
+ * EXPERIMENTAL: a fixed edit of the log attributes is declared to the core, so
+ * a source that exposes them as a view applies it without calling this plugin
+ * (see flb_processor_instance_set_edit()). Key and value belong to the
+ * context, which lives as long as the instance. cm_logs.c stays the reference.
+ */
+static void cm_declare_edit(struct flb_processor_instance *ins,
+                            struct content_modifier_ctx *ctx)
+{
+    int action;
+
+    if (ctx->context_type != CM_CONTEXT_OTEL_LOG_ATTR || ctx->key == NULL) {
+        return;
+    }
+
+    if (ctx->action_type == CM_ACTION_INSERT) {
+        action = FLB_PROCESSOR_EDIT_INSERT;
+    }
+    else if (ctx->action_type == CM_ACTION_UPSERT) {
+        action = FLB_PROCESSOR_EDIT_UPSERT;
+    }
+    else if (ctx->action_type == CM_ACTION_RENAME) {
+        action = FLB_PROCESSOR_EDIT_RENAME;
+    }
+    else if (ctx->action_type == CM_ACTION_DELETE) {
+        flb_processor_instance_set_edit(ins, FLB_PROCESSOR_MAP_OTEL_LOG_ATTRIBUTES,
+                                        FLB_PROCESSOR_EDIT_DELETE,
+                                        ctx->key, flb_sds_len(ctx->key), NULL, 0);
+        return;
+    }
+    else {
+        return;
+    }
+
+    if (ctx->value == NULL) {
+        return;
+    }
+    flb_processor_instance_set_edit(ins, FLB_PROCESSOR_MAP_OTEL_LOG_ATTRIBUTES, action,
+                                    ctx->key, flb_sds_len(ctx->key),
+                                    ctx->value, flb_sds_len(ctx->value));
+}
+
 static int cb_init(struct flb_processor_instance *ins, void *source_plugin_instance,
                    int source_plugin_type, struct flb_config *config)
 {
@@ -42,6 +84,7 @@ static int cb_init(struct flb_processor_instance *ins, void *source_plugin_insta
 
     flb_processor_instance_set_context(ins, ctx);
     ins->logs_raw_enabled = cm_logs_raw_supported(ins);
+    cm_declare_edit(ins, ctx);
 
     return FLB_PROCESSOR_SUCCESS;
 }
