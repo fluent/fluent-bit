@@ -30,6 +30,9 @@
 #include <cmetrics/cmetrics.h>
 #include <cprofiles/cprofiles.h>
 
+struct cfl_view;
+struct flb_log_view;
+
 /* Processor plugin result values */
 #define FLB_PROCESSOR_SUCCESS        0
 #define FLB_PROCESSOR_FAILURE       -1
@@ -78,6 +81,33 @@
 #define FLB_PROCESSOR_FLAG_PREFLIGHT (1 << 2)
 #define FLB_PROCESSOR_FLAG_INPUT_STOP (1 << 3)
 
+/*
+ * EXPERIMENTAL: declared edits.
+ *
+ * A processor instance whose whole job is a fixed edit of a key/value map can
+ * declare it during init with flb_processor_instance_set_edit(). A data source
+ * that exposes that map as a CFL view (see cfl_view.h) then applies the edit
+ * itself, without materializing CFL objects and without calling the plugin.
+ * The declaration names a map, not a signal, so it is the same for every
+ * signal. The callbacks of the plugin stay the reference: they run whenever
+ * the source, or another unit of the chain, does not support the declared
+ * path, and must produce the same result.
+ */
+#define FLB_PROCESSOR_MAP_OTEL_LOG_ATTRIBUTES  (1 << 0)
+
+#define FLB_PROCESSOR_EDIT_INSERT  1    /* add the key when it is missing */
+#define FLB_PROCESSOR_EDIT_UPSERT  2    /* add the key, replacing its value */
+#define FLB_PROCESSOR_EDIT_DELETE  3    /* remove the key */
+#define FLB_PROCESSOR_EDIT_RENAME  4    /* rename the key to 'value' */
+
+struct flb_processor_edit {
+    int map;                               /* FLB_PROCESSOR_MAP_*, 0 when unset */
+    int action;                            /* FLB_PROCESSOR_EDIT_* */
+    const char *key;
+    size_t key_len;
+    const char *value;
+    size_t value_len;
+};
 
 /* The current values mean the processor stack will
  * wait for 2 seconds at most in 50 millisecond increments
@@ -289,6 +319,7 @@ struct flb_processor_instance {
     size_t log_hold_limit;
     size_t log_held_delta;
     size_t log_held_current;
+    struct flb_processor_edit edit;        /* declared edit, map 0 when there is none */
 };
 
 
@@ -339,6 +370,42 @@ int flb_processor_run_logs_chunk(struct flb_processor *proc,
                                  int worker_thread,
                                  void **out_buf, size_t *out_size,
                                  int *output_records);
+
+/*
+ * EXPERIMENTAL: apply the declared edits of a processor chain to map views.
+ *
+ * 'type' selects the chain (FLB_PROCESSOR_LOGS, ...) and 'maps' are the
+ * FLB_PROCESSOR_MAP_* views the data source can expose. The source checks the
+ * whole chain with flb_processor_views_supported() before decoding anything,
+ * then brackets one batch with begin/end and calls flb_processor_views_edit()
+ * for every map of every record. Units stay locked between begin and end, and
+ * end accounts the batch on each unit like one invocation of its callback. A
+ * source that gives the batch up and hands it to another path, which accounts
+ * it there, ends the session with flb_processor_views_cancel() instead.
+ */
+#define FLB_PROCESSOR_VIEWS_UNITS 8
+
+struct flb_processor_views {
+    struct flb_processor *proc;
+    int type;
+    size_t count;
+    size_t locked;
+    struct flb_processor_instance *instances[FLB_PROCESSOR_VIEWS_UNITS];
+};
+
+void flb_processor_instance_set_edit(struct flb_processor_instance *ins, int map, int action,
+                                     const char *key, size_t key_len,
+                                     const char *value, size_t value_len);
+int flb_processor_views_supported(struct flb_processor *proc, int type, int maps);
+int flb_processor_views_begin(struct flb_processor *proc, int type, int maps,
+                              struct flb_processor_views *session);
+int flb_processor_views_edit(struct flb_processor_views *session, int map,
+                             struct cfl_view *view);
+void flb_processor_views_end(struct flb_processor_views *session, int records, int error);
+void flb_processor_views_cancel(struct flb_processor_views *session);
+
+/* flb_log_view_editor callback: 'session' is a struct flb_processor_views */
+int flb_processor_views_log_record(void *session, struct flb_log_view *record);
 
 struct flb_processor_unit *flb_processor_unit_create(struct flb_processor *proc,
                                                      int event_type,
