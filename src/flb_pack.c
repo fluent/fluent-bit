@@ -58,6 +58,12 @@
  */
 #define FLB_PACK_JSON_MAX_DEPTH  512
 
+/*
+ * Smallest magnitude for which casting a double to long long is still defined.
+ * Values at or beyond it must not be cast, even when they are finite.
+ */
+#define FLB_PACK_JSON_INT_SAFE_LIMIT 9223372036854775808.0
+
 static int convert_nan_to_null = FLB_FALSE;
 
 static int flb_pack_set_null_as_nan(int b) {
@@ -1051,15 +1057,45 @@ static int msgpack2json_scalar(char *buf, int *off, size_t left,
     case MSGPACK_OBJECT_FLOAT64:
         {
             char temp[512] = {0};
-            if (o->via.f64 == (double)(long long int)o->via.f64) {
-                i = snprintf(temp, sizeof(temp)-1, "%.1f", o->via.f64);
+
+            /*
+             * Non-finite values must be resolved first: JSON has no token for
+             * them, and the integral test below casts to long long, which is
+             * undefined behaviour for NaN and infinity. Printing them raw also
+             * produced bare nan/inf tokens that strict parsers reject, turning a
+             * single bad float into a rejected request at the sink. Emit valid
+             * JSON instead: null when configured, otherwise the quoted names
+             * already used elsewhere in the project.
+             */
+            if (!isfinite(o->via.f64)) {
+                if (convert_nan_to_null) {
+                    i = snprintf(temp, sizeof(temp)-1, "null");
+                }
+                else if (isnan(o->via.f64)) {
+                    i = snprintf(temp, sizeof(temp)-1, "\"NaN\"");
+                }
+                else if (o->via.f64 < 0) {
+                    i = snprintf(temp, sizeof(temp)-1, "\"-Infinity\"");
+                }
+                else {
+                    i = snprintf(temp, sizeof(temp)-1, "\"Infinity\"");
+                }
             }
-            else if (convert_nan_to_null && isnan(o->via.f64) ) {
-                i = snprintf(temp, sizeof(temp)-1, "null");
+            /*
+             * Integral doubles keep one fractional digit so the value stays a
+             * JSON number instead of collapsing to an integer. The cast is only
+             * defined inside the safe range, so larger magnitudes fall through to
+             * %g exactly as they did before.
+             */
+            else if (o->via.f64 > -FLB_PACK_JSON_INT_SAFE_LIMIT &&
+                     o->via.f64 < FLB_PACK_JSON_INT_SAFE_LIMIT &&
+                     o->via.f64 == (double)(long long int)o->via.f64) {
+                i = snprintf(temp, sizeof(temp)-1, "%.1f", o->via.f64);
             }
             else {
                 i = snprintf(temp, sizeof(temp)-1, "%.16g", o->via.f64);
             }
+
             ret = try_to_write(buf, off, left, temp, i);
         }
         break;
