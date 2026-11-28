@@ -21,6 +21,7 @@ set(UNIT_TESTS_FILES
   unit_sizes.c
   hashtable.c
   http_client.c
+  monkey_http_parser.c
   http_retry_after.c
   utils.c
   gzip.c
