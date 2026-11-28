@@ -254,8 +254,9 @@ static struct flb_http_client *s3_request_do(struct flb_s3 *ctx,
                                              int method, const char *uri,
                                              const char *body, size_t body_size,
                                              struct flb_aws_header *headers, size_t headers_count,
-                                             int *deferred, const char *presigned_host,
-                                             int presigned_port, struct flb_upstream *upstream)
+                                             int *deferred, char *presigned_host,
+                                             const char *presigned_authority,
+                                             struct flb_upstream *upstream)
 {
     uint64_t generation;
     struct flb_aws_client client;
@@ -273,7 +274,8 @@ static struct flb_http_client *s3_request_do(struct flb_s3 *ctx,
     client = *ctx->s3_client;
     if (presigned_host != NULL) {
         client.host = presigned_host;
-        client.port = presigned_port;
+        client.host_header = presigned_authority;
+        client.port = 0;
         client.upstream = upstream;
         client.has_auth = FLB_FALSE;
     }
@@ -310,7 +312,7 @@ struct flb_http_client *s3_request(struct flb_s3 *ctx,
                                   int *deferred)
 {
     return s3_request_do(ctx, method, uri, body, body_size, headers, headers_count,
-                         deferred, NULL, 0, NULL);
+                         deferred, NULL, NULL, NULL);
 }
 
 struct flb_http_client *s3_presigned_request(struct flb_s3 *ctx,
@@ -320,8 +322,11 @@ struct flb_http_client *s3_presigned_request(struct flb_s3 *ctx,
                                             int *deferred)
 {
     int ret;
-    int flags = FLB_IO_TCP;
+    int flags;
     long port_number;
+    size_t authority_len;
+    const char *authority;
+    flb_sds_t host_header = NULL;
     char *end;
     char *scheme = NULL;
     char *host = NULL;
@@ -336,20 +341,48 @@ struct flb_http_client *s3_presigned_request(struct flb_s3 *ctx,
 
     *deferred = FLB_FALSE;
     ret = flb_utils_url_split(url, &scheme, &host, &port, &uri);
-    if (ret != 0 || host == NULL || host[0] == '\0' || port == NULL || uri == NULL ||
-        (strcasecmp(scheme, "http") != 0 && strcasecmp(scheme, "https") != 0)) {
-        flb_plg_error(ctx->ins, "Invalid presigned S3 URL");
-        goto cleanup;
-    }
-
-    port_number = strtol(port, &end, 10);
-    if (end == port || *end != '\0' || port_number < 1 || port_number > 65535) {
-        flb_plg_error(ins, "Invalid port in presigned S3 URL");
+    if (ret != 0 || scheme == NULL || host == NULL || host[0] == '\0' || uri == NULL) {
+        flb_plg_error(ins, "Invalid presigned S3 URL");
         goto cleanup;
     }
 
     if (strcasecmp(scheme, "https") == 0) {
         flags = FLB_IO_TLS;
+        port_number = 443;
+    }
+    else if (strcasecmp(scheme, "http") == 0) {
+        flags = FLB_IO_TCP;
+        port_number = 80;
+    }
+    else {
+        flb_plg_error(ins, "Unsupported scheme in presigned S3 URL");
+        goto cleanup;
+    }
+
+    /* Preserve the signed authority, including IPv6 brackets and explicit ports. */
+    authority = url + strlen(scheme) + 3;
+    authority_len = strcspn(authority, "/?#");
+    if (authority_len == 0 || authority[authority_len - 1] == ':' ||
+        memchr(authority, '@', authority_len) != NULL) {
+        flb_plg_error(ins, "Invalid authority in presigned S3 URL");
+        goto cleanup;
+    }
+
+    if (port != NULL) {
+        port_number = strtol(port, &end, 10);
+        if (port[0] < '0' || port[0] > '9' || *end != '\0' ||
+            port_number < 1 || port_number > 65535) {
+            flb_plg_error(ins, "Invalid port in presigned S3 URL");
+            goto cleanup;
+        }
+    }
+
+    host_header = flb_sds_create_len(authority, authority_len);
+    if (host_header == NULL) {
+        goto cleanup;
+    }
+
+    if (flags == FLB_IO_TLS) {
         tls = flb_tls_create(FLB_TLS_CLIENT_MODE, ins->tls_verify, ins->tls_debug, host,
                              ins->tls_ca_path, ins->tls_ca_file, ins->tls_crt_file,
                              ins->tls_key_file, ins->tls_key_passwd);
@@ -388,7 +421,7 @@ struct flb_http_client *s3_presigned_request(struct flb_s3 *ctx,
     }
 
     response = s3_request_do(ctx, method, uri, body, body_size, headers, headers_count,
-                             deferred, host, (int) port_number, upstream);
+                             deferred, host, host_header, upstream);
     flb_upstream_destroy(upstream);
     if (worker_upstreams != NULL) {
         mk_list_del(&worker_upstream.base._head);
@@ -398,6 +431,7 @@ cleanup:
     if (tls != NULL) {
         flb_tls_destroy(tls);
     }
+    flb_sds_destroy(host_header);
     flb_free(scheme);
     flb_free(host);
     flb_free(port);
