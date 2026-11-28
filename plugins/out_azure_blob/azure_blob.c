@@ -61,6 +61,140 @@ FLB_TLS_DEFINE(struct worker_info, worker_info);
 
 static int create_blob(struct flb_azure_blob *ctx, const char *path_prefix, char *name);
 
+/*
+ * Write only the value of 'log_key' for each record, one value per line.
+ * String and binary values are copied as is, other types are encoded as
+ * JSON. Records without the key are skipped and counted.
+ *
+ * Returns 0 and sets *out on success, AZB_FORMAT_EMPTY when no record in the
+ * chunk has the key (there is nothing to send) and -1 on error.
+ */
+static int azure_blob_extract_log_key(struct flb_azure_blob *ctx,
+                                      struct flb_config *config,
+                                      const void *data, size_t bytes,
+                                      flb_sds_t *out)
+{
+    int ret;
+    int missing = 0;
+    int status = 0;
+    size_t i;
+    size_t key_len;
+    char *json;
+    const char *key_ptr;
+    size_t key_size;
+    flb_sds_t buf;
+    msgpack_object *key;
+    msgpack_object *val;
+    msgpack_object_map map;
+    struct flb_log_event_decoder decoder;
+    struct flb_log_event event;
+
+    ret = flb_log_event_decoder_init(&decoder, (char *) data, bytes);
+    if (ret != FLB_EVENT_DECODER_SUCCESS) {
+        flb_plg_error(ctx->ins, "log event decoder initialization error: %i",
+                      ret);
+        return -1;
+    }
+
+    buf = flb_sds_create_size(bytes > 64 ? bytes : 64);
+    if (!buf) {
+        flb_log_event_decoder_destroy(&decoder);
+        return -1;
+    }
+    flb_sds_len_set(buf, 0);
+    buf[0] = '\0';
+
+    key_len = flb_sds_len(ctx->log_key);
+
+    while (flb_log_event_decoder_next(&decoder, &event) ==
+           FLB_EVENT_DECODER_SUCCESS) {
+        if (event.body->type != MSGPACK_OBJECT_MAP) {
+            missing++;
+            continue;
+        }
+
+        map = event.body->via.map;
+        val = NULL;
+        for (i = 0; i < map.size; i++) {
+            key = &map.ptr[i].key;
+            if (key->type == MSGPACK_OBJECT_STR) {
+                key_ptr = key->via.str.ptr;
+                key_size = key->via.str.size;
+            }
+            else if (key->type == MSGPACK_OBJECT_BIN) {
+                key_ptr = key->via.bin.ptr;
+                key_size = key->via.bin.size;
+            }
+            else {
+                continue;
+            }
+
+            if (key_size == key_len &&
+                strncmp(key_ptr, ctx->log_key, key_len) == 0) {
+                val = &map.ptr[i].val;
+                break;
+            }
+        }
+
+        if (!val) {
+            missing++;
+            continue;
+        }
+
+        if (val->type == MSGPACK_OBJECT_STR) {
+            ret = flb_sds_cat_safe(&buf, val->via.str.ptr, val->via.str.size);
+        }
+        else if (val->type == MSGPACK_OBJECT_BIN) {
+            ret = flb_sds_cat_safe(&buf, val->via.bin.ptr, val->via.bin.size);
+        }
+        else {
+            json = flb_msgpack_to_json_str(256, val,
+                                           config->json_escape_unicode);
+            if (!json) {
+                /* do not send a partial chunk: the whole flush is retried */
+                flb_plg_error(ctx->ins, "cannot encode the value of "
+                              "log_key '%s' as JSON", ctx->log_key);
+                status = -1;
+                break;
+            }
+            ret = flb_sds_cat_safe(&buf, json, strlen(json));
+            flb_free(json);
+        }
+
+        if (ret == 0) {
+            ret = flb_sds_cat_safe(&buf, "\n", 1);
+        }
+        if (ret != 0) {
+            status = -1;
+            break;
+        }
+    }
+
+    flb_log_event_decoder_destroy(&decoder);
+
+    if (status != 0) {
+        flb_sds_destroy(buf);
+        return -1;
+    }
+
+    if (missing > 0) {
+        flb_plg_warn(ctx->ins, "log_key '%s' not found in %d record(s)",
+                     ctx->log_key, missing);
+    }
+
+    if (flb_sds_len(buf) == 0) {
+        flb_sds_destroy(buf);
+        return AZB_FORMAT_EMPTY;
+    }
+
+    *out = buf;
+    return 0;
+}
+
+/*
+ * Format a chunk of log records. Returns 0 on success, AZB_FORMAT_EMPTY when
+ * there is nothing to send and a negative value on error.
+ */
 static int azure_blob_format(struct flb_config *config,
                              struct flb_input_instance *ins,
                              void *plugin_context,
@@ -70,16 +204,25 @@ static int azure_blob_format(struct flb_config *config,
                              const void *data, size_t bytes,
                              void **out_data, size_t *out_size)
 {
-    flb_sds_t out_buf;
+    int ret;
+    flb_sds_t out_buf = NULL;
     struct flb_azure_blob *ctx = plugin_context;
 
-    out_buf = flb_pack_msgpack_to_json_format(data, bytes,
-                                              FLB_PACK_JSON_FORMAT_LINES,
-                                              FLB_PACK_JSON_DATE_ISO8601,
-                                              ctx->date_key,
-                                              config->json_escape_unicode);
-    if (!out_buf) {
-        return -1;
+    if (ctx->log_key) {
+        ret = azure_blob_extract_log_key(ctx, config, data, bytes, &out_buf);
+        if (ret != 0) {
+            return ret;
+        }
+    }
+    else {
+        out_buf = flb_pack_msgpack_to_json_format(data, bytes,
+                                                  ctx->out_format,
+                                                  ctx->json_date_format,
+                                                  ctx->date_key,
+                                                  config->json_escape_unicode);
+        if (!out_buf) {
+            return -1;
+        }
     }
 
     *out_data = out_buf;
@@ -2257,6 +2400,10 @@ static void cb_azure_blob_flush(struct flb_event_chunk *event_chunk,
             }
             /* Reformat msgpack to JSON payload */
             ret = azure_blob_format(config, i_ins, ctx, NULL, FLB_EVENT_TYPE_LOGS, tag_name, tag_len, event_chunk->data, event_chunk->size, (void **)&json, &json_size);
+            if (ret == AZB_FORMAT_EMPTY) {
+                /* no record has the 'log_key': acknowledge and drop */
+                goto cleanup;
+            }
             if (ret != 0) {
                 flb_plg_error(ctx->ins, "cannot reformat data into json");
                 goto error;
@@ -2378,9 +2525,13 @@ static void cb_azure_blob_flush(struct flb_event_chunk *event_chunk,
             }
 
             ret = azure_blob_format(config, i_ins, ctx, NULL, FLB_EVENT_TYPE_LOGS,(char *) event_chunk->tag, flb_sds_len(event_chunk->tag), (char *) event_chunk->data ,event_chunk->size, (void **)&json, &json_size);
+            if (ret == AZB_FORMAT_EMPTY) {
+                /* no record has the 'log_key': acknowledge and drop */
+                FLB_OUTPUT_RETURN(FLB_OK);
+            }
             if (ret != 0) {
                 flb_plg_error(ctx->ins, "cannot reformat data into json");
-                ret = FLB_RETRY;
+                FLB_OUTPUT_RETURN(FLB_RETRY);
             }
             /* Buffering mode is disabled, proceed with regular flow */
             ret = send_blob(config, i_ins, ctx,
@@ -2563,6 +2714,25 @@ static struct flb_config_map config_map[] = {
      FLB_CONFIG_MAP_STR, "path", NULL,
      0, FLB_TRUE, offsetof(struct flb_azure_blob, path),
      "Set a path for your blob"
+    },
+
+    {
+     FLB_CONFIG_MAP_STR, "format", "json_lines",
+     0, FLB_FALSE, 0,
+     "Output format of log records: json_lines or json_stream"
+    },
+
+    {
+     FLB_CONFIG_MAP_STR, "json_date_format", "iso8601",
+     0, FLB_FALSE, 0,
+     FBL_PACK_JSON_DATE_FORMAT_DESCRIPTION
+    },
+
+    {
+     FLB_CONFIG_MAP_STR, "log_key", NULL,
+     0, FLB_TRUE, offsetof(struct flb_azure_blob, log_key),
+     "Write only the value of this key for each record, one value per line, "
+     "instead of the whole record"
     },
 
     {
