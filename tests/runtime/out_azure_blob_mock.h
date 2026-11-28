@@ -37,7 +37,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 
-#define MOCK_MAX_REQUESTS 64
+#define MOCK_MAX_REQUESTS 1024
 #define MOCK_MAX_HEADER   8192
 
 struct mock_request {
