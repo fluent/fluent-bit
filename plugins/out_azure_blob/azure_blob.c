@@ -573,13 +573,15 @@ static void azb_trim_slashes(flb_sds_t path)
 }
 
 /**
- * Build the final blob path by applying record accessors and time templating.
+ * Expand a template by applying UUID, time tokens, strftime and record
+ * accessors ($TAG, $TAG[n]). Shared by the path and blob_name options.
  */
-int azb_resolve_path(struct flb_azure_blob *ctx,
-                     const char *tag,
-                     int tag_len,
-                     const struct flb_time *timestamp,
-                     flb_sds_t *out_path)
+static int azb_expand_template(struct flb_azure_blob *ctx,
+                               flb_sds_t tmpl,
+                               const char *tag,
+                               int tag_len,
+                               const struct flb_time *timestamp,
+                               flb_sds_t *out_path)
 {
     flb_sds_t path;
     struct flb_time now;
@@ -596,22 +598,13 @@ int azb_resolve_path(struct flb_azure_blob *ctx,
 
     *out_path = NULL;
 
-    if (!ctx->path_templating_enabled) {
-        return 0;
-    }
-
-    if (!ctx->path) {
-        /* No template to apply; behave as if templating was disabled */
-        return 0;
-    }
-
     if (!timestamp) {
         flb_time_get(&now);
         timestamp = &now;
     }
 
     /* Start with the original path template */
-    path = flb_sds_create_len(ctx->path, flb_sds_len(ctx->path));
+    path = flb_sds_create_len(tmpl, flb_sds_len(tmpl));
     if (!path) {
         flb_errno();
         return -1;
@@ -695,6 +688,72 @@ int azb_resolve_path(struct flb_azure_blob *ctx,
     }
 
     *out_path = expanded;
+    return 0;
+}
+
+/**
+ * Build the final blob path by applying record accessors and time templating.
+ */
+int azb_resolve_path(struct flb_azure_blob *ctx,
+                     const char *tag,
+                     int tag_len,
+                     const struct flb_time *timestamp,
+                     flb_sds_t *out_path)
+{
+    if (!out_path) {
+        return -1;
+    }
+
+    *out_path = NULL;
+
+    if (!ctx->path_templating_enabled) {
+        return 0;
+    }
+
+    if (!ctx->path) {
+        /* No template to apply; behave as if templating was disabled */
+        return 0;
+    }
+
+    return azb_expand_template(ctx, ctx->path, tag, tag_len, timestamp,
+                               out_path);
+}
+
+/**
+ * Build the blob name from the 'blob_name' template. When the option is not
+ * set, *out_name is left NULL and the caller keeps using the tag as the name.
+ * An empty result is an error: a blob needs a name.
+ */
+int azb_resolve_blob_name(struct flb_azure_blob *ctx,
+                          const char *tag,
+                          int tag_len,
+                          const struct flb_time *timestamp,
+                          flb_sds_t *out_name)
+{
+    int ret;
+
+    if (!out_name) {
+        return -1;
+    }
+
+    *out_name = NULL;
+
+    if (!ctx->blob_name || flb_sds_len(ctx->blob_name) == 0) {
+        return 0;
+    }
+
+    ret = azb_expand_template(ctx, ctx->blob_name, tag, tag_len, timestamp,
+                              out_name);
+    if (ret != 0) {
+        return -1;
+    }
+
+    if (*out_name && flb_sds_len(*out_name) == 0) {
+        flb_sds_destroy(*out_name);
+        *out_name = NULL;
+        return -1;
+    }
+
     return 0;
 }
 
@@ -1046,13 +1105,16 @@ static int http_send_blob(struct flb_config *config, struct flb_azure_blob *ctx,
     return FLB_RETRY;
 }
 
-static int send_blob(struct flb_config *config,
-                     struct flb_input_instance *i_ins,
-                     struct flb_azure_blob *ctx,
-                     int event_type,
-                     int blob_type, char *name, uint64_t part_id,
-                     char *tag, int tag_len, const char *resolved_path_prefix,
-                     void *data, size_t bytes)
+static int send_blob_named(struct flb_config *config,
+                           struct flb_input_instance *i_ins,
+                           struct flb_azure_blob *ctx,
+                           int event_type,
+                           int blob_type, char *name, uint64_t part_id,
+                           char *tag, int tag_len,
+                           const char *resolved_path_prefix,
+                           const char *blob_id,
+                           const struct flb_time *timestamp,
+                           void *data, size_t bytes)
 {
     int ret;
     uint64_t ms = 0;
@@ -1064,7 +1126,13 @@ static int send_blob(struct flb_config *config,
     char *generated_random_string = NULL;
     struct flb_time now;
 
-    flb_time_get(&now);
+    /* use the caller's instant so 'path' and 'blob_name' agree */
+    if (timestamp) {
+        now = *timestamp;
+    }
+    else {
+        flb_time_get(&now);
+    }
 
     if (!path_prefix) {
         if (azb_resolve_path(ctx, tag, tag_len, &now, &tmp_path_prefix) != 0) {
@@ -1085,7 +1153,7 @@ static int send_blob(struct flb_config *config,
     }
 
     if (blob_type == AZURE_BLOB_APPENDBLOB) {
-        uri = azb_append_blob_uri(ctx, path_prefix, tag);
+        uri = azb_append_blob_uri(ctx, path_prefix, blob_id);
     }
     else if (blob_type == AZURE_BLOB_BLOCKBLOB) {
         generated_random_string = flb_malloc(ctx->blob_uri_length + 1);
@@ -1111,7 +1179,7 @@ static int send_blob(struct flb_config *config,
                 }
                 return FLB_RETRY;
             }
-            uri = azb_block_blob_uri(ctx, path_prefix, tag,
+            uri = azb_block_blob_uri(ctx, path_prefix, blob_id,
                                      block_id, ms, generated_random_string);
             ref_name = flb_sds_printf(&ref_name, "file=%s.%" PRIu64, name, ms);
         }
@@ -1161,18 +1229,20 @@ static int send_blob(struct flb_config *config,
         if (blob_type == AZURE_BLOB_BLOCKBLOB &&
             event_type == FLB_EVENT_TYPE_LOGS) {
             ret = azb_block_blob_commit_block(ctx, path_prefix, block_id,
-                                              tag, ms, generated_random_string);
+                                              blob_id, ms, generated_random_string);
         }
     }
     else if (ret == CREATE_BLOB) {
-        ret = create_blob(ctx, path_prefix, name);
+        ret = create_blob(ctx, path_prefix,
+                          event_type == FLB_EVENT_TYPE_LOGS ?
+                          (char *) blob_id : name);
         if (ret == FLB_OK) {
             ret = http_send_blob(config, ctx, ref_name, uri, block_id, event_type, data, bytes);
             if (ret == FLB_OK &&
                 blob_type == AZURE_BLOB_BLOCKBLOB &&
                 event_type == FLB_EVENT_TYPE_LOGS) {
                 ret = azb_block_blob_commit_block(ctx, path_prefix, block_id,
-                                                  tag, ms, generated_random_string);
+                                                  blob_id, ms, generated_random_string);
             }
         }
     }
@@ -1189,6 +1259,93 @@ static int send_blob(struct flb_config *config,
 
     if (tmp_path_prefix) {
         flb_sds_destroy(tmp_path_prefix);
+    }
+
+    return ret;
+}
+
+/*
+ * Percent-encode a resolved blob name for the request URI. Directory
+ * separators and unreserved characters are kept.
+ */
+flb_sds_t azb_encode_blob_name(const char *name, size_t len)
+{
+    size_t i;
+    flb_sds_t out;
+    flb_sds_t tmp;
+    unsigned char c;
+
+    out = flb_sds_create_size(len * 3 + 1);
+    if (!out) {
+        return NULL;
+    }
+    flb_sds_len_set(out, 0);
+    out[0] = '\0';
+
+    for (i = 0; i < len; i++) {
+        c = (unsigned char) name[i];
+        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+            (c >= 'a' && c <= 'z') || c == '-' || c == '_' || c == '.' ||
+            c == '~' || c == '/') {
+            tmp = flb_sds_cat(out, (char *) &c, 1);
+        }
+        else {
+            tmp = flb_sds_printf(&out, "%%%02X", c);
+        }
+
+        if (!tmp) {
+            flb_sds_destroy(out);
+            return NULL;
+        }
+        out = tmp;
+    }
+
+    return out;
+}
+
+/*
+ * Resolve the optional 'blob_name' template for log records and send the
+ * data. Without the option the tag is the blob name, as before. Blob files
+ * (FLB_EVENT_TYPE_BLOBS) keep their own name.
+ */
+static int send_blob(struct flb_config *config,
+                     struct flb_input_instance *i_ins,
+                     struct flb_azure_blob *ctx,
+                     int event_type,
+                     int blob_type, char *name, uint64_t part_id,
+                     char *tag, int tag_len, const char *resolved_path_prefix,
+                     void *data, size_t bytes)
+{
+    int ret;
+    flb_sds_t blob_name = NULL;
+    flb_sds_t encoded = NULL;
+    const char *blob_id = tag;
+    struct flb_time now;
+
+    flb_time_get(&now);
+
+    if (event_type == FLB_EVENT_TYPE_LOGS && ctx->blob_name) {
+        ret = azb_resolve_blob_name(ctx, tag, tag_len, &now, &blob_name);
+        if (ret != 0) {
+            flb_plg_error(ctx->ins, "cannot resolve 'blob_name' for tag '%s'",
+                          tag);
+            return FLB_RETRY;
+        }
+        if (blob_name) {
+            encoded = azb_encode_blob_name(blob_name, flb_sds_len(blob_name));
+            flb_sds_destroy(blob_name);
+            if (!encoded) {
+                return FLB_RETRY;
+            }
+            blob_id = encoded;
+        }
+    }
+
+    ret = send_blob_named(config, i_ins, ctx, event_type, blob_type, name,
+                          part_id, tag, tag_len, resolved_path_prefix,
+                          blob_id, &now, data, bytes);
+    if (encoded) {
+        flb_sds_destroy(encoded);
     }
 
     return ret;
@@ -2563,6 +2720,13 @@ static struct flb_config_map config_map[] = {
      FLB_CONFIG_MAP_STR, "path", NULL,
      0, FLB_TRUE, offsetof(struct flb_azure_blob, path),
      "Set a path for your blob"
+    },
+
+    {
+     FLB_CONFIG_MAP_STR, "blob_name", NULL,
+     0, FLB_TRUE, offsetof(struct flb_azure_blob, blob_name),
+     "Template for the blob name of log records. Supports $TAG, $TAG[n], "
+     "$UUID and strftime/time tokens like 'path'. Defaults to the tag"
     },
 
     {

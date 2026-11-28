@@ -67,6 +67,7 @@ struct flb_azure_blob {
     flb_sds_t endpoint;
     flb_sds_t path;
     int path_templating_enabled;
+    flb_sds_t blob_name;
     flb_sds_t date_key;
     flb_sds_t auth_type;
     flb_sds_t sas_token;
@@ -177,6 +178,14 @@ struct flb_azure_blob {
 int azb_select_compression_strategy(struct flb_azure_blob *ctx,
                                     int *compression_algorithm,
                                     int *prefer_blob_compression);
+
+flb_sds_t azb_encode_blob_name(const char *name, size_t len);
+
+int azb_resolve_blob_name(struct flb_azure_blob *ctx,
+                          const char *tag,
+                          int tag_len,
+                          const struct flb_time *timestamp,
+                          flb_sds_t *out_name);
 
 int azb_resolve_path(struct flb_azure_blob *ctx,
                      const char *tag,
