@@ -29,6 +29,7 @@
 #include <fluent-bit/flb_utils.h>
 #include <fluent-bit/flb_sds.h>
 #include <fluent-bit/flb_time.h>
+#include <fluent-bit/flb_str.h>
 #include <fluent-bit/flb_pack.h>
 #include <fluent-bit/flb_pack_json.h>
 #include <fluent-bit/flb_unescape.h>
@@ -57,12 +58,6 @@
  * Preserve the nesting limit and truncate deeper containers to JSON null.
  */
 #define FLB_PACK_JSON_MAX_DEPTH  512
-
-/*
- * Smallest magnitude for which casting a double to long long is still defined.
- * Values at or beyond it must not be cast, even when they are finite.
- */
-#define FLB_PACK_JSON_INT_SAFE_LIMIT 9223372036854775808.0
 
 static int convert_nan_to_null = FLB_FALSE;
 
@@ -1083,17 +1078,11 @@ static int msgpack2json_scalar(char *buf, int *off, size_t left,
             }
             /*
              * Integral doubles keep one fractional digit so the value stays a
-             * JSON number instead of collapsing to an integer. The cast is only
-             * defined inside the safe range, so larger magnitudes fall through to
-             * %g exactly as they did before.
+             * JSON number instead of collapsing to an integer.
              */
-            else if (o->via.f64 > -FLB_PACK_JSON_INT_SAFE_LIMIT &&
-                     o->via.f64 < FLB_PACK_JSON_INT_SAFE_LIMIT &&
-                     o->via.f64 == (double)(long long int)o->via.f64) {
-                i = snprintf(temp, sizeof(temp)-1, "%.1f", o->via.f64);
-            }
             else {
-                i = snprintf(temp, sizeof(temp)-1, "%.16g", o->via.f64);
+                i = flb_str_print_double(temp, sizeof(temp)-1, o->via.f64,
+                                         FLB_DOUBLE_FMT_DECIMAL);
             }
 
             ret = try_to_write(buf, off, left, temp, i);
