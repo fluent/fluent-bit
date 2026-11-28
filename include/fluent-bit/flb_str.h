@@ -24,8 +24,63 @@
 #include <fluent-bit/flb_macros.h>
 #include <fluent-bit/flb_mem.h>
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
+
+/*
+ * Rendering modes for flb_str_print_double(). FLB_DOUBLE_FMT_DECIMAL keeps one
+ * fractional digit when the value is integral so a float stays recognisable as
+ * such ("3.0"), which is how log records have always shown them.
+ * FLB_DOUBLE_FMT_PLAIN prints the shortest representation instead.
+ */
+#define FLB_DOUBLE_FMT_PLAIN    0
+#define FLB_DOUBLE_FMT_DECIMAL  1
+
+/*
+ * Casting a double to long long is undefined for non-finite values and once the
+ * magnitude reaches |LLONG_MAX|, so callers using that cast to detect an
+ * integral value must check the range first.
+ */
+static inline int flb_double_in_llong_range(double value)
+{
+    return isfinite(value) &&
+           value > -9223372036854775808.0 &&
+           value < 9223372036854775808.0;
+}
+
+/*
+ * Write `value` into `buf`, returning the length it needs, like snprintf(). The
+ * 16-digit form covers common values and only doubles that would lose bits
+ * escalate to 17 digits, so the text always reads back as the same value.
+ *
+ * Non-finite values are printed by snprintf() as-is. JSON has no token for them,
+ * so callers serializing JSON must resolve those before reaching here.
+ */
+static inline int flb_str_print_double(char *buf, size_t buf_size, double value,
+                                       int mode)
+{
+    int len;
+
+    if (buf == NULL || buf_size == 0) {
+        return -1;
+    }
+
+    if (mode == FLB_DOUBLE_FMT_DECIMAL && flb_double_in_llong_range(value) &&
+        value == (double)(long long int) value) {
+        return snprintf(buf, buf_size, "%.1f", value);
+    }
+
+    len = snprintf(buf, buf_size, "%.16g", value);
+
+    if (isfinite(value) && len > 0 && (size_t) len < buf_size &&
+        strtod(buf, NULL) != value) {
+        len = snprintf(buf, buf_size, "%.17g", value);
+    }
+
+    return len;
+}
 
 static inline char *flb_strndup(const char *s, size_t n)
 {
