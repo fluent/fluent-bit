@@ -9,7 +9,10 @@ import re
 import sqlite3
 import time
 import shutil
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from queue import Queue
+from threading import Thread
 from urllib.parse import parse_qs, urlsplit
 
 import requests
@@ -1377,6 +1380,84 @@ def test_out_s3_blob_and_log_uploads_keep_separate_ownership(tmp_path, throttle)
         if "uploadId" in query and request["method"] != "DELETE":
             assert query["uploadId"] == [upload_id]
             assert request["status"] == (503 if request is failed else 200)
+
+
+def test_out_s3_blob_presigned_abort_uses_abort_endpoint(tmp_path):
+    expired_blob = tmp_path / "expired"
+    authorization_path = (
+        f"/multipart_abort_presigned_url/presigned/blobs/"
+        f"{str(expired_blob).lstrip('/')}/test-upload"
+    )
+    delete_path = "/presigned/blobs/expired?uploadId=test-upload&signature=test-signature"
+    authorizations = Queue()
+    deletes = Queue()
+
+    class AuthorizationEndpoint(BaseHTTPRequestHandler):
+        def do_GET(self):
+            authorizations.put(self.path)
+            if self.path != authorization_path:
+                self.send_error(404)
+                return
+
+            url = f"http://localhost:{self.server.server_port}{delete_path}".encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(url)))
+            self.end_headers()
+            self.wfile.write(url)
+
+        def do_DELETE(self):
+            deletes.put((self.path, self.headers["Host"], self.headers.get("Authorization")))
+            self.send_response(204)
+            self.end_headers()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), AuthorizationEndpoint) as receiver:
+        thread = Thread(target=receiver.serve_forever, daemon=True)
+        thread.start()
+        config = {
+            "service": {
+                "flush": 0.1, "grace": 5, "http_server": "on",
+                "http_port": "${FLUENT_BIT_HTTP_MONITORING_PORT}",
+            },
+            "pipeline": {
+                "inputs": [{
+                    "name": "blob", "tag": "blobs", "path": str(tmp_path / "*.bin"),
+                    "database_file": str(tmp_path / "input.db"),
+                }],
+                "outputs": [{
+                    "name": "s3", "match": "blobs", "workers": 2,
+                    "bucket": "presigned", "region": "us-east-1",
+                    "endpoint": "http://127.0.0.1:${TEST_SUITE_HTTP_PORT}",
+                    "authorization_endpoint_url": f"http://127.0.0.1:{receiver.server_port}",
+                    "store_dir": str(tmp_path / "store"),
+                    "blob_database_file": str(tmp_path / "output.db"),
+                    "file_delivery_attempt_limit": 1,
+                    "upload_parts_timeout": "1s",
+                }],
+            },
+        }
+        config_file = tmp_path / "presigned_abort.yaml"
+        config_file.write_text(yaml.safe_dump(config))
+        service = Service(str(config_file))
+
+        try:
+            service.start()
+            with sqlite3.connect(tmp_path / "output.db") as db:
+                file_id = db.execute(
+                    "INSERT INTO blob_files(tag,source,destination,path,remote_id,size,created,"
+                    "delivery_attempts,aborted) VALUES(?,?,?,?,?,?,?,99,1)",
+                    ("blobs", "blob.0", "", str(expired_blob), "test-upload", 2, 1),
+                ).lastrowid
+                db.executemany(
+                    "INSERT INTO blob_parts(file_id,part_id,offset_start,offset_end) VALUES(?,?,?,?)",
+                    [(file_id, 0, 0, 1), (file_id, 1, 1, 2)],
+                )
+
+            assert authorizations.get(timeout=20) == authorization_path
+            assert deletes.get(timeout=20) == (delete_path, f"localhost:{receiver.server_port}", None)
+        finally:
+            service.stop()
+            receiver.shutdown()
+            thread.join()
 
 
 def test_out_s3_blob_refund_survives_blocked_shutdown(tmp_path):
