@@ -616,6 +616,44 @@ struct flb_azure_blob *flb_azure_blob_conf_create(struct flb_output_instance *in
         }
     }
 
+    /* Output format for log records */
+    ctx->out_format = FLB_PACK_JSON_FORMAT_LINES;
+    tmp = (char *) flb_output_get_property("format", ins);
+    if (tmp) {
+        if (strcasecmp(tmp, "json_lines") == 0) {
+            ctx->out_format = FLB_PACK_JSON_FORMAT_LINES;
+        }
+        else if (strcasecmp(tmp, "json_stream") == 0) {
+            ctx->out_format = FLB_PACK_JSON_FORMAT_STREAM;
+        }
+        else {
+            flb_plg_error(ctx->ins,
+                          "invalid format '%s', supported values are "
+                          "'json_lines' and 'json_stream'", tmp);
+            flb_free(ctx);
+            return NULL;
+        }
+    }
+
+    ctx->json_date_format = FLB_PACK_JSON_DATE_ISO8601;
+    tmp = (char *) flb_output_get_property("json_date_format", ins);
+    if (tmp) {
+        ret = flb_pack_to_json_date_type(tmp);
+        if (ret == -1) {
+            flb_plg_error(ctx->ins, "invalid json_date_format '%s'", tmp);
+            flb_free(ctx);
+            return NULL;
+        }
+        ctx->json_date_format = ret;
+    }
+
+    if (ctx->log_key && (flb_output_get_property("format", ins) ||
+                         flb_output_get_property("json_date_format", ins))) {
+        flb_plg_warn(ctx->ins,
+                     "'format' and 'json_date_format' are ignored when "
+                     "'log_key' is set");
+    }
+
     if (!ctx->container_name) {
         flb_plg_error(ctx->ins, "'container_name' has not been set");
         return NULL;
