@@ -75,6 +75,7 @@ static int azure_blob_extract_log_key(struct flb_azure_blob *ctx,
                                       flb_sds_t *out)
 {
     int ret;
+    int dec_ret;
     int missing = 0;
     int status = 0;
     size_t i;
@@ -106,7 +107,7 @@ static int azure_blob_extract_log_key(struct flb_azure_blob *ctx,
 
     key_len = flb_sds_len(ctx->log_key);
 
-    while (flb_log_event_decoder_next(&decoder, &event) ==
+    while ((dec_ret = flb_log_event_decoder_next(&decoder, &event)) ==
            FLB_EVENT_DECODER_SUCCESS) {
         if (event.body->type != MSGPACK_OBJECT_MAP) {
             missing++;
@@ -171,6 +172,12 @@ static int azure_blob_extract_log_key(struct flb_azure_blob *ctx,
     }
 
     flb_log_event_decoder_destroy(&decoder);
+
+    /* a decoder error is not the end of the chunk: do not drop the data */
+    if (status == 0 && dec_ret != FLB_EVENT_DECODER_ERROR_INSUFFICIENT_DATA) {
+        flb_plg_error(ctx->ins, "log event decoder error: %i", dec_ret);
+        status = -1;
+    }
 
     if (status != 0) {
         flb_sds_destroy(buf);
@@ -2512,18 +2519,7 @@ static void cb_azure_blob_flush(struct flb_event_chunk *event_chunk,
         }
         else {
 
-            /*
-            * Azure blob requires a container. The following function validate that the container exists,
-            * otherwise it will be created. Note that that container name is specified by the user
-            * in the configuration file.
-            *
-            * https://learn.microsoft.com/en-us/azure/storage/blobs/storage-blob-container-create#about-container-naming
-            */
-            ret = ensure_container(ctx);
-            if (ret == FLB_FALSE) {
-                FLB_OUTPUT_RETURN(FLB_RETRY);
-            }
-
+            /* format first: a chunk with nothing to send needs no container */
             ret = azure_blob_format(config, i_ins, ctx, NULL, FLB_EVENT_TYPE_LOGS,(char *) event_chunk->tag, flb_sds_len(event_chunk->tag), (char *) event_chunk->data ,event_chunk->size, (void **)&json, &json_size);
             if (ret == AZB_FORMAT_EMPTY) {
                 /* no record has the 'log_key': acknowledge and drop */
@@ -2533,6 +2529,19 @@ static void cb_azure_blob_flush(struct flb_event_chunk *event_chunk,
                 flb_plg_error(ctx->ins, "cannot reformat data into json");
                 FLB_OUTPUT_RETURN(FLB_RETRY);
             }
+            /*
+            * Azure blob requires a container. The following function validate that the container exists,
+            * otherwise it will be created. Note that that container name is specified by the user
+            * in the configuration file.
+            *
+            * https://learn.microsoft.com/en-us/azure/storage/blobs/storage-blob-container-create#about-container-naming
+            */
+            ret = ensure_container(ctx);
+            if (ret == FLB_FALSE) {
+                flb_sds_destroy(json);
+                FLB_OUTPUT_RETURN(FLB_RETRY);
+            }
+
             /* Buffering mode is disabled, proceed with regular flow */
             ret = send_blob(config, i_ins, ctx,
                             FLB_EVENT_TYPE_LOGS,
