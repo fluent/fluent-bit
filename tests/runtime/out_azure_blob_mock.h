@@ -61,7 +61,8 @@ typedef struct mock_response (*mock_handler_fn)(struct mock_server *srv,
 struct mock_server {
     int listen_fd;
     int port;
-    volatile int stop;
+    int stop;                 /* protected by lock */
+    int active;               /* running connection threads, protected by lock */
     pthread_t thread;
     pthread_mutex_t lock;
     mock_handler_fn handler;
@@ -69,6 +70,17 @@ struct mock_server {
     int count;
     struct mock_request requests[MOCK_MAX_REQUESTS];
 };
+
+static int mock_stopped(struct mock_server *srv)
+{
+    int stopped;
+
+    pthread_mutex_lock(&srv->lock);
+    stopped = srv->stop;
+    pthread_mutex_unlock(&srv->lock);
+
+    return stopped;
+}
 
 static const char *mock_status_text(int status)
 {
@@ -134,7 +146,7 @@ static void mock_serve_connection(struct mock_server *srv, int fd)
     ssize_t n;
     size_t body_len;
 
-    while (!srv->stop) {
+    while (!mock_stopped(srv)) {
         hdr_len = mock_read_header(fd, buf, sizeof(buf), &have);
         if (hdr_len < 0) {
             break;
@@ -201,9 +213,14 @@ struct mock_conn {
 static void *mock_conn_thread(void *data)
 {
     struct mock_conn *conn = data;
+    struct mock_server *srv = conn->srv;
 
-    mock_serve_connection(conn->srv, conn->fd);
+    mock_serve_connection(srv, conn->fd);
     free(conn);
+
+    pthread_mutex_lock(&srv->lock);
+    srv->active--;
+    pthread_mutex_unlock(&srv->lock);
 
     return NULL;
 }
@@ -219,7 +236,7 @@ static void *mock_accept_thread(void *data)
     pfd.fd = srv->listen_fd;
     pfd.events = POLLIN;
 
-    while (!srv->stop) {
+    while (!mock_stopped(srv)) {
         if (poll(&pfd, 1, 100) <= 0) {
             continue;
         }
@@ -234,7 +251,13 @@ static void *mock_accept_thread(void *data)
         }
         conn->srv = srv;
         conn->fd = fd;
+        pthread_mutex_lock(&srv->lock);
+        srv->active++;
+        pthread_mutex_unlock(&srv->lock);
         if (pthread_create(&th, NULL, mock_conn_thread, conn) != 0) {
+            pthread_mutex_lock(&srv->lock);
+            srv->active--;
+            pthread_mutex_unlock(&srv->lock);
             close(fd);
             free(conn);
             continue;
@@ -283,10 +306,23 @@ static int mock_start(struct mock_server *srv, mock_handler_fn handler,
 static void mock_stop(struct mock_server *srv)
 {
     int i;
+    int active;
 
+    pthread_mutex_lock(&srv->lock);
     srv->stop = 1;
+    pthread_mutex_unlock(&srv->lock);
     pthread_join(srv->thread, NULL);
     close(srv->listen_fd);
+
+    /* wait for the detached connection threads before freeing the state */
+    do {
+        pthread_mutex_lock(&srv->lock);
+        active = srv->active;
+        pthread_mutex_unlock(&srv->lock);
+        if (active > 0) {
+            usleep(10000);
+        }
+    } while (active > 0);
 
     for (i = 0; i < srv->count; i++) {
         free(srv->requests[i].headers);
