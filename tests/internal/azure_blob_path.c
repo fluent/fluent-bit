@@ -518,6 +518,118 @@ void test_block_blob_id_uses_sha256_in_fips_mode(void)
     flb_free(fips_id);
 }
 
+void test_resolve_blob_name_unset(void)
+{
+    struct flb_azure_blob ctx;
+    flb_sds_t name = (flb_sds_t) 0x1;
+    const char *tag = "fb.ns.pod.c";
+    int ret;
+
+    memset(&ctx, 0, sizeof(ctx));
+
+    ret = azb_resolve_blob_name(&ctx, tag, (int) strlen(tag), NULL, &name);
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(name == NULL);
+}
+
+void test_resolve_blob_name_tag_tokens(void)
+{
+    struct flb_azure_blob ctx;
+    flb_sds_t name = NULL;
+    const char *tag = "fb.ns.pod.c";
+    int ret;
+
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.blob_name = flb_sds_create("$TAG[2]/$TAG[3].log");
+    TEST_CHECK(ctx.blob_name != NULL);
+    if (!ctx.blob_name) {
+        return;
+    }
+
+    ret = azb_resolve_blob_name(&ctx, tag, (int) strlen(tag), NULL, &name);
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(name != NULL);
+    if (name) {
+        TEST_CHECK(strcmp(name, "pod/c.log") == 0);
+        flb_sds_destroy(name);
+    }
+
+    flb_sds_destroy(ctx.blob_name);
+}
+
+void test_resolve_blob_name_independent_of_path(void)
+{
+    struct flb_azure_blob ctx;
+    flb_sds_t name = NULL;
+    const char *tag = "a.b";
+    int ret;
+
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.path = flb_sds_create("ignored/$TAG");
+    ctx.path_templating_enabled = FLB_TRUE;
+    ctx.blob_name = flb_sds_create("$TAG[1]-$UUID");
+    TEST_CHECK(ctx.path != NULL && ctx.blob_name != NULL);
+    if (!ctx.path || !ctx.blob_name) {
+        return;
+    }
+
+    ret = azb_resolve_blob_name(&ctx, tag, (int) strlen(tag), NULL, &name);
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(name != NULL);
+    if (name) {
+        /* "b-" followed by the 8 char random $UUID value */
+        TEST_CHECK(strncmp(name, "b-", 2) == 0);
+        TEST_CHECK(flb_sds_len(name) == 2 + 8);
+        flb_sds_destroy(name);
+    }
+
+    flb_sds_destroy(ctx.blob_name);
+    ctx_cleanup(&ctx);
+}
+
+void test_resolve_blob_name_empty_is_error(void)
+{
+    struct flb_azure_blob ctx;
+    flb_sds_t name = NULL;
+    const char *tag = "a";
+    int ret;
+
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.blob_name = flb_sds_create("$TAG[5]");
+    TEST_CHECK(ctx.blob_name != NULL);
+    if (!ctx.blob_name) {
+        return;
+    }
+
+    ret = azb_resolve_blob_name(&ctx, tag, (int) strlen(tag), NULL, &name);
+    TEST_CHECK(ret == -1);
+    TEST_CHECK(name == NULL);
+
+    flb_sds_destroy(ctx.blob_name);
+}
+
+void test_encode_blob_name(void)
+{
+    flb_sds_t out;
+    const char *plain = "pod/c-1_a.log~x";
+    const char *odd = "my pod/c?x&y#z%.log";
+
+    out = azb_encode_blob_name(plain, strlen(plain));
+    TEST_CHECK(out != NULL);
+    if (out) {
+        /* unreserved characters and separators are kept */
+        TEST_CHECK(strcmp(out, plain) == 0);
+        flb_sds_destroy(out);
+    }
+
+    out = azb_encode_blob_name(odd, strlen(odd));
+    TEST_CHECK(out != NULL);
+    if (out) {
+        TEST_CHECK(strcmp(out, "my%20pod/c%3Fx%26y%23z%25.log") == 0);
+        flb_sds_destroy(out);
+    }
+}
+
 TEST_LIST = {
     {"resolve_path_basic_tag", test_resolve_path_basic_tag},
     {"resolve_path_custom_delimiter", test_resolve_path_custom_delimiter},
@@ -526,6 +638,11 @@ TEST_LIST = {
     {"resolve_path_multiple_uuid_tokens", test_resolve_path_multiple_uuid_tokens},
     {"resolve_path_empty_result", test_resolve_path_empty_result},
     {"resolve_path_empty_prefix_uri", test_resolve_path_empty_prefix_uri},
+    {"resolve_blob_name_unset", test_resolve_blob_name_unset},
+    {"resolve_blob_name_tag_tokens", test_resolve_blob_name_tag_tokens},
+    {"resolve_blob_name_independent_of_path", test_resolve_blob_name_independent_of_path},
+    {"resolve_blob_name_empty_is_error", test_resolve_blob_name_empty_is_error},
+    {"encode_blob_name", test_encode_blob_name},
     {"blocklist_uri_requires_resolved_prefix", test_blocklist_uri_requires_resolved_prefix},
     {"blocklist_uri_legacy_prefix_fallback", test_blocklist_uri_legacy_prefix_fallback},
     {"commit_prefix_fallback_static_path", test_commit_prefix_fallback_static_path},
