@@ -2484,7 +2484,13 @@ static int cb_worker_exit(void *data, struct flb_config *config)
     struct worker_info *info;
     struct flb_azure_blob *ctx = data;
 
-    flb_plg_info(ctx->ins, "initializing worker");
+    /* the plugin context does not exist when the output was never
+     * initialized, for example with --dry-run */
+    if (!ctx) {
+        return 0;
+    }
+
+    flb_plg_info(ctx->ins, "worker exit");
 
     info = FLB_TLS_GET(worker_info);
     if (info != NULL) {
