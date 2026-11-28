@@ -577,12 +577,37 @@ parse_more:
 
     }
     else {
-        len = buf_request_len - (p->chunk_processed_end - buf_request);
+        /*
+         * Remaining bytes are measured from the start of the chunk-size
+         * line being searched, not from the end of the previous chunk:
+         * chunk_processed_end is still NULL when this function returns
+         * PENDING on a split read and is re-entered with more data, and
+         * deriving len from it would produce a bogus (huge) length and
+         * let the search below run past the logical end of the buffer.
+         */
+        len = buf_request_len - (p->chunk_processed_start - buf_request);
+    }
+
+    if (len <= 0) {
+        return MK_HTTP_PARSER_PENDING;
     }
 
     /* find the end of the 'chunk header' (e.g: ffae\r\n\r\n) */
     pos = mk_string_search_n(p->chunk_processed_start, "\r\n", MK_STR_SENSITIVE, len);
     if (pos < 0) {
+        return MK_HTTP_PARSER_PENDING;
+    }
+
+    /*
+     * The CRLF match must lie fully inside the logical request buffer.
+     * mk_string_search_n() compares the two needle bytes without
+     * bounding the second one, so a '\r' as the last logical byte can
+     * match against a '\n' sitting just past the logical length (heap
+     * slack / bytes of a later read already present in the allocation).
+     * Such an edge match is not a complete chunk-size line yet: wait for
+     * more data instead of trusting it.
+     */
+    if (pos + 2 > len) {
         return MK_HTTP_PARSER_PENDING;
     }
 
@@ -631,6 +656,17 @@ parse_more:
 
         /* the content starts after the hex_str_length\r\n */
         content_start = p->chunk_processed_start + pos + 2;
+
+        /*
+         * Validate content_start against the end of the request buffer
+         * before the subtraction below: if it runs past the buffer the
+         * unsigned subtraction wraps and the "do we have all the data?"
+         * test passes spuriously, leading to an out-of-bounds read when
+         * the chunk delimiter is checked. Treat it as incomplete data.
+         */
+        if (content_start > buf_request + buf_request_len) {
+            return MK_HTTP_PARSER_PENDING;
+        }
 
         /* calculate the amount of available bytes 'after' content_start */
         available_bytes = buf_request_len - (content_start - buf_request);
