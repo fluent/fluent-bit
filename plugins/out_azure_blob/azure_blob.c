@@ -49,6 +49,10 @@
 #include "azure_blob_store.h"
 
 #define CREATE_BLOB  1337
+#define BLOB_FULL    1338
+
+/* Max successive blobs tried in one flush when append blobs are full */
+#define AZB_ROLLOVER_MAX_ATTEMPTS 128
 #define AZB_UUID_PLACEHOLDER "$UUID"
 
 /* thread_local_storage for workers */
@@ -698,7 +702,13 @@ int azb_resolve_path(struct flb_azure_blob *ctx,
     return 0;
 }
 
-static int create_blob(struct flb_azure_blob *ctx, const char *path_prefix, char *name)
+/*
+ * Create an append blob. When 'conditional' is set the request carries
+ * 'If-None-Match: *', so it never clears a blob that another worker has
+ * just created and written to: Azure answers 412 and the blob is used as is.
+ */
+static int create_blob_ex(struct flb_azure_blob *ctx, const char *path_prefix,
+                          char *name, int conditional)
 {
     int ret;
     int status = FLB_OK;
@@ -732,6 +742,10 @@ static int create_blob(struct flb_azure_blob *ctx, const char *path_prefix, char
         return FLB_RETRY;
     }
 
+    if (conditional) {
+        flb_http_add_header(c, "If-None-Match", 13, "*", 1);
+    }
+
     /* Prepare headers and authentication */
     azb_http_client_setup(ctx, c, -1, FLB_TRUE,
                           AZURE_BLOB_CT_NONE, AZURE_BLOB_CE_NONE);
@@ -753,6 +767,10 @@ static int create_blob(struct flb_azure_blob *ctx, const char *path_prefix, char
         }
         flb_plg_info(ctx->ins, "blob created successfully: %s", c->uri);
     }
+    else if (conditional && c->resp.status == 412) {
+        /* another worker created it first: keep its data and append to it */
+        flb_plg_debug(ctx->ins, "append blob already exists, using it");
+    }
     else {
         if (c->resp.payload_size > 0) {
             flb_plg_error(ctx->ins, "http_status=%i cannot create append blob\n%s",
@@ -773,6 +791,12 @@ cleanup_create:
         flb_sds_destroy(uri);
     }
     return status;
+}
+
+static int create_blob(struct flb_azure_blob *ctx, const char *path_prefix,
+                       char *name)
+{
+    return create_blob_ex(ctx, path_prefix, name, FLB_FALSE);
 }
 
 static int delete_blob(struct flb_azure_blob *ctx,
@@ -1027,6 +1051,14 @@ static int http_send_blob(struct flb_config *config, struct flb_azure_blob *ctx,
         flb_upstream_conn_release(u_conn);
         return CREATE_BLOB;
     }
+    else if (c->resp.status == 409 && ctx->append_rollover &&
+             c->resp.payload_size > 0 &&
+             strstr(c->resp.payload, "BlockCountExceedsLimit")) {
+        /* the append blob reached the 50,000 block limit */
+        flb_http_client_destroy(c);
+        flb_upstream_conn_release(u_conn);
+        return BLOB_FULL;
+    }
     else if (c->resp.payload_size > 0) {
         flb_plg_error(ctx->ins, "http_status=%i cannot append content to blob\n%s",
                       c->resp.status, c->resp.payload);
@@ -1044,6 +1076,138 @@ static int http_send_blob(struct flb_config *config, struct flb_azure_blob *ctx,
     flb_upstream_conn_release(u_conn);
 
     return FLB_RETRY;
+}
+
+/*
+ * Append blobs accept at most 50,000 blocks. Remember, per blob, which
+ * numbered successor ('<name>.rollover-<n>') is currently being written.
+ */
+static int azb_rollover_get(struct flb_azure_blob *ctx, const char *key)
+{
+    int gen = 0;
+    void *buf = NULL;
+    size_t size = 0;
+
+    pthread_mutex_lock(&ctx->rollover_lock);
+    if (flb_hash_table_get(ctx->rollover_gens, key, strlen(key),
+                           &buf, &size) >= 0 && buf && size == sizeof(int)) {
+        memcpy(&gen, buf, sizeof(int));
+    }
+    pthread_mutex_unlock(&ctx->rollover_lock);
+
+    return gen;
+}
+
+/* Only move forward: a slow worker must not bring an older value back */
+static void azb_rollover_set(struct flb_azure_blob *ctx, const char *key,
+                             int gen)
+{
+    int current = 0;
+    void *buf = NULL;
+    size_t size = 0;
+
+    pthread_mutex_lock(&ctx->rollover_lock);
+    if (flb_hash_table_get(ctx->rollover_gens, key, strlen(key),
+                           &buf, &size) >= 0 && buf && size == sizeof(int)) {
+        memcpy(&current, buf, sizeof(int));
+    }
+    if (gen > current) {
+        flb_hash_table_del(ctx->rollover_gens, key);
+        flb_hash_table_add(ctx->rollover_gens, key, strlen(key), &gen,
+                           sizeof(int));
+    }
+    pthread_mutex_unlock(&ctx->rollover_lock);
+}
+
+/*
+ * Send to an append blob and, when it is full, continue on
+ * '<name>.rollover-1', '<name>.rollover-2', ... until a blob accepts the
+ * data. The position reached is remembered, so a retry of the same flush
+ * continues from there instead of starting over.
+ */
+static int send_append_rollover(struct flb_config *config,
+                                struct flb_azure_blob *ctx,
+                                const char *path_prefix,
+                                const char *tag_name,
+                                flb_sds_t ref_name,
+                                void *data, size_t bytes)
+{
+    int ret = FLB_RETRY;
+    int gen;
+    int start;
+    int attempt;
+    flb_sds_t key;
+    flb_sds_t name;
+    flb_sds_t uri;
+
+    key = flb_sds_create_size(256);
+    if (!key) {
+        return FLB_RETRY;
+    }
+    if (flb_sds_printf(&key, "%s/%s", path_prefix ? path_prefix : "",
+                       tag_name) == NULL) {
+        flb_sds_destroy(key);
+        return FLB_RETRY;
+    }
+
+    gen = azb_rollover_get(ctx, key);
+    start = gen;
+
+    for (attempt = 0; attempt <= AZB_ROLLOVER_MAX_ATTEMPTS; attempt++) {
+        name = flb_sds_create(tag_name);
+        if (name && gen > 0 &&
+            flb_sds_printf(&name, ".rollover-%d", gen) == NULL) {
+            flb_sds_destroy(name);
+            name = NULL;
+        }
+        if (!name) {
+            ret = FLB_RETRY;
+            break;
+        }
+
+        uri = azb_append_blob_uri(ctx, path_prefix, name);
+        if (!uri) {
+            flb_sds_destroy(name);
+            ret = FLB_RETRY;
+            break;
+        }
+
+        ret = http_send_blob(config, ctx, ref_name, uri, NULL,
+                             FLB_EVENT_TYPE_LOGS, data, bytes);
+        if (ret == CREATE_BLOB) {
+            ret = create_blob_ex(ctx, path_prefix, name, FLB_TRUE);
+            if (ret == FLB_OK) {
+                ret = http_send_blob(config, ctx, ref_name, uri, NULL,
+                                     FLB_EVENT_TYPE_LOGS, data, bytes);
+            }
+        }
+
+        flb_sds_destroy(uri);
+        flb_sds_destroy(name);
+
+        if (ret != BLOB_FULL) {
+            break;
+        }
+
+        gen++;
+        flb_plg_info(ctx->ins, "append blob '%s' is full, moving to "
+                     "'.rollover-%d'", tag_name, gen);
+    }
+
+    if (ret == BLOB_FULL) {
+        flb_plg_error(ctx->ins, "no free append blob found for '%s' after "
+                      "%d attempts, will continue from here on the next "
+                      "retry", tag_name, AZB_ROLLOVER_MAX_ATTEMPTS);
+        ret = FLB_RETRY;
+    }
+
+    if (gen != start) {
+        azb_rollover_set(ctx, key, gen);
+    }
+
+    flb_sds_destroy(key);
+
+    return ret;
 }
 
 static int send_blob(struct flb_config *config,
@@ -1153,6 +1317,13 @@ static int send_blob(struct flb_config *config,
         return FLB_RETRY;
     }
 
+    if (ctx->append_rollover && blob_type == AZURE_BLOB_APPENDBLOB &&
+        event_type == FLB_EVENT_TYPE_LOGS) {
+        ret = send_append_rollover(config, ctx, path_prefix, tag,
+                                   ref_name, data, bytes);
+        goto done;
+    }
+
     ret = http_send_blob(config, ctx, ref_name, uri, block_id, event_type, data, bytes);
     flb_plg_debug(ctx->ins, "http_send_blob()=%i", ret);
 
@@ -1176,6 +1347,8 @@ static int send_blob(struct flb_config *config,
             }
         }
     }
+
+done:
     flb_sds_destroy(ref_name);
 
     flb_sds_destroy(uri);
@@ -2563,6 +2736,13 @@ static struct flb_config_map config_map[] = {
      FLB_CONFIG_MAP_STR, "path", NULL,
      0, FLB_TRUE, offsetof(struct flb_azure_blob, path),
      "Set a path for your blob"
+    },
+
+    {
+     FLB_CONFIG_MAP_BOOL, "append_rollover", "false",
+     0, FLB_TRUE, offsetof(struct flb_azure_blob, append_rollover),
+     "When an append blob reaches the 50,000 block limit, continue on a new "
+     "blob named '<name>.<n>' instead of failing"
     },
 
     {
