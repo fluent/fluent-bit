@@ -1153,7 +1153,7 @@ static int send_append_rollover(struct flb_config *config,
     gen = azb_rollover_get(ctx, key);
     start = gen;
 
-    for (attempt = 0; attempt <= AZB_ROLLOVER_MAX_ATTEMPTS; attempt++) {
+    for (attempt = 0; attempt < AZB_ROLLOVER_MAX_ATTEMPTS; attempt++) {
         name = flb_sds_create(tag_name);
         if (name && gen > 0 &&
             flb_sds_printf(&name, ".rollover-%d", gen) == NULL) {
