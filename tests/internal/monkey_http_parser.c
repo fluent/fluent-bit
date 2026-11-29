@@ -119,6 +119,68 @@ void chunked_split_read_slack_cr()
     free(buf);
 }
 
+/*
+ * Companion to chunked_split_read_slack_cr(): the same split read, but
+ * the allocation is exactly the first read's length -- there is no slack
+ * byte at all past the lone '\r'. The CRLF search must not even *read*
+ * the byte just past the logical end while probing a candidate that
+ * starts on the last byte. Under ASan, an unbounded search aborts here
+ * with a heap-buffer-overflow inside the search helper; without ASan
+ * this still asserts the observable behavior: PENDING for the split
+ * read, and a fresh parse of the completed request returns OK.
+ */
+void chunked_split_read_exact_fit_cr()
+{
+    struct mk_http_request req;
+    struct mk_http_parser parser;
+    struct mk_http_session session;
+    struct mk_server server;
+    char *buf;
+    size_t hlen = strlen(headers);
+    size_t total;
+    size_t first_len;
+    int ret;
+
+    first_len = hlen + 3; /* headers + "77\r" */
+
+    /* Exact-fit allocation: not a single byte past the first read. */
+    buf = malloc(first_len);
+    if (!TEST_CHECK(buf != NULL)) {
+        TEST_MSG("malloc failed");
+        return;
+    }
+
+    memcpy(buf, headers, hlen);
+    memcpy(buf + hlen, "77\r", 3);
+
+    parser_fresh(&req, &parser, &session, &server);
+    ret = mk_http_parser(&req, &parser, buf, (int) first_len, &server);
+    if (!TEST_CHECK(ret == MK_HTTP_PARSER_PENDING)) {
+        TEST_MSG("exact-fit split read ending with lone CR should be "
+                 "PENDING, got %d", ret);
+        free(buf);
+        return;
+    }
+
+    free(buf);
+
+    /* The completed request parses cleanly. */
+    buf = malloc(TEST_BUF_SIZE);
+    if (!TEST_CHECK(buf != NULL)) {
+        TEST_MSG("malloc failed");
+        return;
+    }
+
+    total = build_full_request(buf);
+    parser_fresh(&req, &parser, &session, &server);
+    ret = mk_http_parser(&req, &parser, buf, (int) total, &server);
+    if (!TEST_CHECK(ret == MK_HTTP_PARSER_OK)) {
+        TEST_MSG("completed request should be OK, got %d", ret);
+    }
+
+    free(buf);
+}
+
 void chunked_unsplit()
 {
     struct mk_http_request req;
@@ -398,6 +460,7 @@ void chunked_split_at_size_crlf()
 
 TEST_LIST = {
     { "chunked_split_read_slack_cr", chunked_split_read_slack_cr },
+    { "chunked_split_read_exact_fit_cr", chunked_split_read_exact_fit_cr },
     { "chunked_unsplit", chunked_unsplit },
     { "chunked_split_sweep", chunked_split_sweep },
     { "chunked_bad_delimiter", chunked_bad_delimiter },

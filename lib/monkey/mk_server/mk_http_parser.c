@@ -592,20 +592,33 @@ parse_more:
         return MK_HTTP_PARSER_PENDING;
     }
 
+    /*
+     * Bound the CRLF search to candidate positions where a complete
+     * "\r\n" fits inside the logical buffer. mk_string_search_n()
+     * compares both needle bytes for every candidate position, so a
+     * candidate starting on the very last byte makes it read one byte
+     * past the logical end when that byte is '\r': the read itself is
+     * out of bounds when the allocation ends exactly at the logical
+     * length, before any edge match can even be considered. A CRLF
+     * starting on the last byte is incomplete by definition, so
+     * excluding that position loses nothing: the request is reported
+     * as PENDING and the search resumes once more data arrives.
+     */
+    if (len < 2) {
+        return MK_HTTP_PARSER_PENDING;
+    }
+
     /* find the end of the 'chunk header' (e.g: ffae\r\n\r\n) */
-    pos = mk_string_search_n(p->chunk_processed_start, "\r\n", MK_STR_SENSITIVE, len);
+    pos = mk_string_search_n(p->chunk_processed_start, "\r\n", MK_STR_SENSITIVE, len - 1);
     if (pos < 0) {
         return MK_HTTP_PARSER_PENDING;
     }
 
     /*
-     * The CRLF match must lie fully inside the logical request buffer.
-     * mk_string_search_n() compares the two needle bytes without
-     * bounding the second one, so a '\r' as the last logical byte can
-     * match against a '\n' sitting just past the logical length (heap
-     * slack / bytes of a later read already present in the allocation).
-     * Such an edge match is not a complete chunk-size line yet: wait for
-     * more data instead of trusting it.
+     * Defense in depth: the CRLF match must lie fully inside the
+     * logical request buffer. The bounded search above already
+     * guarantees this, but keep the check so the invariant stays
+     * enforced even if the search bound is ever changed.
      */
     if (pos + 2 > len) {
         return MK_HTTP_PARSER_PENDING;
