@@ -1052,6 +1052,8 @@ static int msgpack2json_scalar(char *buf, int *off, size_t left,
     case MSGPACK_OBJECT_FLOAT64:
         {
             char temp[512] = {0};
+            const char *non_finite;
+            size_t      non_finite_length;
 
             /*
              * Non-finite values must be resolved first: JSON has no token for
@@ -1060,20 +1062,18 @@ static int msgpack2json_scalar(char *buf, int *off, size_t left,
              * produced bare nan/inf tokens that strict parsers reject, turning a
              * single bad float into a rejected request at the sink. Emit valid
              * JSON instead: null when configured, otherwise the quoted names
-             * already used elsewhere in the project.
+             * shared with the other writers.
              */
             if (!isfinite(o->via.f64)) {
+                non_finite = flb_double_non_finite_name(o->via.f64,
+                                                        &non_finite_length);
+
                 if (convert_nan_to_null) {
                     i = snprintf(temp, sizeof(temp)-1, "null");
                 }
-                else if (isnan(o->via.f64)) {
-                    i = snprintf(temp, sizeof(temp)-1, "\"NaN\"");
-                }
-                else if (o->via.f64 < 0) {
-                    i = snprintf(temp, sizeof(temp)-1, "\"-Infinity\"");
-                }
                 else {
-                    i = snprintf(temp, sizeof(temp)-1, "\"Infinity\"");
+                    i = snprintf(temp, sizeof(temp)-1, "\"%.*s\"",
+                                 (int) non_finite_length, non_finite);
                 }
             }
             /*
