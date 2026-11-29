@@ -412,6 +412,16 @@ struct flb_http_client *s3_presigned_request(struct flb_s3 *ctx,
         upstream->proxied_port = 0;
     }
 
+#ifdef FLB_HAVE_TLS
+    if (upstream->proxied_host != NULL &&
+        flb_upstream_proxy_tls_setup(upstream, ins->tls_proxy_verify,
+                                     ins->tls_proxy_verify_hostname,
+                                     ins->tls_proxy_ca_path, ins->tls_proxy_ca_file) != 0) {
+        flb_upstream_destroy(upstream);
+        goto cleanup;
+    }
+#endif
+
     /* In output workers the lookup uses the current worker's upstream list. */
     worker_upstreams = flb_upstream_list_get();
     if (worker_upstreams != NULL) {
