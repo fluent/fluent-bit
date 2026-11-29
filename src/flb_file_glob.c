@@ -22,8 +22,10 @@
 #endif
 
 #include <fluent-bit/flb_file_glob.h>
+#include <fluent-bit/flb_log.h>
 #include <fluent-bit/flb_mem.h>
 
+#include <errno.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -47,6 +49,7 @@ wchar_t *flb_file_win32_utf8_to_wide(const char *str)
 
     buf = flb_calloc(len, sizeof(wchar_t));
     if (buf == NULL) {
+        flb_errno();
         return NULL;
     }
 
@@ -76,6 +79,7 @@ char *flb_file_win32_wide_to_utf8(const wchar_t *str)
 
     buf = flb_calloc(len, sizeof(char));
     if (buf == NULL) {
+        flb_errno();
         return NULL;
     }
 
@@ -133,6 +137,7 @@ static int glob_windows(const char *path, int utf8,
     pattern_len = suffix - path;
     pattern = flb_malloc(pattern_len + 1);
     if (pattern == NULL) {
+        flb_errno();
         return FLB_FILE_GLOB_NO_MEMORY;
     }
     memcpy(pattern, path, pattern_len);
@@ -203,6 +208,7 @@ static int glob_windows(const char *path, int utf8,
 
         candidate = flb_malloc(candidate_len + 1);
         if (candidate == NULL) {
+            flb_errno();
             flb_free(converted);
             status = FLB_FILE_GLOB_NO_MEMORY;
             break;
@@ -237,7 +243,6 @@ static int glob_windows(const char *path, int utf8,
 #else
 #include <glob.h>
 #ifndef GLOB_TILDE
-#include <errno.h>
 #include <pwd.h>
 #include <stdlib.h>
 
@@ -273,6 +278,7 @@ static int expand_tilde(const char *path, char **expanded)
     else {
         user = flb_malloc(user_len + 1);
         if (user == NULL) {
+            flb_errno();
             return FLB_FILE_GLOB_NO_MEMORY;
         }
         memcpy(user, path + 1, user_len);
@@ -281,6 +287,7 @@ static int expand_tilde(const char *path, char **expanded)
         do {
             new_buffer = flb_realloc(buffer, buffer_size);
             if (new_buffer == NULL) {
+                flb_errno();
                 result = FLB_FILE_GLOB_NO_MEMORY;
                 goto done;
             }
@@ -304,6 +311,7 @@ static int expand_tilde(const char *path, char **expanded)
         suffix_len = strlen(suffix);
         *expanded = flb_malloc(directory_len + suffix_len + 1);
         if (*expanded == NULL) {
+            flb_errno();
             result = FLB_FILE_GLOB_NO_MEMORY;
             goto done;
         }
@@ -344,6 +352,10 @@ static int glob_posix(const char *pattern, unsigned int flags,
     }
 
     result = glob(pattern, native_flags, NULL, &matches);
+    if (result == GLOB_NOSPACE) {
+        errno = ENOMEM;
+        flb_errno();
+    }
 #ifndef GLOB_TILDE
     flb_free(expanded);
 #endif
