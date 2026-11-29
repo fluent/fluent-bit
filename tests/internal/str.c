@@ -131,7 +131,11 @@ void test_print_double_decimal_out_of_integer_range()
     }
 }
 
-/* Non-finite values must not crash or leave the buffer untouched */
+/*
+ * Non-finite values are written with the names every writer shares. The
+ * rendering mode must not change them: "nan"/"inf" from snprintf() is what
+ * made sinks reject the document.
+ */
 void test_print_double_non_finite()
 {
     int len;
@@ -139,17 +143,51 @@ void test_print_double_non_finite()
 
     memset(buf, 0, sizeof(buf));
     len = flb_str_print_double(buf, sizeof(buf), NAN, FLB_DOUBLE_FMT_DECIMAL);
-    TEST_CHECK(len > 0 && strlen(buf) > 0);
+    if (!TEST_CHECK(strcmp(buf, "NaN") == 0)) {
+        TEST_MSG("got '%s', expected 'NaN'", buf);
+    }
+    TEST_CHECK(len == 3);
+
+    memset(buf, 0, sizeof(buf));
+    len = flb_str_print_double(buf, sizeof(buf), NAN, FLB_DOUBLE_FMT_PLAIN);
+    TEST_CHECK(strcmp(buf, "NaN") == 0);
 
     memset(buf, 0, sizeof(buf));
     len = flb_str_print_double(buf, sizeof(buf), INFINITY,
                                FLB_DOUBLE_FMT_PLAIN);
-    TEST_CHECK(len > 0 && strlen(buf) > 0);
+    if (!TEST_CHECK(strcmp(buf, "Infinity") == 0)) {
+        TEST_MSG("got '%s', expected 'Infinity'", buf);
+    }
+    TEST_CHECK(len == 8);
 
     memset(buf, 0, sizeof(buf));
     len = flb_str_print_double(buf, sizeof(buf), -INFINITY,
                                FLB_DOUBLE_FMT_DECIMAL);
-    TEST_CHECK(len > 0 && strlen(buf) > 0);
+    if (!TEST_CHECK(strcmp(buf, "-Infinity") == 0)) {
+        TEST_MSG("got '%s', expected '-Infinity'", buf);
+    }
+    TEST_CHECK(len == 9);
+}
+
+/* The mapper behind those names: NULL for anything finite */
+void test_non_finite_name()
+{
+    const char *name;
+    size_t length;
+
+    name = flb_double_non_finite_name(NAN, &length);
+    TEST_CHECK(name != NULL && strcmp(name, "NaN") == 0 && length == 3);
+
+    name = flb_double_non_finite_name(INFINITY, &length);
+    TEST_CHECK(name != NULL && strcmp(name, "Infinity") == 0 && length == 8);
+
+    name = flb_double_non_finite_name(-INFINITY, &length);
+    TEST_CHECK(name != NULL && strcmp(name, "-Infinity") == 0 && length == 9);
+
+    /* zero keeps its sign out of the picture: both are finite numbers */
+    TEST_CHECK(flb_double_non_finite_name(0.0, &length) == NULL);
+    TEST_CHECK(flb_double_non_finite_name(-0.0, &length) == NULL);
+    TEST_CHECK(flb_double_non_finite_name(DBL_MAX, &length) == NULL);
 }
 
 /* The helper reports bad arguments instead of writing through them */
@@ -165,10 +203,33 @@ void test_print_double_bad_arguments()
 void test_print_double_range_helper()
 {
     TEST_CHECK(flb_double_in_llong_range(3.0) == FLB_TRUE);
-    TEST_CHECK(flb_double_in_llong_range(-9223372036854775808.0) == FLB_FALSE);
+    /* -2^63 is representable as int64_t, +2^63 is not */
+    TEST_CHECK(flb_double_in_llong_range(-9223372036854775808.0) == FLB_TRUE);
     TEST_CHECK(flb_double_in_llong_range(9223372036854775808.0) == FLB_FALSE);
+    /* the largest double strictly below 2^63 still converts */
+    TEST_CHECK(flb_double_in_llong_range(9223372036854774784.0) == FLB_TRUE);
     TEST_CHECK(flb_double_in_llong_range(NAN) == FLB_FALSE);
     TEST_CHECK(flb_double_in_llong_range(INFINITY) == FLB_FALSE);
+}
+
+void test_print_double_uint_range_helper()
+{
+    TEST_CHECK(flb_double_in_uint64_range(0.0) == FLB_TRUE);
+    TEST_CHECK(flb_double_in_uint64_range(-0.0) == FLB_TRUE);
+    TEST_CHECK(flb_double_in_uint64_range(3.0) == FLB_TRUE);
+
+    /*
+     * UINT64_MAX is not representable: it rounds up to exactly 2^64, so the
+     * largest double that converts is 2^64 - 2048 and the bound stays strict.
+     */
+    TEST_CHECK(flb_double_in_uint64_range(18446744073709549568.0) == FLB_TRUE);
+    TEST_CHECK(flb_double_in_uint64_range(18446744073709551616.0) == FLB_FALSE);
+
+    /* negative values are undefined for the unsigned cast, not wrapped */
+    TEST_CHECK(flb_double_in_uint64_range(-1.0) == FLB_FALSE);
+    TEST_CHECK(flb_double_in_uint64_range(NAN) == FLB_FALSE);
+    TEST_CHECK(flb_double_in_uint64_range(INFINITY) == FLB_FALSE);
+    TEST_CHECK(flb_double_in_uint64_range(-INFINITY) == FLB_FALSE);
 }
 
 TEST_LIST = {
@@ -178,7 +239,9 @@ TEST_LIST = {
     {"print_double_decimal_out_of_integer_range",
      test_print_double_decimal_out_of_integer_range},
     {"print_double_non_finite", test_print_double_non_finite},
+    {"non_finite_name", test_non_finite_name},
     {"print_double_bad_arguments", test_print_double_bad_arguments},
     {"print_double_range_helper", test_print_double_range_helper},
+    {"print_double_uint_range_helper", test_print_double_uint_range_helper},
     {0}
 };
