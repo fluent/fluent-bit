@@ -21,6 +21,7 @@
 #include <fluent-bit/flb_utils.h>
 #include <fluent-bit/flb_typecast.h>
 #include <fluent-bit/flb_str.h>
+#include <math.h>
 #include <string.h>
 #include <inttypes.h>
 #include <msgpack.h>
@@ -323,12 +324,30 @@ static int flb_typecast_conv_float(double input,
       }
       break;
     case FLB_TYPECAST_TYPE_INT:
+      /*
+       * Narrowing a double that does not fit int64_t is undefined behaviour,
+       * and NaN or +/-Inf never fit. Reporting the failure keeps the original
+       * value (callers fall back to it) instead of storing an arbitrary one.
+       */
+      if (!flb_double_in_llong_range(input)) {
+          flb_error("%s: %g does not fit in a signed integer", __FUNCTION__,
+                    input);
+          return -1;
+      }
+
       output->val.i_num = (int64_t)input;
       if (pck != NULL) {
           msgpack_pack_int64(pck, output->val.ui_num);
       }
       break;
     case FLB_TYPECAST_TYPE_UINT:
+      /* Same rule for uint64_t, which additionally rejects negative values */
+      if (!flb_double_in_uint64_range(input)) {
+          flb_error("%s: %g does not fit in an unsigned integer", __FUNCTION__,
+                    input);
+          return -1;
+      }
+
       output->val.ui_num = (uint64_t)input;
       if (pck != NULL) {
           msgpack_pack_uint64(pck, output->val.ui_num);
