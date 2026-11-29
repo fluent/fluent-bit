@@ -23,6 +23,7 @@
 #include <fluent-bit/flb_mem.h>
 #include <fluent-bit/flb_pack.h>
 #include <fluent-bit/flb_sds.h>
+#include <fluent-bit/flb_str.h>
 
 #include <inttypes.h>
 #include <math.h>
@@ -308,40 +309,18 @@ static int render_msgpack_map(flb_sds_t *buffer,
 }
 
 /*
- * ProtoJSON has no number token for non-finite doubles and encodes them with
- * these quoted names, which conformant parsers read back as the same value. A
- * bare nan/inf token makes the whole document unparseable, and null would be
- * taken for an unset field (0.0), so neither is usable here. Returns NULL when
- * the value is finite.
+ * Render a double as JSON text for the hand-rolled writers. ProtoJSON has no
+ * number token for non-finite doubles and encodes them with the quoted names
+ * from flb_double_non_finite_name(), which conformant parsers read back as the
+ * same value. A bare nan/inf token makes the whole document unparseable, and
+ * null would be taken for an unset field (0.0), so neither is usable here.
  */
-static const char *json_non_finite_name(double value, size_t *length)
-{
-    /* the lengths come from the literals so they cannot drift out of sync */
-    if (isnan(value)) {
-        *length = sizeof("NaN") - 1;
-        return "NaN";
-    }
-
-    if (isinf(value)) {
-        if (value < 0) {
-            *length = sizeof("-Infinity") - 1;
-            return "-Infinity";
-        }
-
-        *length = sizeof("Infinity") - 1;
-        return "Infinity";
-    }
-
-    return NULL;
-}
-
-/* Render a double as JSON text for the hand-rolled writers */
 static int json_render_double(char *buf, size_t buf_size, double value)
 {
     const char *special;
     size_t      special_length;
 
-    special = json_non_finite_name(value, &special_length);
+    special = flb_double_non_finite_name(value, &special_length);
 
     if (special != NULL) {
         return snprintf(buf, buf_size, "\"%.*s\"", (int) special_length, special);
@@ -362,7 +341,7 @@ static yyjson_mut_val *json_new_yyjson_double(yyjson_mut_doc *document,
     const char *special;
     size_t      special_length;
 
-    special = json_non_finite_name(value, &special_length);
+    special = flb_double_non_finite_name(value, &special_length);
 
     if (special != NULL) {
         return yyjson_mut_strncpy(document, special, special_length);
