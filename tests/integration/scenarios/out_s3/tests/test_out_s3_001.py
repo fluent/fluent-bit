@@ -10,6 +10,7 @@ import sqlite3
 import ssl
 import time
 import shutil
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import Queue
@@ -1383,13 +1384,14 @@ def test_out_s3_blob_and_log_uploads_keep_separate_ownership(tmp_path, throttle)
             assert request["status"] == (503 if request is failed else 200)
 
 
-@pytest.mark.parametrize(("scheme", "explicit_port"), [
-    ("http", True),
-    ("http", False),
-    ("HtTp", False),
-    ("HTTPS", False),
+@pytest.mark.parametrize(("scheme", "explicit_port", "https_proxy"), [
+    ("http", True, False),
+    ("http", False, False),
+    ("HtTp", False, False),
+    ("HTTPS", False, False),
+    ("http", False, True),
 ])
-def test_out_s3_blob_presigned_abort_uses_abort_endpoint(tmp_path, scheme, explicit_port):
+def test_out_s3_blob_presigned_abort_uses_abort_endpoint(tmp_path, scheme, explicit_port, https_proxy):
     expired_blob = tmp_path / "expired"
     authorization_path = (
         f"/multipart_abort_presigned_url/presigned/blobs/"
@@ -1399,12 +1401,13 @@ def test_out_s3_blob_presigned_abort_uses_abort_endpoint(tmp_path, scheme, expli
     authorizations = Queue()
     connects = Queue()
     deletes = Queue()
+    destination_tls = scheme.lower() == "https"
     tls_context = None
-    if scheme.lower() == "https":
+    if destination_tls or https_proxy:
         fixtures = Path(__file__).resolve().parents[4] / "internal" / "data" / "tls"
+        proxy_cert = fixtures / "proxy_stub_certificate.pem"
         tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        tls_context.load_cert_chain(fixtures / "proxy_stub_certificate.pem",
-                                    fixtures / "proxy_stub_private_key.pem")
+        tls_context.load_cert_chain(proxy_cert, fixtures / "proxy_stub_private_key.pem")
 
     class AuthorizationEndpoint(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1426,7 +1429,7 @@ def test_out_s3_blob_presigned_abort_uses_abort_endpoint(tmp_path, scheme, expli
             self.send_response(200)
             self.send_header("Content-Length", "0")
             self.end_headers()
-            if tls_context is not None:
+            if destination_tls:
                 self.wfile.flush()
                 self.rfile.close()
                 self.wfile.close()
@@ -1438,10 +1441,20 @@ def test_out_s3_blob_presigned_abort_uses_abort_endpoint(tmp_path, scheme, expli
             self.send_response(204)
             self.end_headers()
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), AuthorizationEndpoint) as receiver:
+    with ExitStack() as servers:
+        receiver = servers.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), AuthorizationEndpoint))
+        proxy = receiver
+        proxy_scheme = "http"
+        if https_proxy:
+            proxy = servers.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), AuthorizationEndpoint))
+            proxy.socket = tls_context.wrap_socket(proxy.socket, server_side=True)
+            proxy_scheme = "https"
         signed_authority = f"localhost:0{receiver.server_port}" if explicit_port else "storage.example"
-        thread = Thread(target=receiver.serve_forever, daemon=True)
-        thread.start()
+        for server in (receiver, proxy) if https_proxy else (receiver,):
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            servers.callback(thread.join)
+            servers.callback(server.shutdown)
         config = {
             "service": {
                 "flush": 0.1, "grace": 5, "http_server": "on",
@@ -1464,14 +1477,18 @@ def test_out_s3_blob_presigned_abort_uses_abort_endpoint(tmp_path, scheme, expli
                 }],
             },
         }
-        if tls_context is not None:
-            config["pipeline"]["outputs"][0]["tls.verify"] = False
+        output = config["pipeline"]["outputs"][0]
+        if destination_tls:
+            output["tls.verify"] = False
+        if https_proxy:
+            output["tls.proxy.ca_file"] = str(proxy_cert)
+            output["tls.proxy.verify_hostname"] = False
         config_file = tmp_path / "presigned_abort.yaml"
         config_file.write_text(yaml.safe_dump(config))
         service = Service(str(config_file))
         # Tunnel implicit-port requests without binding privileged ports.
         service.service.extra_env.update({
-            "HTTP_PROXY": f"http://127.0.0.1:{receiver.server_port}",
+            "HTTP_PROXY": f"{proxy_scheme}://127.0.0.1:{proxy.server_port}",
             "NO_PROXY": "127.0.0.1,localhost,169.254.169.254",
         })
 
@@ -1490,13 +1507,11 @@ def test_out_s3_blob_presigned_abort_uses_abort_endpoint(tmp_path, scheme, expli
 
             assert authorizations.get(timeout=20) == authorization_path
             if not explicit_port:
-                default_port = 443 if tls_context is not None else 80
+                default_port = 443 if destination_tls else 80
                 assert connects.get(timeout=20) == f"storage.example:{default_port}"
             assert deletes.get(timeout=20) == (delete_path, [signed_authority], None)
         finally:
             service.stop()
-            receiver.shutdown()
-            thread.join()
 
 
 def test_out_s3_blob_refund_survives_blocked_shutdown(tmp_path):
