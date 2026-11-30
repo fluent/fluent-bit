@@ -111,6 +111,10 @@ struct winevtlog_channel {
 
     char *name;
     char *query;
+    int has_bookmark;
+    int db_claimed;
+    void *pending_buf;
+    size_t pending_len;
     unsigned int time_updated;
     unsigned int time_created;
     struct mk_list _head;
@@ -180,6 +184,11 @@ void winevtlog_event_template_cache_destroy(struct winevtlog_config *ctx);
 /*
  * Save the read offset to disk.
  */
+int winevtlog_sqlite_claim_channel(struct winevtlog_channel *ch,
+                                   struct winevtlog_config *ctx,
+                                   struct flb_sqldb *db);
+void winevtlog_sqlite_release_channel(struct winevtlog_channel *ch,
+                                      struct flb_sqldb *db);
 int winevtlog_sqlite_load(struct winevtlog_channel *ch, struct winevtlog_config *ctx, struct flb_sqldb *db);
 int winevtlog_sqlite_save(struct winevtlog_channel *ch, struct winevtlog_config *ctx, struct flb_sqldb *db);
 
@@ -217,5 +226,18 @@ void  winevtlog_request_cancel(struct winevtlog_channel *ch);
     "  ON CONFLICT(name) DO UPDATE"                                 \
     "  SET bookmark_xml = excluded.bookmark_xml,"                   \
     "      time_updated = excluded.time_updated;"
+
+#define SQL_CREATE_ACTIVE_CHANNELS                                  \
+    "CREATE TEMP TABLE IF NOT EXISTS flb_winevtlog_active_channels ("\
+    "  name TEXT PRIMARY KEY"                                       \
+    ");"
+
+#define SQL_CLAIM_ACTIVE_CHANNEL                                    \
+    "INSERT INTO temp.flb_winevtlog_active_channels (name)"         \
+    "  VALUES (?1);"
+
+#define SQL_RELEASE_ACTIVE_CHANNEL                                  \
+    "DELETE FROM temp.flb_winevtlog_active_channels"                \
+    "  WHERE name = ?1;"
 
 #endif
