@@ -26,17 +26,12 @@ extern "C"
 #include <fluent-bit/flb_mem.h>
 }
 
-typedef int (*conversion_function)(const char16_t *buf, size_t len,
-                                   char **utf8_output, size_t *out_size);
-
-static int convert_from_unicode(conversion_function convert,
-                                const char *input, size_t length,
-                                char **output, size_t *out_size)
+int flb_simdutf_connector_convert_utf16_bytes(int encoding, const char *input, size_t length,
+                                              char **output, size_t *out_size)
 {
     size_t len;
     std::unique_ptr<char16_t, decltype(&flb_free)> temp_buffer(NULL, flb_free);
     const char16_t *aligned_input = NULL;
-    int status;
 
     len = length;
     if (len % 2) {
@@ -60,7 +55,13 @@ static int convert_from_unicode(conversion_function convert,
         aligned_input = temp_buffer.get();
     }
 
-    return convert(aligned_input, len / 2, output, out_size);
+    if (encoding == FLB_SIMDUTF_ENCODING_TYPE_UTF16_LE) {
+        return flb_simdutf_connector_convert_utf16le_to_utf8(aligned_input, len / 2, output, out_size);
+    }
+    if (encoding == FLB_SIMDUTF_ENCODING_TYPE_UTF16_BE) {
+        return flb_simdutf_connector_convert_utf16be_to_utf8(aligned_input, len / 2, output, out_size);
+    }
+    return FLB_SIMDUTF_CONNECTOR_CONVERT_UNSUPPORTED;
 }
 
 int flb_simdutf_connector_utf8_length_from_utf16le(const char16_t *buf, size_t len)
@@ -81,6 +82,11 @@ int flb_simdutf_connector_utf8_length_from_utf16(const char16_t *buf, size_t len
 int flb_simdutf_connector_validate_utf8(const char *buf, size_t len)
 {
     return simdutf::validate_utf8(buf, len);
+}
+
+size_t flb_simdutf_connector_utf16_length_from_utf8(const char *buf, size_t len)
+{
+    return simdutf::utf16_length_from_utf8(buf, len);
 }
 
 int flb_simdutf_connector_validate_utf16le(const char16_t *buf, size_t len)
@@ -220,8 +226,8 @@ int flb_simdutf_connector_convert_from_unicode(int preferred_encoding,
             input += 2;
             length -= 2;
         }
-        return convert_from_unicode(flb_simdutf_connector_convert_utf16le_to_utf8,
-                                    input, length, output, out_size);
+        return flb_simdutf_connector_convert_utf16_bytes(FLB_SIMDUTF_ENCODING_TYPE_UTF16_LE,
+                                                         input, length, output, out_size);
     }
     else if ((encoding & simdutf::encoding_type::UTF16_BE) == simdutf::encoding_type::UTF16_BE) {
         /* Skip the UTF-16 BOM */
@@ -229,8 +235,8 @@ int flb_simdutf_connector_convert_from_unicode(int preferred_encoding,
             input += 2;
             length -= 2;
         }
-        return convert_from_unicode(flb_simdutf_connector_convert_utf16be_to_utf8,
-                                    input, length, output, out_size);
+        return flb_simdutf_connector_convert_utf16_bytes(FLB_SIMDUTF_ENCODING_TYPE_UTF16_BE,
+                                                         input, length, output, out_size);
     }
     else {
         /* Note: UTF-32LE and UTF-32BE are used for internal usages
