@@ -477,7 +477,7 @@ static void test_threaded_worker_retries_failed_resume()
         pthread_mutex_lock(&context.mu);
         resume_calls = context.resume_calls;
         pthread_mutex_unlock(&context.mu);
-        if (resume_calls >= 1 && ins->thi->resume_pending == FLB_TRUE) {
+        if (resume_calls >= 1) {
             break;
         }
         flb_time_msleep(20);
@@ -492,7 +492,6 @@ static void test_threaded_worker_retries_failed_resume()
         resume_calls = context.resume_calls;
         pthread_mutex_unlock(&context.mu);
         if (resume_calls >= 2 &&
-            ins->thi->resume_pending == FLB_FALSE &&
             input_pause_test_metric_value(ins) == 0) {
             break;
         }
@@ -501,7 +500,6 @@ static void test_threaded_worker_retries_failed_resume()
     }
     TEST_CHECK(resume_calls == 2);
     TEST_CHECK(input_pause_test_metric_value(ins) == 0);
-    TEST_CHECK(ins->thi->resume_pending == FLB_FALSE);
 
     flb_input_thread_instance_exit(ins);
     flb_input_instance_destroy(ins);

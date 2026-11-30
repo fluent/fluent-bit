@@ -35,11 +35,16 @@ struct sqldb_lock_probe {
     struct flb_sqldb *db;
     pthread_mutex_t   mu;
     int               started;
-    int               acquired;
+    int               go;
+    int               active_holders;
+    int               overlap_detected;
+    int               worker_entries;
 };
 
 static void *sqldb_lock_worker(void *arg)
 {
+    int i;
+    int ready;
     struct sqldb_lock_probe *probe;
 
     probe = (struct sqldb_lock_probe *) arg;
@@ -48,12 +53,37 @@ static void *sqldb_lock_worker(void *arg)
     probe->started = FLB_TRUE;
     pthread_mutex_unlock(&probe->mu);
 
-    if (flb_sqldb_lock(probe->db) == 0) {
+    ready = FLB_FALSE;
+    while (ready == FLB_FALSE) {
         pthread_mutex_lock(&probe->mu);
-        probe->acquired = FLB_TRUE;
+        ready = probe->go;
         pthread_mutex_unlock(&probe->mu);
+        if (ready == FLB_FALSE) {
+            flb_time_msleep(1);
+        }
+    }
 
-        flb_sqldb_unlock(probe->db);
+    for (i = 0; i < 25; i++) {
+        if (flb_sqldb_lock(probe->db) == 0) {
+            pthread_mutex_lock(&probe->mu);
+            probe->active_holders++;
+            if (probe->active_holders > 1) {
+                probe->overlap_detected = FLB_TRUE;
+            }
+            pthread_mutex_unlock(&probe->mu);
+
+            flb_time_msleep(2);
+
+            pthread_mutex_lock(&probe->mu);
+            if (probe->active_holders > 1) {
+                probe->overlap_detected = FLB_TRUE;
+            }
+            probe->active_holders--;
+            probe->worker_entries++;
+            pthread_mutex_unlock(&probe->mu);
+
+            flb_sqldb_unlock(probe->db);
+        }
     }
 
     return NULL;
@@ -98,9 +128,12 @@ static void cleanup_db_files(const char *path)
  */
 static void test_shared_sqldb_lock_mutual_exclusion(void)
 {
+    int i;
     int ret;
     int started;
-    int acquired;
+    int overlap;
+    int worker_entries;
+    int owner_entries;
     int waited_ms;
     char db_path[256];
     pthread_t tid;
@@ -138,13 +171,35 @@ static void test_shared_sqldb_lock_mutual_exclusion(void)
 
     memset(&probe, 0, sizeof(probe));
     probe.db = db2;
-    pthread_mutex_init(&probe.mu, NULL);
+    ret = pthread_mutex_init(&probe.mu, NULL);
+    if (!TEST_CHECK(ret == 0)) {
+        flb_sqldb_close(db2);
+        flb_sqldb_close(db1);
+        flb_config_exit(config);
+        cleanup_db_files(db_path);
+        return;
+    }
 
     ret = flb_sqldb_lock(db1);
-    TEST_CHECK(ret == 0);
+    if (!TEST_CHECK(ret == 0)) {
+        pthread_mutex_destroy(&probe.mu);
+        flb_sqldb_close(db2);
+        flb_sqldb_close(db1);
+        flb_config_exit(config);
+        cleanup_db_files(db_path);
+        return;
+    }
 
     ret = pthread_create(&tid, NULL, sqldb_lock_worker, &probe);
-    TEST_CHECK(ret == 0);
+    if (!TEST_CHECK(ret == 0)) {
+        flb_sqldb_unlock(db1);
+        pthread_mutex_destroy(&probe.mu);
+        flb_sqldb_close(db2);
+        flb_sqldb_close(db1);
+        flb_config_exit(config);
+        cleanup_db_files(db_path);
+        return;
+    }
 
     waited_ms = 0;
     started = FLB_FALSE;
@@ -160,25 +215,57 @@ static void test_shared_sqldb_lock_mutual_exclusion(void)
     }
     TEST_CHECK(started == FLB_TRUE);
 
-    /* Give worker thread ample time to attempt flb_sqldb_lock(db2) */
-    flb_time_msleep(100);
-
+    /* Release worker to contend against db1 while db1 still holds the lock */
     pthread_mutex_lock(&probe.mu);
-    acquired = probe.acquired;
+    probe.active_holders = 1;
+    probe.go = FLB_TRUE;
     pthread_mutex_unlock(&probe.mu);
 
-    /* Must still be blocked while db1 holds the lock */
-    TEST_CHECK(acquired == FLB_FALSE);
+    flb_time_msleep(25);
+
+    pthread_mutex_lock(&probe.mu);
+    TEST_CHECK(probe.worker_entries == 0);
+    TEST_CHECK(probe.overlap_detected == FLB_FALSE);
+    probe.active_holders = 0;
+    pthread_mutex_unlock(&probe.mu);
 
     ret = flb_sqldb_unlock(db1);
     TEST_CHECK(ret == 0);
 
+    owner_entries = 0;
+    for (i = 0; i < 25; i++) {
+        if (flb_sqldb_lock(db1) == 0) {
+            pthread_mutex_lock(&probe.mu);
+            probe.active_holders++;
+            if (probe.active_holders > 1) {
+                probe.overlap_detected = FLB_TRUE;
+            }
+            pthread_mutex_unlock(&probe.mu);
+
+            flb_time_msleep(2);
+
+            pthread_mutex_lock(&probe.mu);
+            if (probe.active_holders > 1) {
+                probe.overlap_detected = FLB_TRUE;
+            }
+            probe.active_holders--;
+            pthread_mutex_unlock(&probe.mu);
+
+            owner_entries++;
+            flb_sqldb_unlock(db1);
+        }
+    }
+
     pthread_join(tid, NULL);
 
     pthread_mutex_lock(&probe.mu);
-    acquired = probe.acquired;
+    overlap = probe.overlap_detected;
+    worker_entries = probe.worker_entries;
     pthread_mutex_unlock(&probe.mu);
-    TEST_CHECK(acquired == FLB_TRUE);
+
+    TEST_CHECK(owner_entries == 25);
+    TEST_CHECK(worker_entries == 25);
+    TEST_CHECK(overlap == FLB_FALSE);
 
     pthread_mutex_destroy(&probe.mu);
     flb_sqldb_close(db2);
