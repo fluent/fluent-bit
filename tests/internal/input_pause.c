@@ -27,6 +27,7 @@ struct input_pause_test_context {
     int pause_calls;
     int resume_calls;
     int fail_next_resume;
+    int hold_resume_failure;
     int result;
 };
 
@@ -76,7 +77,10 @@ static int checked_resume(void *data, struct flb_config *config)
     }
 
     context->resume_calls++;
-    if (context->fail_next_resume > 0) {
+    if (context->hold_resume_failure == FLB_TRUE) {
+        ret = -1;
+    }
+    else if (context->fail_next_resume > 0) {
         context->fail_next_resume--;
         ret = -1;
     }
@@ -461,11 +465,12 @@ static void test_threaded_worker_retries_failed_resume()
     TEST_CHECK(input_pause_test_metric_value(ins) == 1);
 
     /*
-     * Fail the initial asynchronous FLB_INPUT_THREAD_RESUME callback inside the
-     * worker thread, then verify cb_thread_sched_timer retries and recovers.
+     * Hold resume failure until the test observes the initial failed attempt
+     * (preventing a race if the periodic worker timer fires immediately after
+     * flb_input_resume), then release the gate and verify retry recovery.
      */
     pthread_mutex_lock(&context.mu);
-    context.fail_next_resume = 1;
+    context.hold_resume_failure = FLB_TRUE;
     pthread_mutex_unlock(&context.mu);
 
     ret = flb_input_resume(ins);
@@ -483,22 +488,27 @@ static void test_threaded_worker_retries_failed_resume()
         flb_time_msleep(20);
         waited_ms += 20;
     }
-    TEST_CHECK(resume_calls == 1);
+    TEST_CHECK(resume_calls >= 1);
     TEST_CHECK(input_pause_test_metric_value(ins) == 1);
+
+    pthread_mutex_lock(&context.mu);
+    pause_calls = context.resume_calls;
+    context.hold_resume_failure = FLB_FALSE;
+    pthread_mutex_unlock(&context.mu);
 
     waited_ms = 0;
     while (waited_ms < 3500) {
         pthread_mutex_lock(&context.mu);
         resume_calls = context.resume_calls;
         pthread_mutex_unlock(&context.mu);
-        if (resume_calls >= 2 &&
+        if (resume_calls > pause_calls &&
             input_pause_test_metric_value(ins) == 0) {
             break;
         }
         flb_time_msleep(50);
         waited_ms += 50;
     }
-    TEST_CHECK(resume_calls == 2);
+    TEST_CHECK(resume_calls > pause_calls);
     TEST_CHECK(input_pause_test_metric_value(ins) == 0);
 
     flb_input_thread_instance_exit(ins);
