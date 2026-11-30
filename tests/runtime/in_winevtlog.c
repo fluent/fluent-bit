@@ -17,6 +17,7 @@
  *  limitations under the License.
  */
 
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <fluent-bit.h>
@@ -248,12 +249,14 @@ static const char *find_xml_attr_value(const char *tag,
         if ((size_t) (tag_end - p) > name_len &&
             _strnicmp(p, attr_name, name_len) == 0) {
             p += name_len;
-            while (p < tag_end && (*p == ' ' || *p == '\t')) {
+            while (p < tag_end &&
+                   (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) {
                 p++;
             }
             if (p < tag_end && *p == '=') {
                 p++;
-                while (p < tag_end && (*p == ' ' || *p == '\t')) {
+                while (p < tag_end &&
+                       (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) {
                     p++;
                 }
                 if (p < tag_end && (*p == '\'' || *p == '"')) {
@@ -290,6 +293,8 @@ static int bookmark_xml_extract_record_id(const char *xml,
                                           const char *channel_name,
                                           unsigned long long *out_record_id)
 {
+    int all_digits;
+    size_t k = 0;
     size_t ch_len = 0;
     size_t rec_len = 0;
     char rec_buf[32];
@@ -331,10 +336,20 @@ static int bookmark_xml_extract_record_id(const char *xml,
             rec_len > 0 && rec_len < sizeof(rec_buf)) {
             memcpy(rec_buf, rec_val, rec_len);
             rec_buf[rec_len] = '\0';
-            parsed = strtoull(rec_buf, &endp, 10);
-            if (endp == rec_buf + rec_len && parsed > 0) {
-                *out_record_id = parsed;
-                return FLB_TRUE;
+            all_digits = FLB_TRUE;
+            for (k = 0; k < rec_len; k++) {
+                if (rec_buf[k] < '0' || rec_buf[k] > '9') {
+                    all_digits = FLB_FALSE;
+                    break;
+                }
+            }
+            if (all_digits == FLB_TRUE) {
+                errno = 0;
+                parsed = strtoull(rec_buf, &endp, 10);
+                if (errno == 0 && endp == rec_buf + rec_len && parsed > 0) {
+                    *out_record_id = parsed;
+                    return FLB_TRUE;
+                }
             }
         }
 
@@ -433,6 +448,7 @@ void flb_test_winevtlog_shared_sqlite_threaded_instances(void)
     int in_sys;
     int out_ffd;
     int waited_ms = 0;
+    int observed_before_stop = FLB_FALSE;
     char db_path[MAX_PATH + 64];
     flb_ctx_t *ctx;
     struct winevtlog_rt_obs obs;
@@ -493,11 +509,14 @@ void flb_test_winevtlog_shared_sqlite_threaded_instances(void)
                                        0, NULL) == FLB_TRUE &&
             has_saved_channel_bookmark(db_path, "System",
                                        0, NULL) == FLB_TRUE) {
+            observed_before_stop = FLB_TRUE;
             break;
         }
         flb_time_msleep(100);
         waited_ms += 100;
     }
+
+    TEST_CHECK(observed_before_stop == FLB_TRUE);
 
     flb_stop(ctx);
     flb_destroy(ctx);
@@ -524,6 +543,7 @@ void flb_test_winevtlog_stale_bookmark_recovery(void)
     int in_ffd;
     int out_ffd;
     int waited_ms = 0;
+    int recovered_before_stop = FLB_FALSE;
     char db_path[MAX_PATH + 64];
     char *err_msg = NULL;
     flb_ctx_t *ctx;
@@ -604,11 +624,14 @@ void flb_test_winevtlog_stale_bookmark_recovery(void)
                                        "9223372036854775800") == FLB_TRUE &&
             has_saved_channel_bookmark(db_path, "System",
                                        0, "<InvalidBookmarkXml") == FLB_TRUE) {
+            recovered_before_stop = FLB_TRUE;
             break;
         }
         flb_time_msleep(100);
         waited_ms += 100;
     }
+
+    TEST_CHECK(recovered_before_stop == FLB_TRUE);
 
     flb_stop(ctx);
     flb_destroy(ctx);
