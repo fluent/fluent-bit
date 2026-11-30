@@ -2962,7 +2962,15 @@ size_t flb_input_chunk_set_limits(struct flb_input_instance *in)
         in->storage_buf_status == FLB_INPUT_RUNNING &&
         in->config->is_running == FLB_TRUE &&
         in->config->is_ingestion_active == FLB_TRUE) {
-        flb_input_resume(in);
+        if (flb_input_resume(in) != 0) {
+            if (mem_limit_cleared == FLB_TRUE) {
+                in->mem_buf_status = FLB_INPUT_PAUSED;
+            }
+            if (storage_limit_cleared == FLB_TRUE) {
+                in->storage_buf_status = FLB_INPUT_PAUSED;
+            }
+            return total;
+        }
 
         if (mem_limit_cleared == FLB_TRUE) {
             flb_info("[input] %s resume (mem buf overlimit - buf size %zuB now below limit %zuB)",
