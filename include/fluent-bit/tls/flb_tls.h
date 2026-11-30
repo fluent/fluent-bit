@@ -28,6 +28,7 @@
 #include <fluent-bit/flb_pthread.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <time.h>
 
 #define FLB_TLS_ALPN_MAX_LENGTH 16
 
@@ -53,6 +54,7 @@
 
 struct flb_tls;
 struct flb_connection;
+struct flb_tls_spiffe_snapshot;
 
 struct flb_tls_file_status {
     int exists;
@@ -152,6 +154,15 @@ struct flb_tls {
     int mode;                         /* Client or Server          */
     int verify_hostname;              /* Verify hostname           */
     int system_certificates_loaded;    /* System certs loaded       */
+
+    /* SPIFFE Filesystem Delivery */
+    char *spiffe_fd_path;             /* SPIFFE credential folder  */
+    char *spiffe_allowed_ids;         /* Allowed peer SPIFFE IDs   */
+    char *spiffe_allowed_id_prefixes; /* Allowed peer ID prefixes  */
+    struct flb_tls_spiffe_snapshot *spiffe_snapshot; /* loaded folder content */
+    int spiffe_redacted;              /* Credential was redacted   */
+    int spiffe_refresh_interval;      /* Seconds between checks    */
+    time_t spiffe_last_check;         /* Last folder check         */
 #if defined(FLB_SYSTEM_WINDOWS)
     char *certstore_name;             /* Windows CertStore Name    */
     int use_enterprise_store;         /* Use Enterprise store or not */
@@ -173,6 +184,26 @@ struct flb_tls *flb_tls_create(int mode,
                                const char *ca_path,
                                const char *ca_file, const char *crt_file,
                                const char *key_file, const char *key_passwd);
+
+/*
+ * Create a TLS context which takes its certificate, private key and trust
+ * bundles from a SPIFFE Filesystem Delivery credential folder.
+ */
+struct flb_tls *flb_tls_create_spiffe(int mode,
+                                      int verify,
+                                      int debug,
+                                      const char *vhost,
+                                      const char *spiffe_fd_path);
+
+/* Comma separated list of SPIFFE IDs the peer certificate must match */
+int flb_tls_set_spiffe_allowed_ids(struct flb_tls *tls, const char *ids);
+
+/*
+ * Comma separated list of SPIFFE ID prefixes: the peer is also accepted if
+ * its SPIFFE ID is one of them followed by more path segments.
+ */
+int flb_tls_set_spiffe_allowed_id_prefixes(struct flb_tls *tls,
+                                           const char *prefixes);
 
 int flb_tls_destroy(struct flb_tls *tls);
 
