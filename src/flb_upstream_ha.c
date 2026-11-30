@@ -153,6 +153,9 @@ static struct flb_upstream_node *create_node(int id,
     char *tls_crt_file = NULL;
     char *tls_key_file = NULL;
     char *tls_key_passwd = NULL;
+    char *tls_spiffe_fd_path = NULL;
+    char *tls_spiffe_allowed_ids = NULL;
+    char *tls_spiffe_allowed_id_prefixes = NULL;
     flb_sds_t translated_value;
     struct cfl_list *head;
     struct cfl_kvpair *entry;
@@ -161,7 +164,9 @@ static struct flb_upstream_node *create_node(int id,
                                 "tls", "tls.vhost", "tls.verify", "tls.debug",
                                 "tls.ca_path", "tls.ca_file", "tls.crt_file",
                                 "tls.key_file", "tls.key_passwd",
-                                "tls.verify_hostname", NULL};
+                                "tls.verify_hostname", "tls.spiffe.fd_path",
+                                "tls.spiffe.allowed_ids",
+                                "tls.spiffe.allowed_id_prefixes", NULL};
 
     struct flb_upstream_node *node;
 
@@ -235,6 +240,17 @@ static struct flb_upstream_node *create_node(int id,
     /* tls.key_file */
     tls_key_passwd = flb_cf_section_property_get_string(cf, s, "tls.key_passwd");
 
+    /* tls.spiffe.fd_path */
+    tls_spiffe_fd_path = flb_cf_section_property_get_string(cf, s, "tls.spiffe.fd_path");
+
+    /* tls.spiffe.allowed_ids */
+    tls_spiffe_allowed_ids = flb_cf_section_property_get_string(cf, s,
+                                                                "tls.spiffe.allowed_ids");
+
+    /* tls.spiffe.allowed_id_prefixes */
+    tls_spiffe_allowed_id_prefixes =
+        flb_cf_section_property_get_string(cf, s, "tls.spiffe.allowed_id_prefixes");
+
     translate_environment_variables((flb_sds_t *) &name, config, FLB_TRUE);
     translate_environment_variables((flb_sds_t *) &host, config, FLB_TRUE);
     translate_environment_variables((flb_sds_t *) &port, config, FLB_TRUE);
@@ -244,6 +260,9 @@ static struct flb_upstream_node *create_node(int id,
     translate_environment_variables((flb_sds_t *) &tls_crt_file, config, FLB_TRUE);
     translate_environment_variables((flb_sds_t *) &tls_key_file, config, FLB_TRUE);
     translate_environment_variables((flb_sds_t *) &tls_key_passwd, config, FLB_TRUE);
+    translate_environment_variables((flb_sds_t *) &tls_spiffe_fd_path, config, FLB_TRUE);
+    translate_environment_variables((flb_sds_t *) &tls_spiffe_allowed_ids, config, FLB_TRUE);
+    translate_environment_variables((flb_sds_t *) &tls_spiffe_allowed_id_prefixes, config, FLB_TRUE);
 
     /*
      * Create hash table to store unknown key/values that might be used
@@ -318,13 +337,27 @@ static struct flb_upstream_node *create_node(int id,
         flb_sds_destroy(translated_value);
     }
 
-    node = flb_upstream_node_create(name, host, port, tls, tls_verify,
-                                    tls_verify_hostname,
-                                    tls_debug, tls_vhost, tls_ca_path, tls_ca_file,
-                                    tls_crt_file, tls_key_file,
-                                    tls_key_passwd, ht, config);
+    node = flb_upstream_node_create_ext(name, host, port, tls, tls_verify,
+                                        tls_verify_hostname,
+                                        tls_debug, tls_vhost, tls_ca_path, tls_ca_file,
+                                        tls_crt_file, tls_key_file,
+                                        tls_key_passwd, tls_spiffe_fd_path,
+                                        tls_spiffe_allowed_ids,
+                                        tls_spiffe_allowed_id_prefixes, ht, config);
 
     /* Teardown for created flb_sds_t stuffs by flb_cf_section_property_get_string(). */
+    if (tls_spiffe_fd_path != NULL) {
+        flb_sds_destroy(tls_spiffe_fd_path);
+    }
+
+    if (tls_spiffe_allowed_ids != NULL) {
+        flb_sds_destroy(tls_spiffe_allowed_ids);
+    }
+
+    if (tls_spiffe_allowed_id_prefixes != NULL) {
+        flb_sds_destroy(tls_spiffe_allowed_id_prefixes);
+    }
+
     if (tls_vhost != NULL) {
         flb_sds_destroy(tls_vhost);
     }
