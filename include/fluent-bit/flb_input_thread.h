@@ -74,6 +74,8 @@ struct flb_input_thread_instance {
 
     /* pthread initialization helpers for synchronization */
     int init_status;
+    int paused;
+    int resume_pending;
     pthread_mutex_t init_mutex;
     pthread_cond_t init_condition;
 
