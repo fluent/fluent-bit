@@ -44,6 +44,18 @@
 #define TLS_CLIENT_KEY_REVOKED_FILE  FLB_TESTS_DATA_PATH "/data/tls/client_private_key_revoked.pem"
 #define TLS_CRL_FILE                 FLB_TESTS_DATA_PATH "/data/tls/crl.pem"
 
+/* SPIFFE Filesystem Delivery folders, see data/tls/spiffe/generate.sh */
+#define SPIFFE_PATH                  FLB_TESTS_DATA_PATH "/data/tls/spiffe"
+#define SPIFFE_CREDENTIAL            "/credential-bundle.private-key.x509.pem"
+#define SPIFFE_SERVER_FOLDER         SPIFFE_PATH "/server"
+#define SPIFFE_CLIENT_FOLDER         SPIFFE_PATH "/client"
+#define SPIFFE_FEDERATED_FOLDER      SPIFFE_PATH "/federated"
+#define SPIFFE_UNTRUSTED_FOLDER      SPIFFE_PATH "/untrusted"
+#define SPIFFE_CA_FILE               SPIFFE_SERVER_FOLDER "/example.org.spiffe-trust-bundle.x509.pem"
+#define SPIFFE_SERVER_ID             "spiffe://example.org/server"
+#define SPIFFE_CLIENT_ID             "spiffe://example.org/client"
+#define SPIFFE_FEDERATED_ID          "spiffe://other.org/client"
+
 struct test_ctx {
     flb_ctx_t *flb;    /* Fluent Bit library context */
     int i_ffd;         /* Input fd  */
@@ -690,6 +702,313 @@ void flb_test_tcp_tls_crl_revoked_client()
                        FLB_FALSE);
 }
 
+/*
+ * The tcp input acts as a TLS server which takes its certificate, private key
+ * and trust bundles from a SPIFFE credential folder (or, when 'use_files' is
+ * set, from the regular certificate options) and requires a client SVID.
+ * The client does the same with its own folder. Each side can restrict the
+ * SPIFFE IDs it accepts from the other one; the server can also do it with a
+ * list of SPIFFE ID prefixes.
+ */
+static void run_tls_spiffe_client_proto(const char *proto,
+                                        int use_files,
+                                        const char *server_allowed_ids,
+                                        const char *server_allowed_id_prefixes,
+                                        const char *client_folder,
+                                        const char *client_allowed_ids,
+                                        int expect_output)
+{
+    struct flb_connection *client_connection;
+    struct flb_upstream   *upstream;
+    struct flb_lib_out_cb  cb_data;
+    size_t                 sent;
+    struct test_ctx       *ctx;
+    int                    ret;
+    int                    num;
+    struct flb_tls        *tls;
+    char                   client_credential[4096];
+
+    char *buf = "{\"test\":\"msg\"}";
+    size_t size = strlen(buf);
+
+    clear_output_num();
+
+    cb_data.cb = cb_check_result_json;
+    cb_data.data = "\"test\":\"msg\"";
+
+    ctx = test_ctx_create(&cb_data);
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("test_ctx_create failed");
+        exit(EXIT_FAILURE);
+    }
+
+    if (use_files) {
+        ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                            "tls",          "on",
+                            "tls.verify",   "on",
+                            "tls.verify_client_cert", "on",
+                            "tls.crt_file", SPIFFE_SERVER_FOLDER SPIFFE_CREDENTIAL,
+                            "tls.key_file", SPIFFE_SERVER_FOLDER SPIFFE_CREDENTIAL,
+                            "tls.ca_file",  SPIFFE_CA_FILE,
+                            NULL);
+    }
+    else {
+        ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                            "tls",          "on",
+                            "tls.verify",   "on",
+                            "tls.verify_client_cert", "on",
+                            "tls.spiffe.fd_path", SPIFFE_SERVER_FOLDER,
+                            NULL);
+    }
+    TEST_CHECK(ret == 0);
+
+    if (server_allowed_ids != NULL) {
+        ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                            "tls.spiffe.allowed_ids", server_allowed_ids,
+                            NULL);
+        TEST_CHECK(ret == 0);
+    }
+
+    if (server_allowed_id_prefixes != NULL) {
+        ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                            "tls.spiffe.allowed_id_prefixes",
+                            server_allowed_id_prefixes,
+                            NULL);
+        TEST_CHECK(ret == 0);
+    }
+
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "match", "*",
+                         "format", "json",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    /* Start the engine */
+    ret = flb_start(ctx->flb);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_tls_init();
+    TEST_CHECK(ret == 0);
+
+    if (use_files) {
+        snprintf(client_credential, sizeof(client_credential), "%s%s",
+                 client_folder, SPIFFE_CREDENTIAL);
+        tls = flb_tls_create(FLB_TLS_CLIENT_MODE,
+                             FLB_TRUE,
+                             FLB_TRUE,
+                             NULL,
+                             NULL,
+                             SPIFFE_CA_FILE,
+                             client_credential,
+                             client_credential,
+                             NULL);
+    }
+    else {
+        tls = flb_tls_create_spiffe(FLB_TLS_CLIENT_MODE,
+                                    FLB_TRUE,
+                                    FLB_TRUE,
+                                    NULL,
+                                    client_folder);
+    }
+
+    if (!TEST_CHECK(tls != NULL)) {
+        TEST_MSG("could not create the client TLS context");
+        exit(EXIT_FAILURE);
+    }
+
+    if (client_allowed_ids != NULL) {
+        ret = flb_tls_set_spiffe_allowed_ids(tls, client_allowed_ids);
+        TEST_CHECK(ret == 0);
+    }
+
+    /*
+     * With TLS 1.2 the server verifies the client certificate before the
+     * handshake of the client completes, so a rejected client fails to
+     * connect. With TLS 1.3 the client completes its handshake first: a
+     * rejected client can connect, but the server drops the connection and
+     * its data never reaches the pipeline.
+     */
+    ret = flb_tls_set_minmax_proto(tls, proto, proto);
+    TEST_CHECK(ret == 0);
+
+    upstream = flb_upstream_create(ctx->flb->config,
+                                   DEFAULT_HOST,
+                                   DEFAULT_PORT,
+                                   FLB_IO_TCP | FLB_IO_TLS,
+                                   tls);
+
+    TEST_CHECK(upstream != NULL);
+
+    flb_stream_disable_async_mode(&upstream->base);
+
+    upstream->base.net.io_timeout = DEFAULT_IO_TIMEOUT;
+
+    /* Connecting performs the TLS handshake */
+    client_connection = flb_upstream_conn_get(upstream);
+
+    if (expect_output) {
+        TEST_CHECK(client_connection != NULL);
+    }
+
+    if (client_connection != NULL) {
+        ret = flb_io_net_write(client_connection,
+                               (void *) buf,
+                                size,
+                                &sent);
+        (void) ret;
+
+        /* waiting to flush */
+        flb_time_msleep(1500);
+    }
+
+    num = get_output_num();
+
+    if (expect_output) {
+        if (!TEST_CHECK(num > 0)) {
+            TEST_MSG("expected ingested records, got %d", num);
+        }
+    }
+    else {
+        if (!TEST_CHECK(num == 0)) {
+            TEST_MSG("expected rejection, but %d records ingested", num);
+        }
+    }
+
+    sleep(1);
+
+    flb_stop(ctx->flb);
+    flb_upstream_destroy(upstream);
+    flb_tls_destroy(tls);
+    flb_destroy(ctx->flb);
+    flb_free(ctx);
+}
+
+static void run_tls_spiffe_client(int use_files,
+                                  const char *server_allowed_ids,
+                                  const char *server_allowed_id_prefixes,
+                                  const char *client_folder,
+                                  const char *client_allowed_ids,
+                                  int expect_output)
+{
+    run_tls_spiffe_client_proto("TLSv1.2", use_files, server_allowed_ids,
+                                server_allowed_id_prefixes, client_folder,
+                                client_allowed_ids, expect_output);
+}
+
+/* Mutual TLS between two workloads of the same trust domain */
+void flb_test_tcp_tls_spiffe()
+{
+    run_tls_spiffe_client(FLB_FALSE, NULL, NULL, SPIFFE_CLIENT_FOLDER, NULL,
+                          FLB_TRUE);
+}
+
+/* Both sides list the SPIFFE ID of the other one */
+void flb_test_tcp_tls_spiffe_allowed_id()
+{
+    run_tls_spiffe_client(FLB_FALSE,
+                          "spiffe://example.org/other, " SPIFFE_CLIENT_ID, NULL,
+                          SPIFFE_CLIENT_FOLDER, SPIFFE_SERVER_ID, FLB_TRUE);
+}
+
+/* The server does not list the SPIFFE ID of the client */
+void flb_test_tcp_tls_spiffe_client_id_rejected()
+{
+    run_tls_spiffe_client(FLB_FALSE, "spiffe://example.org/other", NULL,
+                          SPIFFE_CLIENT_FOLDER, NULL, FLB_FALSE);
+}
+
+/* The client does not list the SPIFFE ID of the server */
+void flb_test_tcp_tls_spiffe_server_id_rejected()
+{
+    run_tls_spiffe_client(FLB_FALSE, NULL, NULL, SPIFFE_CLIENT_FOLDER,
+                          "spiffe://example.org/other", FLB_FALSE);
+}
+
+/* The client belongs to a federated trust domain: its own bundle is used */
+void flb_test_tcp_tls_spiffe_federated()
+{
+    run_tls_spiffe_client(FLB_FALSE, SPIFFE_FEDERATED_ID, NULL,
+                          SPIFFE_FEDERATED_FOLDER, SPIFFE_SERVER_ID, FLB_TRUE);
+}
+
+/* The server has no trust bundle for the trust domain of the client */
+void flb_test_tcp_tls_spiffe_untrusted_domain()
+{
+    run_tls_spiffe_client(FLB_FALSE, NULL, NULL, SPIFFE_UNTRUSTED_FOLDER, NULL,
+                          FLB_FALSE);
+}
+
+/* Allowed SPIFFE IDs together with the regular certificate options */
+void flb_test_tcp_tls_spiffe_ids_with_files()
+{
+    run_tls_spiffe_client(FLB_TRUE, SPIFFE_CLIENT_ID, NULL,
+                          SPIFFE_CLIENT_FOLDER, SPIFFE_SERVER_ID, FLB_TRUE);
+}
+
+void flb_test_tcp_tls_spiffe_ids_with_files_rejected()
+{
+    run_tls_spiffe_client(FLB_TRUE, "spiffe://example.org/other", NULL,
+                          SPIFFE_CLIENT_FOLDER, NULL, FLB_FALSE);
+}
+
+/* The client is below one of the allowed SPIFFE ID prefixes */
+void flb_test_tcp_tls_spiffe_prefix()
+{
+    run_tls_spiffe_client(FLB_FALSE, NULL,
+                          "spiffe://example.org/other, spiffe://example.org",
+                          SPIFFE_CLIENT_FOLDER, NULL, FLB_TRUE);
+}
+
+/* A prefix only matches on a path segment boundary */
+void flb_test_tcp_tls_spiffe_prefix_rejected()
+{
+    run_tls_spiffe_client(FLB_FALSE, NULL, "spiffe://example.org/cli",
+                          SPIFFE_CLIENT_FOLDER, NULL, FLB_FALSE);
+}
+
+/* Exact IDs and prefixes together: matching either one is enough */
+void flb_test_tcp_tls_spiffe_id_or_prefix()
+{
+    run_tls_spiffe_client(FLB_FALSE, SPIFFE_CLIENT_ID, "spiffe://other.org",
+                          SPIFFE_CLIENT_FOLDER, NULL, FLB_TRUE);
+    run_tls_spiffe_client(FLB_FALSE, "spiffe://example.org/other",
+                          "spiffe://other.org",
+                          SPIFFE_FEDERATED_FOLDER, NULL, FLB_TRUE);
+    run_tls_spiffe_client(FLB_FALSE, "spiffe://example.org/other",
+                          "spiffe://other.org",
+                          SPIFFE_CLIENT_FOLDER, NULL, FLB_FALSE);
+}
+
+/* The same checks with TLS 1.3 */
+void flb_test_tcp_tls_spiffe_tls13()
+{
+    run_tls_spiffe_client_proto("TLSv1.3", FLB_FALSE,
+                                SPIFFE_CLIENT_ID, NULL,
+                                SPIFFE_CLIENT_FOLDER, SPIFFE_SERVER_ID,
+                                FLB_TRUE);
+}
+
+void flb_test_tcp_tls_spiffe_prefix_tls13()
+{
+    run_tls_spiffe_client_proto("TLSv1.3", FLB_FALSE,
+                                NULL, "spiffe://example.org",
+                                SPIFFE_CLIENT_FOLDER, NULL, FLB_TRUE);
+}
+
+void flb_test_tcp_tls_spiffe_client_id_rejected_tls13()
+{
+    run_tls_spiffe_client_proto("TLSv1.3", FLB_FALSE,
+                                "spiffe://example.org/other", NULL,
+                                SPIFFE_CLIENT_FOLDER, NULL, FLB_FALSE);
+}
+
+void flb_test_tcp_tls_spiffe_server_id_rejected_tls13()
+{
+    run_tls_spiffe_client_proto("TLSv1.3", FLB_FALSE, NULL, NULL,
+                                SPIFFE_CLIENT_FOLDER,
+                                "spiffe://example.org/other", FLB_FALSE);
+}
+
 void flb_test_format_none()
 {
     struct flb_lib_out_cb cb_data;
@@ -1087,6 +1406,21 @@ TEST_LIST = {
     {"tcp_with_tls", flb_test_tcp_with_tls},
     {"tcp_with_tls_crl_valid_client", flb_test_tcp_tls_crl_valid_client},
     {"tcp_with_tls_crl_revoked_client", flb_test_tcp_tls_crl_revoked_client},
+    {"tcp_with_tls_spiffe", flb_test_tcp_tls_spiffe},
+    {"tcp_with_tls_spiffe_allowed_id", flb_test_tcp_tls_spiffe_allowed_id},
+    {"tcp_with_tls_spiffe_client_id_rejected", flb_test_tcp_tls_spiffe_client_id_rejected},
+    {"tcp_with_tls_spiffe_server_id_rejected", flb_test_tcp_tls_spiffe_server_id_rejected},
+    {"tcp_with_tls_spiffe_federated", flb_test_tcp_tls_spiffe_federated},
+    {"tcp_with_tls_spiffe_untrusted_domain", flb_test_tcp_tls_spiffe_untrusted_domain},
+    {"tcp_with_tls_spiffe_ids_with_files", flb_test_tcp_tls_spiffe_ids_with_files},
+    {"tcp_with_tls_spiffe_ids_with_files_rejected", flb_test_tcp_tls_spiffe_ids_with_files_rejected},
+    {"tcp_with_tls_spiffe_prefix", flb_test_tcp_tls_spiffe_prefix},
+    {"tcp_with_tls_spiffe_prefix_rejected", flb_test_tcp_tls_spiffe_prefix_rejected},
+    {"tcp_with_tls_spiffe_id_or_prefix", flb_test_tcp_tls_spiffe_id_or_prefix},
+    {"tcp_with_tls_spiffe_tls13", flb_test_tcp_tls_spiffe_tls13},
+    {"tcp_with_tls_spiffe_prefix_tls13", flb_test_tcp_tls_spiffe_prefix_tls13},
+    {"tcp_with_tls_spiffe_client_id_rejected_tls13", flb_test_tcp_tls_spiffe_client_id_rejected_tls13},
+    {"tcp_with_tls_spiffe_server_id_rejected_tls13", flb_test_tcp_tls_spiffe_server_id_rejected_tls13},
     {"format_none", flb_test_format_none},
     {"format_none_separator", flb_test_format_none_separator},
 #ifdef FLB_HAVE_PARSER
