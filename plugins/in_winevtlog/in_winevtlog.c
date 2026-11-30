@@ -149,6 +149,25 @@ static void in_winevtlog_session_destroy(struct winevtlog_session *session)
     flb_free(session);
 }
 
+static void in_winevtlog_release_all_claims(struct winevtlog_config *ctx)
+{
+    struct mk_list *head;
+    struct winevtlog_channel *ch;
+
+    if (ctx == NULL || ctx->db == NULL || ctx->active_channel == NULL) {
+        return;
+    }
+
+    mk_list_foreach(head, ctx->active_channel) {
+        ch = mk_list_entry(head, struct winevtlog_channel, _head);
+        if (winevtlog_sqlite_release_channel(ch, ctx, ctx->db) != 0) {
+            flb_plg_warn(ctx->ins,
+                         "failed to release active-channel claim for '%s'",
+                         ch->name);
+        }
+    }
+}
+
 static int in_winevtlog_init(struct flb_input_instance *in,
                              struct flb_config *config, void *data)
 {
@@ -337,10 +356,19 @@ static int in_winevtlog_init(struct flb_input_instance *in,
     /* Initialize SQLite DB (optional) */
     tmp = flb_input_get_property("db", in);
     if (tmp) {
-        ctx->db = flb_sqldb_open(tmp, in->name, config);
+        char *db_path;
+
+        db_path = winevtlog_normalize_db_path(tmp);
+        ctx->db = flb_sqldb_open(db_path ? db_path : tmp, in->name, config);
+        if (db_path != NULL) {
+            flb_free(db_path);
+        }
         if (!ctx->db) {
             flb_plg_error(ctx->ins, "could not open/create database");
             winevtlog_close_all(ctx->active_channel);
+            if (ctx->session) {
+                in_winevtlog_session_destroy(ctx->session);
+            }
             flb_log_event_encoder_destroy(ctx->log_encoder);
             flb_free(ctx);
             return -1;
@@ -381,11 +409,7 @@ static int in_winevtlog_init(struct flb_input_instance *in,
             mk_list_foreach(head, ctx->active_channel) {
                 ch = mk_list_entry(head, struct winevtlog_channel, _head);
                 if (winevtlog_sqlite_claim_channel(ch, ctx, ctx->db) != 0) {
-                    mk_list_foreach(head, ctx->active_channel) {
-                        ch = mk_list_entry(head,
-                                           struct winevtlog_channel, _head);
-                        winevtlog_sqlite_release_channel(ch, ctx->db);
-                    }
+                    in_winevtlog_release_all_claims(ctx);
                     flb_sqldb_close(ctx->db);
                     winevtlog_close_all(ctx->active_channel);
                     if (ctx->session) {
@@ -411,6 +435,7 @@ static int in_winevtlog_init(struct flb_input_instance *in,
         if (ctx->event_template_cache == NULL) {
             flb_plg_error(ctx->ins, "could not create the event template cache");
             if (ctx->db) {
+                in_winevtlog_release_all_claims(ctx);
                 flb_sqldb_close(ctx->db);
             }
             winevtlog_close_all(ctx->active_channel);
@@ -446,8 +471,13 @@ static int in_winevtlog_read_channel(struct flb_input_instance *ins,
 {
     int append_ret = 0;
     unsigned int read = 0;
-    void *saved_batch = NULL;
-    size_t saved_len = 0;
+
+    if (ch->save_pending == FLB_TRUE && ctx->db != NULL) {
+        if (winevtlog_sqlite_save(ch, ctx, ctx->db) != 0) {
+            return -1;
+        }
+        ch->save_pending = FLB_FALSE;
+    }
 
     if (ch->pending_buf != NULL && ch->pending_len > 0) {
         append_ret = flb_input_log_append(ins, NULL, 0,
@@ -461,11 +491,15 @@ static int in_winevtlog_read_channel(struct flb_input_instance *ins,
         ch->pending_buf = NULL;
         ch->pending_len = 0;
 
-        if (ctx->db) {
+        if (ctx->db != NULL && ch->has_bookmark == FLB_TRUE) {
             ch->time_updated = (unsigned int) time(NULL);
+            ch->save_pending = FLB_TRUE;
             flb_plg_debug(ctx->ins, "save channel<%s time=%u>",
                           ch->name, ch->time_updated);
-            winevtlog_sqlite_save(ch, ctx, ctx->db);
+            if (winevtlog_sqlite_save(ch, ctx, ctx->db) != 0) {
+                return -1;
+            }
+            ch->save_pending = FLB_FALSE;
         }
 
         if (flb_input_buf_paused(ins) == FLB_TRUE) {
@@ -487,35 +521,24 @@ static int in_winevtlog_read_channel(struct flb_input_instance *ins,
                                       ctx->log_encoder->output_buffer,
                                       ctx->log_encoder->output_length);
     if (append_ret != 0) {
-        saved_len = ctx->log_encoder->output_length;
-        saved_batch = flb_malloc(saved_len);
-        if (saved_batch != NULL) {
-            memcpy(saved_batch, ctx->log_encoder->output_buffer, saved_len);
-            ch->pending_buf = saved_batch;
-            ch->pending_len = saved_len;
-        }
-        else {
-            flb_errno();
-            if (ctx->db) {
-                winevtlog_sqlite_load(ch, ctx, ctx->db);
-            }
-            else {
-                ch->has_bookmark = FLB_FALSE;
-                ch->reconnect_needed = TRUE;
-                ch->next_retry_deadline = 0;
-            }
-        }
+        ch->pending_buf = ctx->log_encoder->output_buffer;
+        ch->pending_len = ctx->log_encoder->output_length;
+        flb_log_event_encoder_claim_internal_buffer_ownership(ctx->log_encoder);
         flb_log_event_encoder_reset(ctx->log_encoder);
         return -1;
     }
 
     flb_log_event_encoder_reset(ctx->log_encoder);
 
-    if (ctx->db) {
+    if (ctx->db != NULL && ch->has_bookmark == FLB_TRUE) {
         ch->time_updated = (unsigned int) time(NULL);
+        ch->save_pending = FLB_TRUE;
         flb_plg_debug(ctx->ins, "save channel<%s time=%u>",
                       ch->name, ch->time_updated);
-        winevtlog_sqlite_save(ch, ctx, ctx->db);
+        if (winevtlog_sqlite_save(ch, ctx, ctx->db) != 0) {
+            return -1;
+        }
+        ch->save_pending = FLB_FALSE;
     }
 
     return 0;
@@ -595,8 +618,13 @@ static int in_winevtlog_exit(void *data, struct flb_config *config)
     if (ctx->db && ctx->active_channel) {
         mk_list_foreach(head, ctx->active_channel) {
             ch = mk_list_entry(head, struct winevtlog_channel, _head);
-            winevtlog_sqlite_release_channel(ch, ctx->db);
+            if (ch->save_pending == FLB_TRUE && ch->has_bookmark == FLB_TRUE) {
+                if (winevtlog_sqlite_save(ch, ctx, ctx->db) == 0) {
+                    ch->save_pending = FLB_FALSE;
+                }
+            }
         }
+        in_winevtlog_release_all_claims(ctx);
     }
 
     winevtlog_close_all(ctx->active_channel);

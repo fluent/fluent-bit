@@ -90,6 +90,7 @@ struct winevtlog_config {
  * reports WAIT_TIMEOUT, ensuring recovery if an OS wakeup was coalesced.
  */
 #define WINEVTLOG_SPECULATIVE_POLL_MS 5000ULL
+#define WINEVTLOG_MAX_EVENT_RETRIES   3
 
 struct winevtlog_channel {
     EVT_HANDLE subscription;
@@ -98,6 +99,8 @@ struct winevtlog_channel {
     HANDLE signal_event;
     EVT_HANDLE events[SUBSCRIBE_ARRAY_SIZE];
     int count;
+    int next_event;
+    int event_retry_count;
     struct winevtlog_session *session;
 
     /* reconnect */
@@ -113,6 +116,7 @@ struct winevtlog_channel {
     char *query;
     int has_bookmark;
     int db_claimed;
+    int save_pending;
     void *pending_buf;
     size_t pending_len;
     unsigned int time_updated;
@@ -184,11 +188,13 @@ void winevtlog_event_template_cache_destroy(struct winevtlog_config *ctx);
 /*
  * Save the read offset to disk.
  */
+char *winevtlog_normalize_db_path(const char *path);
 int winevtlog_sqlite_claim_channel(struct winevtlog_channel *ch,
                                    struct winevtlog_config *ctx,
                                    struct flb_sqldb *db);
-void winevtlog_sqlite_release_channel(struct winevtlog_channel *ch,
-                                      struct flb_sqldb *db);
+int winevtlog_sqlite_release_channel(struct winevtlog_channel *ch,
+                                     struct winevtlog_config *ctx,
+                                     struct flb_sqldb *db);
 int winevtlog_sqlite_load(struct winevtlog_channel *ch, struct winevtlog_config *ctx, struct flb_sqldb *db);
 int winevtlog_sqlite_save(struct winevtlog_channel *ch, struct winevtlog_config *ctx, struct flb_sqldb *db);
 
@@ -212,6 +218,13 @@ void  winevtlog_request_cancel(struct winevtlog_channel *ch);
     "SELECT name, bookmark_xml, time_updated, created"              \
     " FROM in_winevtlog_channels WHERE name = ?1;"
 
+#define SQL_LIST_CHANNELS                                           \
+    "SELECT name, bookmark_xml, time_updated, created"              \
+    " FROM in_winevtlog_channels;"
+
+#define SQL_DELETE_CHANNEL                                          \
+    "DELETE FROM in_winevtlog_channels WHERE name = ?1;"
+
 /*
  * This uses UPCERT i.e. execute INSERT first and fall back to
  * UPDATE if the entry already exists. It saves the trouble of
@@ -229,7 +242,7 @@ void  winevtlog_request_cancel(struct winevtlog_channel *ch);
 
 #define SQL_CREATE_ACTIVE_CHANNELS                                  \
     "CREATE TEMP TABLE IF NOT EXISTS flb_winevtlog_active_channels ("\
-    "  name TEXT PRIMARY KEY"                                       \
+    "  name TEXT PRIMARY KEY COLLATE NOCASE"                        \
     ");"
 
 #define SQL_CLAIM_ACTIVE_CHANNEL                                    \
@@ -238,6 +251,6 @@ void  winevtlog_request_cancel(struct winevtlog_channel *ch);
 
 #define SQL_RELEASE_ACTIVE_CHANNEL                                  \
     "DELETE FROM temp.flb_winevtlog_active_channels"                \
-    "  WHERE name = ?1;"
+    "  WHERE name = ?1 COLLATE NOCASE;"
 
 #endif
