@@ -91,6 +91,7 @@ struct winevtlog_config {
  */
 #define WINEVTLOG_SPECULATIVE_POLL_MS 5000ULL
 #define WINEVTLOG_MAX_EVENT_RETRIES   3
+#define WINEVTLOG_SAVE_RETRY_MS       1000ULL
 
 struct winevtlog_channel {
     EVT_HANDLE subscription;
@@ -101,6 +102,7 @@ struct winevtlog_channel {
     int count;
     int next_event;
     int event_retry_count;
+    int bookmark_retry_count;
     struct winevtlog_session *session;
 
     /* reconnect */
@@ -114,11 +116,15 @@ struct winevtlog_channel {
 
     char *name;
     char *query;
+    char *saved_bookmark_xml;
     int has_bookmark;
+    int bookmark_dirty;
     int db_claimed;
     int save_pending;
+    ULONGLONG next_save_retry_tick;
     void *pending_buf;
     size_t pending_len;
+    unsigned int saved_time_updated;
     unsigned int time_updated;
     unsigned int time_created;
     struct mk_list _head;
@@ -189,6 +195,11 @@ void winevtlog_event_template_cache_destroy(struct winevtlog_config *ctx);
  * Save the read offset to disk.
  */
 char *winevtlog_normalize_db_path(const char *path);
+struct flb_sqldb *winevtlog_open_sqldb(const char *path,
+                                       const char *desc,
+                                       struct flb_config *config);
+int winevtlog_snapshot_checkpoint(struct winevtlog_channel *ch,
+                                  struct winevtlog_config *ctx);
 int winevtlog_sqlite_claim_channel(struct winevtlog_channel *ch,
                                    struct winevtlog_config *ctx,
                                    struct flb_sqldb *db);
@@ -238,7 +249,8 @@ void  winevtlog_request_cancel(struct winevtlog_channel *ch);
     "  VALUES (?1, ?2, ?3, ?4)"                                     \
     "  ON CONFLICT(name) DO UPDATE"                                 \
     "  SET bookmark_xml = excluded.bookmark_xml,"                   \
-    "      time_updated = excluded.time_updated;"
+    "      time_updated = excluded.time_updated,"                   \
+    "      created = excluded.created;"
 
 #define SQL_CREATE_ACTIVE_CHANNELS                                  \
     "CREATE TEMP TABLE IF NOT EXISTS flb_winevtlog_active_channels ("\
