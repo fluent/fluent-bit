@@ -18,8 +18,10 @@
  */
 
 #include <stdio.h>
+#include <string.h>
 #include <fluent-bit.h>
 #include <fluent-bit/flb_compat.h>
+#include <fluent-bit/flb_mem.h>
 #include <fluent-bit/flb_time.h>
 #ifdef FLB_HAVE_SQLDB
 #include <fluent-bit/flb_sqldb.h>
@@ -176,6 +178,88 @@ void flb_test_winevtlog_missing_channel_fails_without_ignore(void)
 }
 
 #ifdef FLB_HAVE_SQLDB
+struct winevtlog_rt_obs {
+    volatile LONG app_records;
+    volatile LONG sys_records;
+};
+
+static int cb_count_winevtlog_channels(void *record, size_t size, void *data)
+{
+    char *json;
+    struct winevtlog_rt_obs *obs;
+
+    (void) size;
+
+    obs = (struct winevtlog_rt_obs *) data;
+    json = (char *) record;
+
+    if (obs != NULL && json != NULL) {
+        if (strstr(json, "\"Channel\":\"Application\"") != NULL) {
+            InterlockedIncrement(&obs->app_records);
+        }
+        else if (strstr(json, "\"Channel\":\"System\"") != NULL) {
+            InterlockedIncrement(&obs->sys_records);
+        }
+    }
+
+    flb_free(record);
+    return 0;
+}
+
+static void emit_test_application_event(const char *msg)
+{
+    HANDLE evt_src;
+    LPCSTR strings[1];
+
+    evt_src = RegisterEventSourceA(NULL, "Application");
+    if (evt_src != NULL) {
+        strings[0] = msg;
+        ReportEventA(evt_src, EVENTLOG_INFORMATION_TYPE, 0, 1000,
+                     NULL, 1, 0, strings, NULL);
+        DeregisterEventSource(evt_src);
+    }
+}
+
+static int has_saved_channel_bookmark(const char *db_path,
+                                      const char *channel_name,
+                                      const char *forbidden_substr)
+{
+    int ret;
+    int valid = FLB_FALSE;
+    const unsigned char *col_xml;
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+
+    ret = sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL);
+    if (ret != SQLITE_OK) {
+        return FLB_FALSE;
+    }
+
+    sqlite3_busy_timeout(db, 1000);
+    ret = sqlite3_prepare_v2(db,
+                             "SELECT bookmark_xml FROM in_winevtlog_channels "
+                             "WHERE name = ?1;",
+                             -1, &stmt, NULL);
+    if (ret == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, channel_name, -1, SQLITE_STATIC);
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            col_xml = sqlite3_column_text(stmt, 0);
+            if (col_xml != NULL &&
+                strstr((const char *) col_xml, "<Bookmark") != NULL &&
+                strstr((const char *) col_xml, "</BookmarkList>") != NULL) {
+                if (forbidden_substr == NULL ||
+                    strstr((const char *) col_xml, forbidden_substr) == NULL) {
+                    valid = FLB_TRUE;
+                }
+            }
+        }
+        sqlite3_finalize(stmt);
+    }
+
+    sqlite3_close(db);
+    return valid;
+}
+
 static void make_winevtlog_test_db_path(char *buf, size_t size,
                                         const char *suffix)
 {
@@ -216,19 +300,26 @@ void flb_test_winevtlog_shared_sqlite_threaded_instances(void)
     int in_app;
     int in_sys;
     int out_ffd;
-    int row_count = -1;
+    int waited_ms = 0;
     char db_path[MAX_PATH + 64];
     flb_ctx_t *ctx;
-    sqlite3 *db = NULL;
-    sqlite3_stmt *stmt = NULL;
+    struct winevtlog_rt_obs obs;
+    struct flb_lib_out_cb cb_data;
+
+    memset(&obs, 0, sizeof(obs));
+    memset(&cb_data, 0, sizeof(cb_data));
+    cb_data.cb = cb_count_winevtlog_channels;
+    cb_data.data = &obs;
 
     make_winevtlog_test_db_path(db_path, sizeof(db_path), "shared_threaded");
     cleanup_winevtlog_test_db(db_path);
+    emit_test_application_event("flb_winevtlog_shared_sqlite_threaded_probe");
 
     ctx = flb_create();
     if (!TEST_CHECK(ctx != NULL)) {
         return;
     }
+    flb_service_set(ctx, "Flush", "0.2", "Grace", "1", NULL);
 
     in_app = flb_input(ctx, (char *) "winevtlog", NULL);
     TEST_CHECK(in_app >= 0);
@@ -256,32 +347,31 @@ void flb_test_winevtlog_shared_sqlite_threaded_instances(void)
                         NULL);
     TEST_CHECK(ret == 0);
 
-    out_ffd = flb_output(ctx, (char *) "null", NULL);
+    out_ffd = flb_output(ctx, (char *) "lib", &cb_data);
     TEST_CHECK(out_ffd >= 0);
-    flb_output_set(ctx, out_ffd, "match", "*", NULL);
+    flb_output_set(ctx, out_ffd, "match", "*", "format", "json", NULL);
 
     ret = flb_start(ctx);
     TEST_CHECK(ret == 0);
 
-    flb_time_msleep(2500);
+    while (waited_ms < 10000) {
+        if (InterlockedCompareExchange(&obs.app_records, 0, 0) > 0 &&
+            InterlockedCompareExchange(&obs.sys_records, 0, 0) > 0 &&
+            has_saved_channel_bookmark(db_path, "Application", NULL) == FLB_TRUE &&
+            has_saved_channel_bookmark(db_path, "System", NULL) == FLB_TRUE) {
+            break;
+        }
+        flb_time_msleep(100);
+        waited_ms += 100;
+    }
 
     flb_stop(ctx);
     flb_destroy(ctx);
 
-    ret = sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL);
-    if (TEST_CHECK(ret == SQLITE_OK)) {
-        ret = sqlite3_prepare_v2(db,
-                                 "SELECT COUNT(*) FROM in_winevtlog_channels;",
-                                 -1, &stmt, NULL);
-        if (TEST_CHECK(ret == SQLITE_OK)) {
-            if (TEST_CHECK(sqlite3_step(stmt) == SQLITE_ROW)) {
-                row_count = sqlite3_column_int(stmt, 0);
-                TEST_CHECK(row_count >= 0);
-            }
-            sqlite3_finalize(stmt);
-        }
-        sqlite3_close(db);
-    }
+    TEST_CHECK(InterlockedCompareExchange(&obs.app_records, 0, 0) > 0);
+    TEST_CHECK(InterlockedCompareExchange(&obs.sys_records, 0, 0) > 0);
+    TEST_CHECK(has_saved_channel_bookmark(db_path, "Application", NULL) == FLB_TRUE);
+    TEST_CHECK(has_saved_channel_bookmark(db_path, "System", NULL) == FLB_TRUE);
 
     cleanup_winevtlog_test_db(db_path);
 }
@@ -289,17 +379,21 @@ void flb_test_winevtlog_shared_sqlite_threaded_instances(void)
 /*
  * Verify that stale and malformed bookmarks stored in SQLite fall back cleanly
  * without failing channel startup or clobbering read_existing_events across
- * channels.
+ * channels, and that both channels deliver historical records and persist fresh
+ * bookmarks.
  */
 void flb_test_winevtlog_stale_bookmark_recovery(void)
 {
     int ret;
     int in_ffd;
     int out_ffd;
+    int waited_ms = 0;
     char db_path[MAX_PATH + 64];
     char *err_msg = NULL;
     flb_ctx_t *ctx;
     sqlite3 *db = NULL;
+    struct winevtlog_rt_obs obs;
+    struct flb_lib_out_cb cb_data;
     const char *seed_sql =
         "CREATE TABLE IF NOT EXISTS in_winevtlog_channels ("
         "  name TEXT PRIMARY KEY,"
@@ -317,8 +411,14 @@ void flb_test_winevtlog_stale_bookmark_recovery(void)
         "  'System', '<InvalidBookmarkXml', 1, 1"
         ");";
 
+    memset(&obs, 0, sizeof(obs));
+    memset(&cb_data, 0, sizeof(cb_data));
+    cb_data.cb = cb_count_winevtlog_channels;
+    cb_data.data = &obs;
+
     make_winevtlog_test_db_path(db_path, sizeof(db_path), "stale_bookmark");
     cleanup_winevtlog_test_db(db_path);
+    emit_test_application_event("flb_winevtlog_stale_bookmark_recovery_probe");
 
     ret = sqlite3_open(db_path, &db);
     if (!TEST_CHECK(ret == SQLITE_OK)) {
@@ -339,6 +439,7 @@ void flb_test_winevtlog_stale_bookmark_recovery(void)
         cleanup_winevtlog_test_db(db_path);
         return;
     }
+    flb_service_set(ctx, "Flush", "0.2", "Grace", "1", NULL);
 
     in_ffd = flb_input(ctx, (char *) "winevtlog", NULL);
     TEST_CHECK(in_ffd >= 0);
@@ -346,7 +447,80 @@ void flb_test_winevtlog_stale_bookmark_recovery(void)
                         "channels", "Application,System",
                         "db", db_path,
                         "read_existing_events", "true",
-                        "interval_sec", "1",
+                        "read_limit_per_cycle", "4096",
+                        "interval_sec", "0",
+                        "interval_nsec", "100000000",
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    out_ffd = flb_output(ctx, (char *) "lib", &cb_data);
+    TEST_CHECK(out_ffd >= 0);
+    flb_output_set(ctx, out_ffd, "match", "*", "format", "json", NULL);
+
+    ret = flb_start(ctx);
+    TEST_CHECK(ret == 0);
+
+    while (waited_ms < 10000) {
+        if (InterlockedCompareExchange(&obs.app_records, 0, 0) > 0 &&
+            InterlockedCompareExchange(&obs.sys_records, 0, 0) > 0 &&
+            has_saved_channel_bookmark(db_path, "Application",
+                                       "9223372036854775800") == FLB_TRUE &&
+            has_saved_channel_bookmark(db_path, "System", NULL) == FLB_TRUE) {
+            break;
+        }
+        flb_time_msleep(100);
+        waited_ms += 100;
+    }
+
+    flb_stop(ctx);
+    flb_destroy(ctx);
+
+    TEST_CHECK(InterlockedCompareExchange(&obs.app_records, 0, 0) > 0);
+    TEST_CHECK(InterlockedCompareExchange(&obs.sys_records, 0, 0) > 0);
+    TEST_CHECK(has_saved_channel_bookmark(db_path, "Application",
+                                          "9223372036854775800") == FLB_TRUE);
+    TEST_CHECK(has_saved_channel_bookmark(db_path, "System", NULL) == FLB_TRUE);
+
+    cleanup_winevtlog_test_db(db_path);
+}
+
+/*
+ * Overlapping subscriptions to the same channel on a shared SQLite database
+ * must be rejected during initialization rather than overwriting each other's
+ * checkpoints.
+ */
+void flb_test_winevtlog_duplicate_channel_shared_sqlite_rejected(void)
+{
+    int ret;
+    int in_first;
+    int in_second;
+    int out_ffd;
+    char db_path[MAX_PATH + 64];
+    flb_ctx_t *ctx;
+
+    make_winevtlog_test_db_path(db_path, sizeof(db_path), "dup_channel");
+    cleanup_winevtlog_test_db(db_path);
+
+    ctx = flb_create();
+    if (!TEST_CHECK(ctx != NULL)) {
+        return;
+    }
+
+    in_first = flb_input(ctx, (char *) "winevtlog", NULL);
+    TEST_CHECK(in_first >= 0);
+    ret = flb_input_set(ctx, in_first,
+                        "channels", "Application",
+                        "event_query", "*[System[(EventID=1000)]]",
+                        "db", db_path,
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    in_second = flb_input(ctx, (char *) "winevtlog", NULL);
+    TEST_CHECK(in_second >= 0);
+    ret = flb_input_set(ctx, in_second,
+                        "channels", "Application",
+                        "event_query", "*[System[(EventID=1001)]]",
+                        "db", db_path,
                         NULL);
     TEST_CHECK(ret == 0);
 
@@ -355,13 +529,9 @@ void flb_test_winevtlog_stale_bookmark_recovery(void)
     flb_output_set(ctx, out_ffd, "match", "*", NULL);
 
     ret = flb_start(ctx);
-    TEST_CHECK(ret == 0);
+    TEST_CHECK(ret != 0);
 
-    flb_time_msleep(1500);
-
-    flb_stop(ctx);
     flb_destroy(ctx);
-
     cleanup_winevtlog_test_db(db_path);
 }
 #endif
@@ -381,6 +551,8 @@ TEST_LIST = {
      flb_test_winevtlog_shared_sqlite_threaded_instances},
     {"stale_bookmark_recovery",
      flb_test_winevtlog_stale_bookmark_recovery},
+    {"duplicate_channel_shared_sqlite_rejected",
+     flb_test_winevtlog_duplicate_channel_shared_sqlite_rejected},
 #endif
     {NULL, NULL}
 };
