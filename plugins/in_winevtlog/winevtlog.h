@@ -85,6 +85,12 @@ struct winevtlog_config {
  */
 #define SUBSCRIBE_ARRAY_SIZE 5
 
+/*
+ * Interval for non-blocking speculative EvtNext polling when signal_event
+ * reports WAIT_TIMEOUT, ensuring recovery if an OS wakeup was coalesced.
+ */
+#define WINEVTLOG_SPECULATIVE_POLL_MS 5000ULL
+
 struct winevtlog_channel {
     EVT_HANDLE subscription;
     EVT_HANDLE bookmark;
@@ -100,6 +106,7 @@ struct winevtlog_channel {
     DWORD  last_error;
     DWORD  retry_attempts;
     ULONGLONG next_retry_deadline;
+    ULONGLONG last_pull_tick;
     ULONGLONG prng_state;
 
     char *name;
@@ -193,8 +200,8 @@ void  winevtlog_request_cancel(struct winevtlog_channel *ch);
     ");"
 
 #define SQL_GET_CHANNEL                                             \
-    "SELECT name, bookmark_xml, time_updated, created"             \
-    " FROM in_winevtlog_channels WHERE name = '%s';"
+    "SELECT name, bookmark_xml, time_updated, created"              \
+    " FROM in_winevtlog_channels WHERE name = ?1;"
 
 /*
  * This uses UPCERT i.e. execute INSERT first and fall back to
@@ -204,11 +211,11 @@ void  winevtlog_request_cancel(struct winevtlog_channel *ch);
  * https://www.sqlite.org/lang_UPSERT.html
  */
 #define SQL_UPDATE_CHANNEL                                          \
-    "INSERT INTO in_winevtlog_channels"                                \
-    "  (name, bookmark_xml, time_updated, created)"                \
-    "  VALUES ('%s', \"%s\", %u, %llu)"                                   \
+    "INSERT INTO in_winevtlog_channels"                             \
+    "  (name, bookmark_xml, time_updated, created)"                 \
+    "  VALUES (?1, ?2, ?3, ?4)"                                     \
     "  ON CONFLICT(name) DO UPDATE"                                 \
-    "  SET bookmark_xml = excluded.bookmark_xml,"      \
-    "      time_updated = excluded.time_updated"      \
+    "  SET bookmark_xml = excluded.bookmark_xml,"                   \
+    "      time_updated = excluded.time_updated;"
 
 #endif

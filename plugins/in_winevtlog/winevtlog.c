@@ -1112,6 +1112,13 @@ create_remote_handle(struct winevtlog_session *session, DWORD *error_code)
     return remote;
 }
 
+static int is_stale_bookmark_error(DWORD err)
+{
+    return (err == ERROR_EVT_QUERY_RESULT_STALE ||
+            err == ERROR_EVT_QUERY_RESULT_INVALID_POSITION ||
+            err == ERROR_INVALID_PARAMETER);
+}
+
 struct winevtlog_channel *winevtlog_subscribe(const char *channel, struct winevtlog_config *ctx,
                                               EVT_HANDLE stored_bookmark, const char *query,
                                               struct winevtlog_session *session)
@@ -1124,9 +1131,9 @@ struct winevtlog_channel *winevtlog_subscribe(const char *channel, struct winevt
     PWSTR wide_channel = NULL;
     PWSTR wide_query = NULL;
     EVT_HANDLE remote_handle = NULL;
-    void *buf;
     DWORD err = ERROR_SUCCESS;
     int structured_query;
+    int used_stored_bookmark = FLB_FALSE;
 
     ch = flb_calloc(1, sizeof(struct winevtlog_channel));
     if (ch == NULL) {
@@ -1208,9 +1215,12 @@ struct winevtlog_channel *winevtlog_subscribe(const char *channel, struct winevt
 
     if (stored_bookmark) {
         flags |= EvtSubscribeStartAfterBookmark;
-    } else if (ctx->read_existing_events) {
+        used_stored_bookmark = FLB_TRUE;
+    }
+    else if (ctx && ctx->read_existing_events) {
         flags |= EvtSubscribeStartAtOldestRecord;
-    } else {
+    }
+    else {
         flags |= EvtSubscribeToFutureEvents;
     }
 
@@ -1218,7 +1228,16 @@ struct winevtlog_channel *winevtlog_subscribe(const char *channel, struct winevt
         remote_handle = create_remote_handle(session, &err);
         if (err != ERROR_SUCCESS) {
             flb_plg_error(ctx->ins, "cannot create remote handle '%s' in %ls (%i)",
-                      channel, session->server, err);
+                          channel, session->server, err);
+            if (signal_event) {
+                CloseHandle(signal_event);
+            }
+            if (wide_channel) {
+                flb_free(wide_channel);
+            }
+            if (wide_query) {
+                flb_free(wide_query);
+            }
             flb_free(ch->name);
             if (ch->query != NULL) {
                 flb_free(ch->query);
@@ -1228,7 +1247,7 @@ struct winevtlog_channel *winevtlog_subscribe(const char *channel, struct winevt
         }
 
         flb_plg_debug(ctx->ins, "created a remote handle for '%s' in %ls",
-                  channel, session->server);
+                      channel, session->server);
         ch->session = session;
         ch->remote = remote_handle;
     }
@@ -1241,8 +1260,23 @@ struct winevtlog_channel *winevtlog_subscribe(const char *channel, struct winevt
     ch->subscription = EvtSubscribe(remote_handle, signal_event, wide_channel, wide_query,
                                     stored_bookmark, NULL, NULL, flags);
     err = GetLastError();
+    if (!ch->subscription && stored_bookmark != NULL && is_stale_bookmark_error(err)) {
+        flb_plg_warn(ctx->ins,
+                     "bookmark stale or invalid on '%s' (err=%lu), "
+                     "falling back without bookmark",
+                     channel, (unsigned long) err);
+        flags = (ctx && ctx->read_existing_events) ?
+                EvtSubscribeStartAtOldestRecord :
+                EvtSubscribeToFutureEvents;
+        used_stored_bookmark = FLB_FALSE;
+        ch->subscription = EvtSubscribe(remote_handle, signal_event,
+                                        wide_channel, wide_query,
+                                        NULL, NULL, NULL, flags);
+        err = GetLastError();
+    }
     if (!ch->subscription) {
-        flb_plg_error(ctx->ins, "cannot subscribe '%s' (%i)", channel, err);
+        flb_plg_error(ctx->ins, "cannot subscribe '%s' (%lu)",
+                      channel, (unsigned long) err);
         if (signal_event) {
             CloseHandle(signal_event);
         }
@@ -1268,14 +1302,18 @@ struct winevtlog_channel *winevtlog_subscribe(const char *channel, struct winevt
     ch->last_error = 0;
     ch->retry_attempts = 0;
     ch->next_retry_deadline = 0;
+    ch->last_pull_tick = 0;
     ch->prng_state = GetTickCount64() ^ (ULONGLONG)(uintptr_t)ch;
 
-    if (stored_bookmark) {
+    if (used_stored_bookmark == FLB_TRUE) {
         ch->bookmark = stored_bookmark;
     }
     else {
         bookmark = EvtCreateBookmark(NULL);
         if (bookmark) {
+            if (stored_bookmark != NULL) {
+                EvtClose(stored_bookmark);
+            }
             ch->bookmark = bookmark;
         }
         else {
@@ -1289,7 +1327,12 @@ struct winevtlog_channel *winevtlog_subscribe(const char *channel, struct winevt
                 CloseHandle(signal_event);
             }
             flb_plg_error(ctx->ins, "cannot subscribe '%s' (%i)", channel, GetLastError());
-            flb_free(wide_channel);
+            if (wide_channel) {
+                flb_free(wide_channel);
+            }
+            if (wide_query) {
+                flb_free(wide_query);
+            }
             flb_free(ch->name);
             if (ch->query != NULL) {
                 flb_free(ch->query);
@@ -1735,71 +1778,60 @@ cleanup:
     return succeeded;
 }
 
-static int winevtlog_next(struct winevtlog_channel *ch, int hit_threshold)
+static int winevtlog_pull_batch(struct winevtlog_channel *ch,
+                                DWORD timeout_ms,
+                                int *drained)
 {
     EVT_HANDLE events[SUBSCRIBE_ARRAY_SIZE];
     DWORD count = 0;
     DWORD status = ERROR_SUCCESS;
     BOOL has_next = FALSE;
-    int i;
-    DWORD wait = 0;
+    DWORD i;
 
-    /* If subscription handle is NULL, it should return false. */
+    *drained = FLB_FALSE;
+
     if (!ch->subscription) {
-        flb_error("Invalid subscription is passed");
-        return FLB_FALSE;
-    }
-
-    if (hit_threshold) {
-        return FLB_FALSE;
-    }
-
-    wait = WaitForSingleObject(ch->signal_event, 0);
-    if (wait == WAIT_FAILED) {
-        flb_error("subscription is invalid. err code = %d", GetLastError());
-        return FLB_FALSE;
-    }
-    else if (wait != WAIT_OBJECT_0) {
-        return FLB_FALSE;
+        return 0;
     }
 
     has_next = EvtNext(ch->subscription, SUBSCRIBE_ARRAY_SIZE,
-                       events, INFINITE, 0, &count);
-
+                       events, timeout_ms, 0, &count);
     if (!has_next) {
         status = GetLastError();
+        if (status == ERROR_NO_MORE_ITEMS ||
+            status == ERROR_INVALID_OPERATION) {
+            *drained = FLB_TRUE;
+            return 0;
+        }
         if (status == ERROR_CANCELLED) {
             if (ch->cancelled_by_us) {
                 /* Consume this flag and return early */
                 ch->cancelled_by_us = FALSE;
-                return FLB_FALSE;
+                return 0;
             }
             ch->reconnect_needed = TRUE;
             ch->last_error = status;
-            flb_warn("[in_winevtlog] subscription cancelled unexpectedly (err=%lu), will reconnect", status);
-            return FLB_FALSE;
-        }
-        if (status != ERROR_NO_MORE_ITEMS) {
-            ch->reconnect_needed = TRUE;
-            ch->last_error = status;
-            flb_warn("[in_winevtlog] EvtNext failed (err=%lu), will reconnect", status);
-            return FLB_FALSE;
+            flb_warn("[in_winevtlog] subscription cancelled unexpectedly "
+                     "on '%s' (err=%lu), will reconnect",
+                     ch->name, (unsigned long) status);
+            return -1;
         }
 
-        ResetEvent(ch->signal_event);
+        ch->reconnect_needed = TRUE;
+        ch->last_error = status;
+        flb_warn("[in_winevtlog] EvtNext failed on '%s' (err=%lu), "
+                 "will reconnect",
+                 ch->name, (unsigned long) status);
+        return -1;
     }
 
-    if (status == ERROR_SUCCESS) {
-        ch->count = count;
-        for (i = 0; i < count; i++) {
-            ch->events[i] = events[i];
-            EvtUpdateBookmark(ch->bookmark, ch->events[i]);
-        }
-
-        return FLB_TRUE;
+    ch->count = (int) count;
+    for (i = 0; i < count; i++) {
+        ch->events[i] = events[i];
+        EvtUpdateBookmark(ch->bookmark, ch->events[i]);
     }
 
-    return FLB_FALSE;
+    return 1;
 }
 
 static const struct winevtlog_backoff WINEVTLOG_BACKOFF_DEFAULTS = {
@@ -1807,7 +1839,7 @@ static const struct winevtlog_backoff WINEVTLOG_BACKOFF_DEFAULTS = {
     30000,   /* max_ms  */
     2000,    /* multiplier_x1000 == x2.0 */
     20,      /* jitter_pct */
-    8        /* max_retries */
+    0        /* max_retries (0 = unlimited) */
 };
 
 static inline void backoff_effective(struct winevtlog_backoff *dst,
@@ -1868,11 +1900,15 @@ int winevtlog_try_reconnect(struct winevtlog_channel *ch, struct winevtlog_confi
     HANDLE   new_signal = NULL;
     EVT_HANDLE new_remote = NULL;
     EVT_HANDLE new_sub = NULL;
+    EVT_HANDLE fresh_bookmark = NULL;
     DWORD flags = 0;
     DWORD err = 0;
+    DWORD sub_err = 0;
     PWSTR wide_channel = NULL;
     PWSTR wide_query   = NULL;
     DWORD len;
+    int reset_bookmark = FLB_FALSE;
+    int i;
 
     if (!query_is_structured_xml(ch->query)) {
         len = MultiByteToWideChar(CP_UTF8, 0, ch->name, -1, NULL, 0);
@@ -1916,6 +1952,7 @@ int winevtlog_try_reconnect(struct winevtlog_channel *ch, struct winevtlog_confi
     if (ch->session) {
         new_remote = create_remote_handle(ch->session, &err);
         if (err != ERROR_SUCCESS || !new_remote) {
+            ch->last_error = err;
             flb_plg_error(ctx->ins, "reconnect: cannot create remote handle '%s' in %ls (err=%lu)",
                           ch->name, ch->session->server, err);
             CloseHandle(new_signal);
@@ -1930,7 +1967,7 @@ int winevtlog_try_reconnect(struct winevtlog_channel *ch, struct winevtlog_confi
     if (ch->bookmark) {
         flags = EvtSubscribeStartAfterBookmark;
     }
-    else if (ctx->read_existing_events) {
+    else if (ctx && ctx->read_existing_events) {
         flags = EvtSubscribeStartAtOldestRecord;
     }
     else {
@@ -1939,28 +1976,53 @@ int winevtlog_try_reconnect(struct winevtlog_channel *ch, struct winevtlog_confi
 
     new_sub = EvtSubscribe(new_remote, new_signal, wide_channel, wide_query,
                            ch->bookmark, NULL, NULL, flags);
-    if (!new_sub) {
-        DWORD sub_err = GetLastError();
-        if (sub_err == ERROR_EVT_QUERY_RESULT_STALE) {
-            flb_plg_warn(ctx->ins, "reconnect: bookmark stale on '%s' (err=%lu), falling back to latest",
-                         ch->name, sub_err);
-            flags = ctx->read_existing_events ? EvtSubscribeStartAtOldestRecord
-                                              : EvtSubscribeToFutureEvents;
+    if (!new_sub && ch->bookmark != NULL) {
+        sub_err = GetLastError();
+        if (is_stale_bookmark_error(sub_err)) {
+            flb_plg_warn(ctx->ins,
+                         "reconnect: bookmark stale or invalid on '%s' "
+                         "(err=%lu), falling back without bookmark",
+                         ch->name, (unsigned long) sub_err);
+            flags = (ctx && ctx->read_existing_events) ?
+                    EvtSubscribeStartAtOldestRecord :
+                    EvtSubscribeToFutureEvents;
+            reset_bookmark = FLB_TRUE;
             new_sub = EvtSubscribe(new_remote, new_signal, wide_channel, wide_query,
                                    NULL, NULL, NULL, flags);
         }
     }
 
     if (!new_sub) {
-        DWORD sub_err = GetLastError();
-        flb_plg_error(ctx->ins, "reconnect: EvtSubscribe failed on '%s' (err=%lu)", ch->name, sub_err);
-        if (new_remote) EvtClose(new_remote);
+        sub_err = GetLastError();
+        ch->last_error = sub_err;
+        flb_plg_error(ctx->ins, "reconnect: EvtSubscribe failed on '%s' (err=%lu)",
+                      ch->name, (unsigned long) sub_err);
+        if (new_remote) {
+            EvtClose(new_remote);
+        }
         CloseHandle(new_signal);
         flb_free(wide_channel);
         if (wide_query) {
             flb_free(wide_query);
         }
         return -1;
+    }
+
+    if (reset_bookmark == FLB_TRUE) {
+        fresh_bookmark = EvtCreateBookmark(NULL);
+        if (fresh_bookmark != NULL) {
+            if (ch->bookmark != NULL) {
+                EvtClose(ch->bookmark);
+            }
+            ch->bookmark = fresh_bookmark;
+        }
+    }
+
+    for (i = 0; i < ch->count; i++) {
+        if (ch->events[i] != NULL) {
+            EvtClose(ch->events[i]);
+            ch->events[i] = NULL;
+        }
     }
 
     if (ch->subscription) {
@@ -1973,14 +2035,16 @@ int winevtlog_try_reconnect(struct winevtlog_channel *ch, struct winevtlog_confi
         CloseHandle(ch->signal_event);
     }
 
-    ch->subscription    = new_sub;
-    ch->remote          = new_remote;
-    ch->signal_event    = new_signal;
-    ch->reconnect_needed  = FALSE;
-    ch->retry_attempts    = 0;
+    ch->subscription        = new_sub;
+    ch->remote              = new_remote;
+    ch->signal_event        = new_signal;
+    ch->cancelled_by_us     = FALSE;
+    ch->reconnect_needed    = FALSE;
+    ch->retry_attempts      = 0;
     ch->next_retry_deadline = 0;
-    ch->last_error        = 0;
-    ch->count             = 0;
+    ch->last_pull_tick      = 0;
+    ch->last_error          = 0;
+    ch->count               = 0;
 
     flb_plg_debug(ctx->ins, "reconnected subscription for '%s'", ch->name);
     flb_free(wide_channel);
@@ -1996,153 +2060,232 @@ int winevtlog_try_reconnect(struct winevtlog_channel *ch, struct winevtlog_confi
 int winevtlog_read(struct winevtlog_channel *ch, struct winevtlog_config *ctx,
                    unsigned int *read)
 {
-    DWORD status = ERROR_SUCCESS;
     PWSTR system_xml = NULL;
     unsigned int system_size = 0;
     unsigned int system_xml_size = 0;
     unsigned int message_size = 0;
     unsigned int string_inserts_size = 0;
     int hit_threshold = FLB_FALSE;
+    int drained = FLB_FALSE;
+    int should_pull = FLB_FALSE;
+    int pull_rc = 0;
     unsigned int read_size = 0;
     PWSTR message = NULL;
     PEVT_VARIANT rendered_system = NULL;
     PEVT_VARIANT string_inserts = NULL;
     struct winevtlog_event_template *event_template = NULL;
+    struct winevtlog_backoff eff;
     UINT count_inserts = 0;
     DWORD i = 0;
+    DWORD wait = 0;
+    DWORD pull_timeout = INFINITE;
+    ULONGLONG now = 0;
     int rc = 0;
     int render_user_data;
 
+    *read = 0;
     render_user_data = ctx->string_inserts || ctx->event_data_as_map;
 
-    while (winevtlog_next(ch, hit_threshold)) {
-        for (i = 0; i < ch->count; i++) {
-            system_xml = NULL;
-            rendered_system = NULL;
-            message = NULL;
-            string_inserts = NULL;
-            system_size = 0;
-            system_xml_size = 0;
-            message_size = 0;
-            string_inserts_size = 0;
-            count_inserts = 0;
-            event_template = NULL;
+    if (ch->subscription != NULL && !ch->reconnect_needed) {
+        now = GetTickCount64();
+        wait = WaitForSingleObject(ch->signal_event, 0);
+        if (wait == WAIT_FAILED) {
+            ch->last_error = GetLastError();
+            ch->reconnect_needed = TRUE;
+            flb_plg_warn(ctx->ins,
+                         "subscription signal handle invalid on '%s' "
+                         "(err=%lu), will reconnect",
+                         ch->name, (unsigned long) ch->last_error);
+        }
+        else if (wait == WAIT_OBJECT_0) {
+            /*
+             * Reset the manual-reset signal event BEFORE draining EvtNext so
+             * any SetEvent raised by the Windows Event Log service during the
+             * drain window remains signaled for the next collection cycle.
+             */
+            ResetEvent(ch->signal_event);
+            should_pull = FLB_TRUE;
+            pull_timeout = INFINITE;
+        }
+        else if (wait == WAIT_TIMEOUT &&
+                 (ch->last_pull_tick == 0 ||
+                  (now - ch->last_pull_tick) >= WINEVTLOG_SPECULATIVE_POLL_MS)) {
+            should_pull = FLB_TRUE;
+            pull_timeout = 0;
+        }
+    }
 
-            if (ctx->render_event_as_xml) {
-                system_xml = render_event(ch->events[i], EvtRenderEventXml,
-                                          &system_xml_size);
-                message = get_description(ch->events[i], LANG_NEUTRAL, &message_size, ch->remote);
-                if (ctx->event_data_as_map) {
-                    render_system_event(ch->events[i], &rendered_system,
-                                        &system_size);
-                    if (rendered_system != NULL) {
+    if (should_pull == FLB_TRUE) {
+        while (!hit_threshold) {
+            pull_rc = winevtlog_pull_batch(ch, pull_timeout, &drained);
+            pull_timeout = INFINITE;
+            if (pull_rc <= 0) {
+                break;
+            }
+
+            for (i = 0; i < (DWORD) ch->count; i++) {
+                system_xml = NULL;
+                rendered_system = NULL;
+                message = NULL;
+                string_inserts = NULL;
+                system_size = 0;
+                system_xml_size = 0;
+                message_size = 0;
+                string_inserts_size = 0;
+                count_inserts = 0;
+                event_template = NULL;
+
+                if (ctx->render_event_as_xml) {
+                    system_xml = render_event(ch->events[i], EvtRenderEventXml,
+                                              &system_xml_size);
+                    message = get_description(ch->events[i], LANG_NEUTRAL, &message_size, ch->remote);
+                    if (ctx->event_data_as_map) {
+                        render_system_event(ch->events[i], &rendered_system,
+                                            &system_size);
+                        if (rendered_system != NULL) {
+                            event_template = winevtlog_event_template_get(rendered_system,
+                                                                           ch->remote, ctx);
+                        }
+                    }
+                    if (render_user_data) {
+                        get_string_inserts(ch->events[i], &string_inserts,
+                                           &count_inserts, &string_inserts_size);
+                    }
+                    if (system_xml) {
+                        /* Calculate allocated size: XML + system + message + inserts. */
+                        read_size += (system_xml_size + system_size + message_size +
+                                      string_inserts_size);
+                        winevtlog_pack_xml_event(system_xml, message, string_inserts,
+                                                 count_inserts, event_template, ch, ctx);
+                    }
+
+                    flb_free(string_inserts);
+                    flb_free(system_xml);
+                    flb_free(rendered_system);
+                    if (message) {
+                        flb_free(message);
+                    }
+                }
+                else if (ctx->render_event_as_text) {
+                    render_system_event(ch->events[i], &rendered_system, &system_size);
+                    message = get_description(ch->events[i], LANG_NEUTRAL, &message_size, ch->remote);
+                    if (ctx->event_data_as_map && rendered_system != NULL) {
                         event_template = winevtlog_event_template_get(rendered_system,
                                                                        ch->remote, ctx);
                     }
+                    if (render_user_data) {
+                        get_string_inserts(ch->events[i], &string_inserts,
+                                           &count_inserts, &string_inserts_size);
+                    }
+                    if (rendered_system) {
+                        /* Calculate allocated size: system + message + inserts. */
+                        read_size += (system_size + message_size + string_inserts_size);
+                        winevtlog_pack_text_event(rendered_system, message, string_inserts,
+                                                  count_inserts, event_template, ch, ctx);
+
+                    }
+
+                    flb_free(string_inserts);
+                    flb_free(rendered_system);
+                    if (message) {
+                        flb_free(message);
+                    }
                 }
-                if (render_user_data) {
-                    get_string_inserts(ch->events[i], &string_inserts,
-                                       &count_inserts, &string_inserts_size);
-                }
-                if (system_xml) {
-                    /* Calculate allocated size: XML + system + message + inserts. */
-                    read_size += (system_xml_size + system_size + message_size +
-                                  string_inserts_size);
-                    winevtlog_pack_xml_event(system_xml, message, string_inserts,
+                else {
+                    render_system_event(ch->events[i], &rendered_system, &system_size);
+                    message = get_description(ch->events[i], LANG_NEUTRAL, &message_size, ch->remote);
+                    if (ctx->event_data_as_map && rendered_system != NULL) {
+                        event_template = winevtlog_event_template_get(rendered_system,
+                                                                       ch->remote, ctx);
+                    }
+                    if (render_user_data) {
+                        get_string_inserts(ch->events[i], &string_inserts,
+                                           &count_inserts, &string_inserts_size);
+                    }
+                    if (rendered_system) {
+                        /* Calculate allocated size: system + message + inserts. */
+                        read_size += (system_size + message_size + string_inserts_size);
+                        winevtlog_pack_event(rendered_system, message, string_inserts,
                                              count_inserts, event_template, ch, ctx);
-                }
+                    }
 
-                flb_free(string_inserts);
-                flb_free(system_xml);
-                flb_free(rendered_system);
-                if (message) {
-                    flb_free(message);
+                    flb_free(string_inserts);
+                    flb_free(rendered_system);
+                    if (message) {
+                        flb_free(message);
+                    }
                 }
             }
-            else if (ctx->render_event_as_text) {
-                render_system_event(ch->events[i], &rendered_system, &system_size);
-                message = get_description(ch->events[i], LANG_NEUTRAL, &message_size, ch->remote);
-                if (ctx->event_data_as_map && rendered_system != NULL) {
-                    event_template = winevtlog_event_template_get(rendered_system,
-                                                                   ch->remote, ctx);
-                }
-                if (render_user_data) {
-                    get_string_inserts(ch->events[i], &string_inserts,
-                                       &count_inserts, &string_inserts_size);
-                }
-                if (rendered_system) {
-                    /* Calculate allocated size: system + message + inserts. */
-                    read_size += (system_size + message_size + string_inserts_size);
-                    winevtlog_pack_text_event(rendered_system, message, string_inserts,
-                                              count_inserts, event_template, ch, ctx);
 
-                }
-
-                flb_free(string_inserts);
-                flb_free(rendered_system);
-                if (message) {
-                    flb_free(message);
+            /* Closes any events in case an error occurred above. */
+            for (i = 0; i < (DWORD) ch->count; i++) {
+                if (NULL != ch->events[i]) {
+                    EvtClose(ch->events[i]);
+                    ch->events[i] = NULL;
                 }
             }
-            else {
-                render_system_event(ch->events[i], &rendered_system, &system_size);
-                message = get_description(ch->events[i], LANG_NEUTRAL, &message_size, ch->remote);
-                if (ctx->event_data_as_map && rendered_system != NULL) {
-                    event_template = winevtlog_event_template_get(rendered_system,
-                                                                   ch->remote, ctx);
-                }
-                if (render_user_data) {
-                    get_string_inserts(ch->events[i], &string_inserts,
-                                       &count_inserts, &string_inserts_size);
-                }
-                if (rendered_system) {
-                    /* Calculate allocated size: system + message + inserts. */
-                    read_size += (system_size + message_size + string_inserts_size);
-                    winevtlog_pack_event(rendered_system, message, string_inserts,
-                                         count_inserts, event_template, ch, ctx);
-                }
+            ch->count = 0;
 
-                flb_free(string_inserts);
-                flb_free(rendered_system);
-                if (message) {
-                    flb_free(message);
-                }
+            if (read_size > ctx->total_size_threshold) {
+                hit_threshold = FLB_TRUE;
+                /* hit reading threshold on read, then break. */
+                break;
             }
         }
 
-        /* Closes any events in case an error occurred above. */
-        for (i = 0; i < ch->count; i++) {
-            if (NULL != ch->events[i]) {
-                EvtClose(ch->events[i]);
-                ch->events[i] = NULL;
-            }
-        }
+        ch->last_pull_tick = GetTickCount64();
 
-        if (read_size > ctx->total_size_threshold) {
-            hit_threshold = FLB_TRUE;
-            /* hit reading threshold on read, then break. */
-            break;
+        /*
+         * Re-arm signal_event when breaking out early due to read_limit_per_cycle
+         * before EvtNext returned ERROR_NO_MORE_ITEMS.
+         */
+        if (hit_threshold == FLB_TRUE &&
+            !ch->reconnect_needed &&
+            ch->subscription != NULL &&
+            ch->signal_event != NULL) {
+            SetEvent(ch->signal_event);
         }
     }
 
     *read = read_size;
 
     if (ch->reconnect_needed) {
-        ULONGLONG now = GetTickCount64();
+        now = GetTickCount64();
         if (ch->next_retry_deadline == 0 || now >= ch->next_retry_deadline) {
-            int rc = winevtlog_try_reconnect(ch, ctx);
+            rc = winevtlog_try_reconnect(ch, ctx);
             if (rc != 0) {
-                struct winevtlog_backoff eff;
                 backoff_effective(&eff, ctx ? &ctx->backoff : NULL);
-                if (ch->retry_attempts < eff.max_retries) {
-                    ch->retry_attempts++;
+                if (eff.max_retries == 0 || ch->retry_attempts < eff.max_retries) {
+                    if (ch->retry_attempts < MAXDWORD) {
+                        ch->retry_attempts++;
+                    }
                     winevtlog_schedule_retry(ch, ctx);
-                    flb_plg_warn(ctx->ins, "reconnect attempt %lu failed for '%s' (err=%lu), next at +%lums",
-                                 (unsigned long)ch->retry_attempts, ch->name, ch->last_error,
-                                 (unsigned long)(ch->next_retry_deadline - now));
+                    flb_plg_warn(ctx->ins,
+                                 "reconnect attempt %lu failed for '%s' "
+                                 "(err=%lu), next at +%lums",
+                                 (unsigned long) ch->retry_attempts,
+                                 ch->name,
+                                 (unsigned long) ch->last_error,
+                                 (unsigned long) (ch->next_retry_deadline - now));
                 }
                 else {
-                    flb_plg_error(ctx->ins, "reconnect exhausted for '%s' (last err=%lu)", ch->name, ch->last_error);
+                    flb_plg_error(ctx->ins,
+                                  "reconnect exhausted for '%s' "
+                                  "(last err=%lu)",
+                                  ch->name,
+                                  (unsigned long) ch->last_error);
+                    if (ch->subscription) {
+                        EvtClose(ch->subscription);
+                        ch->subscription = NULL;
+                    }
+                    if (ch->remote) {
+                        EvtClose(ch->remote);
+                        ch->remote = NULL;
+                    }
+                    if (ch->signal_event) {
+                        CloseHandle(ch->signal_event);
+                        ch->signal_event = NULL;
+                    }
                     ch->reconnect_needed = FALSE;
                 }
             }
@@ -2255,24 +2398,14 @@ void winevtlog_close_all(struct mk_list *list)
     flb_free(list);
 }
 
-/*
- * Callback function for flb_sqldb_query().
- */
-static int winevtlog_sqlite_callback(void *data, int argc, char **argv, char **cols)
-{
-    struct winevtlog_sqlite_record *p = data;
-
-    p->name = argv[0];
-    p->bookmark_xml = strdup(argv[1]);
-    p->time_updated = (unsigned int) strtoul(argv[2], NULL, 10);
-    p->created = (unsigned int) strtoul(argv[3], NULL, 10);
-    return 0;
-}
-
 static wchar_t* convert_str(char *str)
 {
     int size = 0;
     wchar_t *buf = NULL;
+
+    if (str == NULL) {
+        return NULL;
+    }
 
     size = MultiByteToWideChar(CP_UTF8, 0, str, -1, NULL, 0);
     if (size == 0) {
@@ -2320,100 +2453,174 @@ static char* convert_wstr(wchar_t *wstr, UINT codePage)
 /*
  * Load the bookmark from SQLite DB.
  */
-int winevtlog_sqlite_load(struct winevtlog_channel *ch, struct winevtlog_config *ctx, struct flb_sqldb *db)
+int winevtlog_sqlite_load(struct winevtlog_channel *ch,
+                          struct winevtlog_config *ctx,
+                          struct flb_sqldb *db)
 {
     int ret;
-    char query[1024];
-    struct winevtlog_sqlite_record record = {0};
+    int found = FLB_FALSE;
+    unsigned int time_updated = 0;
+    unsigned int time_created = 0;
+    const unsigned char *col_xml = NULL;
+    char *bookmark_xml_utf8 = NULL;
+    sqlite3_stmt *stmt = NULL;
     EVT_HANDLE bookmark = NULL;
     PWSTR bookmark_xml = NULL;
     struct winevtlog_channel *re_ch = NULL;
 
-    snprintf(query, sizeof(query) - 1, SQL_GET_CHANNEL, ch->name);
-
-    ret = flb_sqldb_query(db, query, winevtlog_sqlite_callback, &record);
-    if (ret == FLB_ERROR) {
+    if (flb_sqldb_lock(db) != 0) {
+        flb_plg_error(ctx->ins, "failed to lock database for '%s'", ch->name);
         return -1;
     }
 
-    if (record.created) {
-        ch->time_created = record.created;
-    }
-    if (record.time_updated) {
-        ch->time_updated = record.time_updated;
+    ret = sqlite3_prepare_v2(db->handler, SQL_GET_CHANNEL, -1, &stmt, NULL);
+    if (ret != SQLITE_OK) {
+        flb_plg_error(ctx->ins, "failed preparing SQL_GET_CHANNEL for '%s': %s",
+                      ch->name, sqlite3_errmsg(db->handler));
+        flb_sqldb_unlock(db);
+        return -1;
     }
 
-    if (record.name) {
-        bookmark_xml = convert_str(record.bookmark_xml);
+    sqlite3_bind_text(stmt, 1, ch->name, -1, SQLITE_STATIC);
+    ret = sqlite3_step(stmt);
+    if (ret == SQLITE_ROW) {
+        found = FLB_TRUE;
+        col_xml = sqlite3_column_text(stmt, 1);
+        if (col_xml != NULL) {
+            bookmark_xml_utf8 = flb_strdup((const char *) col_xml);
+        }
+        time_updated = (unsigned int) sqlite3_column_int64(stmt, 2);
+        time_created = (unsigned int) sqlite3_column_int64(stmt, 3);
+    }
+    else if (ret != SQLITE_DONE) {
+        flb_plg_error(ctx->ins, "failed querying channel '%s': %s",
+                      ch->name, sqlite3_errmsg(db->handler));
+        sqlite3_finalize(stmt);
+        flb_sqldb_unlock(db);
+        return -1;
+    }
+
+    sqlite3_finalize(stmt);
+    flb_sqldb_unlock(db);
+
+    if (time_created) {
+        ch->time_created = time_created;
+    }
+    if (time_updated) {
+        ch->time_updated = time_updated;
+    }
+
+    if (found == FLB_TRUE && bookmark_xml_utf8 != NULL) {
+        bookmark_xml = convert_str(bookmark_xml_utf8);
         if (bookmark_xml) {
             bookmark = EvtCreateBookmark(bookmark_xml);
             if (bookmark) {
-                /* re-create subscription handles */
-                if (ctx) {
-                    ctx->read_existing_events = FLB_FALSE;
-                }
-                re_ch = winevtlog_subscribe(ch->name, ctx, bookmark, ch->query, ch->session);
+                re_ch = winevtlog_subscribe(ch->name, ctx, bookmark,
+                                            ch->query, ch->session);
                 if (re_ch != NULL) {
                     close_handles(ch);
 
                     ch->bookmark = re_ch->bookmark;
                     ch->subscription = re_ch->subscription;
                     ch->signal_event = re_ch->signal_event;
+                    ch->remote = re_ch->remote;
                     ch->session = re_ch->session;
+                    ch->last_pull_tick = 0;
+
+                    flb_free(re_ch->name);
+                    if (re_ch->query != NULL) {
+                        flb_free(re_ch->query);
+                    }
+                    flb_free(re_ch);
                 }
                 else {
-                    flb_plg_error(ctx->ins, "Failed to subscribe with bookmark XML: %s\n", record.bookmark_xml);
-                    ch->bookmark = EvtCreateBookmark(NULL);
+                    EvtClose(bookmark);
+                    flb_plg_error(ctx->ins,
+                                  "Failed to subscribe with bookmark XML: %s",
+                                  bookmark_xml_utf8);
+                    if (ch->bookmark == NULL) {
+                        ch->bookmark = EvtCreateBookmark(NULL);
+                    }
                 }
             }
             else {
-                flb_plg_error(ctx->ins, "Failed to load bookmark XML with %d\n", GetLastError());
-                ch->bookmark = EvtCreateBookmark(NULL);
+                flb_plg_error(ctx->ins,
+                              "Failed to load bookmark XML with %lu",
+                              (unsigned long) GetLastError());
+                if (ch->bookmark == NULL) {
+                    ch->bookmark = EvtCreateBookmark(NULL);
+                }
             }
-        }
-        if (bookmark_xml) {
             flb_free(bookmark_xml);
         }
     }
+
+    if (bookmark_xml_utf8 != NULL) {
+        flb_free(bookmark_xml_utf8);
+    }
+
     return 0;
 }
 
 /*
  * Save the bookmark into SQLite DB.
  */
-int winevtlog_sqlite_save(struct winevtlog_channel *ch, struct winevtlog_config *ctx, struct flb_sqldb *db)
+int winevtlog_sqlite_save(struct winevtlog_channel *ch,
+                          struct winevtlog_config *ctx,
+                          struct flb_sqldb *db)
 {
     int ret;
-    char query[1024];
+    sqlite3_stmt *stmt = NULL;
     PWSTR wide_bookmark_xml = NULL;
-    char *bookmark_xml;
-    int used_size = 0;
+    char *bookmark_xml = NULL;
+    unsigned int used_size = 0;
 
     wide_bookmark_xml = render_event(ch->bookmark, EvtRenderBookmark, &used_size);
     if (wide_bookmark_xml == NULL) {
-        flb_plg_error(ctx->ins, "failed to render bookmark with %d", GetLastError());
-        flb_free(wide_bookmark_xml);
-
+        flb_plg_error(ctx->ins, "failed to render bookmark with %lu",
+                      (unsigned long) GetLastError());
         return -1;
     }
+
     bookmark_xml = convert_wstr(wide_bookmark_xml, CP_UTF8);
     if (bookmark_xml == NULL) {
-        flb_plg_error(ctx->ins, "failed to convert Wider string with %d", GetLastError());
+        flb_plg_error(ctx->ins, "failed to convert Wider string with %lu",
+                      (unsigned long) GetLastError());
         flb_free(wide_bookmark_xml);
-        flb_free(bookmark_xml);
-
         return -1;
     }
 
-    snprintf(query, sizeof(query) - 1, SQL_UPDATE_CHANNEL,
-             ch->name, bookmark_xml, ch->time_updated, time(NULL));
-
-    ret = flb_sqldb_query(db, query, NULL, NULL);
-    if (ret == FLB_ERROR) {
-        flb_plg_error(ctx->ins, "failed to save db with %d", GetLastError());
+    if (flb_sqldb_lock(db) != 0) {
+        flb_plg_error(ctx->ins, "failed to lock database for '%s'", ch->name);
         flb_free(wide_bookmark_xml);
         flb_free(bookmark_xml);
+        return -1;
+    }
 
+    ret = sqlite3_prepare_v2(db->handler, SQL_UPDATE_CHANNEL, -1, &stmt, NULL);
+    if (ret != SQLITE_OK) {
+        flb_plg_error(ctx->ins, "failed preparing SQL_UPDATE_CHANNEL for '%s': %s",
+                      ch->name, sqlite3_errmsg(db->handler));
+        flb_sqldb_unlock(db);
+        flb_free(wide_bookmark_xml);
+        flb_free(bookmark_xml);
+        return -1;
+    }
+
+    sqlite3_bind_text(stmt, 1, ch->name, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 2, bookmark_xml, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(stmt, 3, (sqlite3_int64) ch->time_updated);
+    sqlite3_bind_int64(stmt, 4, (sqlite3_int64) time(NULL));
+
+    ret = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    flb_sqldb_unlock(db);
+
+    if (ret != SQLITE_DONE) {
+        flb_plg_error(ctx->ins, "failed to save db for '%s' (rc=%d)",
+                      ch->name, ret);
+        flb_free(wide_bookmark_xml);
+        flb_free(bookmark_xml);
         return -1;
     }
 
