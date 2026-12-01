@@ -15,7 +15,9 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
-#include <math.h> /* for NAN */
+#include <float.h>
+#include <math.h>
+#include <stdlib.h>
 
 
 #include "flb_tests_internal.h"
@@ -890,6 +892,50 @@ void test_json_pack_bug1278()
         msgpack_unpacked_destroy(&result);
         msgpack_sbuffer_destroy(&mp_sbuf);
 
+    }
+}
+
+static void test_json_pack_double_precision(void)
+{
+    const struct {
+        double value;
+        const char *expected;
+    } cases[] = {
+        {1728517471.3315752, "1728517471.3315752"},
+        {1728488902.8078704, "1728488902.8078704"},
+        {-1728517471.3315752, "-1728517471.3315752"},
+        {0.1, "0.1"},
+        {1.23, "1.23"},
+        {42.0, "42.0"},
+        {-0.0, "-0.0"},
+        {-9223372036854775808.0, "-9223372036854775808.0"},
+        {9223372036854775808.0, NULL},
+        {DBL_MAX, NULL},
+        {-DBL_MAX, NULL},
+        {DBL_MIN, NULL},
+        {nextafter(DBL_MIN, 0.0), NULL},
+        {nextafter(0.0, 1.0), NULL}
+    };
+    size_t i;
+    int ret;
+    double parsed;
+    char *end;
+    char json[32];
+    msgpack_object obj;
+
+    obj.type = MSGPACK_OBJECT_FLOAT64;
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        obj.via.f64 = cases[i].value;
+        ret = flb_msgpack_to_json(json, sizeof(json), &obj, FLB_FALSE);
+        TEST_ASSERT(ret > 0);
+
+        parsed = strtod(json, &end);
+        if (!TEST_CHECK(end == json + ret && parsed == obj.via.f64)) {
+            TEST_MSG("%.17g serialized as %s and parsed as %.17g", obj.via.f64, json, parsed);
+        }
+        if (cases[i].expected != NULL && !TEST_CHECK(strcmp(json, cases[i].expected) == 0)) {
+            TEST_MSG("Expected %s, got %s", cases[i].expected, json);
+        }
     }
 }
 
@@ -1903,6 +1949,7 @@ TEST_LIST = {
     { "json_dup_keys"      , test_json_dup_keys},
     { "json_pack_bug342"   , test_json_pack_bug342},
     { "json_pack_bug1278"  , test_json_pack_bug1278},
+    { "json_pack_double_precision", test_json_pack_double_precision },
     { "json_pack_nan"      , test_json_pack_nan},
     { "json_pack_truncation", test_json_pack_truncation},
     { "json_pack_bug5336"  , test_json_pack_bug5336},
