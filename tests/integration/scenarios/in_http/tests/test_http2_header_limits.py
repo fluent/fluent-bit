@@ -190,9 +190,14 @@ def test_http2_header_budget(listener, case, rejected):
     ("application/grpc", [b"\0\0", b"\0\0", b"\1x"], False),
     ("application/octet-stream", [b"x" * 1024, b"y" * 1024], True),
     ("application/octet-stream", [b"x" * 1024, b"y" * 1024], False),
+    ("application/grpc", [b"\0" + (32768).to_bytes(4, "big"),
+                          b"x" * 16384, b"y" * 16384], False),
+    ("application/octet-stream", [b"x", b"y" * 16384, b"z" * 16384], True),
+    ("application/grpc", [b"\0" * 12288], False),
 ], ids=[
     "coalesced-empty-grpc-message", "coalesced-grpc-messages", "grpc-content-type-suffix",
     "fragmented-grpc-message", "fragmented-grpc-header", "content-length", "fallback",
+    "capped-grpc-growth", "capped-content-length-growth", "coalesced-body-above-cap",
 ])
 def test_http2_body_preallocation(listener, content_type, chunks, content_length):
     service, tls = listener
