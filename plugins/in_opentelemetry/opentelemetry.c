@@ -22,6 +22,9 @@
 #include <fluent-bit/flb_config.h>
 #include <fluent-bit/flb_kv.h>
 
+#include <errno.h>
+#include <limits.h>
+
 #include "opentelemetry.h"
 #include "opentelemetry_prot.h"
 #include "opentelemetry_config.h"
@@ -32,6 +35,10 @@ static int in_opentelemetry_init(struct flb_input_instance *ins,
     int                       ret;
     int64_t                   logs_max_size_bytes;
     const char               *logs_max_size;
+    const char               *grpc_max_frames;
+    char                     *end;
+    long                      count;
+    int                       valid_frame_limit;
     int64_t                   decode_max_size_bytes;
     const char               *decode_max_size;
     struct flb_opentelemetry *ctx;
@@ -50,6 +57,19 @@ static int in_opentelemetry_init(struct flb_input_instance *ins,
     ret = flb_input_config_map_set(ins, (void *) ctx);
     if (ret == -1) {
         flb_plg_error(ctx->ins, "configuration error");
+        opentelemetry_config_destroy(ctx);
+        return -1;
+    }
+
+    grpc_max_frames = flb_input_get_property("grpc_max_frames", ins);
+    valid_frame_limit = ctx->grpc_max_frames > 0;
+    if (valid_frame_limit && grpc_max_frames != NULL) {
+        errno = 0;
+        count = strtol(grpc_max_frames, &end, 10);
+        valid_frame_limit = errno != ERANGE && *end == '\0' && count > 0 && count <= INT_MAX;
+    }
+    if (!valid_frame_limit) {
+        flb_plg_error(ins, "grpc_max_frames must be a positive integer");
         opentelemetry_config_destroy(ctx);
         return -1;
     }
@@ -251,6 +271,11 @@ static struct flb_config_map config_map[] = {
      "Forward traces without processing"
     },
 
+    {
+     FLB_CONFIG_MAP_INT, "grpc_max_frames", "1024",
+     0, FLB_TRUE, offsetof(struct flb_opentelemetry, grpc_max_frames),
+     "Maximum number of gRPC message frames per request. Must be a positive integer."
+    },
     {
      FLB_CONFIG_MAP_SIZE, "protobuf_decode_max_size", "134217728",
      0, FLB_TRUE, offsetof(struct flb_opentelemetry, protobuf_decode_max_size),
