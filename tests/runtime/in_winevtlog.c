@@ -222,6 +222,7 @@ static void emit_test_application_event(const char *msg)
 }
 
 #define WINEVTLOG_TEST_STALE_RECORD_ID 9223372036854775800ULL
+#define WINEVTLOG_TEST_RECOVERY_MS     10000ULL
 
 static const char *find_xml_attr_value(const char *tag,
                                        const char *tag_end,
@@ -447,7 +448,7 @@ void flb_test_winevtlog_shared_sqlite_threaded_instances(void)
     int in_app;
     int in_sys;
     int out_ffd;
-    int waited_ms = 0;
+    ULONGLONG deadline;
     int observed_before_stop = FLB_FALSE;
     char db_path[MAX_PATH + 64];
     flb_ctx_t *ctx;
@@ -502,18 +503,21 @@ void flb_test_winevtlog_shared_sqlite_threaded_instances(void)
     ret = flb_start(ctx);
     TEST_CHECK(ret == 0);
 
-    while (waited_ms < 10000) {
+    deadline = GetTickCount64() + WINEVTLOG_TEST_RECOVERY_MS;
+    while (GetTickCount64() < deadline) {
         if (InterlockedCompareExchange(&obs.app_records, 0, 0) > 0 &&
             InterlockedCompareExchange(&obs.sys_records, 0, 0) > 0 &&
             has_saved_channel_bookmark(db_path, "Application",
                                        0, NULL) == FLB_TRUE &&
             has_saved_channel_bookmark(db_path, "System",
                                        0, NULL) == FLB_TRUE) {
-            observed_before_stop = FLB_TRUE;
+            /* SQLite probes can block; re-check the deadline afterwards */
+            if (GetTickCount64() < deadline) {
+                observed_before_stop = FLB_TRUE;
+            }
             break;
         }
         flb_time_msleep(100);
-        waited_ms += 100;
     }
 
     TEST_CHECK(observed_before_stop == FLB_TRUE);
@@ -542,7 +546,7 @@ void flb_test_winevtlog_stale_bookmark_recovery(void)
     int ret;
     int in_ffd;
     int out_ffd;
-    int waited_ms = 0;
+    ULONGLONG deadline;
     int recovered_before_stop = FLB_FALSE;
     char db_path[MAX_PATH + 64];
     char *err_msg = NULL;
@@ -616,7 +620,8 @@ void flb_test_winevtlog_stale_bookmark_recovery(void)
     ret = flb_start(ctx);
     TEST_CHECK(ret == 0);
 
-    while (waited_ms < 10000) {
+    deadline = GetTickCount64() + WINEVTLOG_TEST_RECOVERY_MS;
+    while (GetTickCount64() < deadline) {
         if (InterlockedCompareExchange(&obs.app_records, 0, 0) > 0 &&
             InterlockedCompareExchange(&obs.sys_records, 0, 0) > 0 &&
             has_saved_channel_bookmark(db_path, "Application",
@@ -624,11 +629,13 @@ void flb_test_winevtlog_stale_bookmark_recovery(void)
                                        "9223372036854775800") == FLB_TRUE &&
             has_saved_channel_bookmark(db_path, "System",
                                        0, "<InvalidBookmarkXml") == FLB_TRUE) {
-            recovered_before_stop = FLB_TRUE;
+            /* SQLite probes can block; re-check the deadline afterwards */
+            if (GetTickCount64() < deadline) {
+                recovered_before_stop = FLB_TRUE;
+            }
             break;
         }
         flb_time_msleep(100);
-        waited_ms += 100;
     }
 
     TEST_CHECK(recovered_before_stop == FLB_TRUE);
