@@ -20,6 +20,7 @@
 #include <fluent-bit/flb_mem.h>
 #include <fluent-bit/flb_compression.h>
 #include <fluent-bit/flb_input.h>
+#include <fluent-bit/flb_kv.h>
 #include <fluent-bit/flb_engine.h>
 #include <fluent-bit/flb_network.h>
 #include <fluent-bit/flb_pthread.h>
@@ -1296,6 +1297,10 @@ int flb_http_server_options_init_from_input(struct flb_http_server_options *opti
     options->tls_provider = input_instance->tls;
     options->networking_flags = input_instance->flags;
     options->networking_setup = &input_instance->net_setup;
+    /* Let the HTTP idle timeout apply unless the input overrides it explicitly. */
+    if (flb_kv_get_key_value("net.io_timeout", &input_instance->net_properties) == NULL) {
+        options->networking_setup->io_timeout = 0;
+    }
     options->event_loop = flb_input_event_loop_get(input_instance);
     options->system_context = input_instance->config;
     options->buffer_max_size = buffer_max_size;
