@@ -989,8 +989,5 @@ void flb_output_thread_pool_destroy(struct flb_output_instance *ins)
 
 int flb_output_thread_pool_start(struct flb_output_instance *ins)
 {
-    struct flb_tp *tp = ins->tp;
-
-    flb_tp_thread_start_all(tp);
-    return 0;
+    return flb_tp_thread_start_all(ins->tp);
 }
