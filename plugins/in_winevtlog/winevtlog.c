@@ -1117,6 +1117,7 @@ static int is_stale_bookmark_error(DWORD err)
     return (err == ERROR_NOT_FOUND ||
             err == ERROR_EVT_QUERY_RESULT_STALE ||
             err == ERROR_EVT_QUERY_RESULT_INVALID_POSITION ||
+            err == ERROR_EVT_INVALID_QUERY ||
             err == ERROR_INVALID_PARAMETER);
 }
 
@@ -1395,6 +1396,7 @@ static void close_handles(struct winevtlog_channel *ch)
     ch->next_event = 0;
     ch->event_retry_count = 0;
     ch->bookmark_retry_count = 0;
+    ch->bookmark_recovery_count = 0;
 }
 
 
@@ -2252,6 +2254,7 @@ int winevtlog_read(struct winevtlog_channel *ch, struct winevtlog_config *ctx,
     unsigned int prev_read_size = 0;
     int packed_ok = FLB_FALSE;
     int batch_paused = FLB_FALSE;
+    int can_recover = FLB_FALSE;
     int rc = 0;
     int render_user_data;
 
@@ -2419,6 +2422,7 @@ int winevtlog_read(struct winevtlog_channel *ch, struct winevtlog_config *ctx,
                         ch->next_event = (int) i + 1;
                         ch->event_retry_count = 0;
                         ch->bookmark_retry_count = 0;
+                        ch->bookmark_recovery_count = 0;
                     }
                     else {
                         ctx->log_encoder->buffer.size = prev_encoder_len;
@@ -2429,33 +2433,73 @@ int winevtlog_read(struct winevtlog_channel *ch, struct winevtlog_config *ctx,
                         ch->next_event = (int) i;
                         ch->bookmark_retry_count++;
 
-                        if (is_terminal_bookmark_update_error(bmk_err) == FLB_TRUE ||
+                        /*
+                         * A reconnect replays the batch only when an accepted
+                         * checkpoint exists, and the recovery budget is kept
+                         * across reconnects until a bookmark update succeeds
+                         * so one blocking record cannot loop forever.
+                         */
+                        can_recover = (ch->has_bookmark == FLB_TRUE &&
+                                       ch->bookmark_recovery_count <
+                                       WINEVTLOG_MAX_EVENT_RETRIES) ?
+                                      FLB_TRUE : FLB_FALSE;
+
+                        if ((is_terminal_bookmark_update_error(bmk_err) == FLB_TRUE &&
+                             can_recover == FLB_TRUE) ||
                             ch->bookmark_retry_count >= WINEVTLOG_MAX_EVENT_RETRIES) {
+                            if (can_recover == FLB_TRUE) {
+                                ch->bookmark_recovery_count++;
+                                flb_plg_error(ctx->ins,
+                                              "failed to update bookmark on '%s' "
+                                              "after %d attempt(s) (err=%lu), "
+                                              "reconnecting from last checkpoint "
+                                              "(recovery %d/%d)",
+                                              ch->name,
+                                              ch->bookmark_retry_count,
+                                              (unsigned long) bmk_err,
+                                              ch->bookmark_recovery_count,
+                                              WINEVTLOG_MAX_EVENT_RETRIES);
+                                for (j = i; j < (DWORD) ch->count; j++) {
+                                    if (ch->events[j] != NULL) {
+                                        EvtClose(ch->events[j]);
+                                        ch->events[j] = NULL;
+                                    }
+                                }
+                                ch->count = 0;
+                                ch->next_event = 0;
+                                ch->event_retry_count = 0;
+                                ch->bookmark_retry_count = 0;
+                                if (prev_encoder_len == 0 &&
+                                    ch->pending_buf == NULL &&
+                                    ch->bookmark_dirty == FLB_FALSE) {
+                                    winevtlog_restore_saved_bookmark(ch);
+                                }
+                                ch->last_error = bmk_err;
+                                ch->reconnect_needed = TRUE;
+                                winevtlog_schedule_retry(ch, ctx);
+                                batch_paused = FLB_TRUE;
+                                break;
+                            }
+
+                            /*
+                             * No checkpoint to replay from (or recovery budget
+                             * exhausted): drop only the blocking record and
+                             * keep the rest of the fetched batch.
+                             */
                             flb_plg_error(ctx->ins,
                                           "failed to update bookmark on '%s' "
                                           "after %d attempt(s) (err=%lu), "
-                                          "reconnecting from last checkpoint",
+                                          "skipping record",
                                           ch->name,
                                           ch->bookmark_retry_count,
                                           (unsigned long) bmk_err);
-                            for (j = i; j < (DWORD) ch->count; j++) {
-                                if (ch->events[j] != NULL) {
-                                    EvtClose(ch->events[j]);
-                                    ch->events[j] = NULL;
-                                }
-                            }
-                            ch->count = 0;
-                            ch->next_event = 0;
+                            EvtClose(ch->events[i]);
+                            ch->events[i] = NULL;
+                            ch->next_event = (int) i + 1;
                             ch->event_retry_count = 0;
                             ch->bookmark_retry_count = 0;
-                            if (prev_encoder_len == 0 &&
-                                ch->pending_buf == NULL &&
-                                ch->bookmark_dirty == FLB_FALSE) {
-                                winevtlog_restore_saved_bookmark(ch);
-                            }
-                            ch->last_error = bmk_err;
-                            ch->reconnect_needed = TRUE;
-                            winevtlog_schedule_retry(ch, ctx);
+                            ch->bookmark_recovery_count = 0;
+                            continue;
                         }
 
                         batch_paused = FLB_TRUE;

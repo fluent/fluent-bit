@@ -92,6 +92,8 @@ struct winevtlog_config {
 #define WINEVTLOG_SPECULATIVE_POLL_MS 5000ULL
 #define WINEVTLOG_MAX_EVENT_RETRIES   3
 #define WINEVTLOG_SAVE_RETRY_MS       1000ULL
+#define WINEVTLOG_LOAD_ATTEMPTS       3
+#define WINEVTLOG_LOAD_RETRY_MS       200
 
 struct winevtlog_channel {
     EVT_HANDLE subscription;
@@ -103,6 +105,7 @@ struct winevtlog_channel {
     int next_event;
     int event_retry_count;
     int bookmark_retry_count;
+    int bookmark_recovery_count;
     struct winevtlog_session *session;
 
     /* reconnect */

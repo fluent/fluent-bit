@@ -23,6 +23,7 @@
 #include <fluent-bit/flb_pack.h>
 #include <fluent-bit/flb_utils.h>
 #include <fluent-bit/flb_sqldb.h>
+#include <fluent-bit/flb_time.h>
 #include "winevtlog.h"
 
 #define DEFAULT_INTERVAL_SEC  1
@@ -172,6 +173,8 @@ static int in_winevtlog_init(struct flb_input_instance *in,
                              struct flb_config *config, void *data)
 {
     int ret;
+    int load_ret;
+    int load_attempt;
     const char *tmp;
     char human_readable_size[32];
     int read_existing_events = FLB_FALSE;
@@ -414,7 +417,28 @@ static int in_winevtlog_init(struct flb_input_instance *in,
                     flb_free(ctx);
                     return -1;
                 }
-                if (winevtlog_sqlite_load(ch, ctx, ctx->db) != 0) {
+                /*
+                 * A checkpoint read error is not the same as an absent
+                 * checkpoint: continuing would replay or skip records and
+                 * then overwrite the saved position. Retry transient
+                 * failures a few times (SQLite already waits on lock
+                 * contention through its busy timeout), then fail startup.
+                 */
+                load_attempt = 0;
+                while ((load_ret = winevtlog_sqlite_load(ch, ctx, ctx->db)) != 0 &&
+                       ++load_attempt < WINEVTLOG_LOAD_ATTEMPTS) {
+                    flb_plg_warn(ctx->ins,
+                                 "could not read checkpoint for '%s', "
+                                 "retrying (%d/%d)",
+                                 ch->name, load_attempt,
+                                 WINEVTLOG_LOAD_ATTEMPTS);
+                    flb_time_msleep(WINEVTLOG_LOAD_RETRY_MS);
+                }
+                if (load_ret != 0) {
+                    flb_plg_error(ctx->ins,
+                                  "could not read checkpoint for '%s', "
+                                  "refusing to start without it",
+                                  ch->name);
                     in_winevtlog_release_all_claims(ctx);
                     flb_sqldb_close(ctx->db);
                     winevtlog_close_all(ctx->active_channel);
@@ -505,11 +529,16 @@ static void in_winevtlog_commit_checkpoint(struct winevtlog_config *ctx,
         return;
     }
 
-    if (winevtlog_snapshot_checkpoint(ch, ctx) != 0) {
+    /*
+     * Without a database there is nothing to persist: the accepted batch is
+     * already tracked by the live bookmark, so skip XML serialization.
+     */
+    if (ctx->db == NULL) {
+        ch->bookmark_dirty = FLB_FALSE;
         return;
     }
 
-    if (ctx->db == NULL) {
+    if (winevtlog_snapshot_checkpoint(ch, ctx) != 0) {
         return;
     }
 
