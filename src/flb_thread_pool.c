@@ -160,14 +160,19 @@ int flb_tp_thread_start_id(struct flb_tp *tp, int id)
     return flb_tp_thread_start(tp, th);
 }
 
+/* Start threads in list order and stop at the first one that fails to start. */
 int flb_tp_thread_start_all(struct flb_tp *tp)
 {
+    int ret;
     struct mk_list *head;
     struct flb_tp_thread *th;
 
     mk_list_foreach(head, &tp->list_threads) {
         th = mk_list_entry(head, struct flb_tp_thread, _head);
-        flb_tp_thread_start(tp, th);
+        ret = flb_tp_thread_start(tp, th);
+        if (ret == -1) {
+            return -1;
+        }
     }
 
     return 0;
