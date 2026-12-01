@@ -27,6 +27,11 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <limits.h>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 #include <chunkio/chunkio.h>
 #include <chunkio/chunkio_compat.h>
@@ -592,6 +597,7 @@ static int munmap_file(struct cio_ctx *ctx, struct cio_chunk *ch)
 
     /* Adjust counters */
     cio_chunk_counter_total_up_sub(ctx);
+    cio_chunk_counter_total_up_committed_sub(ctx);
 
     return 0;
 }
@@ -771,8 +777,8 @@ static int mmap_file(struct cio_ctx *ctx, struct cio_chunk *ch, size_t size)
     cf->initial_size = 0;
     cio_log_debug(ctx, "%s:%s mapped OK", ch->st->name, ch->name);
 
-    /* The mmap succeeded, adjust the counters */
-    cio_chunk_counter_total_up_add(ctx);
+    /* Counter accounting is done by the caller, which reserves the slot
+     * atomically before mapping (see cio_chunk_counter_total_up_try_inc) */
 
     return CIO_OK;
 }
@@ -789,6 +795,17 @@ int cio_file_lookup_group(char *group, void **result)
 
 int cio_file_read_prepare(struct cio_ctx *ctx, struct cio_chunk *ch)
 {
+    struct cio_file *cf = (struct cio_file *) ch->backend;
+
+    if (cf == NULL || cf->file_deleted == CIO_TRUE) {
+        return CIO_ERROR;
+    }
+    /*
+     * Map a file for a metadata/content read without enforcing max_chunks_up.
+     * This does not create a new up chunk: an already-up chunk is already in
+     * the counter, and a down chunk has no file descriptor so it cannot be
+     * mapped here. The caller owns any counter reservation.
+     */
     return mmap_file(ctx, ch, 0);
 }
 
@@ -848,11 +865,8 @@ int cio_file_content_copy(struct cio_chunk *ch,
  */
 static inline int open_and_up(struct cio_ctx *ctx)
 {
-    if (ctx->total_chunks_up >= ctx->max_chunks_up) {
-        return CIO_FALSE;
-    }
-
-    return CIO_TRUE;
+    /* atomically reserves an 'up' slot (counter incremented on success) */
+    return cio_chunk_counter_total_up_try_inc(ctx);
 }
 
 /*
@@ -918,6 +932,152 @@ static int format_acl_error_message(struct cio_ctx *ctx,
  * CIO_OPEN_RD:
  *    - If file exists, open it in read-only mode.
  */
+#ifdef CIO_TESTS
+/*
+ * Test hook: force the next mmap to fail with CIO_ERROR (see
+ * tests/fs_pool.c).
+ */
+int cio_file_test_map_fail_once = 0;
+#endif
+
+/*
+ * A slot that was acquired for a brand new chunk can always go back to the
+ * pool when the open fails: the file is created below and nothing meaningful
+ * is lost. A slot recovered from an existing file is different: if the file
+ * is still on disk but cannot be opened/mapped, releasing the slot would make
+ * the next chunk reacquire the same broken file forever. Keep it busy until an
+ * explicit delete (DELETE_IRRECOVERABLE) or an operator removes it.
+ */
+static int slot_file_is_reusable(const char *path)
+{
+    struct stat sb;
+
+    if (path == NULL) {
+        return 0;
+    }
+    if (stat(path, &sb) != 0) {
+        return (errno == ENOENT);
+    }
+    if (sb.st_size != 0) {
+        return 0;
+    }
+
+#ifdef _WIN32
+    if ((sb.st_mode & _S_IFMT) != _S_IFREG) {
+        return 0;
+    }
+#else
+    if (!S_ISREG(sb.st_mode)) {
+        return 0;
+    }
+#endif
+
+    return (cio_file_native_path_writable(path) == 1);
+}
+
+static int slot_owned_by_loaded(struct cio_stream *st, int slot,
+                                struct cio_chunk *self)
+{
+    struct mk_list *head;
+    struct cio_chunk *other;
+    struct cio_file *cf;
+
+    mk_list_foreach(head, &st->chunks) {
+        other = mk_list_entry(head, struct cio_chunk, _head);
+        if (other == self || other->backend == NULL) {
+            continue;
+        }
+        cf = (struct cio_file *) other->backend;
+        if (cf != NULL && cf->pool_slot == slot) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+int cio_file_note_quarantine(struct cio_file *cf, struct cio_stream *st)
+{
+    if (cf == NULL || cf->quarantine_counted == 1) {
+        return 0;
+    }
+    cf->quarantine_counted = 1;
+    cio_stream_pool_note_quarantine(st);
+
+    return 1;
+}
+
+int cio_file_pool_slot_reusable(struct cio_file *cf)
+{
+    if (cf == NULL || cf->path == NULL) {
+        return 0;
+    }
+
+    return slot_file_is_reusable(cf->path);
+}
+
+static void pool_release_on_open_failure(struct cio_ctx *ctx,
+                                         struct cio_stream *st,
+                                         struct cio_file *cf,
+                                         int existing_slot)
+{
+    struct stat sb;
+
+    if (cf == NULL || cf->pool_slot < 0) {
+        return;
+    }
+
+    /*
+     * A recovered slot still holds a chunk: whatever the failure was
+     * (corrupt format, EACCES, transient mmap/retry), releasing the slot
+     * would let a new chunk reuse a file that was never truncated and
+     * inherit its content. Keep it busy until an explicit delete or an
+     * operator removes it. Only new slots (empty/never created) or slots
+     * whose file is gone are safe to release.
+     */
+    if (existing_slot == CIO_TRUE) {
+        if (cf->path == NULL) {
+            cio_log_error(ctx, "[cio file] cannot inspect recovered pooled "
+                          "chunk (slot %d), slot kept busy", cf->pool_slot);
+            return;
+        }
+
+        if (stat(cf->path, &sb) == 0) {
+            if (sb.st_size > 0) {
+                cio_log_error(ctx, "[cio file] cannot recover pooled chunk "
+                              "%s, slot %d kept busy", cf->path,
+                              cf->pool_slot);
+                return;
+            }
+        }
+        else if (errno != ENOENT) {
+            cio_log_error(ctx, "[cio file] cannot stat recovered pooled "
+                          "chunk %s, slot %d kept busy", cf->path,
+                          cf->pool_slot);
+            return;
+        }
+
+        cio_stream_pool_release(st, cf->pool_slot);
+        return;
+    }
+
+    /*
+     * A new slot that cannot be opened is quarantined. Releasing it would make
+     * the next chunk pick the same lowest slot and fail again (root-owned or
+     * SELinux-blocked file, lost directory write permission). Quarantining
+     * lets new chunks use the next slot or the unique-name fallback.
+     */
+    if (slot_file_is_reusable(cf->path) == 1) {
+        cio_stream_pool_release(st, cf->pool_slot);
+
+        return;
+    }
+
+    cio_file_note_quarantine(cf, st);
+    cio_log_error(ctx, "[cio file] cannot open new pooled chunk %s, slot %d "
+                  "quarantined", cf->path, cf->pool_slot);
+}
+
 struct cio_file *cio_file_open(struct cio_ctx *ctx,
                                struct cio_stream *st,
                                struct cio_chunk *ch,
@@ -926,9 +1086,18 @@ struct cio_file *cio_file_open(struct cio_ctx *ctx,
                                int *err)
 {
     char             error_message[256];
+    char             slot_name[64];
     char            *path;
     int              ret;
+    int              slot;
+    int              pool_slot;
+    int              existing_slot;
+    int              scanning;
+    int              reserved;
     struct cio_file *cf;
+
+    reserved = CIO_FALSE;
+    existing_slot = CIO_FALSE;
 
     ret = cio_file_native_filename_check(ch->name);
     if (ret != CIO_OK) {
@@ -942,10 +1111,132 @@ struct cio_file *cio_file_open(struct cio_ctx *ctx,
         return NULL;
     }
 
+    /*
+     * File-slot pool: a chunk name that is not a slot name is a new chunk, so
+     * take a free slot and use its file name. Never look up the caller's
+     * (unique) logical path: a failed lookup would leave a negative dentry in
+     * the cache on every flush, which is exactly the growth we are avoiding.
+     * Recovery opens existing files by their slot names; during a scan, a
+     * non-slot name is a legacy or fallback chunk file that must be recovered
+     * in place (no slot is allocated and no path is redirected).
+     */
+    scanning = (flags & CIO_OPEN_SCAN) ? CIO_TRUE : CIO_FALSE;
+    slot = -1;
+    if (st->pool_size > 0 || st->pool_artifacts == 1) {
+        slot = cio_stream_pool_slot_from_name(ch->name);
+    }
+    pool_slot = -1;
+
+    if ((flags & CIO_OPEN_NO_POOL) == 0) {
+        if (slot >= 0) {
+            /*
+             * Canonical slot names are physical names owned by the pool: a
+             * live caller must never open one directly, otherwise two chunk
+             * objects could map the same file and corrupt each other. Only the
+             * recovery scan may open them. Record the physical slot id even
+             * when the pool is disabled now, so a loaded recovered chunk still
+             * owns it.
+             */
+            if (scanning == CIO_TRUE) {
+                cio_stream_pool_mark_busy(st, slot);
+                pool_slot = slot;
+                existing_slot = CIO_TRUE;
+            }
+            else if (st->pool_size > 0) {
+                cio_log_error(ctx, "[cio file] chunk name '%s' is reserved for "
+                              "the file-slot pool", ch->name);
+                free(path);
+
+                *err = CIO_ERROR;
+
+                return NULL;
+            }
+            else if (slot_owned_by_loaded(st, slot, ch) == 1) {
+                cio_log_error(ctx, "[cio file] chunk name '%s' is owned by a "
+                              "recovered slot chunk", ch->name);
+                free(path);
+
+                *err = CIO_ERROR;
+
+                return NULL;
+            }
+            /* pool disabled and unowned: keep stock behaviour for this name */
+        }
+        else if (st->pool_size > 0) {
+            if (scanning == CIO_TRUE) {
+                /* legacy file: keep its own path, it is unlinked on delete */
+            }
+            else if (flags & CIO_OPEN_RW) {
+                /*
+                 * Only new writable chunks are redirected. A read-only open of
+                 * an existing ordinary name must keep reading that file.
+                 */
+                slot = cio_stream_pool_acquire(st);
+                if (slot >= 0) {
+                    cio_stream_pool_slot_name(slot, slot_name, sizeof(slot_name));
+                    free(path);
+                    path = cio_file_native_compose_path(ctx->options.root_path,
+                                                        st->name, slot_name);
+                    if (path == NULL) {
+                        cio_stream_pool_release(st, slot);
+
+                        return NULL;
+                    }
+                    pool_slot = slot;
+                }
+                else {
+                    if (!cio_stream_pool_exhausted_warned(st)) {
+                        cio_log_warn(ctx, "[cio file] file pool exhausted (%d slots), "
+                                     "falling back to unique chunk names",
+                                     st->pool_size);
+                    }
+                }
+            }
+        }
+    }
+
+    /*
+     * A bitmap bit only says the slot is free; make sure its file is not a
+     * missed backlog file before mapping it as a new empty chunk.
+     */
+    if (existing_slot == CIO_FALSE && pool_slot >= 0) {
+        struct stat sb;
+
+        if (stat(path, &sb) == 0) {
+            if (sb.st_size != 0) {
+                cio_stream_pool_note_quarantine(st);
+                cio_log_error(ctx, "[cio file] free slot %s has non-empty "
+                              "content, slot quarantined", path);
+                free(path);
+                *err = CIO_ERROR;
+
+                return NULL;
+            }
+        }
+        else if (errno != ENOENT) {
+            cio_stream_pool_note_quarantine(st);
+            cio_log_error(ctx, "[cio file] cannot verify free slot %s, slot "
+                          "quarantined", path);
+            free(path);
+            *err = CIO_ERROR;
+
+            return NULL;
+        }
+    }
+
     /* Create file context */
     cf = calloc(1, sizeof(struct cio_file));
     if (!cf) {
         cio_errno();
+        if (pool_slot >= 0) {
+            if (existing_slot == CIO_TRUE) {
+                cio_log_error(ctx, "[cio file] cannot allocate file context "
+                              "for %s, slot %d kept busy", path, pool_slot);
+            }
+            else {
+                cio_stream_pool_release(st, pool_slot);
+            }
+        }
         free(path);
 
         return NULL;
@@ -971,6 +1262,10 @@ struct cio_file *cio_file_open(struct cio_ctx *ctx,
     cf->ctx = ctx;
     cf->auto_remap_warned = CIO_FALSE;
     cf->map_truncated_warned = CIO_FALSE;
+    cf->pool_slot = pool_slot;
+    cf->file_deleted = CIO_FALSE;
+    cf->pool_new = (existing_slot == CIO_FALSE && pool_slot >= 0) ? CIO_TRUE : CIO_FALSE;
+    cf->quarantine_counted = 0;
     ch->backend = cf;
 
 #ifdef _WIN32
@@ -999,10 +1294,17 @@ struct cio_file *cio_file_open(struct cio_ctx *ctx,
         return cf;
     }
 
+    /* up-slot reserved: counter already incremented */
+    reserved = CIO_TRUE;
+
     /* Open the file */
     ret = cio_file_native_open(cf);
 
     if (ret != CIO_OK) {
+        if (reserved == CIO_TRUE) {
+            cio_chunk_counter_total_up_sub(ctx);
+        }
+        pool_release_on_open_failure(ctx, st, cf, existing_slot);
         free(path);
         free(cf);
 
@@ -1017,6 +1319,10 @@ struct cio_file *cio_file_open(struct cio_ctx *ctx,
     if (ret != CIO_OK) {
         cio_file_native_close(cf);
 
+        if (reserved == CIO_TRUE) {
+            cio_chunk_counter_total_up_sub(ctx);
+        }
+        pool_release_on_open_failure(ctx, st, cf, existing_slot);
         free(path);
         free(cf);
 
@@ -1042,6 +1348,10 @@ struct cio_file *cio_file_open(struct cio_ctx *ctx,
 
         cio_file_native_close(cf);
 
+        if (reserved == CIO_TRUE) {
+            cio_chunk_counter_total_up_sub(ctx);
+        }
+        pool_release_on_open_failure(ctx, st, cf, existing_slot);
         free(path);
         free(cf);
 
@@ -1049,10 +1359,24 @@ struct cio_file *cio_file_open(struct cio_ctx *ctx,
     }
 
     /* Map the file */
+#ifdef CIO_TESTS
+    if (cio_file_test_map_fail_once) {
+        cio_file_test_map_fail_once = 0;
+        ret = CIO_ERROR;
+    }
+    else {
+        ret = mmap_file(ctx, ch, cf->fs_size);
+    }
+#else
     ret = mmap_file(ctx, ch, cf->fs_size);
+#endif
     if (ret == CIO_ERROR || ret == CIO_CORRUPTED || ret == CIO_RETRY) {
         cio_file_native_close(cf);
 
+        if (reserved == CIO_TRUE) {
+            cio_chunk_counter_total_up_sub(ctx);
+        }
+        pool_release_on_open_failure(ctx, st, cf, existing_slot);
         free(path);
         free(cf);
 
@@ -1060,6 +1384,9 @@ struct cio_file *cio_file_open(struct cio_ctx *ctx,
 
         return NULL;
     }
+
+    cio_chunk_counter_total_up_committed_add(ctx);
+    cf->pool_new = CIO_FALSE;
 
     *err = CIO_OK;
 
@@ -1074,6 +1401,7 @@ int cio_file_delete(struct cio_ctx *ctx, struct cio_stream *st, const char *name
 {
     char *path;
     int   ret;
+    int   slot;
 
     ret = cio_file_native_filename_check((char *) name);
     if (ret != CIO_OK) {
@@ -1087,7 +1415,29 @@ int cio_file_delete(struct cio_ctx *ctx, struct cio_stream *st, const char *name
         return CIO_ERROR;
     }
 
-    ret = cio_file_native_delete_by_path(path);
+    /*
+     * Pooled slot files are truncated (not unlinked) and returned to the pool
+     * so their kernel dentry/inode objects stay cached and reusable. Only
+     * truncate when the slot belongs to the current pool; otherwise unlink
+     * (pool disabled, or slot left over from a larger pool).
+     */
+    slot = cio_stream_pool_slot_from_name(name);
+    if (cio_stream_pool_slot_valid(st, slot) == CIO_TRUE) {
+        ret = cio_file_native_truncate_by_path(path);
+        if (ret == CIO_OK) {
+            cio_stream_pool_release(st, slot);
+        }
+        else {
+            cio_stream_pool_note_quarantine(st);
+            cio_log_error(ctx,
+                          "[cio file] cannot recycle pooled chunk file %s/%s; "
+                          "slot kept busy",
+                          st->name, name);
+        }
+    }
+    else {
+        ret = cio_file_native_delete_by_path(path);
+    }
 
     free(path);
 
@@ -1101,7 +1451,24 @@ int cio_file_delete(struct cio_ctx *ctx, struct cio_stream *st, const char *name
 static int _cio_file_up(struct cio_chunk *ch, int enforced)
 {
     int ret;
+    int reserved = CIO_FALSE;
     struct cio_file *cf = (struct cio_file *) ch->backend;
+
+    if (cf == NULL || cf->file_deleted == CIO_TRUE) {
+        return CIO_ERROR;
+    }
+
+    if (cf->pool_new == CIO_TRUE && cf->pool_slot >= 0 && cf->path != NULL) {
+        struct stat sb;
+
+        if (stat(cf->path, &sb) == 0 && sb.st_size != 0) {
+            cio_file_note_quarantine(cf, ch->st);
+            cf->file_deleted = CIO_TRUE;
+            cio_log_error(ch->ctx, "[cio file] deferred slot %s is no longer "
+                          "empty, slot quarantined", cf->path);
+            return CIO_ERROR;
+        }
+    }
 
     if (cf->map) {
         cio_log_error(ch->ctx, "[cio file] file is already mapped: %s/%s",
@@ -1124,12 +1491,17 @@ static int _cio_file_up(struct cio_chunk *ch, int enforced)
         if (ret == CIO_FALSE) {
             return CIO_ERROR;
         }
+        /* up-slot reserved: counter already incremented */
+        reserved = CIO_TRUE;
     }
 
     /* Open file */
     ret = cio_file_native_open(cf);
 
     if (ret != CIO_OK) {
+        if (reserved == CIO_TRUE) {
+            cio_chunk_counter_total_up_sub(ch->ctx);
+        }
         cio_log_error(ch->ctx, "[cio file] cannot open chunk: %s/%s",
                       ch->st->name, ch->name);
         return CIO_ERROR;
@@ -1138,6 +1510,11 @@ static int _cio_file_up(struct cio_chunk *ch, int enforced)
     ret = cio_file_update_size(cf);
     if (ret != CIO_OK) {
         cio_file_native_close(cf);
+
+        if (reserved == CIO_TRUE) {
+            cio_chunk_counter_total_up_sub(ch->ctx);
+        }
+
         return CIO_ERROR;
     }
 
@@ -1164,6 +1541,21 @@ static int _cio_file_up(struct cio_chunk *ch, int enforced)
          */
         cio_file_native_close(cf);
     }
+
+    if (ret != CIO_OK) {
+        if (reserved == CIO_TRUE) {
+            cio_chunk_counter_total_up_sub(ch->ctx);
+        }
+        return ret;
+    }
+
+    /* non-enforced bring-up: account the new up chunk here, the enforced
+     * path already reserved the slot atomically */
+    if (reserved == CIO_FALSE) {
+        cio_chunk_counter_total_up_add(ch->ctx);
+    }
+    cio_chunk_counter_total_up_committed_add(ch->ctx);
+    cf->pool_new = CIO_FALSE;
 
     return ret;
 }
@@ -1244,6 +1636,25 @@ int cio_file_down(struct cio_chunk *ch)
     return 0;
 }
 
+int cio_file_detach(struct cio_chunk *ch)
+{
+    struct cio_file *cf;
+
+    if (!ch) {
+        return CIO_ERROR;
+    }
+    cf = (struct cio_file *) ch->backend;
+    if (!cf) {
+        return CIO_ERROR;
+    }
+
+    /* unmap/close; the chunk object and path stay for the delete operation */
+    munmap_file(ch->ctx, ch);
+    cio_file_native_close(cf);
+
+    return CIO_OK;
+}
+
 void cio_file_close(struct cio_chunk *ch, int delete)
 {
     int              ret;
@@ -1262,13 +1673,43 @@ void cio_file_close(struct cio_chunk *ch, int delete)
     cio_file_native_close(cf);
 
     /* Should we delete the content from the file system ? */
-    if (delete == CIO_TRUE) {
-        ret = cio_file_native_delete(cf);
+    if (delete == CIO_TRUE && cf->file_deleted == CIO_FALSE) {
+        if (cio_stream_pool_slot_valid(ch->st, cf->pool_slot) == CIO_TRUE) {
+            if (cf->pool_new == CIO_TRUE &&
+                cio_file_pool_slot_reusable(cf) != 1) {
+                cio_file_note_quarantine(cf, ch->st);
+                cio_log_error(ch->ctx, "[cio file] deferred slot %s is not "
+                              "empty, slot quarantined", cf->path);
+                free(cf->path);
+                free(cf);
 
-        if (ret != CIO_OK) {
-            cio_log_error(ch->ctx,
-                          "[cio file] error deleting file at close %s:%s",
-                          ch->st->name, ch->name);
+                return;
+            }
+
+            /* pooled files are recycled: truncate and free the slot only if
+             * the truncate succeeded, otherwise the slot stays busy so stale
+             * content is never handed to a new chunk */
+            ret = cio_file_native_truncate_by_path(cf->path);
+            if (ret == CIO_OK) {
+                cio_stream_pool_release(ch->st, cf->pool_slot);
+            }
+            else {
+                cio_file_note_quarantine(cf, ch->st);
+                cio_log_error(ch->ctx,
+                              "[cio file] cannot recycle pooled chunk %s:%s; "
+                              "slot kept busy",
+                              ch->st->name, ch->name);
+            }
+        }
+        else {
+            /* not a slot of the current pool (disabled or shrunk): unlink */
+            ret = cio_file_native_delete(cf);
+
+            if (ret != CIO_OK) {
+                cio_log_error(ch->ctx,
+                              "[cio file] error deleting file at close %s:%s",
+                              ch->st->name, ch->name);
+            }
         }
     }
 
@@ -1292,6 +1733,10 @@ int cio_file_write(struct cio_chunk *ch, const void *buf, size_t count)
     }
 
     cf = (struct cio_file *) ch->backend;
+
+    if (cf == NULL || cf->file_deleted == CIO_TRUE) {
+        return -1;
+    }
 
     if (cio_chunk_is_up(ch) == CIO_FALSE) {
         cio_log_error(ch->ctx, "[cio file] file is not mmap()ed: %s:%s",
@@ -1393,6 +1838,10 @@ int cio_file_write_metadata(struct cio_chunk *ch, char *buf, size_t size)
     struct cio_file *cf;
 
     cf = ch->backend;
+
+    if (cf == NULL || cf->file_deleted == CIO_TRUE) {
+        return -1;
+    }
 
     if (cio_file_is_up(ch, cf) == CIO_FALSE) {
         return -1;

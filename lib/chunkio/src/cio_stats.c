@@ -39,6 +39,20 @@ void cio_stats_get(struct cio_ctx *ctx, struct cio_stats *stats)
         stream = mk_list_entry(head, struct cio_stream, _head);
         stats->streams_total++;
 
+        if (stream->pool_size > 0) {
+            int total = 0;
+            int busy = 0;
+            size_t fallbacks = 0;
+            size_t quarantined = 0;
+
+            cio_stream_pool_stats(stream, &total, &busy,
+                                  &fallbacks, &quarantined);
+            stats->pool_slots_total += total;
+            stats->pool_slots_busy += busy;
+            stats->pool_fallbacks += fallbacks;
+            stats->pool_quarantined += quarantined;
+        }
+
         /* Iterate chunks */
         mk_list_foreach(f_head, &stream->chunks) {
             stats->chunks_total++;
