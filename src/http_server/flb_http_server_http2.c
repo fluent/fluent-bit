@@ -924,11 +924,9 @@ static int http2_data_chunk_recv_callback(nghttp2_session *inner_session,
 
     if (stream->request.body == NULL) {
         /*
-         * Pre-allocate body buffer to avoid repeated reallocs as 16KB HTTP/2
-         * frames arrive. Three strategies, in priority order:
-         *   1. Content-Length header - exact size (non-gRPC HTTP/2)
-         *   2. gRPC 5-byte frame header - parse message length for exact size
-         *   3. Fallback to frame size (len) - original behavior
+         * Use Content-Length or the first gRPC message length as a size hint.
+         * Validate the hint before capping speculative allocation; larger
+         * bodies grow geometrically as their data arrives.
          */
         if (stream->request.content_length > 0) {
             initial_size = stream->request.content_length;
@@ -960,6 +958,11 @@ static int http2_data_chunk_recv_callback(nghttp2_session *inner_session,
             stream->status = HTTP_STREAM_STATUS_ERROR;
 
             return -1;
+        }
+
+        initial_size = http2_lower_value(initial_size, HTTP_SERVER_INITIAL_BUFFER_SIZE);
+        if (initial_size < len) {
+            initial_size = len;
         }
 
         stream->request.body = cfl_sds_create_size(initial_size);
