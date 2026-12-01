@@ -93,14 +93,15 @@ test_proxy_output_workers_reload() {
     # Fluent Bit is always stopped.
     set +e
 
-    STDOUT_OUTPUT_FILE="/tmp/test_logs_workers_reload_$$.txt"
+    if ! STDOUT_OUTPUT_FILE=$(mktemp "${TMPDIR:-/tmp}/test_logs_workers_reload.XXXXXX"); then
+        fail "could not create the Fluent Bit log file"
+        return 1
+    fi
     OUTPUTS=2
     RELOADS=2
     STARTED="worker #0 started"
     STOPPED="thread worker #0 stopped"
     RELOADED="successful reload done"
-
-    : > "$STDOUT_OUTPUT_FILE"
 
     "$FLB_BIN" -e "$FLB_ROOT/build/test_logs_go.so" -c "$FLB_RUNTIME_SHELL_CONF/proxy_logs_workers_reload.conf" > "$STDOUT_OUTPUT_FILE" 2>&1 &
     FLB_PID=$!
