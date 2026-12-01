@@ -24,8 +24,10 @@
 #include <fluent-bit/flb_input_chunk.h>
 #include <fluent-bit/flb_log_event_decoder.h>
 #include <fluent-bit/flb_log_event_encoder.h>
+#include <chunkio/cio_utils.h>
 #include <msgpack.h>
 #include "flb_tests_runtime.h"
+#include "../include/flb_tests_tmpdir.h"
 
 struct filter_test {
     flb_ctx_t *flb;    /* Fluent Bit library context */
@@ -387,6 +389,62 @@ static void flb_test_heavy_input_pause_emitter()
     }
 
     filter_test_destroy(ctx);
+}
+
+static void flb_test_filesystem_emitter_mem_buf_limit(void)
+{
+    enum { record_count = 64 };
+    const char record[] = "[0, {\"key\":\"rewrite\"}]";
+    char burst[record_count * (sizeof(record) - 1)];
+    char *storage_path;
+    struct flb_lib_out_cb cb_data;
+    struct filter_test *ctx;
+    int not_used = 0;
+    int ret;
+    int got;
+    int i;
+
+    storage_path = flb_test_tmpdir_cat("/flb-rewrite-tag-XXXXXX");
+    TEST_ASSERT(storage_path != NULL);
+    TEST_ASSERT(mkdtemp(storage_path) != NULL);
+
+    cb_data.cb = cb_count_msgpack;
+    cb_data.data = &not_used;
+    ctx = filter_test_create(&cb_data);
+    TEST_ASSERT(ctx != NULL);
+    clear_output_num();
+
+    ret = flb_service_set(ctx->flb, "storage.path", storage_path, NULL);
+    TEST_CHECK(ret == 0);
+    ret = flb_filter_set(ctx->flb, ctx->f_ffd,
+                         "Rule", "$key ^rewrite$ updated false",
+                         "emitter_storage.type", "filesystem",
+                         "emitter_mem_buf_limit", "128",
+                         NULL);
+    TEST_CHECK(ret == 0);
+    ret = flb_output_set(ctx->flb, ctx->o_ffd, "Match", "updated", NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(ctx->flb);
+    if (TEST_CHECK(ret == 0)) {
+        /* Submit one batch whose pending bytes exceed the emitter memory limit. */
+        for (i = 0; i < record_count; i++) {
+            memcpy(burst + i * (sizeof(record) - 1), record, sizeof(record) - 1);
+        }
+        ret = flb_lib_push(ctx->flb, ctx->i_ffd, burst, sizeof(burst));
+        TEST_CHECK(ret == sizeof(burst));
+        wait_for_output_num(5000, record_count, &got);
+        filter_test_destroy(ctx);
+        TEST_CHECK_(get_output_num() == record_count,
+                    "expected %d retagged records, got %d", record_count, get_output_num());
+    }
+    else {
+        flb_destroy(ctx->flb);
+        flb_free(ctx);
+    }
+
+    cio_utils_recursive_delete(storage_path);
+    flb_free(storage_path);
 }
 
 static void flb_test_busy_emitter_keeps_original()
@@ -956,6 +1014,7 @@ TEST_LIST = {
     {"not_matched",      flb_test_not_matched},
     {"keep_true",        flb_test_keep_true},
     {"heavy_input_pause_emitter", flb_test_heavy_input_pause_emitter},
+    {"filesystem_emitter_mem_buf_limit", flb_test_filesystem_emitter_mem_buf_limit},
     {"busy_emitter_keeps_original", flb_test_busy_emitter_keeps_original},
     {"issue_4518", flb_test_issue_4518},
     {"issue_4793", flb_test_issue_4793},
