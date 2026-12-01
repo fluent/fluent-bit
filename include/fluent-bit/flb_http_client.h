@@ -138,6 +138,7 @@ struct flb_http_client_response {
     size_t data_len;
     size_t data_size;
     size_t data_size_max;
+    int buffer_limit_reached;  /* Response read failed at the configured limit */
 };
 
 /* It hold information about a possible HTTP proxy set by the caller */
