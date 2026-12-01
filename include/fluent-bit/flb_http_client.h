@@ -123,6 +123,8 @@ struct flb_http_client_response {
     int content_length;        /* Content length set by headers */
     int chunked_encoding;      /* Chunked transfer encoding ?   */
     int connection_close;      /* connection: close ?           */
+    int buffer_limit_reached;  /* response read hit the configured limit */
+    int invalid_chunk_size_line; /* a consumed chunk had an invalid size line */
     int chunked_trailer_pending; /* terminal chunk parsed        */
     char *chunk_processed_end; /* Position to mark last chunk   */
     char *headers_end;         /* Headers end (\r\n\r\n)        */
@@ -430,6 +432,7 @@ int flb_http_get_response_data(struct flb_http_client *c, size_t bytes_consumed)
 int flb_http_do_request(struct flb_http_client *c, size_t *bytes);
 
 int flb_http_do(struct flb_http_client *c, size_t *bytes);
+int flb_http_response_status_at_buffer_limit(struct flb_http_client *c);
 int flb_http_do_with_oauth2(struct flb_http_client *c, size_t *bytes,
                             struct flb_oauth2 *oauth2);
 int flb_http_client_proxy_connect(struct flb_connection *u_conn);

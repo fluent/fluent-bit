@@ -7,7 +7,27 @@
 #include <fluent-bit/flb_http_client.h>
 #include <fluent-bit/flb_kv.h>
 
+#ifndef FLB_SYSTEM_WINDOWS
+#include <unistd.h>
+#endif
+
 #include "flb_tests_internal.h"
+
+#ifdef FLB_TEST_HTTP_REALLOC_WRAP
+static void *fail_realloc_for;
+
+void *__real_realloc(void *ptr, size_t size);
+
+void *__wrap_realloc(void *ptr, size_t size)
+{
+    if (fail_realloc_for != NULL && ptr == fail_realloc_for) {
+        fail_realloc_for = NULL;
+        errno = ENOMEM;
+        return NULL;
+    }
+    return __real_realloc(ptr, size);
+}
+#endif
 
 struct test_ctx {
     struct flb_upstream   *u;
@@ -649,6 +669,604 @@ static void append_response_fragment(struct flb_http_client *c,
     c->resp.data_len += length;
     c->resp.data[c->resp.data_len] = '\0';
 }
+
+static void fill_response_buffer(struct flb_http_client *c, size_t target_size)
+{
+    memset(c->resp.data + c->resp.data_len, 'x', target_size - c->resp.data_len);
+    c->resp.data_len = target_size;
+    c->resp.data[target_size] = '\0';
+}
+
+static void test_http_response_buffer_limit_boundary(void)
+{
+    size_t i;
+    size_t sent = 0;
+    struct test_ctx *ctx;
+    struct flb_http_client *c;
+    char header[100];
+    const size_t wire_sizes[] = {4094, 4095, 4096};
+    const size_t received_sizes[] = {4094, 4095, 4095};
+    const char *prefix = "HTTP/1.1 400 Bad Request\r\n";
+    const char *length_header = "Content-Length: 0000\r\n\r\n";
+
+    ctx = test_ctx_create();
+    TEST_ASSERT(ctx != NULL);
+    for (i = 0; i < sizeof(wire_sizes) / sizeof(wire_sizes[0]); i++) {
+        c = flb_http_dummy_client(ctx->u_conn, FLB_HTTP_GET, "/", NULL, 0,
+                                  "127.0.0.1", 80, NULL, FLB_HTTP_11);
+        TEST_ASSERT(c != NULL);
+        TEST_ASSERT(flb_http_buffer_size(c, 4096) == 0);
+        TEST_CHECK(c->resp.buffer_limit_reached == FLB_FALSE);
+        snprintf(header, sizeof(header), "%sContent-Length: %zu\r\n\r\n", prefix,
+                 wire_sizes[i] - strlen(prefix) - strlen(length_header));
+        append_response_fragment(c, header);
+        TEST_CHECK(flb_http_client_process_response_buffer(c) == FLB_HTTP_MORE);
+        fill_response_buffer(c, received_sizes[i]);
+
+        if (wire_sizes[i] <= received_sizes[i]) {
+            TEST_CHECK(flb_http_client_process_response_buffer(c) == FLB_HTTP_OK);
+            TEST_CHECK(flb_http_response_status_at_buffer_limit(c) == 0);
+        }
+        else {
+            TEST_CHECK(flb_http_client_process_response_buffer(c) == FLB_HTTP_MORE);
+            ctx->u_conn->recycle = FLB_TRUE;
+            TEST_CHECK(flb_http_get_response_data(c, 0) == FLB_HTTP_ERROR);
+            TEST_CHECK(c->resp.buffer_limit_reached == FLB_TRUE);
+            TEST_CHECK(flb_http_response_status_at_buffer_limit(c) == 400);
+            TEST_CHECK(ctx->u_conn->recycle == FLB_FALSE);
+
+            /* A rejected request must clear the result from the previous read. */
+            TEST_CHECK(flb_http_add_header(c, "X-Test", 6, "bad\r\nvalue", 10) == -1);
+            TEST_CHECK(flb_http_do_request(c, &sent) == FLB_HTTP_ERROR);
+            TEST_CHECK(sent == 0);
+            TEST_CHECK(c->resp.buffer_limit_reached == FLB_FALSE);
+            TEST_CHECK(flb_http_response_status_at_buffer_limit(c) == 0);
+        }
+        flb_http_client_destroy(c);
+    }
+    test_ctx_destroy(ctx);
+}
+
+static void test_http_response_buffer_limit_framing(void)
+{
+    size_t i;
+    struct test_ctx *ctx;
+    struct flb_http_client *c;
+    const char *status_line = "HTTP/1.1 400 Bad Request\r\n";
+    const struct {
+        const char *name;
+        const char *status;
+        const char *headers_and_prefix;
+        int verified_status;
+    } cases[] = {
+        {"chunked", status_line, "Transfer-Encoding: chunked\r\n\r\n2000\r\n", 400},
+        {"incomplete chunk-size", status_line, "Transfer-Encoding: chunked\r\n\r\n", 0},
+        {"empty reason phrase", "HTTP/1.1 400 \r\n", "Content-Length: 8192\r\n\r\n", 400},
+        {"incomplete headers", status_line, "Content-Length: 8192\r\nX-Pending: ", 0},
+        {"malformed status line", "NOPE/1.1 400 Bad Request\r\n",
+         "Content-Length: 8192\r\n\r\n", 0},
+        {"invalid header name", status_line, "Bad Name: x\r\nContent-Length: 8192\r\n\r\n", 0},
+        {"invalid length", status_line, "Content-Length: 8192x\r\n\r\n", 0},
+        {"duplicate lengths", status_line, "Content-Length: 8192\r\nContent-Length: 9000\r\n\r\n", 0},
+        {"conflicting framing", status_line, "Content-Length: 8192\r\nTransfer-Encoding: chunked\r\n\r\n", 0}
+    };
+
+    ctx = test_ctx_create();
+    TEST_ASSERT(ctx != NULL);
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        c = flb_http_dummy_client(ctx->u_conn, FLB_HTTP_GET, "/", NULL, 0,
+                                  "127.0.0.1", 80, NULL, FLB_HTTP_11);
+        TEST_ASSERT(c != NULL);
+        TEST_ASSERT(flb_http_buffer_size(c, 4096) == 0);
+        append_response_fragment(c, cases[i].status);
+        TEST_CHECK(flb_http_client_process_response_buffer(c) == FLB_HTTP_MORE);
+        TEST_CHECK(c->resp.status == 400);
+        TEST_CHECK(flb_http_response_status_at_buffer_limit(c) == 0);
+
+        append_response_fragment(c, cases[i].headers_and_prefix);
+        fill_response_buffer(c, 4095);
+        TEST_CHECK(flb_http_client_process_response_buffer(c) == FLB_HTTP_MORE);
+        TEST_MSG("%s", cases[i].name);
+        TEST_CHECK(flb_http_get_response_data(c, 0) == FLB_HTTP_ERROR);
+        TEST_CHECK(c->resp.buffer_limit_reached == FLB_TRUE);
+        TEST_CHECK(flb_http_response_status_at_buffer_limit(c) == cases[i].verified_status);
+        TEST_MSG("%s", cases[i].name);
+        flb_http_client_destroy(c);
+    }
+    test_ctx_destroy(ctx);
+}
+
+static void test_http_response_buffer_limit_body_semantics(void)
+{
+    size_t i;
+    struct test_ctx *ctx;
+    struct flb_http_client *c;
+    const struct {
+        int method;
+        const char *status_line;
+        int parse_result;
+        int verified_status;
+    } cases[] = {
+        {FLB_HTTP_HEAD, "HTTP/1.1 400 Bad Request\r\n", FLB_HTTP_MORE, 0},
+        {FLB_HTTP_GET, "HTTP/1.1 204 No Content\r\n", FLB_HTTP_OK, 0},
+        {FLB_HTTP_GET, "HTTP/1.1 304 Not Modified\r\n", FLB_HTTP_MORE, 0},
+        {FLB_HTTP_CONNECT, "HTTP/1.1 200 Connection Established\r\n", FLB_HTTP_MORE, 0},
+        {FLB_HTTP_CONNECT, "HTTP/1.1 400 Bad Request\r\n", FLB_HTTP_MORE, 400},
+        {FLB_HTTP_POST, "HTTP/1.1 400 Bad Request\r\n", FLB_HTTP_MORE, 400}
+    };
+
+    ctx = test_ctx_create();
+    TEST_ASSERT(ctx != NULL);
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        c = flb_http_client(ctx->u_conn, cases[i].method, "/", NULL, 0,
+                            "127.0.0.1", 80, NULL, FLB_HTTP_11);
+        TEST_ASSERT(c != NULL);
+        append_response_fragment(c, cases[i].status_line);
+        append_response_fragment(c, "Content-Length: 8192\r\nX-Pad: ");
+        fill_response_buffer(c, 4091);
+        append_response_fragment(c, "\r\n\r\n");
+
+        TEST_CHECK(flb_http_client_process_response_buffer(c) == cases[i].parse_result);
+        TEST_MSG("method %d, %s", cases[i].method, cases[i].status_line);
+        TEST_CHECK(flb_http_get_response_data(c, 0) == FLB_HTTP_ERROR);
+        TEST_CHECK(c->resp.buffer_limit_reached == FLB_TRUE);
+        TEST_CHECK(flb_http_response_status_at_buffer_limit(c) == cases[i].verified_status);
+        TEST_MSG("method %d, %s", cases[i].method, cases[i].status_line);
+        flb_http_client_destroy(c);
+    }
+    test_ctx_destroy(ctx);
+}
+
+static void test_http_response_buffer_limit_chunked(void)
+{
+    size_t i;
+    struct test_ctx *ctx;
+    struct flb_http_client *c;
+    const struct {
+        const char *first_chunk;
+        const char *suffix;
+        int trailer_pending;
+        int verified_status;
+    } cases[] = {
+        {"1\r\na\r\n", "2000\r\n", FLB_FALSE, 400},
+        {"1\r\na\r\n", "40;extension=", FLB_FALSE, 0},
+        /* The 4031-byte body fills the buffer before its terminating CRLF. */
+        {"1\r\na\r\n", "fbf\r\n", FLB_FALSE, 0},
+        {"1\r\na\r\n", "0\r\nX-Trailer: ", FLB_TRUE, 0},
+        {"1\r\na\r\n", "2000;name=\r\n", FLB_FALSE, 0},
+        {"1\r\na\r\n", "2000;=value\r\n", FLB_FALSE, 0},
+        {"1\r\na\r\n", "2000;name=\"unterminated\r\n", FLB_FALSE, 0},
+        {"1;name=\r\na\r\n", "2000\r\n", FLB_FALSE, 0},
+        {"1;name=token\r\na\r\n", "2000 ; flag ; name = \"a;b\\\"c\"\r\n", FLB_FALSE, 400}
+    };
+
+    ctx = test_ctx_create();
+    TEST_ASSERT(ctx != NULL);
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        c = flb_http_client(ctx->u_conn, FLB_HTTP_GET, "/", NULL, 0,
+                            "127.0.0.1", 80, NULL, FLB_HTTP_11);
+        TEST_ASSERT(c != NULL);
+        append_response_fragment(c, "HTTP/1.1 400 Bad Request\r\n"
+                                    "Transfer-Encoding: chunked\r\n\r\n");
+        append_response_fragment(c, cases[i].first_chunk);
+        append_response_fragment(c, "2\r\nbc\r\n");
+        TEST_CHECK(flb_http_client_process_response_buffer(c) == FLB_HTTP_CHUNK_AVAILABLE);
+        TEST_CHECK(c->resp.chunk_processed_end == c->resp.headers_end + 3);
+        TEST_CHECK(c->resp.payload_size == 3);
+        TEST_CHECK(memcmp(c->resp.payload, "abc", 3) == 0);
+
+        append_response_fragment(c, cases[i].suffix);
+        TEST_CHECK(flb_http_client_process_response_buffer(c) == FLB_HTTP_MORE);
+        TEST_CHECK(c->resp.chunked_trailer_pending == cases[i].trailer_pending);
+        fill_response_buffer(c, 4095);
+        TEST_CHECK(flb_http_client_process_response_buffer(c) == FLB_HTTP_MORE);
+        TEST_CHECK(flb_http_get_response_data(c, 0) == FLB_HTTP_ERROR);
+        TEST_CHECK(c->resp.buffer_limit_reached == FLB_TRUE);
+        TEST_CHECK(flb_http_response_status_at_buffer_limit(c) == cases[i].verified_status);
+        TEST_MSG("case %zu", i);
+        flb_http_client_destroy(c);
+    }
+    test_ctx_destroy(ctx);
+}
+
+static void append_chunked_response_headers(struct flb_http_client *c)
+{
+    append_response_fragment(c, "HTTP/1.1 400 Bad Request\r\n"
+                                "Transfer-Encoding: chunked\r\n\r\n");
+}
+
+static void check_chunked_response_at_buffer_limit(struct flb_http_client *c,
+                                                    int expected_status,
+                                                    const char *name)
+{
+    int status;
+
+    TEST_CHECK(flb_http_get_response_data(c, 0) == FLB_HTTP_ERROR);
+    TEST_CHECK(c->resp.buffer_limit_reached == FLB_TRUE);
+    status = flb_http_response_status_at_buffer_limit(c);
+    TEST_CHECK(status == expected_status);
+    TEST_MSG("%s: verified status %d, expected %d", name, status, expected_status);
+}
+
+static void test_http_response_buffer_limit_chunk_size_line(void)
+{
+    size_t i;
+    struct test_ctx *ctx;
+    struct flb_http_client *c;
+    char size_line[128];
+    const struct {
+        const char *name;
+        const char *prefix;
+        const char *suffix;
+        int verified_status;
+    } cases[] = {
+        {"plain hexadecimal", "", "\r\n", 400},
+        {"leading space", " ", "\r\n", 0},
+        {"leading tab with extension", "\t", ";flag\r\n", 0},
+        {"trailing space", "", " \r\n", 0},
+        {"trailing tab", "", "\t\r\n", 0},
+        {"extension flag", "", ";flag\r\n", 400},
+        {"BWS around separators", "", " \t; \tflag \t; name \t= \ttoken\r\n", 400},
+        {"token value", "", ";name_1=token-1.2\r\n", 400},
+        {"empty quoted value", "", ";name=\"\"\r\n", 400},
+        {"quoted text and escapes", "", ";name=\"a;b=\t c\\\"d\\\\e\\/f\"\r\n", 400},
+        {"multiple extensions", "", ";name=token \t;flag;quoted=\"x\";last\r\n", 400},
+        {"empty extension", "", ";\r\n", 0},
+        {"empty extension name", "", ";=value\r\n", 0},
+        {"missing value", "", ";name= \t\r\n", 0},
+        {"missing value before extension", "", ";name=;flag\r\n", 0},
+        {"invalid name token", "", ";na/me\r\n", 0},
+        {"invalid value token", "", ";name=a/b\r\n", 0},
+        {"missing semicolon", "", ";flag next=token\r\n", 0},
+        {"unterminated quote", "", ";name=\"abc\r\n", 0},
+        {"dangling quoted escape", "", ";name=\"abc\\\r\n", 0},
+        {"text after quoted value", "", ";name=\"abc\"def\r\n", 0},
+        {"trailing BWS after flag", "", ";flag \t\r\n", 0},
+        {"trailing BWS after token", "", ";name=token \t\r\n", 0},
+        {"trailing BWS after quote", "", ";name=\"abc\" \t\r\n", 0}
+    };
+
+    ctx = test_ctx_create();
+    TEST_ASSERT(ctx != NULL);
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        c = flb_http_client(ctx->u_conn, FLB_HTTP_GET, "/", NULL, 0,
+                            "127.0.0.1", 80, NULL, FLB_HTTP_11);
+        TEST_ASSERT(c != NULL);
+        append_chunked_response_headers(c);
+        snprintf(size_line, sizeof(size_line), "%s2aBc%s", cases[i].prefix, cases[i].suffix);
+        append_response_fragment(c, size_line);
+        fill_response_buffer(c, 4095);
+        TEST_CHECK(flb_http_client_process_response_buffer(c) == FLB_HTTP_MORE);
+        check_chunked_response_at_buffer_limit(c, cases[i].verified_status, cases[i].name);
+        TEST_MSG("current chunk");
+        flb_http_client_destroy(c);
+
+        c = flb_http_client(ctx->u_conn, FLB_HTTP_GET, "/", NULL, 0,
+                            "127.0.0.1", 80, NULL, FLB_HTTP_11);
+        TEST_ASSERT(c != NULL);
+        append_chunked_response_headers(c);
+        snprintf(size_line, sizeof(size_line), "%sA%s", cases[i].prefix, cases[i].suffix);
+        append_response_fragment(c, size_line);
+        append_response_fragment(c, "0123456789\r\n");
+        TEST_CHECK(flb_http_client_process_response_buffer(c) == FLB_HTTP_CHUNK_AVAILABLE);
+        TEST_CHECK(c->resp.chunk_processed_end == c->resp.headers_end + 10);
+
+        append_response_fragment(c, "1\r\na\r\n");
+        TEST_CHECK(flb_http_client_process_response_buffer(c) == FLB_HTTP_CHUNK_AVAILABLE);
+        TEST_CHECK(c->resp.chunk_processed_end == c->resp.headers_end + 11);
+        append_response_fragment(c, "2000\r\n");
+        fill_response_buffer(c, 4095);
+        TEST_CHECK(flb_http_client_process_response_buffer(c) == FLB_HTTP_MORE);
+        check_chunked_response_at_buffer_limit(c, cases[i].verified_status, cases[i].name);
+        TEST_MSG("consumed chunk followed by a valid chunk and an oversized chunk");
+        flb_http_client_destroy(c);
+
+        c = flb_http_client(ctx->u_conn, FLB_HTTP_GET, "/", NULL, 0,
+                            "127.0.0.1", 80, NULL, FLB_HTTP_11);
+        TEST_ASSERT(c != NULL);
+        append_chunked_response_headers(c);
+        append_response_fragment(c, size_line);
+        append_response_fragment(c, "0123456789\r\n000\r\n\r\n");
+        TEST_CHECK(flb_http_client_process_response_buffer(c) == FLB_HTTP_OK);
+        TEST_CHECK(c->resp.payload_size == 10);
+        TEST_CHECK(memcmp(c->resp.payload, "0123456789", 10) == 0);
+        TEST_MSG("complete response: %s", cases[i].name);
+        flb_http_client_destroy(c);
+    }
+    test_ctx_destroy(ctx);
+}
+
+static void test_http_response_buffer_limit_chunk_size_boundaries(void)
+{
+    size_t i;
+    int digits;
+    struct test_ctx *ctx;
+    struct flb_http_client *c;
+    char leading_zeroes[128];
+    char max_frame[128];
+    char frame_overflow[128];
+    char size_overflow[128];
+    char size_max[128];
+    const struct {
+        const char *size_line;
+        int parse_result;
+        int verified_status;
+    } cases[] = {
+        {leading_zeroes, FLB_HTTP_MORE, 400},
+        {max_frame, FLB_HTTP_MORE, 400},
+        {frame_overflow, FLB_HTTP_ERROR, 0},
+        {size_max, FLB_HTTP_ERROR, 0},
+        {size_overflow, FLB_HTTP_ERROR, 0},
+        {"\r\n", FLB_HTTP_ERROR, 0},
+        {";flag\r\n", FLB_HTTP_ERROR, 0},
+        {"+2000\r\n", FLB_HTTP_ERROR, 0},
+        {"0x2000\r\n", FLB_HTTP_ERROR, 0},
+        {"20 00\r\n", FLB_HTTP_ERROR, 0},
+        {"200g\r\n", FLB_HTTP_ERROR, 0},
+        /* The legacy parser rejects some RFC-valid extension octets. */
+        {"2000;flag!\r\n", FLB_HTTP_ERROR, 0},
+        {"2000;name=\"[x]\"\r\n", FLB_HTTP_ERROR, 0},
+        {"2000;name=\"\x80\"\r\n", FLB_HTTP_ERROR, 0},
+        {"2000;name=\"\x7f\"\r\n", FLB_HTTP_ERROR, 0},
+        {"2000;name=\"\\\x01\"\r\n", FLB_HTTP_ERROR, 0}
+    };
+
+    digits = snprintf(size_max, sizeof(size_max), "%zx\r\n", SIZE_MAX) - 2;
+    snprintf(leading_zeroes, sizeof(leading_zeroes), "%0*zx\r\n", digits + 8, (size_t) 0x2000);
+    /* Count both CRLFs in the legacy parser's maximum representable frame. */
+    snprintf(max_frame, sizeof(max_frame), "%zx\r\n", SIZE_MAX - digits - 4);
+    snprintf(frame_overflow, sizeof(frame_overflow), "%zx\r\n", SIZE_MAX - digits - 3);
+    snprintf(size_overflow, sizeof(size_overflow), "1%0*zx\r\n", digits, (size_t) 0);
+
+    ctx = test_ctx_create();
+    TEST_ASSERT(ctx != NULL);
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        c = flb_http_client(ctx->u_conn, FLB_HTTP_GET, "/", NULL, 0,
+                            "127.0.0.1", 80, NULL, FLB_HTTP_11);
+        TEST_ASSERT(c != NULL);
+        append_chunked_response_headers(c);
+        append_response_fragment(c, cases[i].size_line);
+        fill_response_buffer(c, 4095);
+        TEST_CHECK(flb_http_client_process_response_buffer(c) == cases[i].parse_result);
+        TEST_MSG("size line %zu", i);
+        if (cases[i].parse_result == FLB_HTTP_MORE) {
+            check_chunked_response_at_buffer_limit(c, cases[i].verified_status, cases[i].size_line);
+        }
+        else {
+            TEST_CHECK(c->resp.buffer_limit_reached == FLB_FALSE);
+            TEST_CHECK(flb_http_response_status_at_buffer_limit(c) == 0);
+        }
+        flb_http_client_destroy(c);
+    }
+
+    c = flb_http_client(ctx->u_conn, FLB_HTTP_GET, "/", NULL, 0,
+                        "127.0.0.1", 80, NULL, FLB_HTTP_11);
+    TEST_ASSERT(c != NULL);
+    append_chunked_response_headers(c);
+    append_response_fragment(c, "2000;name=");
+    fill_response_buffer(c, 4094);
+    TEST_CHECK(flb_http_client_process_response_buffer(c) == FLB_HTTP_MORE);
+    check_chunked_response_at_buffer_limit(c, 0, "no size-line CRLF");
+    append_response_fragment(c, "\r");
+    TEST_CHECK(flb_http_client_process_response_buffer(c) == FLB_HTTP_MORE);
+    check_chunked_response_at_buffer_limit(c, 0, "partial size-line CRLF");
+    flb_http_client_destroy(c);
+    test_ctx_destroy(ctx);
+}
+
+static void test_http_response_buffer_limit_chunk_body(void)
+{
+    size_t i;
+    size_t received;
+    struct test_ctx *ctx;
+    struct flb_http_client *c;
+    char size_line[16];
+    const char headers[] = "HTTP/1.1 400 Bad Request\r\n"
+                           "Transfer-Encoding: chunked\r\n\r\n";
+    const struct {
+        size_t body_end;
+        int verified_status;
+    } cases[] = {{4094, 0}, {4095, 0}, {4096, 400}};
+
+    ctx = test_ctx_create();
+    TEST_ASSERT(ctx != NULL);
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        /* Each body size has three hex digits on the wire. */
+        snprintf(size_line, sizeof(size_line), "%zx\r\n",
+                 cases[i].body_end - (sizeof(headers) - 1) - (sizeof("000\r\n") - 1));
+
+        for (received = 4094; received <= 4095; received++) {
+            c = flb_http_client(ctx->u_conn, FLB_HTTP_POST, "/", NULL, 0,
+                                "127.0.0.1", 80, NULL, FLB_HTTP_11);
+            TEST_ASSERT(c != NULL);
+            TEST_ASSERT(flb_http_buffer_size(c, 4096) == 0);
+            append_response_fragment(c, headers);
+            append_response_fragment(c, size_line);
+            fill_response_buffer(c, received);
+            if (received > cases[i].body_end) {
+                c->resp.data[cases[i].body_end] = '\r';
+            }
+
+            TEST_CHECK(flb_http_client_process_response_buffer(c) == FLB_HTTP_MORE);
+            TEST_CHECK(flb_http_get_response_data(c, 0) == FLB_HTTP_ERROR);
+            TEST_CHECK(c->resp.buffer_limit_reached == FLB_TRUE);
+            TEST_CHECK(flb_http_response_status_at_buffer_limit(c) == cases[i].verified_status);
+            TEST_MSG("chunk body end %zu, received %zu", cases[i].body_end, received);
+            flb_http_client_destroy(c);
+        }
+    }
+    test_ctx_destroy(ctx);
+}
+
+#ifndef FLB_SYSTEM_WINDOWS
+static void test_http_response_buffer_limit_chunk_size_reset(void)
+{
+    int pair[2];
+    size_t sent = 0;
+    struct test_ctx *ctx;
+    struct flb_http_client *c;
+
+    ctx = test_ctx_create();
+    TEST_ASSERT(ctx != NULL);
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    ctx->u_conn->fd = pair[0];
+    ctx->u_conn->stream = &ctx->u->base;
+    flb_stream_disable_async_mode(&ctx->u->base);
+    c = flb_http_client(ctx->u_conn, FLB_HTTP_GET, "/", NULL, 0,
+                        "127.0.0.1", 80, NULL, FLB_HTTP_11);
+    TEST_ASSERT(c != NULL);
+
+    append_chunked_response_headers(c);
+    append_response_fragment(c, "1;name=\r\na\r\n");
+    TEST_CHECK(flb_http_client_process_response_buffer(c) == FLB_HTTP_CHUNK_AVAILABLE);
+    append_response_fragment(c, "2000\r\n");
+    fill_response_buffer(c, 4095);
+    TEST_CHECK(flb_http_client_process_response_buffer(c) == FLB_HTTP_MORE);
+    check_chunked_response_at_buffer_limit(c, 0, "first response has invalid consumed framing");
+
+    TEST_CHECK(flb_http_do_request(c, &sent) == FLB_HTTP_MORE);
+    TEST_CHECK(sent > 0);
+    TEST_CHECK(c->resp.buffer_limit_reached == FLB_FALSE);
+    append_chunked_response_headers(c);
+    append_response_fragment(c, "1;flag\r\na\r\n");
+    TEST_CHECK(flb_http_client_process_response_buffer(c) == FLB_HTTP_CHUNK_AVAILABLE);
+    append_response_fragment(c, "2000\r\n");
+    fill_response_buffer(c, 4095);
+    TEST_CHECK(flb_http_client_process_response_buffer(c) == FLB_HTTP_MORE);
+    check_chunked_response_at_buffer_limit(c, 400, "next response has valid framing");
+
+    flb_http_client_destroy(c);
+    flb_socket_close(pair[0]);
+    flb_socket_close(pair[1]);
+    test_ctx_destroy(ctx);
+}
+
+static void check_http_response_buffer_limit_last_byte(const char *header,
+                                                       int eof, int verified_status)
+{
+    int ret;
+    int pair[2];
+    struct test_ctx *ctx;
+    struct flb_http_client *c;
+
+    ctx = test_ctx_create();
+    TEST_ASSERT(ctx != NULL);
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    ctx->u_conn->fd = pair[0];
+    ctx->u_conn->stream = &ctx->u->base;
+    flb_stream_disable_async_mode(&ctx->u->base);
+    c = flb_http_client(ctx->u_conn, FLB_HTTP_GET, "/", NULL, 0,
+                        "127.0.0.1", 80, NULL, FLB_HTTP_11);
+    TEST_ASSERT(c != NULL);
+
+    append_response_fragment(c, header);
+    fill_response_buffer(c, 4094);
+    TEST_CHECK(flb_http_client_process_response_buffer(c) == FLB_HTTP_MORE);
+    if (eof) {
+        flb_socket_close(pair[1]);
+    }
+    else {
+        TEST_ASSERT(send(pair[1], "z", 1, 0) == 1);
+    }
+    ctx->u_conn->recycle = FLB_TRUE;
+
+    /* The default HTTP timeouts are disabled. Bound the test if EOF spins. */
+    alarm(3);
+    ret = flb_http_get_response_data(c, 0);
+    alarm(0);
+    TEST_CHECK(ret == FLB_HTTP_ERROR);
+    TEST_MSG("%s returned %d (%s)", header, ret, eof ? "peer closed" : "one byte queued");
+    TEST_CHECK(c->resp.data_len == 4094);
+    TEST_CHECK(c->resp.buffer_limit_reached == FLB_TRUE);
+    TEST_CHECK(flb_http_response_status_at_buffer_limit(c) == verified_status);
+    TEST_CHECK(ctx->u_conn->recycle == FLB_FALSE);
+
+    flb_http_client_destroy(c);
+    flb_socket_close(pair[0]);
+    if (!eof) {
+        flb_socket_close(pair[1]);
+    }
+    test_ctx_destroy(ctx);
+}
+
+static void test_http_response_buffer_limit_last_byte(void)
+{
+    check_http_response_buffer_limit_last_byte(
+        "HTTP/1.1 400 Bad Request\r\nContent-Length: 4045\r\n\r\n", FLB_FALSE, 0);
+    check_http_response_buffer_limit_last_byte(
+        "HTTP/1.1 400\r\nContent-Length: 4057\r\n\r\n", FLB_FALSE, 0);
+    check_http_response_buffer_limit_last_byte(
+        "HTTP/1.1 400 Bad Request\r\nContent-Length: 4046\r\n\r\n", FLB_FALSE, 400);
+}
+
+static void test_http_response_buffer_limit_eof(void)
+{
+    check_http_response_buffer_limit_last_byte(
+        "HTTP/1.1 400 Bad Request\r\nContent-Length: 4045\r\n\r\n", FLB_TRUE, 0);
+}
+#endif
+
+static void test_http_response_timeout_before_buffer_limit(void)
+{
+    struct test_ctx *ctx;
+    struct flb_http_client *c;
+
+    ctx = test_ctx_create();
+    TEST_ASSERT(ctx != NULL);
+    c = flb_http_client(ctx->u_conn, FLB_HTTP_GET, "/", NULL, 0,
+                        "127.0.0.1", 80, NULL, FLB_HTTP_11);
+    TEST_ASSERT(c != NULL);
+    append_response_fragment(c, "HTTP/1.1 400 Bad Request\r\nContent-Length: 8192\r\n\r\nx");
+    TEST_CHECK(flb_http_client_process_response_buffer(c) == FLB_HTTP_MORE);
+    TEST_CHECK(c->resp.status == 400);
+    TEST_CHECK(flb_http_set_response_timeout(c, 1) == 0);
+    c->ts_start = time(NULL) - 1;
+    ctx->u_conn->recycle = FLB_TRUE;
+
+    TEST_CHECK(flb_http_get_response_data(c, 0) == FLB_HTTP_ERROR);
+    TEST_CHECK(c->resp.buffer_limit_reached == FLB_FALSE);
+    TEST_CHECK(flb_http_response_status_at_buffer_limit(c) == 0);
+    TEST_CHECK(ctx->u_conn->recycle == FLB_FALSE);
+
+    flb_http_client_destroy(c);
+    test_ctx_destroy(ctx);
+}
+
+#ifdef FLB_TEST_HTTP_REALLOC_WRAP
+static void test_http_response_buffer_allocation_failure(void)
+{
+    int ret;
+    struct test_ctx *ctx;
+    struct flb_http_client *c;
+    char *data;
+
+    ctx = test_ctx_create();
+    TEST_ASSERT(ctx != NULL);
+    c = flb_http_client(ctx->u_conn, FLB_HTTP_GET, "/", NULL, 0,
+                        "127.0.0.1", 80, NULL, FLB_HTTP_11);
+    TEST_ASSERT(c != NULL);
+    TEST_ASSERT(flb_http_buffer_size(c, 8192) == 0);
+    append_response_fragment(c, "HTTP/1.1 400 Bad Request\r\nContent-Length: 16384\r\n\r\n");
+    fill_response_buffer(c, 4095);
+    TEST_CHECK(flb_http_client_process_response_buffer(c) == FLB_HTTP_MORE);
+    TEST_CHECK(c->resp.status == 400);
+    ctx->u_conn->recycle = FLB_TRUE;
+
+    data = c->resp.data;
+    fail_realloc_for = data;
+    ret = flb_http_get_response_data(c, 0);
+    TEST_CHECK(fail_realloc_for == NULL);
+    fail_realloc_for = NULL;
+    TEST_CHECK(ret == FLB_HTTP_ERROR);
+    TEST_CHECK(c->resp.data == data && c->resp.data_size == 4096);
+    TEST_CHECK(c->resp.buffer_limit_reached == FLB_FALSE);
+    TEST_CHECK(flb_http_response_status_at_buffer_limit(c) == 0);
+    TEST_CHECK(ctx->u_conn->recycle == FLB_FALSE);
+
+    flb_http_client_destroy(c);
+    test_ctx_destroy(ctx);
+}
+#endif
 
 void test_http_response_header_lookup()
 {
@@ -1328,6 +1946,22 @@ TEST_LIST = {
     { "https_ipv6_zone_id_default_port_host_header", test_https_ipv6_zone_id_default_port_host_header},
     { "https_ipv6_zone_id_non_standard_port_host_header", test_https_ipv6_zone_id_non_standard_port_host_header},
     { "response_header_lookup", test_http_response_header_lookup},
+    { "response_buffer_limit_boundary", test_http_response_buffer_limit_boundary},
+    { "response_buffer_limit_framing", test_http_response_buffer_limit_framing},
+    { "response_buffer_limit_body_semantics", test_http_response_buffer_limit_body_semantics},
+    { "response_buffer_limit_chunked", test_http_response_buffer_limit_chunked},
+    { "response_buffer_limit_chunk_size_line", test_http_response_buffer_limit_chunk_size_line},
+    { "response_buffer_limit_chunk_size_boundaries", test_http_response_buffer_limit_chunk_size_boundaries},
+    { "response_buffer_limit_chunk_body", test_http_response_buffer_limit_chunk_body},
+#ifndef FLB_SYSTEM_WINDOWS
+    { "response_buffer_limit_chunk_size_reset", test_http_response_buffer_limit_chunk_size_reset},
+    { "response_buffer_limit_last_byte", test_http_response_buffer_limit_last_byte},
+    { "response_buffer_limit_eof", test_http_response_buffer_limit_eof},
+#endif
+    { "response_timeout_before_buffer_limit", test_http_response_timeout_before_buffer_limit},
+#ifdef FLB_TEST_HTTP_REALLOC_WRAP
+    { "response_buffer_allocation_failure", test_http_response_buffer_allocation_failure},
+#endif
     { "response_chunked_trailers", test_http_response_chunked_trailers},
     { "response_chunked_incremental", test_http_response_chunked_incremental},
     { "response_chunked_invalid_trailer", test_http_response_chunked_invalid_trailer},

@@ -337,6 +337,17 @@ if(TARGET flb-it-network_dns)
     ares_init_options=flb_test_ares_init_options)
 endif()
 
+if(TARGET flb-it-http_client AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+   CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  # Compile a private copy so realloc is wrapped even with the shared library.
+  target_sources(flb-it-http_client PRIVATE ${PROJECT_SOURCE_DIR}/src/flb_http_client.c)
+  target_compile_definitions(flb-it-http_client PRIVATE FLB_TEST_HTTP_REALLOC_WRAP)
+  target_link_options(flb-it-http_client PRIVATE "-Wl,--wrap=realloc")
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv")
+    target_link_options(flb-it-http_client PRIVATE "-Wl,--no-relax")
+  endif()
+endif()
+
 if(TARGET flb-it-input_chunk)
   set_tests_properties(flb-it-input_chunk PROPERTIES TIMEOUT 120)
 endif()

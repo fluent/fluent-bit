@@ -2076,6 +2076,12 @@ static int send_loki_payload(struct flb_loki *ctx,
             }
         }
     }
+    else if (flb_http_response_status_at_buffer_limit(c) == 400) {
+        flb_plg_error(ctx->ins, "%s:%i, HTTP status=400 Not retrying "
+                      "(response buffer limit reached)",
+                      ctx->tcp_host, ctx->tcp_port);
+        out_ret = FLB_ERROR;
+    }
     else {
         flb_plg_error(ctx->ins, "could not flush records to %s:%i (http_do=%i)",
                       ctx->tcp_host, ctx->tcp_port, ret);

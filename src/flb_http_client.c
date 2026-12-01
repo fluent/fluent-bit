@@ -32,6 +32,7 @@
 
 #define _GNU_SOURCE
 #include <errno.h>
+#include <limits.h>
 #include <string.h>
 
 #ifdef FLB_SYSTEM_WINDOWS
@@ -286,6 +287,7 @@ static inline void http_client_response_reset(struct flb_http_client *c)
     c->resp.content_length = -1;
     c->resp.chunked_encoding = FLB_FALSE;
     c->resp.connection_close = -1;
+    c->resp.invalid_chunk_size_line = FLB_FALSE;
     c->resp.chunked_trailer_pending = FLB_FALSE;
     c->resp.headers_end = NULL;
     c->resp.payload = NULL;
@@ -313,6 +315,90 @@ static char *chunked_line_end(char *buf, size_t length)
     }
 
     return NULL;
+}
+
+static const char *chunked_skip_whitespace(const char *cursor, const char *end)
+{
+    while (cursor < end && (*cursor == ' ' || *cursor == '\t')) {
+        cursor++;
+    }
+    return cursor;
+}
+
+static const char *chunked_extension_token_end(const char *start, const char *end)
+{
+    const char *cursor = start;
+
+    while (cursor < end && *cursor != ' ' && *cursor != '\t' &&
+           *cursor != ';' && *cursor != '=') {
+        cursor++;
+    }
+    if (flb_http_header_validate(start, cursor - start, "", 0) != 0) {
+        return NULL;
+    }
+    return cursor;
+}
+
+static const char *chunked_extension_value_end(const char *cursor, const char *end)
+{
+    if (cursor == end || *cursor != '"') {
+        return chunked_extension_token_end(cursor, end);
+    }
+
+    /* The chunk-size parser has already checked the allowed bytes. */
+    cursor++;
+    while (cursor < end && *cursor != '"') {
+        if (*cursor == '\\') {
+            cursor++;
+            if (cursor == end) {
+                return NULL;
+            }
+        }
+        cursor++;
+    }
+    return cursor == end ? NULL : cursor + 1;
+}
+
+/* Check the size line before CRLF for status verification only. */
+static int chunked_size_line_valid(const char *line, const char *end)
+{
+    const char *cursor;
+
+    cursor = line;
+    while (cursor < end && ((*cursor >= '0' && *cursor <= '9') ||
+                            (*cursor >= 'a' && *cursor <= 'f') ||
+                            (*cursor >= 'A' && *cursor <= 'F'))) {
+        cursor++;
+    }
+    if (cursor == line) {
+        return FLB_FALSE;
+    }
+    if (cursor == end) {
+        return FLB_TRUE;
+    }
+
+    /* Whitespace after the size is only allowed before an extension. */
+    cursor = chunked_skip_whitespace(cursor, end);
+    while (cursor < end && *cursor == ';') {
+        cursor = chunked_skip_whitespace(cursor + 1, end);
+        cursor = chunked_extension_token_end(cursor, end);
+        if (!cursor || cursor == end) {
+            return cursor != NULL;
+        }
+        cursor = chunked_skip_whitespace(cursor, end);
+        if (cursor == end || *cursor != '=') {
+            continue;
+        }
+
+        cursor = chunked_skip_whitespace(cursor + 1, end);
+        cursor = chunked_extension_value_end(cursor, end);
+        if (!cursor || cursor == end) {
+            return cursor != NULL;
+        }
+        cursor = chunked_skip_whitespace(cursor, end);
+    }
+
+    return FLB_FALSE;
 }
 
 static int chunked_trailer_store(struct flb_http_client *c,
@@ -377,7 +463,7 @@ static int chunked_trailer_block_size(char *buf, size_t length,
 }
 
 static int chunked_data_size(char *buf, size_t length,
-                             size_t *out_size)
+                             size_t *out_size, int *body_incomplete)
 {
     char   *cursor;
     char   *line_end;
@@ -479,8 +565,12 @@ static int chunked_data_size(char *buf, size_t length,
     }
 
     total_size += value + 2;
+    *out_size = total_size;
 
     if (length < total_size) {
+        if (body_incomplete) {
+            *body_incomplete = length < total_size - 2;
+        }
         return FLB_HTTP_MORE;
     }
 
@@ -491,8 +581,6 @@ static int chunked_data_size(char *buf, size_t length,
     if (line_end[2 + value] != '\r' || line_end[3 + value] != '\n') {
         return FLB_HTTP_ERROR;
     }
-
-    *out_size = total_size;
 
     return FLB_HTTP_OK;
 }
@@ -597,7 +685,7 @@ static int process_chunked_data(struct flb_http_client *c)
             return FLB_HTTP_OK;
         }
 
-        ret = chunked_data_size(cursor, available, &chunk_header_size);
+        ret = chunked_data_size(cursor, available, &chunk_header_size, NULL);
         if (ret != FLB_HTTP_OK) {
             if (found_full_chunk == FLB_TRUE && ret == FLB_HTTP_MORE) {
                 return FLB_HTTP_CHUNK_AVAILABLE;
@@ -608,6 +696,11 @@ static int process_chunked_data(struct flb_http_client *c)
         payload_end = chunked_line_end(cursor, available) + 2;
         chunk_size_line_length = payload_end - cursor;
 
+        if (!r->invalid_chunk_size_line &&
+            !chunked_size_line_valid(cursor, payload_end - 2)) {
+            /* The size line is removed below. Preserve its verification result. */
+            r->invalid_chunk_size_line = FLB_TRUE;
+        }
         consume_bytes(cursor, payload_end - cursor, available);
         r->data_len -= (payload_end - cursor);
         r->data[r->data_len] = '\0';
@@ -1393,6 +1486,123 @@ int flb_http_client_process_response_buffer(struct flb_http_client *c)
     return process_data(c);
 }
 
+/* Return a verified final status, or zero when the limited response is ambiguous. */
+int flb_http_response_status_at_buffer_limit(struct flb_http_client *c)
+{
+    int ret;
+    int status;
+    int content_length = -1;
+    int chunked = FLB_FALSE;
+    int body_incomplete = FLB_FALSE;
+    size_t length;
+    size_t capacity;
+    size_t chunk_size;
+    char *line;
+    char *end;
+    char *value;
+    char *p;
+    struct flb_http_client_response *r = &c->resp;
+
+    if (!r->buffer_limit_reached || !r->headers_end) {
+        return 0;
+    }
+
+    line = r->data;
+    end = chunked_line_end(line, r->headers_end - line);
+    if (!end || end - line < 13 || memcmp(line, "HTTP/1.", 7) != 0 ||
+        (line[7] != '0' && line[7] != '1') || line[8] != ' ' ||
+        line[9] < '2' || line[9] > '5' ||
+        line[10] < '0' || line[10] > '9' ||
+        line[11] < '0' || line[11] > '9' || line[12] != ' ') {
+        return 0;
+    }
+
+    status = (line[9] - '0') * 100 + (line[10] - '0') * 10 + line[11] - '0';
+    if (status != r->status || c->method == FLB_HTTP_HEAD ||
+        status == 204 || status == 304 ||
+        (c->method == FLB_HTTP_CONNECT && status / 100 == 2)) {
+        return 0;
+    }
+    for (p = line + 13; p < end; p++) {
+        if (((unsigned char) *p < 0x20 && *p != '\t') || *p == 0x7f) {
+            return 0;
+        }
+    }
+
+    /* The legacy parser's header lookup is permissive. Check full field names
+     * and require a single, unambiguous framing header for this decision. */
+    for (line = end + 2; line < r->headers_end - 2; line = end + 2) {
+        end = chunked_line_end(line, r->headers_end - line);
+        if (!end) {
+            return 0;
+        }
+
+        value = memchr(line, ':', end - line);
+        if (!value || flb_http_header_validate(line, value - line,
+                                               value + 1, end - value - 1) != 0) {
+            return 0;
+        }
+
+        length = value - line;
+        value++;
+        while (value < end && (*value == ' ' || *value == '\t')) {
+            value++;
+        }
+        p = end;
+        while (p > value && (p[-1] == ' ' || p[-1] == '\t')) {
+            p--;
+        }
+
+        if (length == 14 && strncasecmp(line, "Content-Length", length) == 0) {
+            if (content_length != -1 || chunked || value == p) {
+                return 0;
+            }
+            content_length = 0;
+            for (; value < p; value++) {
+                if (*value < '0' || *value > '9' ||
+                    content_length > (INT_MAX - (*value - '0')) / 10) {
+                    return 0;
+                }
+                content_length = content_length * 10 + (*value - '0');
+            }
+        }
+        else if (length == 17 &&
+                 strncasecmp(line, "Transfer-Encoding", length) == 0) {
+            if (content_length != -1 || chunked || r->data[7] != '1' ||
+                p - value != 7 || strncasecmp(value, "chunked", 7) != 0) {
+                return 0;
+            }
+            chunked = FLB_TRUE;
+        }
+    }
+
+    /* Include the final usable byte even when the read stops before using it. */
+    capacity = r->data_size - 1;
+    if (content_length > 0 && content_length == r->content_length &&
+        (size_t) content_length > capacity - (r->headers_end - r->data)) {
+        return status;
+    }
+    if (chunked && r->chunked_encoding && r->chunk_processed_end &&
+        !r->chunked_trailer_pending && !r->invalid_chunk_size_line) {
+        /*
+         * Require a parsed size for the current chunk with body bytes still
+         * outstanding. Pending sizes, delimiters, and trailers are ambiguous
+         * even after one or more chunks have been processed.
+         */
+        line = r->chunk_processed_end;
+        length = r->data_len - (line - r->data);
+        ret = chunked_data_size(line, length, &chunk_size, &body_incomplete);
+        /* For an incomplete body, chunk_size includes the trailing CRLF. */
+        if (ret == FLB_HTTP_MORE && body_incomplete &&
+            chunk_size - 2 > capacity - (line - r->data) &&
+            chunked_size_line_valid(line, chunked_line_end(line, length))) {
+            return status;
+        }
+    }
+
+    return 0;
+}
+
 static int http_header_push(struct flb_http_client *c, struct flb_kv *header)
 {
     char *tmp;
@@ -1888,6 +2098,7 @@ int flb_http_do_request(struct flb_http_client *c, size_t *bytes)
     size_t bytes_body = 0;
     char *tmp;
 
+    c->resp.buffer_limit_reached = FLB_FALSE;
     if (c->invalid_header) {
         return FLB_HTTP_ERROR;
     }
@@ -2015,6 +2226,7 @@ int flb_http_get_response_data(struct flb_http_client *c, size_t bytes_consumed)
     int timeout;
     int remaining;
 
+    c->resp.buffer_limit_reached = FLB_FALSE;
 #ifdef __EMSCRIPTEN__
     flb_error("[http_client] browser streaming responses are unsupported; use flb_http_do");
     return FLB_HTTP_ERROR;
@@ -2048,6 +2260,8 @@ int flb_http_get_response_data(struct flb_http_client *c, size_t bytes_consumed)
             ret = flb_http_buffer_increase(c, FLB_HTTP_DATA_CHUNK,
                                            &out_size);
             if (ret == -1) {
+                c->resp.buffer_limit_reached = c->resp.data_size_max != 0 &&
+                                               c->resp.data_size >= c->resp.data_size_max;
                 /*
                  * We could not allocate more space, let the caller handle
                  * this.
@@ -2154,6 +2368,7 @@ int flb_http_do(struct flb_http_client *c, size_t *bytes)
 {
     int ret;
 
+    c->resp.buffer_limit_reached = FLB_FALSE;
     if (c->test_mode == FLB_TRUE) {
         return flb_http_stub_response(c);
     }
