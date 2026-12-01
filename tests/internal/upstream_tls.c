@@ -1900,6 +1900,277 @@ void test_tls_sync_write_slow_progress_succeeds(void)
     flb_config_exit(config);
     flb_free(payload);
 }
+
+struct tls_subrecord_peer {
+    int fd;
+    size_t expected_bytes;
+    size_t received_bytes;
+    int payload_valid;
+    SSL_CTX *ssl_ctx;
+};
+
+static void *tls_subrecord_peer_thread(void *arg)
+{
+    int n;
+    int raw_n;
+    int buf_size;
+    unsigned char raw_buf[1024];
+    unsigned char plain_buf[4096];
+    size_t i;
+    BIO *rbio;
+    BIO *wbio;
+    SSL *ssl;
+    struct tls_subrecord_peer *peer;
+
+    peer = (struct tls_subrecord_peer *) arg;
+    buf_size = 4096;
+
+    ssl = SSL_new(peer->ssl_ctx);
+    if (ssl == NULL) {
+        return NULL;
+    }
+
+    SSL_set_fd(ssl, peer->fd);
+    if (SSL_accept(ssl) != 1) {
+        SSL_free(ssl);
+        return NULL;
+    }
+
+    setsockopt(peer->fd, SOL_SOCKET, SO_RCVBUF, &buf_size, sizeof(buf_size));
+
+    /*
+     * Switch reads to a memory BIO fed from paced raw recv() calls so the
+     * underlying socket genuinely drains 1 KiB every 100 ms instead of
+     * letting SSL_read() pull a full 16 KiB record at once and then idle.
+     */
+    rbio = BIO_new(BIO_s_mem());
+    wbio = BIO_new_socket(peer->fd, BIO_NOCLOSE);
+    if (rbio == NULL || wbio == NULL) {
+        BIO_free(rbio);
+        BIO_free(wbio);
+        SSL_free(ssl);
+        return NULL;
+    }
+    SSL_set_bio(ssl, rbio, wbio);
+
+    peer->payload_valid = FLB_TRUE;
+    while (peer->received_bytes < peer->expected_bytes) {
+        flb_time_msleep(100);
+        raw_n = recv(peer->fd, raw_buf, sizeof(raw_buf), 0);
+        if (raw_n <= 0) {
+            peer->payload_valid = FLB_FALSE;
+            break;
+        }
+
+        if (BIO_write(rbio, raw_buf, raw_n) != raw_n) {
+            peer->payload_valid = FLB_FALSE;
+            break;
+        }
+
+        while (peer->received_bytes < peer->expected_bytes) {
+            n = SSL_read(ssl, plain_buf, sizeof(plain_buf));
+            if (n > 0) {
+                for (i = 0; i < (size_t) n; i++) {
+                    if (plain_buf[i] != (unsigned char) ((peer->received_bytes + i) & 0xff)) {
+                        peer->payload_valid = FLB_FALSE;
+                        break;
+                    }
+                }
+                peer->received_bytes += (size_t) n;
+            }
+            else {
+                if (SSL_get_error(ssl, n) == SSL_ERROR_WANT_READ) {
+                    break;
+                }
+                peer->payload_valid = FLB_FALSE;
+                break;
+            }
+        }
+
+        if (peer->payload_valid == FLB_FALSE) {
+            break;
+        }
+    }
+
+    SSL_shutdown(ssl);
+    SSL_free(ssl);
+
+    return NULL;
+}
+
+/* Partial socket progress within a single 16 KiB TLS record must refresh the deadline. */
+void test_tls_sync_write_subrecord_progress_succeeds(void)
+{
+    int ret;
+    int flags;
+    int buf_size;
+    int pair[2];
+    size_t i;
+    size_t payload_len;
+    size_t written;
+    double elapsed;
+    char crt_file[4096];
+    char key_file[4096];
+    unsigned char *payload;
+    pthread_t peer_thread;
+    SSL_CTX *ssl_ctx;
+    struct flb_time start;
+    struct flb_time end;
+    struct flb_config *config;
+    struct flb_tls *tls;
+    struct flb_upstream *u;
+    struct flb_connection *conn;
+    struct tls_subrecord_peer peer;
+
+    payload_len = 32 * 1024;
+    buf_size = 4096;
+    written = 0;
+    memset(&peer, 0, sizeof(peer));
+
+    snprintf(crt_file, sizeof(crt_file), "%sdata/tls/proxy_stub_certificate.pem",
+             FLB_TESTS_DATA_PATH);
+    snprintf(key_file, sizeof(key_file), "%sdata/tls/proxy_stub_private_key.pem",
+             FLB_TESTS_DATA_PATH);
+
+    payload = flb_malloc(payload_len);
+    TEST_CHECK(payload != NULL);
+    if (payload == NULL) {
+        return;
+    }
+
+    for (i = 0; i < payload_len; i++) {
+        payload[i] = (unsigned char) (i & 0xff);
+    }
+
+    if (!TEST_CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0)) {
+        flb_free(payload);
+        return;
+    }
+
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+    ssl_ctx = SSL_CTX_new(SSLv23_server_method());
+#else
+    ssl_ctx = SSL_CTX_new(TLS_server_method());
+#endif
+    TEST_CHECK(ssl_ctx != NULL);
+    if (ssl_ctx == NULL) {
+        close(pair[0]);
+        close(pair[1]);
+        flb_free(payload);
+        return;
+    }
+
+    if (!TEST_CHECK(SSL_CTX_use_certificate_file(ssl_ctx, crt_file,
+                                                 SSL_FILETYPE_PEM) == 1 &&
+                    SSL_CTX_use_PrivateKey_file(ssl_ctx, key_file,
+                                                SSL_FILETYPE_PEM) == 1)) {
+        SSL_CTX_free(ssl_ctx);
+        close(pair[0]);
+        close(pair[1]);
+        flb_free(payload);
+        return;
+    }
+
+    config = flb_config_init();
+    TEST_CHECK(config != NULL);
+    if (config == NULL) {
+        SSL_CTX_free(ssl_ctx);
+        close(pair[0]);
+        close(pair[1]);
+        flb_free(payload);
+        return;
+    }
+
+    tls = flb_tls_create(FLB_TLS_CLIENT_MODE, FLB_FALSE, 0, NULL,
+                         NULL, NULL, NULL, NULL, NULL);
+    TEST_CHECK(tls != NULL);
+    if (tls == NULL) {
+        flb_config_exit(config);
+        SSL_CTX_free(ssl_ctx);
+        close(pair[0]);
+        close(pair[1]);
+        flb_free(payload);
+        return;
+    }
+
+    u = flb_upstream_create(config, "127.0.0.1", 443, FLB_IO_TLS, tls);
+    TEST_CHECK(u != NULL);
+    if (u == NULL) {
+        flb_tls_destroy(tls);
+        flb_config_exit(config);
+        SSL_CTX_free(ssl_ctx);
+        close(pair[0]);
+        close(pair[1]);
+        flb_free(payload);
+        return;
+    }
+
+    flb_stream_disable_async_mode(&u->base);
+    u->base.net.io_timeout = 1;
+
+    peer.fd = pair[1];
+    peer.expected_bytes = payload_len;
+    peer.ssl_ctx = ssl_ctx;
+
+    if (!TEST_CHECK(pthread_create(&peer_thread, NULL,
+                                   tls_subrecord_peer_thread, &peer) == 0)) {
+        flb_upstream_destroy(u);
+        flb_tls_destroy(tls);
+        flb_config_exit(config);
+        SSL_CTX_free(ssl_ctx);
+        close(pair[0]);
+        close(pair[1]);
+        flb_free(payload);
+        return;
+    }
+
+    conn = build_proxy_test_connection(u);
+    TEST_CHECK(conn != NULL);
+    if (conn != NULL) {
+        conn->fd = pair[0];
+        conn->event.fd = pair[0];
+        conn->net_error = -1;
+        conn->ts_connect_timeout = time(NULL) + 5;
+
+        ret = flb_tls_session_create(tls, conn, NULL);
+        TEST_CHECK(ret == 0);
+        if (ret == 0) {
+            setsockopt(conn->fd, SOL_SOCKET, SO_SNDBUF, &buf_size, sizeof(buf_size));
+
+            flb_time_get(&start);
+            ret = flb_io_net_write(conn, payload, payload_len, &written);
+            flb_time_get(&end);
+
+            TEST_CHECK(ret == (int) payload_len);
+            TEST_CHECK(written == payload_len);
+            TEST_CHECK(conn->net_error == -1);
+
+            elapsed = flb_time_to_double(&end) - flb_time_to_double(&start);
+            TEST_CHECK(elapsed >= 1.5);
+            TEST_MSG("sub-record slow TLS write of %zu bytes completed in %.3f seconds",
+                     written, elapsed);
+
+            flags = fcntl(conn->fd, F_GETFL, 0);
+            TEST_CHECK(flags != -1 && (flags & O_NONBLOCK) == 0);
+        }
+
+        destroy_proxy_test_connection(conn);
+    }
+    else {
+        close(pair[0]);
+    }
+
+    pthread_join(peer_thread, NULL);
+    close(pair[1]);
+    TEST_CHECK(peer.received_bytes == payload_len);
+    TEST_CHECK(peer.payload_valid == FLB_TRUE);
+
+    flb_upstream_destroy(u);
+    flb_tls_destroy(tls);
+    flb_config_exit(config);
+    SSL_CTX_free(ssl_ctx);
+    flb_free(payload);
+}
 #endif
 #endif
 
@@ -1930,6 +2201,7 @@ TEST_LIST = {
     {"proxy_connect_https_destination_nested_tls", test_proxy_connect_https_destination_nested_tls},
     {"tls_sync_write_stalled_peer_timeout", test_tls_sync_write_stalled_peer_timeout},
     {"tls_sync_write_slow_progress_succeeds", test_tls_sync_write_slow_progress_succeeds},
+    {"tls_sync_write_subrecord_progress_succeeds", test_tls_sync_write_subrecord_progress_succeeds},
 #endif
     {"crl_set_null_tls", test_crl_set_null_tls},
     {"crl_dispatch_success", test_crl_dispatch_success},
