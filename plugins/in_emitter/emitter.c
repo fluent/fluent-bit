@@ -117,6 +117,12 @@ static void em_chunk_destroy(struct flb_emitter *ctx, struct em_chunk *ec)
 
 static int is_queue_overlimit(struct flb_emitter *ctx, size_t append_size)
 {
+    /* Let the chunk layer enforce filesystem limits while it can accept data. */
+    if (ctx->ins->storage_type == FLB_STORAGE_FS &&
+        flb_input_buf_paused(ctx->ins) == FLB_FALSE) {
+        return FLB_FALSE;
+    }
+
     if (ctx->ins->mem_buf_limit == 0) {
         return FLB_FALSE;
     }
