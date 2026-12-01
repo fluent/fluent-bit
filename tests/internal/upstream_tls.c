@@ -12,9 +12,11 @@
 #include <fluent-bit/flb_kv.h>
 #include <fluent-bit/flb_sds.h>
 #include <fluent-bit/flb_output.h>
+#include <fluent-bit/flb_time.h>
 
 #include "flb_tests_internal.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -24,6 +26,7 @@
 #ifdef FLB_SYSTEM_WINDOWS
 #include <fluent-bit/flb_compat.h>
 #else
+#include <fcntl.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -1405,6 +1408,499 @@ void test_crl_dispatch_unsupported(void)
     TEST_CHECK(flb_tls_set_crl_file(&tls, "/whatever.pem") == 0);
     TEST_CHECK(mock.calls == 0);
 }
+
+struct tls_write_mock_ctx {
+    int calls;
+};
+
+static int tls_write_mock_net_write(struct flb_tls_session *session,
+                                    const void *data, size_t len)
+{
+    struct tls_write_mock_ctx *mock;
+
+    (void) data;
+    (void) len;
+
+    mock = (struct tls_write_mock_ctx *) session->ptr;
+    mock->calls++;
+
+    return -1;
+}
+
+void test_tls_sync_write_zero_len(void)
+{
+    int ret;
+    size_t written;
+    struct tls_write_mock_ctx mock = {0};
+    struct flb_tls_backend api = {0};
+    struct flb_tls tls = {0};
+    struct flb_tls_session session = {0};
+
+    api.net_write = tls_write_mock_net_write;
+    tls.api = &api;
+    session.tls = &tls;
+    session.ptr = &mock;
+
+    written = 42;
+    ret = flb_tls_net_write(&session, "", 0, &written);
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(written == 0);
+    TEST_CHECK(mock.calls == 0);
+}
+
+#ifdef FLB_TEST_HAVE_PROXY_STUB
+struct tls_write_test_server {
+    int listen_fd;
+    int port;
+    int release_pipe[2];
+    int stall_mode;
+    size_t expected_bytes;
+    size_t received_bytes;
+    int payload_valid;
+    SSL_CTX *ssl_ctx;
+    pthread_t thread;
+};
+
+static void *tls_write_test_server_thread(void *arg)
+{
+    int fd;
+    int n;
+    int buf_size;
+    char ch;
+    unsigned char buf[16384];
+    size_t i;
+    size_t batch;
+    SSL *ssl;
+    struct tls_write_test_server *srv;
+
+    srv = (struct tls_write_test_server *) arg;
+    buf_size = 4096;
+
+    fd = accept(srv->listen_fd, NULL, NULL);
+    if (fd < 0) {
+        return NULL;
+    }
+
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_size, sizeof(buf_size));
+
+    ssl = SSL_new(srv->ssl_ctx);
+    if (ssl == NULL) {
+        close(fd);
+        return NULL;
+    }
+
+    SSL_set_fd(ssl, fd);
+    if (SSL_accept(ssl) != 1) {
+        SSL_free(ssl);
+        close(fd);
+        return NULL;
+    }
+
+    if (srv->stall_mode == FLB_TRUE) {
+        /* Hold the peer socket open without draining until the test signals exit. */
+        while (read(srv->release_pipe[0], &ch, 1) < 0 && errno == EINTR) {
+        }
+    }
+    else {
+        srv->payload_valid = FLB_TRUE;
+        batch = 0;
+
+        while (srv->received_bytes < srv->expected_bytes) {
+            n = SSL_read(ssl, buf, sizeof(buf));
+            if (n <= 0) {
+                srv->payload_valid = FLB_FALSE;
+                break;
+            }
+
+            for (i = 0; i < (size_t) n; i++) {
+                if (buf[i] != (unsigned char) ((srv->received_bytes + i) & 0xff)) {
+                    srv->payload_valid = FLB_FALSE;
+                    break;
+                }
+            }
+
+            srv->received_bytes += (size_t) n;
+            batch += (size_t) n;
+
+            /* Pace reads so the transfer spans longer than io_timeout without stalling. */
+            if (batch >= 262144 && srv->received_bytes < srv->expected_bytes) {
+                flb_time_msleep(300);
+                batch = 0;
+            }
+        }
+    }
+
+    SSL_shutdown(ssl);
+    SSL_free(ssl);
+    close(fd);
+
+    return NULL;
+}
+
+static int start_tls_write_test_server(struct tls_write_test_server *srv,
+                                       const char *crt_file,
+                                       const char *key_file,
+                                       int stall_mode,
+                                       size_t expected_bytes)
+{
+    int fd;
+    int one;
+    int buf_size;
+    struct sockaddr_in addr;
+    socklen_t addr_len;
+
+    memset(srv, 0, sizeof(*srv));
+    srv->listen_fd = -1;
+    srv->release_pipe[0] = -1;
+    srv->release_pipe[1] = -1;
+    srv->stall_mode = stall_mode;
+    srv->expected_bytes = expected_bytes;
+    one = 1;
+    buf_size = 4096;
+
+    if (pipe(srv->release_pipe) != 0) {
+        return -1;
+    }
+
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        close(srv->release_pipe[0]);
+        close(srv->release_pipe[1]);
+        srv->release_pipe[0] = -1;
+        srv->release_pipe[1] = -1;
+        return -1;
+    }
+
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_size, sizeof(buf_size));
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+
+    if (bind(fd, (struct sockaddr *) &addr, sizeof(addr)) != 0 ||
+        listen(fd, 1) != 0) {
+        close(fd);
+        close(srv->release_pipe[0]);
+        close(srv->release_pipe[1]);
+        srv->release_pipe[0] = -1;
+        srv->release_pipe[1] = -1;
+        return -1;
+    }
+
+    addr_len = sizeof(addr);
+    if (getsockname(fd, (struct sockaddr *) &addr, &addr_len) != 0) {
+        close(fd);
+        close(srv->release_pipe[0]);
+        close(srv->release_pipe[1]);
+        srv->release_pipe[0] = -1;
+        srv->release_pipe[1] = -1;
+        return -1;
+    }
+
+    srv->listen_fd = fd;
+    srv->port = ntohs(addr.sin_port);
+
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+    srv->ssl_ctx = SSL_CTX_new(SSLv23_server_method());
+#else
+    srv->ssl_ctx = SSL_CTX_new(TLS_server_method());
+#endif
+    if (srv->ssl_ctx == NULL) {
+        close(fd);
+        close(srv->release_pipe[0]);
+        close(srv->release_pipe[1]);
+        srv->listen_fd = -1;
+        srv->release_pipe[0] = -1;
+        srv->release_pipe[1] = -1;
+        return -1;
+    }
+
+    if (SSL_CTX_use_certificate_file(srv->ssl_ctx, crt_file, SSL_FILETYPE_PEM) != 1 ||
+        SSL_CTX_use_PrivateKey_file(srv->ssl_ctx, key_file, SSL_FILETYPE_PEM) != 1) {
+        SSL_CTX_free(srv->ssl_ctx);
+        srv->ssl_ctx = NULL;
+        close(fd);
+        close(srv->release_pipe[0]);
+        close(srv->release_pipe[1]);
+        srv->listen_fd = -1;
+        srv->release_pipe[0] = -1;
+        srv->release_pipe[1] = -1;
+        return -1;
+    }
+
+    if (pthread_create(&srv->thread, NULL, tls_write_test_server_thread, srv) != 0) {
+        SSL_CTX_free(srv->ssl_ctx);
+        srv->ssl_ctx = NULL;
+        close(fd);
+        close(srv->release_pipe[0]);
+        close(srv->release_pipe[1]);
+        srv->listen_fd = -1;
+        srv->release_pipe[0] = -1;
+        srv->release_pipe[1] = -1;
+        return -1;
+    }
+
+    return 0;
+}
+
+static void stop_tls_write_test_server(struct tls_write_test_server *srv)
+{
+    char ch;
+
+    ch = 'x';
+    if (srv->release_pipe[1] >= 0) {
+        if (write(srv->release_pipe[1], &ch, 1) < 0) {
+            /* Ignore write errors during test teardown. */
+        }
+        close(srv->release_pipe[1]);
+        srv->release_pipe[1] = -1;
+    }
+
+    if (srv->listen_fd >= 0) {
+        shutdown(srv->listen_fd, SHUT_RDWR);
+        pthread_join(srv->thread, NULL);
+        close(srv->listen_fd);
+        srv->listen_fd = -1;
+    }
+
+    if (srv->release_pipe[0] >= 0) {
+        close(srv->release_pipe[0]);
+        srv->release_pipe[0] = -1;
+    }
+
+    if (srv->ssl_ctx != NULL) {
+        SSL_CTX_free(srv->ssl_ctx);
+        srv->ssl_ctx = NULL;
+    }
+}
+
+/* Synchronous TLS writes must time out when the peer stops reading. */
+void test_tls_sync_write_stalled_peer_timeout(void)
+{
+    int ret;
+    int flags;
+    int buf_size;
+    size_t payload_len;
+    size_t written;
+    double elapsed;
+    char crt_file[4096];
+    char key_file[4096];
+    unsigned char *payload;
+    struct flb_time start;
+    struct flb_time end;
+    struct flb_config *config;
+    struct flb_tls *tls;
+    struct flb_upstream *u;
+    struct flb_connection *conn;
+    struct tls_write_test_server srv;
+
+    payload_len = 2 * 1024 * 1024;
+    buf_size = 4096;
+    written = 0;
+
+    snprintf(crt_file, sizeof(crt_file), "%sdata/tls/proxy_stub_certificate.pem",
+             FLB_TESTS_DATA_PATH);
+    snprintf(key_file, sizeof(key_file), "%sdata/tls/proxy_stub_private_key.pem",
+             FLB_TESTS_DATA_PATH);
+
+    payload = flb_calloc(1, payload_len);
+    TEST_CHECK(payload != NULL);
+    if (payload == NULL) {
+        return;
+    }
+
+    if (!TEST_CHECK(start_tls_write_test_server(&srv, crt_file, key_file,
+                                                FLB_TRUE, 0) == 0)) {
+        flb_free(payload);
+        return;
+    }
+
+    config = flb_config_init();
+    TEST_CHECK(config != NULL);
+    if (config == NULL) {
+        stop_tls_write_test_server(&srv);
+        flb_free(payload);
+        return;
+    }
+
+    tls = flb_tls_create(FLB_TLS_CLIENT_MODE, FLB_FALSE, 0, NULL,
+                         NULL, NULL, NULL, NULL, NULL);
+    TEST_CHECK(tls != NULL);
+    if (tls == NULL) {
+        flb_config_exit(config);
+        stop_tls_write_test_server(&srv);
+        flb_free(payload);
+        return;
+    }
+
+    u = flb_upstream_create(config, "127.0.0.1", srv.port, FLB_IO_TLS, tls);
+    TEST_CHECK(u != NULL);
+    if (u == NULL) {
+        flb_tls_destroy(tls);
+        flb_config_exit(config);
+        stop_tls_write_test_server(&srv);
+        flb_free(payload);
+        return;
+    }
+
+    flb_stream_disable_async_mode(&u->base);
+    u->base.net.io_timeout = 1;
+
+    conn = build_proxy_test_connection(u);
+    TEST_CHECK(conn != NULL);
+    if (conn != NULL) {
+        conn->net_error = -1;
+        ret = flb_io_net_connect(conn, NULL);
+        TEST_CHECK(ret == 0);
+        if (ret == 0) {
+            setsockopt(conn->fd, SOL_SOCKET, SO_SNDBUF, &buf_size, sizeof(buf_size));
+
+            flb_time_get(&start);
+            ret = flb_io_net_write(conn, payload, payload_len, &written);
+            flb_time_get(&end);
+
+            TEST_CHECK(ret == -1);
+            TEST_CHECK(conn->net_error == ETIMEDOUT);
+            TEST_CHECK(errno == ETIMEDOUT);
+            TEST_CHECK(written > 0 && written < payload_len);
+
+            elapsed = flb_time_to_double(&end) - flb_time_to_double(&start);
+            TEST_CHECK(elapsed >= 0.5 && elapsed < 5.0);
+            TEST_MSG("stalled TLS write of %zu bytes returned after %.3f seconds",
+                     written, elapsed);
+
+            flags = fcntl(conn->fd, F_GETFL, 0);
+            TEST_CHECK(flags != -1 && (flags & O_NONBLOCK) == 0);
+        }
+
+        destroy_proxy_test_connection(conn);
+    }
+
+    stop_tls_write_test_server(&srv);
+    flb_upstream_destroy(u);
+    flb_tls_destroy(tls);
+    flb_config_exit(config);
+    flb_free(payload);
+}
+
+/* Continuous forward progress must refresh the idle write deadline. */
+void test_tls_sync_write_slow_progress_succeeds(void)
+{
+    int ret;
+    int flags;
+    int buf_size;
+    size_t i;
+    size_t payload_len;
+    size_t written;
+    double elapsed;
+    char crt_file[4096];
+    char key_file[4096];
+    unsigned char *payload;
+    struct flb_time start;
+    struct flb_time end;
+    struct flb_config *config;
+    struct flb_tls *tls;
+    struct flb_upstream *u;
+    struct flb_connection *conn;
+    struct tls_write_test_server srv;
+
+    payload_len = 2 * 1024 * 1024;
+    buf_size = 4096;
+    written = 0;
+
+    snprintf(crt_file, sizeof(crt_file), "%sdata/tls/proxy_stub_certificate.pem",
+             FLB_TESTS_DATA_PATH);
+    snprintf(key_file, sizeof(key_file), "%sdata/tls/proxy_stub_private_key.pem",
+             FLB_TESTS_DATA_PATH);
+
+    payload = flb_malloc(payload_len);
+    TEST_CHECK(payload != NULL);
+    if (payload == NULL) {
+        return;
+    }
+
+    for (i = 0; i < payload_len; i++) {
+        payload[i] = (unsigned char) (i & 0xff);
+    }
+
+    if (!TEST_CHECK(start_tls_write_test_server(&srv, crt_file, key_file,
+                                                FLB_FALSE, payload_len) == 0)) {
+        flb_free(payload);
+        return;
+    }
+
+    config = flb_config_init();
+    TEST_CHECK(config != NULL);
+    if (config == NULL) {
+        stop_tls_write_test_server(&srv);
+        flb_free(payload);
+        return;
+    }
+
+    tls = flb_tls_create(FLB_TLS_CLIENT_MODE, FLB_FALSE, 0, NULL,
+                         NULL, NULL, NULL, NULL, NULL);
+    TEST_CHECK(tls != NULL);
+    if (tls == NULL) {
+        flb_config_exit(config);
+        stop_tls_write_test_server(&srv);
+        flb_free(payload);
+        return;
+    }
+
+    u = flb_upstream_create(config, "127.0.0.1", srv.port, FLB_IO_TLS, tls);
+    TEST_CHECK(u != NULL);
+    if (u == NULL) {
+        flb_tls_destroy(tls);
+        flb_config_exit(config);
+        stop_tls_write_test_server(&srv);
+        flb_free(payload);
+        return;
+    }
+
+    flb_stream_disable_async_mode(&u->base);
+    u->base.net.io_timeout = 1;
+
+    conn = build_proxy_test_connection(u);
+    TEST_CHECK(conn != NULL);
+    if (conn != NULL) {
+        conn->net_error = -1;
+        ret = flb_io_net_connect(conn, NULL);
+        TEST_CHECK(ret == 0);
+        if (ret == 0) {
+            setsockopt(conn->fd, SOL_SOCKET, SO_SNDBUF, &buf_size, sizeof(buf_size));
+
+            flb_time_get(&start);
+            ret = flb_io_net_write(conn, payload, payload_len, &written);
+            flb_time_get(&end);
+
+            TEST_CHECK(ret == (int) payload_len);
+            TEST_CHECK(written == payload_len);
+            TEST_CHECK(conn->net_error == -1);
+
+            elapsed = flb_time_to_double(&end) - flb_time_to_double(&start);
+            TEST_CHECK(elapsed >= 1.0);
+            TEST_MSG("slow TLS write of %zu bytes completed in %.3f seconds",
+                     written, elapsed);
+
+            flags = fcntl(conn->fd, F_GETFL, 0);
+            TEST_CHECK(flags != -1 && (flags & O_NONBLOCK) == 0);
+        }
+
+        destroy_proxy_test_connection(conn);
+    }
+
+    stop_tls_write_test_server(&srv);
+    TEST_CHECK(srv.received_bytes == payload_len);
+    TEST_CHECK(srv.payload_valid == FLB_TRUE);
+
+    flb_upstream_destroy(u);
+    flb_tls_destroy(tls);
+    flb_config_exit(config);
+    flb_free(payload);
+}
+#endif
 #endif
 
 TEST_LIST = {
@@ -1432,11 +1928,14 @@ TEST_LIST = {
     {"proxy_connect_trusted_ca_succeeds", test_proxy_connect_trusted_ca_succeeds},
     {"proxy_connect_untrusted_ca_rejected", test_proxy_connect_untrusted_ca_rejected},
     {"proxy_connect_https_destination_nested_tls", test_proxy_connect_https_destination_nested_tls},
+    {"tls_sync_write_stalled_peer_timeout", test_tls_sync_write_stalled_peer_timeout},
+    {"tls_sync_write_slow_progress_succeeds", test_tls_sync_write_slow_progress_succeeds},
 #endif
     {"crl_set_null_tls", test_crl_set_null_tls},
     {"crl_dispatch_success", test_crl_dispatch_success},
     {"crl_dispatch_error", test_crl_dispatch_error},
     {"crl_dispatch_unsupported", test_crl_dispatch_unsupported},
+    {"tls_sync_write_zero_len", test_tls_sync_write_zero_len},
 #endif
     {0}
 };
