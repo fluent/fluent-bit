@@ -1049,26 +1049,41 @@ void test_http2_body_preallocation(void)
         "\x00\x00\x21\x01\x04\x00\x00\x00\x01"
         "\x82\x86\x84\x01\x09" "localhost"
         "\x0f\x10\x10" "application/grpc";
-    unsigned char frame[32];
+    unsigned char large_body[12 * 1024];
+    unsigned char frame[9 + sizeof(large_body)];
     struct {
         const char *body;
         size_t length;
         size_t limit;
         size_t capacity;
         int rejected;
+        size_t content_length;
     } cases[] = {
-        {"\0\0\0\0\0\0\0\0\0\1x", 11, 64, 11, FLB_FALSE},
-        {"\0\0\0\0\1x\0\0\0\0\2yz", 13, 64, 13, FLB_FALSE},
-        {"\0\0\0\0\x20x", 6, 64, 37, FLB_FALSE},
-        {"\0", 1, 64, 1, FLB_FALSE},
-        {"\0\0\0\0\x3b", 5, 64, 64, FLB_FALSE},
-        {"\0\0\0\0\x3c", 5, 64, 0, FLB_TRUE},
-        {"\0\xff\xff\xff\xff", 5, 64, 0, FLB_TRUE},
-        {"\0\0\0\0\0xxxx", 9, 8, 0, FLB_TRUE}
+        {"\0\0\0\0\0\0\0\0\0\1x", 11, 64, 11, FLB_FALSE, 0},
+        {"\0\0\0\0\1x\0\0\0\0\2yz", 13, 64, 13, FLB_FALSE, 0},
+        {"\0\0\0\0\x20x", 6, 64, 37, FLB_FALSE, 0},
+        {"\0", 1, 64, 1, FLB_FALSE, 0},
+        {"\0\0\0\0\x3b", 5, 64, 64, FLB_FALSE, 0},
+        {"\0\0\0\0\x3c", 5, 64, 0, FLB_TRUE, 0},
+        {"\0\xff\xff\xff\xff", 5, 64, 0, FLB_TRUE, 0},
+        {"\0\0\0\0\0xxxx", 9, 8, 0, FLB_TRUE, 0},
+        {"\0\0\0\x27\xfa", 5, 65536, 10239, FLB_FALSE, 0},
+        {"\0\0\0\x27\xfb", 5, 65536, 10240, FLB_FALSE, 0},
+        {"\0\0\0\x27\xfc", 5, 65536, 10240, FLB_FALSE, 0},
+        {"\0\0\0\xff\xfb", 5, 65536, 10240, FLB_FALSE, 0},
+        {"\0\0\0\xff\xfc", 5, 65536, 0, FLB_TRUE, 0},
+        {"\0", 1, 65536, 10239, FLB_FALSE, 10239},
+        {"\0", 1, 65536, 10240, FLB_FALSE, 10240},
+        {"\0", 1, 65536, 10240, FLB_FALSE, 10241},
+        {"\0", 1, 65536, 10240, FLB_FALSE, 65536},
+        {"\0", 1, 65536, 0, FLB_TRUE, 65537},
+        {(const char *) large_body, sizeof(large_body), 65536, sizeof(large_body), FLB_FALSE, 0},
+        {(const char *) large_body, sizeof(large_body), 65536, sizeof(large_body), FLB_FALSE, 65536}
     };
     size_t index;
     int result;
 
+    memset(large_body, 0, sizeof(large_body));
     memset(&server, 0, sizeof(server));
     for (index = 0; index < sizeof(cases) / sizeof(cases[0]); index++) {
         server.buffer_max_size = cases[index].limit;
@@ -1079,9 +1094,11 @@ void test_http2_body_preallocation(void)
         TEST_ASSERT(result == HTTP_SERVER_SUCCESS);
         stream = nghttp2_session_get_stream_user_data(session->http2.inner_session, 1);
         TEST_ASSERT(stream != NULL);
+        stream->request.content_length = cases[index].content_length;
 
         memset(frame, 0, 9);
-        frame[2] = cases[index].length;
+        frame[1] = (cases[index].length >> 8) & 0xff;
+        frame[2] = cases[index].length & 0xff;
         frame[8] = 1;
         memcpy(frame + 9, cases[index].body, cases[index].length);
         result = flb_http2_server_session_ingest(&session->http2, frame, 9 + cases[index].length);
@@ -1095,6 +1112,21 @@ void test_http2_body_preallocation(void)
             TEST_CHECK(cfl_sds_len(stream->request.body) == cases[index].length);
             TEST_CHECK(cfl_sds_alloc(stream->request.body) == cases[index].capacity);
             TEST_CHECK(memcmp(stream->request.body, cases[index].body, cases[index].length) == 0);
+            if (cases[index].capacity == HTTP_SERVER_INITIAL_BUFFER_SIZE &&
+                (cases[index].content_length == 0 ||
+                 cases[index].content_length >= cases[index].length + sizeof(large_body))) {
+                frame[1] = (sizeof(large_body) >> 8) & 0xff;
+                frame[2] = sizeof(large_body) & 0xff;
+                memcpy(frame + 9, large_body, sizeof(large_body));
+                result = flb_http2_server_session_ingest(&session->http2, frame, sizeof(frame));
+                TEST_CHECK_(result == HTTP_SERVER_SUCCESS, "growth case %zu", index);
+                TEST_CHECK(cfl_sds_len(stream->request.body) ==
+                           cases[index].length + sizeof(large_body));
+                TEST_CHECK(cfl_sds_alloc(stream->request.body) == 2 * HTTP_SERVER_INITIAL_BUFFER_SIZE);
+                TEST_CHECK(memcmp(stream->request.body, cases[index].body, cases[index].length) == 0);
+                TEST_CHECK(memcmp(stream->request.body + cases[index].length,
+                                  large_body, sizeof(large_body)) == 0);
+            }
         }
         flb_http_server_session_destroy(session);
     }
