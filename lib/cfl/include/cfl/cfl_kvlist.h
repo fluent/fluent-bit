@@ -49,6 +49,9 @@ struct cfl_kvlist {
     struct cfl_array   *parent_array;
     struct cfl_kvlist  *parent_kvlist;
     struct cfl_arena *arena;
+
+    /* deepest chain of containers this one has held: see struct cfl_array */
+    size_t              nesting;
 };
 
 struct cfl_kvlist *cfl_kvlist_create();
@@ -167,9 +170,23 @@ int cfl_kvlist_remove(struct cfl_kvlist *kvlist, char *name);
 int cfl_kvlist_remove_ex(struct cfl_kvlist *kvlist, char *name,
                          enum cfl_kvlist_match_mode mode);
 void cfl_kvpair_destroy(struct cfl_kvpair *pair);
+
+/*
+ * Detach the value of a pair and hand it to the caller. The pair stays in
+ * its list without a value: a fetch of its key returns NULL although the key
+ * is still counted and found. Give the pair a new owner for the value right
+ * away, or destroy it with cfl_kvpair_destroy().
+ */
 struct cfl_variant *cfl_kvpair_take_value(struct cfl_kvpair *pair);
 int cfl_kvpair_key_set_s(struct cfl_kvpair *pair,
                          char *key, size_t key_size);
+
+/*
+ * Rename the first pair whose key is exactly 'old_key', which is the pair a
+ * case-sensitive fetch returns. It fails when a pair already has exactly
+ * 'new_key'. Both comparisons are byte by byte: a key that differs only in
+ * case is another key here, while the default fetch ignores case.
+ */
 int cfl_kvlist_rename_s(struct cfl_kvlist *list,
                         char *old_key, size_t old_key_size,
                         char *new_key, size_t new_key_size);

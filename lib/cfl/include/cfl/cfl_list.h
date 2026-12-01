@@ -239,6 +239,11 @@ static inline void cfl_list_cat(struct cfl_list *list, struct cfl_list *head)
         return;
     }
 
+    /* nothing to move, and the links of an empty list point at itself */
+    if (list->next == list) {
+        return;
+    }
+
     last = head->prev;
     last->next = list->next;
     list->next->prev = last;

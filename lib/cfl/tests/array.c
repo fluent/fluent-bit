@@ -21,6 +21,9 @@
 #include <float.h>
 #include <math.h>
 
+#include <stdio.h>
+#include <cfl/cfl_container.h>
+
 #include "cfl_tests_internal.h"
 
 static void create()
@@ -589,7 +592,97 @@ static void null_inputs()
     TEST_CHECK(ret == -1);
 }
 
+/* Arrays nested one inside the other, deepest first or root first. */
+static size_t nest_bottom_up(struct cfl_array **out)
+{
+    size_t depth;
+    struct cfl_array *inner;
+    struct cfl_array *outer;
+
+    inner = cfl_array_create(1);
+    for (depth = 1; depth < 2000; depth++) {
+        outer = cfl_array_create(1);
+        if (inner == NULL || outer == NULL) {
+            break;
+        }
+        if (cfl_array_append_array(outer, inner) != 0) {
+            /* a rejected value stays with the caller */
+            cfl_array_destroy(outer);
+            break;
+        }
+        inner = outer;
+    }
+    *out = inner;
+
+    return depth;
+}
+
+static size_t nest_top_down(struct cfl_array **out)
+{
+    size_t depth;
+    struct cfl_array *parent;
+    struct cfl_array *child;
+
+    parent = cfl_array_create(1);
+    *out = parent;
+    for (depth = 1; depth < 2000; depth++) {
+        child = cfl_array_create(1);
+        if (parent == NULL || child == NULL) {
+            break;
+        }
+        if (cfl_array_append_array(parent, child) != 0) {
+            cfl_array_destroy(child);
+            break;
+        }
+        parent = child;
+    }
+
+    return depth;
+}
+
+/*
+ * A graph has the same depth limit whichever way it is built, so destroying
+ * or printing it never recurses deeper than that.
+ */
+static void nesting_limit(void)
+{
+    size_t bottom_up;
+    size_t top_down;
+    struct cfl_array *first;
+    struct cfl_array *second;
+    struct cfl_array *shallow;
+    struct cfl_array outsider;
+    FILE *fp;
+
+    bottom_up = nest_bottom_up(&first);
+    top_down = nest_top_down(&second);
+    TEST_CHECK(bottom_up < 2000);
+    TEST_CHECK(bottom_up == top_down);
+    TEST_MSG("bottom-up %zu, top-down %zu", bottom_up, top_down);
+
+    /* a walk of the deepest graph does not mistake its depth for a match */
+    TEST_CHECK(cfl_container_array_contains_array(first, &outsider) == CFL_FALSE);
+    TEST_CHECK(cfl_container_array_contains_array(second, &outsider) == CFL_FALSE);
+
+    /* two graphs that fit on their own do not fit one inside the other */
+    shallow = cfl_array_create(1);
+    TEST_CHECK(shallow != NULL);
+    TEST_CHECK(cfl_array_append_array(shallow, first) != 0);
+    cfl_array_destroy(shallow);
+
+    fp = tmpfile();
+    TEST_CHECK(fp != NULL);
+    if (fp != NULL) {
+        TEST_CHECK(cfl_array_print(fp, first) >= 0);
+        fclose(fp);
+    }
+
+    cfl_array_destroy(first);
+    cfl_array_destroy(second);
+}
+
 TEST_LIST = {
+    {"nesting_limit", nesting_limit},
     {"create",              create},
     {"resizable",           resizable},
     {"append_string",       append_string},

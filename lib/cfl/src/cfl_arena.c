@@ -352,11 +352,18 @@ static void *arena_allocate_slow(struct cfl_arena *arena, size_t size,
                                  size_t alignment)
 {
     struct cfl_arena_chunk *chunk;
+    struct cfl_arena_chunk *tail;
     size_t offset;
     size_t remainder;
     size_t capacity;
     void *result;
 
+    /*
+     * The chunks after the current one are only the ones a reset kept: a new
+     * chunk goes to the end of the list, so a request that needs one does
+     * not look again at every chunk that is already full.
+     */
+    tail = NULL;
     chunk = arena->current;
     while (chunk != NULL) {
         offset = chunk->used;
@@ -374,6 +381,7 @@ static void *arena_allocate_slow(struct cfl_arena *arena, size_t size,
             arena->bytes_used += size;
             return result;
         }
+        tail = chunk;
         chunk = chunk->next;
     }
 
@@ -391,10 +399,15 @@ static void *arena_allocate_slow(struct cfl_arena *arena, size_t size,
         return NULL;
     }
 
-    chunk->next = arena->head;
+    chunk->next = NULL;
     chunk->capacity = capacity;
     chunk->used = size;
-    arena->head = chunk;
+    if (tail != NULL) {
+        tail->next = chunk;
+    }
+    else {
+        arena->head = chunk;
+    }
     arena->current = chunk;
     arena->bytes_reserved += capacity +
                              sizeof(struct cfl_arena_chunk);
