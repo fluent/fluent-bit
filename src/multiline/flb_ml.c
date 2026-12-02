@@ -18,6 +18,7 @@
  */
 
 #include <fluent-bit/flb_info.h>
+#include <fluent-bit/flb_input.h>
 #include <fluent-bit/flb_mem.h>
 #include <fluent-bit/flb_log.h>
 #include <fluent-bit/flb_regex.h>
@@ -97,9 +98,9 @@ int flb_ml_type_lookup(char *str)
     return type;
 }
 
-void flb_ml_flush_parser_instance(struct flb_ml *ml,
-                                  struct flb_ml_parser_ins *parser_i,
-                                  uint64_t stream_id, int forced_flush)
+static void flush_parser_instance(struct flb_ml_parser_ins *parser_i,
+                                  uint64_t stream_id, int forced_flush,
+                                  struct flb_input_instance *input)
 {
     struct mk_list *head;
     struct mk_list *head_group;
@@ -114,13 +115,25 @@ void flb_ml_flush_parser_instance(struct flb_ml *ml,
 
         /* Iterate stream groups */
         mk_list_foreach(head_group, &mst->groups) {
+            /* Flushing the preceding group may have paused the input. */
+            if (input && flb_input_paused(input) == FLB_TRUE) {
+                return;
+            }
             group = mk_list_entry(head_group, struct flb_ml_stream_group, _head);
             flb_ml_flush_stream_group(parser_i->ml_parser, mst, group, forced_flush);
         }
     }
 }
 
-void flb_ml_flush_pending(struct flb_ml *ml, uint64_t now, int forced_flush)
+void flb_ml_flush_parser_instance(struct flb_ml *ml,
+                                  struct flb_ml_parser_ins *parser_i,
+                                  uint64_t stream_id, int forced_flush)
+{
+    flush_parser_instance(parser_i, stream_id, forced_flush, NULL);
+}
+
+static void flush_pending(struct flb_ml *ml, uint64_t now,
+                          struct flb_input_instance *input)
 {
     struct mk_list *head;
     struct flb_ml_parser_ins *parser_i;
@@ -135,7 +148,7 @@ void flb_ml_flush_pending(struct flb_ml *ml, uint64_t now, int forced_flush)
     /* iterate group parser instances */
     mk_list_foreach(head, &group->parsers) {
         parser_i = mk_list_entry(head, struct flb_ml_parser_ins, _head);
-        flb_ml_flush_parser_instance(ml, parser_i, 0, forced_flush);
+        flush_parser_instance(parser_i, 0, FLB_TRUE, input);
     }
 }
 
@@ -144,7 +157,7 @@ void flb_ml_flush_pending_now(struct flb_ml *ml)
     uint64_t now;
 
     now = time_ms_now();
-    flb_ml_flush_pending(ml, now, FLB_TRUE);
+    flush_pending(ml, now, NULL);
 }
 
 static void cb_ml_flush_timer(struct flb_config *ctx, void *data)
@@ -161,7 +174,7 @@ static void cb_ml_flush_timer(struct flb_config *ctx, void *data)
      * Iterate over all streams and groups and for a flush for expired groups
      * which has not flushed in the last N milliseconds.
      */
-    flb_ml_flush_pending(ml, now, FLB_TRUE);
+    flush_pending(ml, now, ml->auto_flush_input);
 }
 
 int flb_ml_register_context(struct flb_ml_stream_group *group,
