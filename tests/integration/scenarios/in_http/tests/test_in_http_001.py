@@ -10,9 +10,11 @@ import time
 
 import pytest
 import requests
+import yaml
 from flask import Response
 
 from server.http_server import MOCK_JWKS_BODY, app, data_storage, http_server_run
+from utils.fluent_bit_manager import FluentBitStartupError
 from utils.http_matrix import PROTOCOL_CASES, run_curl_request
 from utils.oauth2 import duplicate_header_token, duplicate_jwks_body, track_jwks_requests
 from utils.input_pause_resume import (
@@ -737,6 +739,56 @@ def test_in_http_health_endpoint(case):
         "I can only show you the door. You're the one that has to walk through it."
     )
     assert payload["timestamp"].endswith("Z")
+
+
+@pytest.mark.parametrize("plugin", ["http", "opentelemetry"])
+@pytest.mark.parametrize("policy,error", [
+    ({}, "requires a non-empty oauth2.allowed_audience"),
+    ({"oauth2.allowed_audience": ""}, "oauth2.allowed_audience"),
+    ({"oauth2.allowed_audience": "audience", "oauth2.allow_any_audience": True},
+     "configure only one of oauth2.allowed_audience and oauth2.allow_any_audience"),
+])
+def test_oauth2_audience_startup(tmp_path, plugin, policy, error):
+    config = {
+        "pipeline": {
+            "inputs": [{
+                "name": plugin, "oauth2.validate": True, "oauth2.issuer": "issuer",
+                "oauth2.jwks_url": "http://127.0.0.1/keys", **policy,
+            }],
+            "outputs": [{"name": "null", "match": "*"}],
+        },
+    }
+    path = tmp_path / "oauth.yaml"
+    path.write_text(yaml.safe_dump(config))
+    service = FluentBitTestService(str(path))
+    with pytest.raises(FluentBitStartupError, match=r"exited early with code [1-9][0-9]*\."):
+        service.start()
+    assert error in Path(service.flb.log_file).read_text()
+
+
+@pytest.mark.parametrize("policy,expected_status", [
+    ({"oauth2.allowed_audience": "different-service"}, 401),
+    ({"oauth2.allow_any_audience": True}, 201),
+])
+def test_in_http_oauth2_audience_policy(tmp_path, policy, expected_status):
+    source = Path(__file__).resolve().parents[1] / "config" / "in_http_oauth2.yaml"
+    config = yaml.safe_load(source.read_text())
+    input_config = config["pipeline"]["inputs"][0]
+    del input_config["oauth2.allowed_audience"]
+    input_config.update(policy)
+    path = tmp_path / "oauth.yaml"
+    path.write_text(yaml.safe_dump(config))
+    service = Service(str(path))
+    service.start()
+    try:
+        response = requests.post(f"http://127.0.0.1:{service.flb_listener_port}/",
+                                 json={"message": "audience test"},
+                                 headers={"Authorization": f"Bearer {MOCK_VALID_JWT}"}, timeout=10)
+        assert response.status_code == expected_status
+    finally:
+        service.stop()
+    if policy.get("oauth2.allow_any_audience"):
+        assert "tokens for other audiences may be accepted" in Path(service.flb.log_file).read_text()
 
 
 def test_in_http_oauth2_requires_bearer_token():
