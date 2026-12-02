@@ -440,7 +440,7 @@ static void test_service_principal_refresh_after_unauthorized(void)
     ctx.ins = ins;
     ctx.atype = AZURE_BLOB_AUTH_SERVICE_PRINCIPAL;
     if (!TEST_CHECK(pthread_mutex_init(&ctx.token_mutex, NULL) == 0)) {
-        goto stop_server;
+        goto cleanup_output;
     }
     oauth2.enabled = FLB_TRUE;
     oauth2.auth_method = FLB_OAUTH2_AUTH_METHOD_POST;
@@ -480,6 +480,7 @@ static void test_service_principal_refresh_after_unauthorized(void)
             TEST_CHECK(azb_http_do(&ctx, client, &bytes) == 0);
             TEST_CHECK(client->resp.status == status[index]);
         }
+        flb_sds_destroy(header);
         flb_http_client_destroy(client);
         flb_upstream_conn_release(connection);
     }
@@ -489,6 +490,8 @@ cleanup_oauth:
     flb_oauth2_destroy(ctx.o);
 cleanup_mutex:
     pthread_mutex_destroy(&ctx.token_mutex);
+cleanup_output:
+    flb_output_instance_destroy(ins);
 stop_server:
     mk_stop(server);
     TEST_CHECK(mock.token_requests == 3);
