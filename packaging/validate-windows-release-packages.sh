@@ -3,7 +3,8 @@ set -euo pipefail
 
 # Usage: validate-windows-release-packages.sh VERSION [PACKAGE_DIRECTORY]
 # Require nonempty Windows packages and exactly one matching checksum record
-# per package, then verify the contents. ARM64 is optional for older releases.
+# per package, then verify the contents. MSI and ARM64 packages may be absent
+# in older releases.
 
 RELEASE_VERSION=${1:?Usage: validate-windows-release-packages.sh VERSION [PACKAGE_DIRECTORY]}
 SOURCE_DIR=${2:-.}
@@ -15,7 +16,11 @@ if compgen -G "fluent-bit-${RELEASE_VERSION}-winarm64.*" > /dev/null; then
     architectures+=(winarm64)
 fi
 for arch in "${architectures[@]}"; do
-    for extension in exe zip; do
+    extensions=(exe zip)
+    if [[ -e "fluent-bit-${RELEASE_VERSION}-${arch}.msi" ]]; then
+        extensions+=(msi)
+    fi
+    for extension in "${extensions[@]}"; do
         package="fluent-bit-${RELEASE_VERSION}-${arch}.${extension}"
         if [[ ! -s "$package" || ! -s "$package.sha256" ]]; then
             echo "ERROR: Missing Windows release artifact: $package or $package.sha256." >&2
