@@ -8,6 +8,8 @@ WORKDIR /app
 
 COPY Gemfile Gemfile.lock .pre-commit-config.yaml ./
 
+# Preserve the upstream mruby development image's dependency selection.
+# hadolint ignore=DL3013
 RUN bundle install && pip3 install --no-cache-dir pre-commit && git init . && pre-commit install-hooks
 
 COPY . .
