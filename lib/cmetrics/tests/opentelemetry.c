@@ -4006,7 +4006,92 @@ static void test_otlp_restore_keeps_unbound_legacy_points(void)
     cmt_destroy(ctx);
 }
 
+static void test_resource_expansion_budget(void)
+{
+    Opentelemetry__Proto__Collector__Metrics__V1__ExportMetricsServiceRequest request;
+    Opentelemetry__Proto__Metrics__V1__ResourceMetrics group;
+    Opentelemetry__Proto__Metrics__V1__ScopeMetrics scope;
+    Opentelemetry__Proto__Metrics__V1__ResourceMetrics *groups[] = {&group, &group};
+    Opentelemetry__Proto__Metrics__V1__ScopeMetrics *scopes[] = {&scope, &scope};
+    Opentelemetry__Proto__Resource__V1__Resource resource;
+    Opentelemetry__Proto__Common__V1__AnyValue value;
+    Opentelemetry__Proto__Common__V1__KeyValue attribute;
+    Opentelemetry__Proto__Common__V1__KeyValue *attributes[] = {&attribute};
+    struct cmt_decode_opentelemetry_options options = CMT_DECODE_OPENTELEMETRY_OPTIONS_INIT;
+    struct cfl_list contexts;
+    size_t url_size = 1024 * 1024;
+    size_t size;
+    size_t offset;
+    char *url;
+    char *buffer;
+    int result;
+    int extra;
+
+    opentelemetry__proto__collector__metrics__v1__export_metrics_service_request__init(&request);
+    opentelemetry__proto__metrics__v1__resource_metrics__init(&group);
+    opentelemetry__proto__metrics__v1__scope_metrics__init(&scope);
+    request.resource_metrics = groups;
+    request.n_resource_metrics = 2;
+    group.scope_metrics = scopes;
+    group.n_scope_metrics = 2;
+    opentelemetry__proto__resource__v1__resource__init(&resource);
+    opentelemetry__proto__common__v1__key_value__init(&attribute);
+    opentelemetry__proto__common__v1__any_value__init(&value);
+    value.value_case = OPENTELEMETRY__PROTO__COMMON__V1__ANY_VALUE__VALUE_STRING_VALUE;
+    value.string_value = "v";
+    attribute.key = "k";
+    attribute.value = &value;
+    resource.attributes = attributes;
+    resource.n_attributes = 1;
+    group.resource = &resource;
+    url_size -= protobuf_c_message_get_packed_size(&resource.base);
+    url = malloc(url_size + 1);
+    TEST_ASSERT(url != NULL);
+    memset(url, 'x', url_size);
+    url[url_size] = '\0';
+    group.schema_url = url;
+
+    /* Both groups fit exactly. Growing each attribute by one byte exceeds the sum. */
+    for (extra = 0; extra <= 1; extra++) {
+        value.string_value = extra == 0 ? "v" : "vv";
+        size = protobuf_c_message_get_packed_size(&request.base);
+        buffer = malloc(size);
+        TEST_ASSERT(buffer != NULL);
+        protobuf_c_message_pack(&request.base, (unsigned char *) buffer);
+        offset = 0;
+        result = cmt_decode_opentelemetry_create(&contexts, buffer, size, &offset);
+        if (extra == 0) {
+            TEST_CHECK(result == CMT_DECODE_OPENTELEMETRY_SUCCESS);
+            TEST_CHECK(cfl_list_size(&contexts) == 4);
+        }
+        else {
+            TEST_CHECK(result == CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR);
+            TEST_CHECK(cfl_list_is_empty(&contexts));
+        }
+        cmt_decode_opentelemetry_destroy(&contexts);
+        TEST_CHECK(cmt_decode_opentelemetry_set_resource_budget(&options, 0) ==
+                   CMT_DECODE_OPENTELEMETRY_SUCCESS);
+        offset = 0;
+        result = cmt_decode_opentelemetry_create_with_options(&contexts, buffer, size, &offset, &options);
+        TEST_CHECK(result == CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR);
+        TEST_CHECK(cfl_list_is_empty(&contexts));
+        cmt_decode_opentelemetry_destroy(&contexts);
+
+        TEST_CHECK(cmt_decode_opentelemetry_set_resource_budget(
+                       &options, CMT_DECODE_OPENTELEMETRY_DEFAULT_RESOURCE_BUDGET + 2) ==
+                   CMT_DECODE_OPENTELEMETRY_SUCCESS);
+        offset = 0;
+        result = cmt_decode_opentelemetry_create_with_options(&contexts, buffer, size, &offset, &options);
+        TEST_CHECK(result == CMT_DECODE_OPENTELEMETRY_SUCCESS);
+        TEST_CHECK(cfl_list_size(&contexts) == 4);
+        cmt_decode_opentelemetry_destroy(&contexts);
+        free(buffer);
+    }
+    free(url);
+}
+
 TEST_LIST = {
+    {"resource_expansion_budget", test_resource_expansion_budget},
     {"otlp_restore_binds_points_by_identity", test_otlp_restore_binds_points_by_identity},
     {"otlp_restore_drops_stale_observation", test_otlp_restore_drops_stale_observation},
     {"otlp_restore_drops_changed_value", test_otlp_restore_drops_changed_value},
