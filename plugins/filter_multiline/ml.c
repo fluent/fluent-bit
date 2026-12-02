@@ -18,6 +18,8 @@
  */
 
 #include <fluent-bit/flb_input.h>
+#include <fluent-bit/flb_input_chunk.h>
+#include <fluent-bit/flb_router.h>
 #include <fluent-bit/flb_plugin.h>
 #include <fluent-bit/flb_processor.h>
 #include <fluent-bit/flb_filter_plugin.h>
@@ -37,6 +39,17 @@
 #include "ml.h"
 #include "ml_concat.h"
 
+#define ML_OUTPUT_PUBLISH_INTERVAL_MS 25
+#define ML_MIN_FLUSH_MS 500
+
+struct ml_output_record {
+    struct ml_stream *stream;
+    size_t size;
+    struct mk_list _head;
+    char data[];
+};
+
+static void flush_output_records(struct ml_ctx *ctx, int shutdown);
 static struct ml_stream *get_by_id(struct ml_ctx *ctx, uint64_t stream_id);
 static void flush_pending_partial_messages(struct ml_ctx *ctx);
 
@@ -80,6 +93,11 @@ static void cb_emitter_pause(void *data, struct flb_config *config)
         return;
     }
 
+    if (ctx->output_unit != NULL) {
+        flush_output_records(ctx, FLB_TRUE);
+        return;
+    }
+
     /*
      * Close the parser path before flushing. Normal ingestion remains
      * lock-free; only shutdown waits for callbacks already concatenating.
@@ -107,6 +125,7 @@ static int emitter_create(struct ml_ctx *ctx)
     int ret;
     void *emitter_data;
     struct flb_input_instance *ins;
+    struct flb_processor *processor;
 
     ret = flb_input_name_exists(ctx->emitter_name, ctx->config);
     if (ret == FLB_TRUE) {
@@ -174,6 +193,15 @@ static int emitter_create(struct ml_ctx *ctx)
         return -1;
     }
     ctx->ins_emitter = ins;
+
+    if (ctx->output_unit != NULL) {
+        /* The original chunk has already been routed to its other outputs. */
+        processor = ctx->output_unit->parent;
+        if (flb_router_connect_direct(ins, processor->data) == -1) {
+            return -1;
+        }
+    }
+
     return 0;
 }
 
@@ -303,6 +331,100 @@ static void flush_pending_partial_messages(struct ml_ctx *ctx)
     }
 }
 
+/*
+ * Appends and expiry flushes call the parser callback synchronously under
+ * output_unit->lock. Copy the encoded bytes while the parser owns them.
+ * Only the engine thread may hand these copies to the emitter.
+ */
+static int queue_output_record(struct ml_ctx *ctx, struct ml_stream *stream,
+                               const char *buf, size_t size)
+{
+    size_t limit;
+    size_t allocation;
+    struct ml_output_record *record;
+
+    if (size > SIZE_MAX - sizeof(*record)) {
+        return -1;
+    }
+
+    allocation = sizeof(*record) + size;
+    limit = ctx->emitter_mem_buf_limit;
+    if (limit > 0 && cfl_atomic_load(&ctx->shutdown_flush_requested) == FLB_FALSE) {
+        if (limit < FLB_INPUT_CHUNK_SIZE) {
+            limit = FLB_INPUT_CHUNK_SIZE;
+        }
+        if (allocation > limit || ctx->output_bytes > limit - allocation) {
+            flb_plg_warn(ctx->ins, "multiline output queue limit reached for %s", stream->tag);
+            return -1;
+        }
+    }
+
+    record = flb_malloc(allocation);
+    if (record == NULL) {
+        flb_errno();
+        return -1;
+    }
+    record->stream = stream;
+    record->size = size;
+    memcpy(record->data, buf, size);
+    mk_list_add(&record->_head, &ctx->output_records);
+    ctx->output_bytes += allocation;
+
+    return 0;
+}
+
+static void flush_output_records(struct ml_ctx *ctx, int shutdown)
+{
+    int ret;
+    uint64_t now;
+    struct mk_list *head;
+    struct mk_list *tmp;
+    struct mk_list records;
+    struct ml_output_record *record;
+    struct ml_stream *stream;
+
+    mk_list_init(&records);
+
+    pthread_mutex_lock(&ctx->output_unit->lock);
+
+    if (cfl_atomic_load(&ctx->shutdown_flush_requested) == FLB_FALSE) {
+        now = ml_current_timestamp();
+        if (shutdown == FLB_TRUE) {
+            /* Later worker dispatches pass through during shutdown. */
+            cfl_atomic_store(&ctx->shutdown_flush_requested, FLB_TRUE);
+        }
+        if (shutdown == FLB_TRUE || now >= ctx->m->last_flush + ctx->m->flush_ms) {
+            flb_ml_flush_pending_now(ctx->m);
+        }
+    }
+
+    mk_list_foreach_safe(head, tmp, &ctx->output_records) {
+        mk_list_del(head);
+        mk_list_add(head, &records);
+    }
+    ctx->output_bytes = 0;
+    pthread_mutex_unlock(&ctx->output_unit->lock);
+
+    /* Emitter backpressure and input callbacks may enter the pipeline. */
+    mk_list_foreach_safe(head, tmp, &records) {
+        record = mk_list_entry(head, struct ml_output_record, _head);
+        stream = record->stream;
+        ret = in_emitter_add_record(stream->tag, flb_sds_len(stream->tag),
+                                    record->data, record->size, ctx->ins_emitter,
+                                    stream->input);
+        if (ret < 0) {
+            flb_plg_warn(ctx->ins, "could not emit multiline output record for %s", stream->tag);
+        }
+        mk_list_del(head);
+        flb_free(record);
+    }
+}
+
+static void cb_ml_output_timer(struct flb_config *config, void *data)
+{
+    flush_output_records(data, FLB_FALSE);
+}
+
 static int flush_callback(struct flb_ml_parser *parser,
                           struct flb_ml_stream *mst,
                           void *data, char *buf_data, size_t buf_size)
@@ -326,6 +448,10 @@ static int flush_callback(struct flb_ml_parser *parser,
             flb_plg_error(ctx->ins, "Could not find tag to re-emit from stream %s",
                         mst->name);
             return -1;
+        }
+
+        if (ctx->output_unit != NULL) {
+            return queue_output_record(ctx, stream, buf_data, buf_size);
         }
 
         /* Emit record with original tag */
@@ -354,7 +480,8 @@ static int cb_ml_init(struct flb_filter_instance *ins,
     int len;
     int64_t limit;
     uint64_t stream_id;
-    (void) config;
+    struct flb_processor_unit *unit;
+    struct flb_processor *processor;
 
     ctx = flb_calloc(1, sizeof(struct ml_ctx));
     if (!ctx) {
@@ -450,9 +577,6 @@ static int cb_ml_init(struct flb_filter_instance *ins,
         return -1;
     }
 
-    /* Set plugin context */
-    flb_filter_set_context(ins, ctx);
-
     if (ctx->key_content == NULL && ctx->partial_mode == FLB_TRUE) {
         flb_plg_error(ins, "'Mode' '%s' requires 'multiline.key_content'",
                       FLB_MULTILINE_MODE_PARTIAL_MESSAGE);
@@ -524,6 +648,8 @@ static int cb_ml_init(struct flb_filter_instance *ins,
 
     mk_list_init(&ctx->ml_streams);
     mk_list_init(&ctx->split_message_packers);
+    mk_list_init(&ctx->output_records);
+    flb_filter_set_context(ins, ctx);
 
     /*
      * The content buffered for a partial message follows the service level
@@ -557,7 +683,21 @@ static int cb_ml_init(struct flb_filter_instance *ins,
         if (ctx->use_buffer == FLB_TRUE) {
 
             ctx->m->flush_ms = ctx->flush_ms;
-            ret = flb_ml_auto_flush_init(ctx->m);
+            unit = ins->parent_processor;
+            processor = unit != NULL ? unit->parent : NULL;
+            if (processor != NULL && processor->source_plugin_type == FLB_PLUGIN_OUTPUT) {
+                if (ctx->flush_ms < ML_MIN_FLUSH_MS) {
+                    flb_plg_error(ins, "multiline flush timeout '%d' is too low", ctx->flush_ms);
+                    return -1;
+                }
+                ctx->output_unit = unit;
+                ret = flb_sched_timer_cb_create(flb_sched_ctx_get(), FLB_SCHED_TIMER_CB_PERM,
+                                               ML_OUTPUT_PUBLISH_INTERVAL_MS, cb_ml_output_timer,
+                                               ctx, &ctx->output_timer);
+            }
+            else {
+                ret = flb_ml_auto_flush_init(ctx->m);
+            }
             if (ret == -1) {
                 return -1;
             }
@@ -698,6 +838,7 @@ static struct ml_stream *get_or_create_stream(struct ml_ctx *ctx,
         return NULL;
     }
     stream->stream_id = stream_id;
+    stream->input = i_ins;
     mk_list_add(&stream->_head, &ctx->ml_streams);
     flb_plg_debug(ctx->ins, "Created new ML stream for %s", stream_name);
     flb_sds_destroy(stream_name);
@@ -1003,7 +1144,13 @@ static int cb_ml_filter(const void *data, size_t bytes,
         return FLB_FILTER_NOTOUCH;
     }
 
-    if (ctx->use_buffer == FLB_TRUE) {
+    if (ctx->output_unit != NULL) {
+        /* flb_processor_run holds output_unit->lock across this callback. */
+        if (cfl_atomic_load(&ctx->shutdown_flush_requested) == FLB_TRUE) {
+            return FLB_FILTER_NOTOUCH;
+        }
+    }
+    else if (ctx->use_buffer == FLB_TRUE) {
         callback_active = active_callback_enter(ctx);
         if (callback_active == FLB_FALSE) {
             return FLB_FILTER_NOTOUCH;
@@ -1108,7 +1255,9 @@ static int cb_ml_filter(const void *data, size_t bytes,
 
         if (!stream) {
             flb_plg_error(ctx->ins, "Could not find or create ML stream for %s", tag);
-            active_callback_leave(ctx);
+            if (callback_active == FLB_TRUE) {
+                active_callback_leave(ctx);
+            }
             return FLB_FILTER_NOTOUCH;
         }
 
@@ -1149,7 +1298,9 @@ static int cb_ml_filter(const void *data, size_t bytes,
 
         flb_log_event_decoder_destroy(&decoder);
 
-        active_callback_leave(ctx);
+        if (callback_active == FLB_TRUE) {
+            active_callback_leave(ctx);
+        }
 
         /*
          * always returned modified, which will be 0 records, since the emitter takes
@@ -1165,9 +1316,20 @@ static int cb_ml_exit(void *data, struct flb_config *config)
     struct mk_list *tmp;
     struct mk_list *head;
     struct ml_stream *stream;
+    struct ml_output_record *record;
 
     if (!ctx) {
         return 0;
+    }
+
+    /* The output pool has joined, and the scheduler runs on this thread. */
+    if (ctx->output_timer != NULL) {
+        flb_sched_timer_cb_destroy(ctx->output_timer);
+    }
+    mk_list_foreach_safe(head, tmp, &ctx->output_records) {
+        record = mk_list_entry(head, struct ml_output_record, _head);
+        mk_list_del(head);
+        flb_free(record);
     }
 
     if (ctx->m) {
