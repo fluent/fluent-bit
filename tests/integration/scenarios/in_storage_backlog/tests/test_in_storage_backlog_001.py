@@ -7,6 +7,8 @@ import subprocess
 import time
 
 import pytest
+import requests
+import yaml
 
 from utils.fluent_bit_manager import FluentBitManager
 
@@ -115,6 +117,53 @@ def seeded_chunk(tmp_path, monkeypatch):
     assert persisted_chunk.exists()
 
     return persisted_chunk
+
+
+@pytest.mark.parametrize("rejected_path", [None, "dead-letter"])
+def test_rejected_chunks_release_up_slots_on_startup(tmp_path, seeded_chunk,
+                                                     rejected_path):
+    storage_path = seeded_chunk.parent.parent
+    rejected = storage_path / (rejected_path or "rejected")
+    rejected.mkdir()
+    contents = seeded_chunk.read_bytes()
+    for index in range(2):
+        (rejected / f"rejected-{index}.flb").write_bytes(contents)
+    seeded_chunk.unlink()
+
+    service = {
+        "flush": 1, "grace": 1, "storage.path": str(storage_path),
+        "storage.max_chunks_up": 1, "storage.keep.rejected": True,
+        "storage.metrics": True, "http_server": True,
+        "http_port": "${FLUENT_BIT_HTTP_MONITORING_PORT}",
+    }
+    if rejected_path is not None:
+        service["storage.rejected.path"] = rejected_path
+
+    config_path = tmp_path / "rejected.yaml"
+    config_path.write_text(yaml.safe_dump({
+        "service": service,
+        "pipeline": {
+            "inputs": [{"name": "dummy", "samples": 1}],
+            "outputs": [{"name": "null", "match": "*"}],
+        },
+    }), encoding="utf-8")
+    manager = FluentBitManager(str(config_path))
+    try:
+        manager.start()
+        url = f"http://127.0.0.1:{manager.http_monitoring_port}/api/v1/storage"
+        deadline = time.monotonic() + 10
+        response = requests.get(url, timeout=5)
+        while response.status_code == 404 and time.monotonic() < deadline:
+            time.sleep(0.1)
+            response = requests.get(url, timeout=5)
+        response.raise_for_status()
+        chunks = response.json()["storage_layer"]["chunks"]
+        assert chunks["fs_chunks_up"] == 0
+        assert chunks["fs_chunks_down"] == 2
+    finally:
+        manager.stop()
+
+    assert sorted(path.read_bytes() for path in rejected.glob("*.flb")) == [contents] * 2
 
 
 def test_routable_persisted_chunk_is_replayed_on_startup(seeded_chunk):
