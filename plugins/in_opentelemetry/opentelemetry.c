@@ -34,6 +34,7 @@ static int in_opentelemetry_init(struct flb_input_instance *ins,
     const char               *logs_max_size;
     int64_t                   decode_max_size_bytes;
     const char               *decode_max_size;
+    int64_t                   resource_budget_bytes;
     struct flb_opentelemetry *ctx;
     struct flb_http_server_options http_server_options;
 
@@ -75,6 +76,15 @@ static int in_opentelemetry_init(struct flb_input_instance *ins,
         opentelemetry_config_destroy(ctx);
         return -1;
     }
+
+    resource_budget_bytes = flb_utils_size_to_binary_bytes(ctx->metrics_resource_budget);
+    if (resource_budget_bytes < 0 || (uint64_t) resource_budget_bytes > SIZE_MAX) {
+        flb_plg_error(ctx->ins, "metrics_resource_budget must be a nonnegative size");
+        opentelemetry_config_destroy(ctx);
+        return -1;
+    }
+    cmt_decode_opentelemetry_set_resource_budget(&ctx->metrics_decode_options,
+                                                 (size_t) resource_budget_bytes);
 
     if (ctx->oauth2_cfg.validate) {
         if (!ctx->oauth2_cfg.issuer || !ctx->oauth2_cfg.jwks_url) {
@@ -258,6 +268,12 @@ static struct flb_config_map config_map[] = {
      "also caps cumulative logs arena allocations. Must be positive; default 128 MiB"
     },
 
+    {
+     FLB_CONFIG_MAP_STR, "metrics_resource_budget", "2MiB",
+     0, FLB_TRUE, offsetof(struct flb_opentelemetry, metrics_resource_budget),
+     "Maximum bytes of repeated resource metadata per OTLP protobuf metrics message. "
+     "Zero permits only zero-cost copies. Default 2 MiB"
+    },
     {
      FLB_CONFIG_MAP_SIZE, "logs_max_size", "100M",
      0, FLB_TRUE, offsetof(struct flb_opentelemetry, logs_max_size),
