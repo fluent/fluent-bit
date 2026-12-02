@@ -742,7 +742,7 @@ static int create_blob(struct flb_azure_blob *ctx, const char *path_prefix, char
     }
 
     /* Send HTTP request */
-    ret = flb_http_do(c, &b_sent);
+    ret = azb_http_do(ctx, c, &b_sent);
 
     if (ret == -1) {
         flb_plg_error(ctx->ins, "error sending append_blob");
@@ -826,7 +826,7 @@ static int delete_blob(struct flb_azure_blob *ctx,
     }
 
     /* Send HTTP request */
-    ret = flb_http_do(c, &b_sent);
+    ret = azb_http_do(ctx, c, &b_sent);
 
     if (ret == -1) {
         flb_plg_error(ctx->ins, "error sending append_blob");
@@ -1013,7 +1013,7 @@ static int http_send_blob(struct flb_config *config, struct flb_azure_blob *ctx,
     }
 
     /* Send HTTP request */
-    ret = flb_http_do(c, &b_sent);
+    ret = azb_http_do(ctx, c, &b_sent);
 
     /* Release compressed buffer */
     if (compressed == FLB_TRUE) {
@@ -1259,7 +1259,7 @@ static int create_container(struct flb_azure_blob *ctx, char *name)
     }
 
     /* Send HTTP request */
-    ret = flb_http_do(c, &b_sent);
+    ret = azb_http_do(ctx, c, &b_sent);
 
     /* Release URI */
     flb_sds_destroy(uri);
@@ -1355,7 +1355,7 @@ static int ensure_container(struct flb_azure_blob *ctx)
     }
 
     /* Send HTTP request */
-    ret = flb_http_do(c, &b_sent);
+    ret = azb_http_do(ctx, c, &b_sent);
     flb_sds_destroy(uri);
 
     if (ret == -1) {

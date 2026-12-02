@@ -29,6 +29,22 @@
 #include "azure_blob.h"
 #include "azure_blob_uri.h"
 
+int azb_http_do(struct flb_azure_blob *ctx, struct flb_http_client *c, size_t *bytes)
+{
+    int ret;
+
+    ret = flb_http_do(c, bytes);
+    if (ret == 0 && c->resp.status == 401 &&
+        ctx->atype == AZURE_BLOB_AUTH_SERVICE_PRINCIPAL) {
+        pthread_mutex_lock(&ctx->token_mutex);
+        /* The next attempt must obtain a fresh token before sending. */
+        flb_oauth2_invalidate_token(ctx->o);
+        pthread_mutex_unlock(&ctx->token_mutex);
+    }
+
+    return ret;
+}
+
 static int hmac_sha256_sign(unsigned char out[32],
                             unsigned char *key, size_t key_len,
                             unsigned char *msg, size_t msg_len)

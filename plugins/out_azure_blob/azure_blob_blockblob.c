@@ -350,7 +350,7 @@ int azb_block_blob_put_block_list(struct flb_azure_blob *ctx, flb_sds_t uri, flb
     }
 
     /* Send HTTP request */
-    ret = flb_http_do(c, &b_sent);
+    ret = azb_http_do(ctx, c, &b_sent);
 
     /* Validate HTTP status */
     if (ret == -1) {
