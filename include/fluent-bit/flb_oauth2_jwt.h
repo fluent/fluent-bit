@@ -71,6 +71,7 @@ struct flb_oauth2_jwt_cfg {
     flb_sds_t   issuer;                   /* expected issuer */
     flb_sds_t   jwks_url;                 /* JWKS endpoint */
     flb_sds_t   allowed_audience;         /* audience claim to enforce */
+    int         allow_any_audience;       /* explicitly skip audience matching */
     struct mk_list *allowed_clients;      /* list of authorized azp/client_id/appid */
     int         jwks_refresh_interval;    /* refresh cadence in seconds */
     size_t      jwks_buffer_max_size;     /* maximum JWKS HTTP response size */
