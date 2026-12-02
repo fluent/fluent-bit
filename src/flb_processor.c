@@ -23,6 +23,7 @@
 #include <fluent-bit/flb_mem.h>
 #include <fluent-bit/flb_event.h>
 #include <fluent-bit/flb_processor.h>
+#include <fluent-bit/flb_log_view.h>
 #include <fluent-bit/flb_processor_plugin.h>
 #include <fluent-bit/flb_filter.h>
 #include <fluent-bit/flb_kv.h>
@@ -2942,6 +2943,205 @@ int flb_processor_run_logs_chunk(struct flb_processor *proc,
     chunk_codec_destroy(&codec);
 
     return ret;
+}
+
+/*
+ * EXPERIMENTAL record views. The chain qualifies as a whole or not at all, so
+ * a data source never mixes view and CFL execution for one batch.
+ */
+void flb_processor_instance_set_edit(struct flb_processor_instance *ins, int map, int action,
+                                     const char *key, size_t key_len,
+                                     const char *value, size_t value_len)
+{
+    /* 'key' and 'value' are borrowed: they must outlive the instance */
+    ins->edit.map = map;
+    ins->edit.action = action;
+    ins->edit.key = key;
+    ins->edit.key_len = key_len;
+    ins->edit.value = value;
+    ins->edit.value_len = value_len;
+}
+
+static struct mk_list *views_units(struct flb_processor *proc, int type)
+{
+    if (type == FLB_PROCESSOR_LOGS) {
+        return &proc->logs;
+    }
+
+    /* other signals have no source that exposes views yet */
+    return NULL;
+}
+
+static const char *views_signal(int type)
+{
+    if (type == FLB_PROCESSOR_LOGS) {
+        return "logs";
+    }
+
+    return "unknown";
+}
+
+int flb_processor_views_supported(struct flb_processor *proc, int type, int maps)
+{
+    size_t count = 0;
+    struct mk_list *units;
+    struct mk_list *head;
+    struct flb_processor_unit *pu;
+    struct flb_processor_instance *p_ins;
+
+    if (!proc || !proc->is_active) {
+        return FLB_FALSE;
+    }
+
+    units = views_units(proc, type);
+    if (units == NULL || mk_list_is_empty(units) == 0) {
+        return FLB_FALSE;
+    }
+
+    mk_list_foreach(head, units) {
+        pu = mk_list_entry(head, struct flb_processor_unit, _head);
+        if (pu->unit_type == FLB_PROCESSOR_UNIT_FILTER || pu->condition != NULL ||
+            count == FLB_PROCESSOR_VIEWS_UNITS) {
+            return FLB_FALSE;
+        }
+
+        p_ins = pu->ctx;
+        if (p_ins->edit.map == 0 || (p_ins->edit.map & ~maps) != 0) {
+            return FLB_FALSE;
+        }
+        count++;
+    }
+
+    return FLB_TRUE;
+}
+
+int flb_processor_views_begin(struct flb_processor *proc, int type, int maps,
+                              struct flb_processor_views *session)
+{
+    struct mk_list *head;
+    struct flb_processor_unit *pu;
+
+    memset(session, 0, sizeof(struct flb_processor_views));
+    if (flb_processor_views_supported(proc, type, maps) == FLB_FALSE) {
+        return -1;
+    }
+
+    session->proc = proc;
+    session->type = type;
+    mk_list_foreach(head, views_units(proc, type)) {
+        pu = mk_list_entry(head, struct flb_processor_unit, _head);
+        if (acquire_lock(&pu->lock, FLB_PROCESSOR_LOCK_RETRY_LIMIT,
+                         FLB_PROCESSOR_LOCK_RETRY_DELAY) != FLB_TRUE) {
+            flb_processor_views_cancel(session);
+            return -1;
+        }
+        session->instances[session->count++] = pu->ctx;
+        session->locked++;
+    }
+
+    return 0;
+}
+
+static int views_apply(const struct flb_processor_edit *edit, struct cfl_view *view)
+{
+    int64_t match;
+
+    match = cfl_view_find(view, edit->key, edit->key_len);
+    if (edit->action == FLB_PROCESSOR_EDIT_INSERT) {
+        /* insert requires the key to be missing, it is silent otherwise */
+        if (match < 0) {
+            return cfl_view_append_string(view, edit->key, edit->key_len,
+                                          edit->value, edit->value_len);
+        }
+    }
+    else if (edit->action == FLB_PROCESSOR_EDIT_UPSERT) {
+        if (match >= 0) {
+            cfl_view_remove_at(view, (size_t) match);
+        }
+        return cfl_view_append_string(view, edit->key, edit->key_len,
+                                      edit->value, edit->value_len);
+    }
+    else if (edit->action == FLB_PROCESSOR_EDIT_DELETE) {
+        if (match >= 0) {
+            return cfl_view_remove_at(view, (size_t) match);
+        }
+    }
+    else if (edit->action == FLB_PROCESSOR_EDIT_RENAME) {
+        if (match >= 0) {
+            return cfl_view_rename_at(view, (size_t) match, edit->value, edit->value_len);
+        }
+    }
+    else {
+        return -1;
+    }
+
+    return 0;
+}
+
+int flb_processor_views_edit(struct flb_processor_views *session, int map,
+                             struct cfl_view *view)
+{
+    size_t index;
+    const struct flb_processor_edit *edit;
+
+    if (view == NULL) {
+        return 0;
+    }
+
+    /* in chain order, like the units run on CFL objects */
+    for (index = 0; index < session->count; index++) {
+        edit = &session->instances[index]->edit;
+        if (edit->map == map && views_apply(edit, view) != 0) {
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
+int flb_processor_views_log_record(void *session, struct flb_log_view *record)
+{
+    return flb_processor_views_edit(session, FLB_PROCESSOR_MAP_OTEL_LOG_ATTRIBUTES,
+                                    record->otel_log_attributes);
+}
+
+static void views_release(struct flb_processor_views *session, int account,
+                          int records, int error)
+{
+    size_t index;
+    const char *scope;
+    const char *owner;
+    struct flb_processor_unit *pu;
+
+    if (session->proc == NULL) {
+        return;
+    }
+
+    scope = processor_metrics_scope(session->proc);
+    owner = processor_metrics_owner(session->proc);
+    for (index = 0; index < session->locked; index++) {
+        pu = session->instances[index]->pu;
+        if (account) {
+            processor_metrics_update(session->proc, pu, scope, owner,
+                                     views_signal(session->type),
+                                     records, error ? 0 : records, 0, FLB_TRUE,
+                                     error ? FLB_TRUE : FLB_FALSE);
+        }
+        release_lock(&pu->lock, FLB_PROCESSOR_LOCK_RETRY_LIMIT,
+                     FLB_PROCESSOR_LOCK_RETRY_DELAY);
+    }
+    session->proc = NULL;
+    session->locked = 0;
+}
+
+void flb_processor_views_end(struct flb_processor_views *session, int records, int error)
+{
+    views_release(session, session->locked == session->count, records, error);
+}
+
+void flb_processor_views_cancel(struct flb_processor_views *session)
+{
+    views_release(session, FLB_FALSE, 0, FLB_FALSE);
 }
 
 void flb_processor_destroy(struct flb_processor *proc)

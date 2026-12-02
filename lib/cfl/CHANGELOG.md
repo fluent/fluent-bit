@@ -4,6 +4,32 @@ This file records the notable changes in each CFL release.
 
 ## Unreleased
 
+- Added map views (`cfl_view.h`, documented in `VIEW.md`): a
+  performance optimization for high-load data transformation. A view is a
+  string-keyed map interface over data that stays where it already is, such
+  as the bytes it arrived in or a native `cfl_kvlist`, so pairs are edited
+  without building an object for each one. Views support lookup,
+  typed append and replace, rename, remove, optional copying of keys and
+  values, owned CFL objects, materialization into a kvlist or arena, and
+  committing edits back to a kvlist.
+- Hardened map views before their first release: loaders no longer leave a
+  stale `cache` reference in a reused entry, appending the value of an entry
+  and replacing a string object with its own bytes are safe, a failed
+  `cfl_view_kvlist_load()` leaves an empty view instead of a partial one, an
+  empty key may be `NULL`, copy storage above 64 KiB is given back on release,
+  and materialized arrays keep their `resizable` setting. Backends now declare
+  `struct_size`, and `cfl_view_load_span()` and `cfl_view_modified_clear()`
+  were added.
+- Map views are a stable interface. A second review before the release fixed
+  the following: the `value` of an entry that holds a CFL object is now a
+  readable value (the object itself is `source.variant`), where it used to
+  be read as a scalar it was not; a commit no longer frees an object it
+  copied while other pairs still borrow its bytes, and gives it back to its
+  entry when the commit fails; entries created by an edit or a commit have
+  an empty `cache`; copied fixed arrays keep their free slots; a view
+  rejects the list it is loaded over as a value; callbacks are only read
+  from a backend whose `struct_size` covers them; `cfl_view_destroy()`
+  accepts `NULL`.
 - Added public request-lifetime arena allocation, duplication helpers,
   allocator callbacks, and optional bounded geometric chunk growth.
 - Reduced arena memory for CFL object graphs: objects use their natural

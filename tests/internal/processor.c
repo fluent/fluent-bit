@@ -36,6 +36,7 @@
 #include <fluent-bit/flb_mp_chunk.h>
 #include <fluent-bit/flb_plugin.h>
 #include <cmetrics/cmt_counter.h>
+#include <cfl/cfl_view.h>
 
 #include "flb_tests_internal.h"
 
@@ -2074,7 +2075,153 @@ static void processor_filter_empty_allocated_result(void)
     flb_config_exit(config);
 }
 
+static struct flb_processor_unit *edit_unit(struct flb_processor *proc, char *context,
+                                            char *action, char *key, char *value)
+{
+    int index;
+    char *names[] = {"context", "action", "key", "value"};
+    char *values[4];
+    struct cfl_variant var;
+    struct flb_processor_unit *pu;
+
+    values[0] = context;
+    values[1] = action;
+    values[2] = key;
+    values[3] = value;
+    pu = flb_processor_unit_create(proc, FLB_PROCESSOR_LOGS, "content_modifier");
+    TEST_ASSERT(pu != NULL);
+    for (index = 0; index < 4; index++) {
+        if (values[index] != NULL) {
+            var.type = CFL_VARIANT_STRING;
+            var.data.as_string = values[index];
+            TEST_ASSERT(flb_processor_unit_set_property(pu, names[index], &var) == 0);
+        }
+    }
+
+    return pu;
+}
+
+static void check_view_string(struct cfl_kvlist *kvlist, char *key, char *expected)
+{
+    struct cfl_variant *value;
+
+    value = cfl_kvlist_fetch(kvlist, key);
+    if (!TEST_CHECK(value != NULL && value->type == CFL_VARIANT_STRING)) {
+        TEST_MSG("missing string key %s", key);
+        return;
+    }
+    TEST_CHECK(strcmp(value->data.as_string, expected) == 0);
+    TEST_MSG("%s: %s, expected %s", key, value->data.as_string, expected);
+}
+
+/* Declared edits run on a view in chain order, without calling the plugin. */
+static void processor_views_apply_declared_edits(void)
+{
+    int maps = FLB_PROCESSOR_MAP_OTEL_LOG_ATTRIBUTES;
+    struct cfl_view view;
+    struct cfl_kvlist *kvlist;
+    struct flb_config *config;
+    struct flb_processor *proc;
+    struct flb_processor_views session;
+
+    flb_init_env();
+    config = flb_config_init();
+    TEST_ASSERT(config != NULL);
+    proc = flb_processor_create(config, "views", NULL, 0);
+    TEST_ASSERT(proc != NULL);
+
+    /* no units: nothing to apply, the source keeps its own path */
+    TEST_CHECK(flb_processor_views_supported(proc, FLB_PROCESSOR_LOGS, maps) == FLB_FALSE);
+
+    edit_unit(proc, "otel_log_attributes", "rename", "old", "new");
+    edit_unit(proc, "otel_log_attributes", "insert", "added", "1");
+    edit_unit(proc, "otel_log_attributes", "insert", "kept", "ignored");
+    edit_unit(proc, "otel_log_attributes", "upsert", "replaced", "after");
+    edit_unit(proc, "otel_log_attributes", "delete", "gone", NULL);
+    /* the renamed key is visible to the units after it */
+    edit_unit(proc, "otel_log_attributes", "upsert", "new", "renamed");
+    TEST_ASSERT(flb_processor_init(proc) == 0);
+
+    TEST_CHECK(flb_processor_views_supported(proc, FLB_PROCESSOR_LOGS, maps) == FLB_TRUE);
+    /* a source that cannot expose the map, and a signal without views */
+    TEST_CHECK(flb_processor_views_supported(proc, FLB_PROCESSOR_LOGS, 0) == FLB_FALSE);
+    TEST_CHECK(flb_processor_views_supported(proc, FLB_PROCESSOR_TRACES, maps) == FLB_FALSE);
+    TEST_CHECK(flb_processor_views_begin(proc, FLB_PROCESSOR_TRACES, maps, &session) == -1);
+
+    cfl_view_init(&view);
+    TEST_ASSERT(cfl_view_append_string(&view, "old", 3, "value", 5) == 0);
+    TEST_ASSERT(cfl_view_append_string(&view, "kept", 4, "original", 8) == 0);
+    TEST_ASSERT(cfl_view_append_string(&view, "replaced", 8, "before", 6) == 0);
+    TEST_ASSERT(cfl_view_append_string(&view, "gone", 4, "x", 1) == 0);
+
+    TEST_ASSERT(flb_processor_views_begin(proc, FLB_PROCESSOR_LOGS, maps, &session) == 0);
+    /* a map the record does not have, and a map no unit edits */
+    TEST_CHECK(flb_processor_views_edit(&session, maps, NULL) == 0);
+    TEST_CHECK(flb_processor_views_edit(&session, 1 << 30, &view) == 0);
+    TEST_CHECK(cfl_view_count(&view) == 4 && cfl_view_find(&view, "old", 3) == 0);
+    TEST_CHECK(flb_processor_views_edit(&session, maps, &view) == 0);
+    flb_processor_views_end(&session, 1, FLB_FALSE);
+
+    TEST_CHECK(cfl_view_count(&view) == 4);
+    TEST_CHECK(cfl_view_find(&view, "old", 3) < 0);
+    TEST_CHECK(cfl_view_find(&view, "gone", 4) < 0);
+    kvlist = cfl_view_materialize(&view);
+    TEST_ASSERT(kvlist != NULL);
+    check_view_string(kvlist, "new", "renamed");
+    check_view_string(kvlist, "added", "1");
+    check_view_string(kvlist, "kept", "original");
+    check_view_string(kvlist, "replaced", "after");
+    cfl_kvlist_destroy(kvlist);
+    cfl_view_destroy(&view);
+
+    /* cancel releases the units, so a new session can start */
+    TEST_ASSERT(flb_processor_views_begin(proc, FLB_PROCESSOR_LOGS, maps, &session) == 0);
+    flb_processor_views_cancel(&session);
+    TEST_ASSERT(flb_processor_views_begin(proc, FLB_PROCESSOR_LOGS, maps, &session) == 0);
+    flb_processor_views_end(&session, 0, FLB_FALSE);
+
+    flb_processor_destroy(proc);
+    flb_config_exit(config);
+}
+
+/* One unit that declares nothing keeps the whole chain on CFL objects. */
+static void processor_views_need_every_unit(void)
+{
+    int index;
+    int maps = FLB_PROCESSOR_MAP_OTEL_LOG_ATTRIBUTES;
+    char *others[][4] = {
+        {"otel_log_attributes", "hash", "key", NULL},
+        {"otel_resource_attributes", "insert", "key", "value"},
+        {"body", "insert", "key", "value"},
+    };
+    struct flb_config *config;
+    struct flb_processor *proc;
+
+    flb_init_env();
+    for (index = 0; index < 4; index++) {
+        config = flb_config_init();
+        TEST_ASSERT(config != NULL);
+        proc = flb_processor_create(config, "views", NULL, 0);
+        TEST_ASSERT(proc != NULL);
+        edit_unit(proc, "otel_log_attributes", "insert", "key", "value");
+        if (index < 3) {
+            edit_unit(proc, others[index][0], others[index][1], others[index][2],
+                      others[index][3]);
+        }
+        else {
+            TEST_ASSERT(flb_processor_unit_create(proc, FLB_PROCESSOR_LOGS, "stdout") != NULL);
+        }
+        TEST_ASSERT(flb_processor_init(proc) == 0);
+        TEST_CHECK(flb_processor_views_supported(proc, FLB_PROCESSOR_LOGS, maps) == FLB_FALSE);
+        TEST_MSG("chain %d must not qualify", index);
+        flb_processor_destroy(proc);
+        flb_config_exit(config);
+    }
+}
+
 TEST_LIST = {
+    { "processor_views_apply_declared_edits", processor_views_apply_declared_edits },
+    { "processor_views_need_every_unit", processor_views_need_every_unit },
     { "processor_filter_empty_allocated_result", processor_filter_empty_allocated_result },
     {"log_hold_bounds", test_log_hold_bounds},
     {"input_stop_idempotent_and_opt_in", test_input_stop_idempotent_and_opt_in},
