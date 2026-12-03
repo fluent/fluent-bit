@@ -1,3 +1,4 @@
+import gzip
 import json
 import os
 import time
@@ -260,6 +261,35 @@ def test_in_splunk_hec_auth_status_codes(case):
 
     assert result["status_code"] == case["status_code"]
     assert result["body"] == case["body"]
+
+
+def test_in_splunk_auth_before_inflation():
+    service = Service("splunk_http1_token_auth.yaml")
+    service.start()
+    base_url = f"http://127.0.0.1:{service.flb_listener_port}"
+    headers = {"Content-Encoding": "gzip", "Content-Type": "application/json"}
+    try:
+        response = requests.get(f"{base_url}/services/collector/health", headers=headers,
+                                data=b"invalid gzip", timeout=5)
+        assert response.status_code == 200
+        assert response.json()["code"] == 200
+
+        endpoint = base_url + SPLUNK_HEC_ENDPOINT
+        headers["Authorization"] = "Splunk invalid"
+        response = requests.post(endpoint, headers=headers, data=b"invalid gzip", timeout=5)
+        assert response.status_code == 403
+        assert response.json()["code"] == 4
+
+        headers["Authorization"] = f"Splunk {SPLUNK_HEC_TOKEN}"
+        response = requests.post(endpoint, headers=headers, data=b"invalid gzip", timeout=5)
+        assert response.status_code == 400
+
+        response = requests.post(endpoint, headers=headers, data=gzip.compress(b'{"event":"x"}'),
+                                 timeout=5)
+        assert response.status_code == 200
+        assert response.json()["code"] == 0
+    finally:
+        service.stop()
 
 
 @pytest.mark.parametrize(
