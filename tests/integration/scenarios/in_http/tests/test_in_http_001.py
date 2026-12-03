@@ -299,6 +299,22 @@ def test_in_http_rejects_bad_json():
     assert result["status_code"] == 400
 
 
+def test_in_http_sends_one_response_for_empty_payload():
+    service = Service("in_http_http1_cleartext.yaml")
+    try:
+        service.start()
+        with socket.create_connection(("127.0.0.1", service.flb_listener_port), timeout=5) as connection:
+            connection.sendall(b"POST / HTTP/1.0\r\nHost: localhost\r\n"
+                               b"Content-Type: application/json\r\nContent-Length: 0\r\n\r\n")
+            with connection.makefile("rb") as response:
+                headers, body = response.read().split(b"\r\n\r\n", 1)
+    finally:
+        service.stop()
+
+    assert headers.startswith(b"HTTP/1.1 400 ")
+    assert body == b"error: no payload found\n"
+
+
 def test_in_http_rejects_get_requests():
     service = Service("in_http_config")
     service.start()
