@@ -79,12 +79,9 @@ static int process_payload_metrics_ng(struct flb_prom_remote_write *ctx,
         return 400;
     }
 
-    result = prom_rw_ingest_metrics(ctx, NULL, 0, context,
-                                    cfl_sds_len(request->body));
-
-    if (!prom_rw_uses_worker_ingress_queue(ctx)) {
-        cmt_decode_prometheus_remote_write_destroy(context);
-    }
+    /* The ingress queue consumes the context on every return path. */
+    result = flb_input_ingress_queue_metrics(ctx->ins, NULL, 0, context,
+                                             cfl_sds_len(request->body));
 
     if (result != 0) {
         flb_plg_error(ctx->ins, "could not ingest metrics : %d", result);

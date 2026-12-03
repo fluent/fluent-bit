@@ -40,14 +40,6 @@ static int prom_rw_init(struct flb_input_instance *ins,
         return -1;
     }
 
-    /* Populate context with config map defaults and incoming properties */
-    ret = flb_input_config_map_set(ins, (void *) ctx);
-    if (ret == -1) {
-        flb_plg_error(ctx->ins, "configuration error");
-        prom_rw_config_destroy(ctx);
-        return -1;
-    }
-
     /* Set the context before starting worker listeners so worker threads
      * always see the final plugin context through the HTTP server user_data.
      */
@@ -60,9 +52,18 @@ static int prom_rw_init(struct flb_input_instance *ins,
                                              prom_rw_prot_handle_ng,
                                              ctx);
     if (ret == 0) {
-        if (http_server_options.workers > 1) {
-            ret = flb_input_ingress_enable(ins);
+        /* Keep decompression and model construction off the engine loop,
+         * including for an input with a single listener.
+         */
+        http_server_options.use_caller_event_loop = FLB_FALSE;
+        if (http_server_options.max_decoded_body_size == 0) {
+            http_server_options.max_decoded_body_size = HTTP_SERVER_DEFAULT_MAX_DECODED_BODY_SIZE;
         }
+        if (http_server_options.max_decoded_body_size != SIZE_MAX &&
+            http_server_options.max_decoded_body_size > ctx->max_decode_allocation_size) {
+            http_server_options.max_decoded_body_size = ctx->max_decode_allocation_size;
+        }
+        ret = flb_input_ingress_enable(ins);
     }
     if (ret == 0) {
         ret = flb_http_server_init_with_options(&ctx->http_server,
@@ -70,10 +71,6 @@ static int prom_rw_init(struct flb_input_instance *ins,
 
         if (ret == 0) {
             ret = flb_http_server_start(&ctx->http_server);
-        }
-
-        if (ret == 0 && ctx->http_server.downstream != NULL) {
-            ret = flb_input_downstream_set(ctx->http_server.downstream, ins);
         }
     }
 
@@ -169,9 +166,10 @@ static struct flb_config_map config_map[] = {
     },
 
     {
-     FLB_CONFIG_MAP_SIZE, "max_decode_allocation_size", "64M",
-     0, FLB_TRUE, offsetof(struct flb_prom_remote_write, max_decode_allocation_size),
-     "Maximum cumulative protobuf allocation bytes per remote write request."
+     FLB_CONFIG_MAP_STR, "max_decode_allocation_size", "64M",
+     0, FLB_TRUE, offsetof(struct flb_prom_remote_write, decode_budget_setting),
+     "Per-request size limit for protobuf unpacking and metric model construction. "
+     "Also caps the inflated HTTP body independently. Larger batches may require a higher limit."
     },
 
     /* EOF */
