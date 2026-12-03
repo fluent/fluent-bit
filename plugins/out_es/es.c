@@ -638,42 +638,35 @@ static int es_action_line_value_is_safe(const char *value, size_t len)
     return FLB_TRUE;
 }
 
-static int compose_index_header(int es_index_custom_len,
-                                char *logstash_index, size_t logstash_index_size,
-                                const char *logstash_prefix,
-                                const char *separator,
-                                const char *dateformat,
-                                struct tm *tm)
+static int compose_index_header(char *logstash_index, size_t logstash_index_size,
+                                size_t prefix_len, const char *separator,
+                                const char *dateformat, struct tm *tm)
 {
-    int ret;
-    int len;
-    char *p;
-    size_t s;
     size_t separator_len;
+    size_t remaining;
 
-    /* Compose Index header */
-    if (es_index_custom_len > 0) {
-        p = logstash_index + es_index_custom_len;
-    } else {
-        p = logstash_index + strlen(logstash_prefix);
-    }
-    len = p - logstash_index;
-    ret = snprintf(p, logstash_index_size - len, "%s", separator);
-    if (ret > logstash_index_size - len) {
-        /* exceed limit */
+    if (prefix_len >= logstash_index_size) {
         return -1;
     }
+
+    remaining = logstash_index_size - prefix_len;
     separator_len = strlen(separator);
-    p += separator_len;
-    len += separator_len;
-
-    s = strftime(p, logstash_index_size - len, dateformat, tm);
-    if (s==0) {
-        /* exceed limit */
+    if (separator_len >= remaining) {
         return -1;
     }
-    p += s;
-    *p++ = '\0';
+
+    memcpy(logstash_index + prefix_len, separator, separator_len);
+
+    /* strftime() returns zero for an empty format, which is not an error. */
+    if (dateformat[0] == '\0') {
+        logstash_index[prefix_len + separator_len] = '\0';
+        return 0;
+    }
+
+    if (strftime(logstash_index + prefix_len + separator_len,
+                 remaining - separator_len, dateformat, tm) == 0) {
+        return -1;
+    }
 
     return 0;
 }
@@ -724,7 +717,8 @@ static int elasticsearch_format(struct flb_config *config,
     msgpack_sbuffer tmp_sbuf;
     msgpack_packer tmp_pck;
     uint16_t hash[8];
-    int es_index_custom_len;
+    size_t logstash_prefix_len;
+    size_t prefix_len;
     int logstash_format;
     int suppress_type_name;
     int replace_dots;
@@ -747,7 +741,8 @@ static int elasticsearch_format(struct flb_config *config,
     const char *es_action;
     flb_sds_t v;
 
-    j_index = flb_sds_create_size(ES_BULK_HEADER);
+    /* Allow a full formatted index in the bulk action line. */
+    j_index = flb_sds_create_size(ES_BULK_HEADER + sizeof(logstash_index));
     if (j_index == NULL) {
         flb_errno();
         return -1;
@@ -860,6 +855,7 @@ static int elasticsearch_format(struct flb_config *config,
     if (logstash_prefix == NULL) {
         logstash_prefix = "";
     }
+    logstash_prefix_len = strlen(logstash_prefix);
     if (logstash_prefix_separator == NULL) {
         logstash_prefix_separator = "";
     }
@@ -883,8 +879,10 @@ static int elasticsearch_format(struct flb_config *config,
     if (logstash_format == FLB_FALSE && generate_id == FLB_FALSE) {
         flb_time_get(&tms);
         gmtime_r(&tms.tm.tv_sec, &tm);
-        strftime(index_formatted, sizeof(index_formatted) - 1,
-                 index, &tm);
+        if (strftime(index_formatted, sizeof(index_formatted), index, &tm) == 0) {
+            flb_plg_error(ctx->ins, "could not format Index");
+            goto format_error;
+        }
         es_index = index_formatted;
         if (suppress_type_name == FLB_TRUE) {
             index_len = flb_sds_snprintf(&j_index,
@@ -925,31 +923,22 @@ static int elasticsearch_format(struct flb_config *config,
         map   = *log_event.body;
         map_size = map.via.map.size;
 
-        /* Copy logstash prefix for the per-record fallback path. */
-        if (logstash_format == FLB_TRUE) {
-            len = strlen(logstash_prefix);
-            if (len >= sizeof(logstash_index)) {
-                len = sizeof(logstash_index) - 1;
-            }
-            memcpy(logstash_index, logstash_prefix, len);
-            logstash_index[len] = '\0';
+        prefix_len = logstash_prefix_len;
+        if (logstash_format == FLB_TRUE && prefix_len < sizeof(logstash_index)) {
+            memcpy(logstash_index, logstash_prefix, prefix_len);
         }
 
-        es_index_custom_len = 0;
-        if (ra_prefix_key != NULL) {
+        if (logstash_format == FLB_TRUE && ra_prefix_key != NULL) {
             v = flb_ra_translate(ra_prefix_key, (char *) tag, tag_len,
                                  map, NULL);
             if (v) {
                 len = flb_sds_len(v);
-                if (es_action_line_value_is_safe(v, len) == FLB_TRUE) {
+                if (len > 0 && es_action_line_value_is_safe(v, len) == FLB_TRUE) {
                     if (len > 128) {
                         len = 128;
-                        memcpy(logstash_index, v, 128);
                     }
-                    else {
-                        memcpy(logstash_index, v, len);
-                    }
-                    es_index_custom_len = len;
+                    memcpy(logstash_index, v, len);
+                    prefix_len = len;
                 }
                 flb_sds_destroy(v);
             }
@@ -989,18 +978,18 @@ static int elasticsearch_format(struct flb_config *config,
 
         es_index = (char *) index;
         if (logstash_format == FLB_TRUE) {
-            ret = compose_index_header(es_index_custom_len,
-                                       &logstash_index[0], sizeof(logstash_index),
-                                       logstash_prefix,
-                                       logstash_prefix_separator,
+            ret = compose_index_header(logstash_index, sizeof(logstash_index),
+                                       prefix_len, logstash_prefix_separator,
                                        logstash_dateformat, &tm);
             if (ret < 0) {
-                /* retry with default separator */
-                compose_index_header(es_index_custom_len,
-                                     &logstash_index[0], sizeof(logstash_index),
-                                     logstash_prefix,
-                                     "-",
-                                     logstash_dateformat, &tm);
+                /* Retry with the default separator. */
+                ret = compose_index_header(logstash_index, sizeof(logstash_index),
+                                           prefix_len, "-", logstash_dateformat, &tm);
+                if (ret < 0) {
+                    flb_plg_error(ctx->ins, "could not format Logstash index");
+                    msgpack_sbuffer_destroy(&tmp_sbuf);
+                    goto format_error;
+                }
             }
 
             es_index = logstash_index;
@@ -1023,8 +1012,11 @@ static int elasticsearch_format(struct flb_config *config,
         }
         else if (current_time_index == FLB_TRUE) {
             /* Make sure we handle index time format for index */
-            strftime(index_formatted, sizeof(index_formatted) - 1,
-                     index, &tm);
+            if (strftime(index_formatted, sizeof(index_formatted), index, &tm) == 0) {
+                flb_plg_error(ctx->ins, "could not format Index");
+                msgpack_sbuffer_destroy(&tmp_sbuf);
+                goto format_error;
+            }
             es_index = index_formatted;
         }
 
@@ -1045,11 +1037,8 @@ static int elasticsearch_format(struct flb_config *config,
          */
         ret = es_pack_map_content(&tmp_pck, map, replace_dots);
         if (ret == -1) {
-            flb_log_event_decoder_destroy(&log_decoder);
             msgpack_sbuffer_destroy(&tmp_sbuf);
-            es_bulk_destroy(bulk);
-            flb_sds_destroy(j_index);
-            return -1;
+            goto format_error;
         }
 
         if (generate_id == FLB_TRUE) {
@@ -1137,10 +1126,7 @@ static int elasticsearch_format(struct flb_config *config,
                                               config->json_escape_unicode);
         msgpack_sbuffer_destroy(&tmp_sbuf);
         if (!out_buf) {
-            flb_log_event_decoder_destroy(&log_decoder);
-            es_bulk_destroy(bulk);
-            flb_sds_destroy(j_index);
-            return -1;
+            goto format_error;
         }
 
         out_buf_len = flb_sds_len(out_buf);
@@ -1165,11 +1151,7 @@ static int elasticsearch_format(struct flb_config *config,
         off_prev = off;
         if (ret == -1) {
             /* We likely ran out of memory, abort here */
-            flb_log_event_decoder_destroy(&log_decoder);
-            *out_size = 0;
-            es_bulk_destroy(bulk);
-            flb_sds_destroy(j_index);
-            return -1;
+            goto format_error;
         }
     }
     flb_log_event_decoder_destroy(&log_decoder);
@@ -1190,6 +1172,13 @@ static int elasticsearch_format(struct flb_config *config,
     }
     flb_sds_destroy(j_index);
     return 0;
+
+format_error:
+    flb_log_event_decoder_destroy(&log_decoder);
+    es_bulk_destroy(bulk);
+    flb_sds_destroy(j_index);
+    *out_size = 0;
+    return -1;
 }
 
 static int cb_es_init(struct flb_output_instance *ins,
@@ -1206,6 +1195,7 @@ static int cb_es_init(struct flb_output_instance *ins,
 
     if (ctx->index == NULL && ctx->logstash_format == FLB_FALSE && ctx->generate_id == FLB_FALSE) {
         flb_plg_error(ins, "cannot initialize plugin, index is not set and logstash_format and generate_id are both off");
+        flb_es_conf_destroy(ctx);
         return -1;
     }
 
