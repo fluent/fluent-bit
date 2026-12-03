@@ -663,14 +663,17 @@ struct flb_azure_blob *flb_azure_blob_conf_create(struct flb_output_instance *in
     if (ctx->atype == AZURE_BLOB_AUTH_SERVICE_PRINCIPAL) {
         if (ctx->tenant_id == NULL || flb_sds_len(ctx->tenant_id) == 0) {
             flb_plg_error(ctx->ins, "'tenant_id' is required for service_principal auth");
+            flb_azure_blob_conf_destroy(ctx);
             return NULL;
         }
         if (ctx->client_id == NULL || flb_sds_len(ctx->client_id) == 0) {
             flb_plg_error(ctx->ins, "'client_id' is required for service_principal auth");
+            flb_azure_blob_conf_destroy(ctx);
             return NULL;
         }
         if (ctx->client_secret == NULL || flb_sds_len(ctx->client_secret) == 0) {
             flb_plg_error(ctx->ins, "'client_secret' is required for service_principal auth");
+            flb_azure_blob_conf_destroy(ctx);
             return NULL;
         }
     }
