@@ -1879,7 +1879,25 @@ void test_json_pack_iterative_buffer_retry(void)
     flb_free(packed);
 }
 
+static void test_json_token_allocation_limit(void)
+{
+    struct flb_pack_state state;
+    char json[258];
+    char *out = NULL;
+    int size = 0;
+    int ret;
+
+    memset(json, '[', sizeof(json));
+    TEST_ASSERT(flb_pack_state_init(&state) == 0);
+    ret = flb_pack_json_state_limit(json, sizeof(json), &out, &size, &state, 257, 1);
+    TEST_CHECK(ret == FLB_ERR_PARSE_LIMIT);
+    TEST_CHECK(state.tokens_size == 257);
+    TEST_CHECK(out == NULL);
+    flb_pack_state_reset(&state);
+}
+
 TEST_LIST = {
+    { "json_token_allocation_limit", test_json_token_allocation_limit },
     { "json_pack_buffer_capacity", test_json_pack_buffer_capacity },
 #ifdef FLB_HAVE_YYJSON
     { "json_pack_depth_limit", test_json_pack_depth_limit },
