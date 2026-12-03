@@ -577,12 +577,50 @@ parse_more:
 
     }
     else {
-        len = buf_request_len - (p->chunk_processed_end - buf_request);
+        /*
+         * Remaining bytes are measured from the start of the chunk-size
+         * line being searched, not from the end of the previous chunk:
+         * chunk_processed_end is still NULL when this function returns
+         * PENDING on a split read and is re-entered with more data, and
+         * deriving len from it would produce a bogus (huge) length and
+         * let the search below run past the logical end of the buffer.
+         */
+        len = buf_request_len - (p->chunk_processed_start - buf_request);
+    }
+
+    if (len <= 0) {
+        return MK_HTTP_PARSER_PENDING;
+    }
+
+    /*
+     * Bound the CRLF search to candidate positions where a complete
+     * "\r\n" fits inside the logical buffer. mk_string_search_n()
+     * compares both needle bytes for every candidate position, so a
+     * candidate starting on the very last byte makes it read one byte
+     * past the logical end when that byte is '\r': the read itself is
+     * out of bounds when the allocation ends exactly at the logical
+     * length, before any edge match can even be considered. A CRLF
+     * starting on the last byte is incomplete by definition, so
+     * excluding that position loses nothing: the request is reported
+     * as PENDING and the search resumes once more data arrives.
+     */
+    if (len < 2) {
+        return MK_HTTP_PARSER_PENDING;
     }
 
     /* find the end of the 'chunk header' (e.g: ffae\r\n\r\n) */
-    pos = mk_string_search_n(p->chunk_processed_start, "\r\n", MK_STR_SENSITIVE, len);
+    pos = mk_string_search_n(p->chunk_processed_start, "\r\n", MK_STR_SENSITIVE, len - 1);
     if (pos < 0) {
+        return MK_HTTP_PARSER_PENDING;
+    }
+
+    /*
+     * Defense in depth: the CRLF match must lie fully inside the
+     * logical request buffer. The bounded search above already
+     * guarantees this, but keep the check so the invariant stays
+     * enforced even if the search bound is ever changed.
+     */
+    if (pos + 2 > len) {
         return MK_HTTP_PARSER_PENDING;
     }
 
@@ -631,6 +669,17 @@ parse_more:
 
         /* the content starts after the hex_str_length\r\n */
         content_start = p->chunk_processed_start + pos + 2;
+
+        /*
+         * Validate content_start against the end of the request buffer
+         * before the subtraction below: if it runs past the buffer the
+         * unsigned subtraction wraps and the "do we have all the data?"
+         * test passes spuriously, leading to an out-of-bounds read when
+         * the chunk delimiter is checked. Treat it as incomplete data.
+         */
+        if (content_start > buf_request + buf_request_len) {
+            return MK_HTTP_PARSER_PENDING;
+        }
 
         /* calculate the amount of available bytes 'after' content_start */
         available_bytes = buf_request_len - (content_start - buf_request);
