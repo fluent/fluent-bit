@@ -18,6 +18,7 @@ set(src
   flb_hash_table.c
   flb_help.c
   flb_pack.c
+  flb_parser_limits.c
   flb_pack_json.c
   flb_pack_gelf.c
   flb_json.c
