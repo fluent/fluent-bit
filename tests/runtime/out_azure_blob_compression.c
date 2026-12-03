@@ -429,6 +429,8 @@ static void test_service_principal_refresh_after_unauthorized(void)
     if (!TEST_CHECK(ret >= 0) ||
         !TEST_CHECK(mk_vhost_handler(server, ret, "/token", azure_mock_token, &mock) == 0) ||
         !TEST_CHECK(mk_vhost_handler(server, ret, "/blob", azure_mock_storage, &mock) == 0) ||
+        !TEST_CHECK(mk_vhost_handler(server, ret, "/container/tag.rand.123",
+                                     azure_mock_storage, &mock) == 0) ||
         !TEST_CHECK(mk_start(server) == 0)) {
         goto cleanup_server;
     }
@@ -437,10 +439,13 @@ static void test_service_principal_refresh_after_unauthorized(void)
     if (!TEST_CHECK(ins != NULL)) {
         goto stop_server;
     }
+    if (azure_blob_ctx_init(&ctx) != 0) {
+        goto cleanup_output;
+    }
     ctx.ins = ins;
     ctx.atype = AZURE_BLOB_AUTH_SERVICE_PRINCIPAL;
     if (!TEST_CHECK(pthread_mutex_init(&ctx.token_mutex, NULL) == 0)) {
-        goto cleanup_output;
+        goto cleanup_ctx;
     }
     oauth2.enabled = FLB_TRUE;
     oauth2.auth_method = FLB_OAUTH2_AUTH_METHOD_POST;
@@ -456,8 +461,16 @@ static void test_service_principal_refresh_after_unauthorized(void)
     if (!TEST_CHECK(storage != NULL)) {
         goto cleanup_oauth;
     }
+    ctx.u = storage;
 
     for (index = 0; index < 5; index++) {
+        if (index == 3) {
+            ret = azb_block_blob_commit_block(&ctx, NULL, "block-id",
+                                              "tag", 123, "rand");
+            TEST_CHECK(ret == FLB_RETRY);
+            continue;
+        }
+
         connection = flb_upstream_conn_get(storage);
         if (!TEST_CHECK(connection != NULL)) {
             break;
@@ -490,6 +503,8 @@ cleanup_oauth:
     flb_oauth2_destroy(ctx.o);
 cleanup_mutex:
     pthread_mutex_destroy(&ctx.token_mutex);
+cleanup_ctx:
+    azure_blob_ctx_destroy(&ctx);
 cleanup_output:
     flb_output_instance_destroy(ins);
 stop_server:
