@@ -272,6 +272,7 @@ int flb_downstream_setup(struct flb_downstream *stream,
                      net_setup);
 
     stream->server_fd = FLB_INVALID_SOCKET;
+    stream->last_wakeup_warning = 0;
     stream->host = flb_strdup(host);
     stream->port = port;
 
@@ -465,7 +466,8 @@ static int wake_event_coroutine(struct flb_connection *connection, int error)
                           &connection->event,
                           connection->event.mask,
                           FLB_TRUE);
-    if (ret == -1) {
+    if (ret == -1 && connection->downstream->last_wakeup_warning != time(NULL)) {
+        connection->downstream->last_wakeup_warning = time(NULL);
         flb_warn("[downstream] could not inject wake-up event for connection #%i",
                  connection->fd);
     }
@@ -808,6 +810,20 @@ static int downstream_conn_event_start(
         return -1;
     }
 
+    flb_stream_acquire_lock(&stream->base, FLB_TRUE);
+    if (stream->net_setup->max_connections > 0 &&
+        mk_list_size(&stream->busy_queue) >= stream->net_setup->max_connections) {
+        flb_stream_release_lock(&stream->base);
+
+        if (fd == FLB_INVALID_SOCKET) {
+            fd = flb_net_accept(stream->server_fd);
+        }
+        if (fd != FLB_INVALID_SOCKET) {
+            flb_socket_close(fd);
+        }
+
+        return 0;
+    }
     connection = flb_connection_create(fd,
                                        FLB_DOWNSTREAM_CONNECTION,
                                        stream,
@@ -817,6 +833,7 @@ static int downstream_conn_event_start(
         if (fd != FLB_INVALID_SOCKET) {
             flb_socket_close(fd);
         }
+        flb_stream_release_lock(&stream->base);
         return -1;
     }
 
@@ -826,6 +843,7 @@ static int downstream_conn_event_start(
             flb_socket_close(fd);
         }
         flb_connection_destroy(connection);
+        flb_stream_release_lock(&stream->base);
         return -1;
     }
 
@@ -839,6 +857,7 @@ static int downstream_conn_event_start(
             flb_socket_close(fd);
         }
         flb_connection_destroy(connection);
+        flb_stream_release_lock(&stream->base);
         return -1;
     }
 
@@ -857,22 +876,6 @@ static int downstream_conn_event_start(
     connection->busy_flag = FLB_TRUE;
     flb_connection_enable_flags(connection, FLB_IO_ASYNC);
 
-    flb_stream_acquire_lock(&stream->base, FLB_TRUE);
-    if (stream->net_setup->max_connections > 0 &&
-        mk_list_size(&stream->busy_queue) >= stream->net_setup->max_connections) {
-        flb_stream_release_lock(&stream->base);
-        flb_coro_destroy(coro);
-        flb_connection_destroy(connection);
-
-        if (fd == FLB_INVALID_SOCKET) {
-            fd = flb_net_accept(stream->server_fd);
-        }
-        if (fd != FLB_INVALID_SOCKET) {
-            flb_socket_close(fd);
-        }
-
-        return 0;
-    }
     mk_list_add(&connection->_head, &stream->busy_queue);
     flb_stream_release_lock(&stream->base);
 
