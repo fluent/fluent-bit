@@ -1842,6 +1842,16 @@ int flb_output_enable_multi_threading(struct flb_output_instance *ins, struct fl
 {
     /* Multi-threading enabled ? (through 'workers' property) */
     if (ins->tp_workers > 0) {
+        /*
+         * Proxy (Go) outputs reach this function twice: from the proxy
+         * cb_init and from flb_output_init_all(). The pool is created once
+         * per instance, so flb_output_thread_pool_destroy() stops and joins
+         * every worker thread.
+         */
+        if (ins->tp) {
+            return 0;
+        }
+
         if(flb_output_thread_pool_create(config, ins) != 0) {
             flb_output_instance_destroy(ins);
             return -1;

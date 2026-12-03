@@ -250,11 +250,13 @@ static struct flb_aws_provider_vtable s3_request_provider_vtable = {
 };
 
 /* Snapshot mutable client state while allowing independent network requests. */
-struct flb_http_client *s3_request(struct flb_s3 *ctx,
-                                  int method, const char *uri,
-                                  const char *body, size_t body_size,
-                                  struct flb_aws_header *headers, size_t headers_count,
-                                  int *deferred)
+static struct flb_http_client *s3_request_do(struct flb_s3 *ctx,
+                                             int method, const char *uri,
+                                             const char *body, size_t body_size,
+                                             struct flb_aws_header *headers, size_t headers_count,
+                                             int *deferred, char *presigned_host,
+                                             const char *presigned_authority,
+                                             struct flb_upstream *upstream)
 {
     uint64_t generation;
     struct flb_aws_client client;
@@ -270,6 +272,13 @@ struct flb_http_client *s3_request(struct flb_s3 *ctx,
     provider.provider_vtable = &s3_request_provider_vtable;
     provider.implementation = ctx;
     client = *ctx->s3_client;
+    if (presigned_host != NULL) {
+        client.host = presigned_host;
+        client.host_header = presigned_authority;
+        client.port = 0;
+        client.upstream = upstream;
+        client.has_auth = FLB_FALSE;
+    }
     if (ctx->uploader_gate_initialized) {
         /* Every uploader retry needs its own admission decision. */
         client.retry_requests = FLB_FALSE;
@@ -296,6 +305,150 @@ struct flb_http_client *s3_request(struct flb_s3 *ctx,
     return response;
 }
 
+struct flb_http_client *s3_request(struct flb_s3 *ctx,
+                                  int method, const char *uri,
+                                  const char *body, size_t body_size,
+                                  struct flb_aws_header *headers, size_t headers_count,
+                                  int *deferred)
+{
+    return s3_request_do(ctx, method, uri, body, body_size, headers, headers_count,
+                         deferred, NULL, NULL, NULL);
+}
+
+struct flb_http_client *s3_presigned_request(struct flb_s3 *ctx,
+                                            int method, const char *url,
+                                            const char *body, size_t body_size,
+                                            struct flb_aws_header *headers, size_t headers_count,
+                                            int *deferred)
+{
+    int ret;
+    int flags;
+    long port_number;
+    size_t authority_len;
+    const char *authority;
+    flb_sds_t host_header = NULL;
+    char *end;
+    char *scheme = NULL;
+    char *host = NULL;
+    char *port = NULL;
+    char *uri = NULL;
+    struct flb_http_client *response = NULL;
+    struct flb_output_instance *ins = ctx->ins;
+    struct flb_tls *tls = NULL;
+    struct flb_upstream *upstream;
+    struct flb_upstream worker_upstream;
+    struct mk_list *worker_upstreams;
+
+    *deferred = FLB_FALSE;
+    ret = flb_utils_url_split(url, &scheme, &host, &port, &uri);
+    if (ret != 0 || scheme == NULL || host == NULL || host[0] == '\0' || uri == NULL) {
+        flb_plg_error(ins, "Invalid presigned S3 URL");
+        goto cleanup;
+    }
+
+    if (strcasecmp(scheme, "https") == 0) {
+        flags = FLB_IO_TLS;
+        port_number = 443;
+    }
+    else if (strcasecmp(scheme, "http") == 0) {
+        flags = FLB_IO_TCP;
+        port_number = 80;
+    }
+    else {
+        flb_plg_error(ins, "Unsupported scheme in presigned S3 URL");
+        goto cleanup;
+    }
+
+    /* Preserve the signed authority, including IPv6 brackets and explicit ports. */
+    authority = url + strlen(scheme) + 3;
+    authority_len = strcspn(authority, "/?#");
+    if (authority_len == 0 || authority[authority_len - 1] == ':' ||
+        memchr(authority, '@', authority_len) != NULL) {
+        flb_plg_error(ins, "Invalid authority in presigned S3 URL");
+        goto cleanup;
+    }
+
+    if (port != NULL) {
+        port_number = strtol(port, &end, 10);
+        if (port[0] < '0' || port[0] > '9' || *end != '\0' ||
+            port_number < 1 || port_number > 65535) {
+            flb_plg_error(ins, "Invalid port in presigned S3 URL");
+            goto cleanup;
+        }
+    }
+
+    host_header = flb_sds_create_len(authority, authority_len);
+    if (host_header == NULL) {
+        goto cleanup;
+    }
+
+    if (flags == FLB_IO_TLS) {
+        tls = flb_tls_create(FLB_TLS_CLIENT_MODE, ins->tls_verify, ins->tls_debug, host,
+                             ins->tls_ca_path, ins->tls_ca_file, ins->tls_crt_file,
+                             ins->tls_key_file, ins->tls_key_passwd);
+        if (tls == NULL) {
+            flb_plg_error(ins, "Could not create TLS context for presigned S3 URL");
+            goto cleanup;
+        }
+        flb_tls_set_verify_hostname(tls, ins->tls_verify_hostname);
+    }
+
+    /* Keep each signed endpoint and its connections private to this request. */
+    upstream = flb_upstream_create_thread_safe(ins->config, host, (int) port_number, flags, tls);
+    if (upstream == NULL) {
+        goto cleanup;
+    }
+
+    upstream->base.net = ctx->s3_client->upstream->base.net;
+    upstream->base.net.keepalive = FLB_FALSE;
+    flb_stream_disable_keepalive(&upstream->base);
+    flb_stream_disable_async_mode(&upstream->base);
+
+    if (upstream->base.net.proxy_env_ignore && upstream->proxied_host != NULL) {
+        flb_free(upstream->tcp_host);
+        upstream->tcp_host = upstream->proxied_host;
+        upstream->tcp_port = upstream->proxied_port;
+        upstream->proxied_host = NULL;
+        upstream->proxied_port = 0;
+    }
+
+#ifdef FLB_HAVE_TLS
+    if (upstream->proxied_host != NULL &&
+        flb_upstream_proxy_tls_setup(upstream, ins->tls_proxy_verify,
+                                     ins->tls_proxy_verify_hostname,
+                                     ins->tls_proxy_ca_path, ins->tls_proxy_ca_file) != 0) {
+        flb_upstream_destroy(upstream);
+        goto cleanup;
+    }
+#endif
+
+    /* In output workers the lookup uses the current worker's upstream list. */
+    worker_upstreams = flb_upstream_list_get();
+    if (worker_upstreams != NULL) {
+        flb_upstream_queue_init(&worker_upstream.queue);
+        worker_upstream.parent_upstream = upstream;
+        mk_list_add(&worker_upstream.base._head, worker_upstreams);
+    }
+
+    response = s3_request_do(ctx, method, uri, body, body_size, headers, headers_count,
+                             deferred, host, host_header, upstream);
+    flb_upstream_destroy(upstream);
+    if (worker_upstreams != NULL) {
+        mk_list_del(&worker_upstream.base._head);
+    }
+
+cleanup:
+    if (tls != NULL) {
+        flb_tls_destroy(tls);
+    }
+    flb_sds_destroy(host_header);
+    flb_free(scheme);
+    flb_free(host);
+    flb_free(port);
+    flb_free(uri);
+    return response;
+}
+
 static struct flb_http_client *s3_blob_request(struct flb_s3 *ctx, int method,
                                               const char *uri, const char *body, size_t body_size,
                                               struct flb_aws_header *headers, size_t headers_count,
@@ -305,7 +458,13 @@ static struct flb_http_client *s3_blob_request(struct flb_s3 *ctx, int method,
 
     /* Blob PutObject enters without files_mutex; multipart callers already own it. */
     pthread_mutex_lock(&ctx->files_mutex);
-    response = s3_request(ctx, method, uri, body, body_size, headers, headers_count, deferred);
+    if (ctx->authorization_endpoint_url != NULL) {
+        response = s3_presigned_request(ctx, method, uri, body, body_size,
+                                        headers, headers_count, deferred);
+    }
+    else {
+        response = s3_request(ctx, method, uri, body, body_size, headers, headers_count, deferred);
+    }
     pthread_mutex_unlock(&ctx->files_mutex);
     return response;
 }
@@ -3600,7 +3759,7 @@ static int blob_fetch_multipart_abort_pre_signed_url(struct flb_s3 *context,
 
     return blob_fetch_pre_signed_url(context,
             result_url,
-            "/multipart_upload_presigned_url/%s/%s/%s/%s",
+            "/multipart_abort_presigned_url/%s/%s/%s/%s",
             bucket,
             tag,
             valid_path,
@@ -3688,7 +3847,7 @@ static int put_blob_object(struct flb_s3 *ctx,
     int ret;
     int num_headers = 0;
     int deferred = FLB_FALSE;
-    char *final_key;
+    const char *final_key;
     flb_sds_t uri;
     flb_sds_t tmp;
     char final_body_md5[25];
@@ -3767,7 +3926,8 @@ static int put_blob_object(struct flb_s3 *ctx,
              * URI contains bucket name, so we must advance over it
              * to print the object key
              */
-            final_key = uri + strlen(ctx->bucket) + 1;
+            final_key = ctx->authorization_endpoint_url != NULL ?
+                        path : uri + strlen(ctx->bucket) + 1;
             flb_plg_info(ctx->ins, "Successfully uploaded object %s", final_key);
             flb_sds_destroy(uri);
             flb_http_client_destroy(c);

@@ -7,9 +7,14 @@ import os
 import glob
 import re
 import sqlite3
+import ssl
 import time
 import shutil
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from queue import Queue
+from threading import Thread
 from urllib.parse import parse_qs, urlsplit
 
 import requests
@@ -1377,6 +1382,136 @@ def test_out_s3_blob_and_log_uploads_keep_separate_ownership(tmp_path, throttle)
         if "uploadId" in query and request["method"] != "DELETE":
             assert query["uploadId"] == [upload_id]
             assert request["status"] == (503 if request is failed else 200)
+
+
+@pytest.mark.parametrize(("scheme", "explicit_port", "https_proxy"), [
+    ("http", True, False),
+    ("http", False, False),
+    ("HtTp", False, False),
+    ("HTTPS", False, False),
+    ("http", False, True),
+])
+def test_out_s3_blob_presigned_abort_uses_abort_endpoint(tmp_path, scheme, explicit_port, https_proxy):
+    expired_blob = tmp_path / "expired"
+    authorization_path = (
+        f"/multipart_abort_presigned_url/presigned/blobs/"
+        f"{str(expired_blob).lstrip('/')}/test-upload"
+    )
+    delete_path = "/presigned/blobs/expired?uploadId=test-upload&signature=test-signature"
+    authorizations = Queue()
+    connects = Queue()
+    deletes = Queue()
+    destination_tls = scheme.lower() == "https"
+    tls_context = None
+    if destination_tls or https_proxy:
+        fixtures = Path(__file__).resolve().parents[4] / "internal" / "data" / "tls"
+        proxy_cert = fixtures / "proxy_stub_certificate.pem"
+        tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls_context.load_cert_chain(proxy_cert, fixtures / "proxy_stub_private_key.pem")
+
+    class AuthorizationEndpoint(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            authorizations.put(self.path)
+            if self.path != authorization_path:
+                self.send_error(404)
+                return
+
+            url = f"{scheme}://{signed_authority}{delete_path}".encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(url)))
+            self.end_headers()
+            self.wfile.write(url)
+
+        def do_CONNECT(self):
+            connects.put(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            if destination_tls:
+                self.wfile.flush()
+                self.rfile.close()
+                self.wfile.close()
+                self.request = tls_context.wrap_socket(self.request, server_side=True)
+                self.setup()
+
+        def do_DELETE(self):
+            deletes.put((self.path, self.headers.get_all("Host"), self.headers.get("Authorization")))
+            self.send_response(204)
+            self.end_headers()
+
+    with ExitStack() as servers:
+        receiver = servers.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), AuthorizationEndpoint))
+        proxy = receiver
+        proxy_scheme = "http"
+        if https_proxy:
+            proxy = servers.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), AuthorizationEndpoint))
+            proxy.socket = tls_context.wrap_socket(proxy.socket, server_side=True)
+            proxy_scheme = "https"
+        signed_authority = f"localhost:0{receiver.server_port}" if explicit_port else "storage.example"
+        for server in (receiver, proxy) if https_proxy else (receiver,):
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            servers.callback(thread.join)
+            servers.callback(server.shutdown)
+        config = {
+            "service": {
+                "flush": 0.1, "grace": 5, "http_server": "on",
+                "http_port": "${FLUENT_BIT_HTTP_MONITORING_PORT}",
+            },
+            "pipeline": {
+                "inputs": [{
+                    "name": "blob", "tag": "blobs", "path": str(tmp_path / "*.bin"),
+                    "database_file": str(tmp_path / "input.db"),
+                }],
+                "outputs": [{
+                    "name": "s3", "match": "blobs", "workers": 2,
+                    "bucket": "presigned", "region": "us-east-1",
+                    "endpoint": "http://127.0.0.1:${TEST_SUITE_HTTP_PORT}",
+                    "authorization_endpoint_url": f"http://127.0.0.1:{receiver.server_port}",
+                    "store_dir": str(tmp_path / "store"),
+                    "blob_database_file": str(tmp_path / "output.db"),
+                    "file_delivery_attempt_limit": 1,
+                    "upload_parts_timeout": "1s",
+                }],
+            },
+        }
+        output = config["pipeline"]["outputs"][0]
+        if destination_tls:
+            output["tls.verify"] = False
+        if https_proxy:
+            output["tls.proxy.ca_file"] = str(proxy_cert)
+            output["tls.proxy.verify_hostname"] = False
+        config_file = tmp_path / "presigned_abort.yaml"
+        config_file.write_text(yaml.safe_dump(config))
+        service = Service(str(config_file))
+        # Tunnel implicit-port requests without binding privileged ports.
+        service.service.extra_env.update({
+            "HTTP_PROXY": f"{proxy_scheme}://127.0.0.1:{proxy.server_port}",
+            "NO_PROXY": "127.0.0.1,localhost,169.254.169.254",
+        })
+
+        try:
+            service.start()
+            with sqlite3.connect(tmp_path / "output.db") as db:
+                file_id = db.execute(
+                    "INSERT INTO blob_files(tag,source,destination,path,remote_id,size,created,"
+                    "delivery_attempts,aborted) VALUES(?,?,?,?,?,?,?,99,1)",
+                    ("blobs", "blob.0", "", str(expired_blob), "test-upload", 2, 1),
+                ).lastrowid
+                db.executemany(
+                    "INSERT INTO blob_parts(file_id,part_id,offset_start,offset_end) VALUES(?,?,?,?)",
+                    [(file_id, 0, 0, 1), (file_id, 1, 1, 2)],
+                )
+
+            assert authorizations.get(timeout=20) == authorization_path
+            if not explicit_port:
+                default_port = 443 if destination_tls else 80
+                assert connects.get(timeout=20) == f"storage.example:{default_port}"
+            assert deletes.get(timeout=20) == (delete_path, [signed_authority], None)
+        finally:
+            service.stop()
 
 
 def test_out_s3_blob_refund_survives_blocked_shutdown(tmp_path):

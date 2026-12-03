@@ -27,6 +27,7 @@ void flb_test_file_label_delim(void);
 void flb_test_file_template(void);
 void flb_test_file_mkdir(void);
 void flb_test_file_mkdir_hardened(void);
+void flb_test_file_mkdir_nested(void);
 void flb_test_file_literal_percent(void);
 void flb_test_file_dynamic_path_file(void);
 void flb_test_file_dynamic_path_file_hardened(void);
@@ -52,6 +53,7 @@ TEST_LIST = {
     {"path_file",       flb_test_file_path_file},
     {"mkdir",           flb_test_file_mkdir},
     {"mkdir_hardened", flb_test_file_mkdir_hardened},
+    {"mkdir_nested",    flb_test_file_mkdir_nested},
     {"literal_percent", flb_test_file_literal_percent},
     {"dynamic_path_file", flb_test_file_dynamic_path_file},
     {"dynamic_path_file_hardened", flb_test_file_dynamic_path_file_hardened},
@@ -1545,6 +1547,69 @@ void flb_test_file_mkdir(void)
 void flb_test_file_mkdir_hardened(void)
 {
     test_file_mkdir_policy("false");
+}
+
+/* Several missing levels, one existing parent and a trailing separator */
+void flb_test_file_mkdir_nested(void)
+{
+    int ret;
+    int in_ffd;
+    int out_ffd;
+    flb_ctx_t *ctx;
+    FILE *fp;
+    struct stat st;
+    char *record = "[1700000000, {\"name\":\"nested\"}]";
+    char *base = TEST_LOGPATH "/nested";
+    char *level1 = TEST_LOGPATH "/nested/a";
+    char *level2 = TEST_LOGPATH "/nested/a/b";
+    char *level3 = TEST_LOGPATH "/nested/a/b/c";
+    char *file = TEST_LOGPATH "/nested/a/b/c/test";
+
+    remove(file);
+    flb_test_rmdir(level3);
+    flb_test_rmdir(level2);
+    flb_test_rmdir(level1);
+    flb_test_rmdir(base);
+    flb_test_rmdir(TEST_LOGPATH);
+
+    ctx = flb_create();
+    flb_service_set(ctx, "Flush", "0.1", "Grace", "1", "Log_Level", "error", NULL);
+
+    in_ffd = flb_input(ctx, (char *) "lib", NULL);
+    TEST_CHECK(in_ffd >= 0);
+    flb_input_set(ctx, in_ffd, "tag", "test", NULL);
+
+    out_ffd = flb_output(ctx, (char *) "file", NULL);
+    TEST_CHECK(out_ffd >= 0);
+    flb_output_set(ctx, out_ffd, "match", "test", "mkdir", "true",
+                   "path", TEST_LOGPATH "/nested/a/b/c/", NULL);
+
+    ret = flb_start(ctx);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_lib_push(ctx, in_ffd, record, strlen(record));
+    TEST_CHECK(ret == strlen(record));
+
+    ret = wait_for_file(file, 1, TEST_TIMEOUT);
+    TEST_CHECK(ret == 0);
+
+    flb_stop(ctx);
+    flb_destroy(ctx);
+
+    TEST_CHECK(stat(level3, &st) == 0 && S_ISDIR(st.st_mode));
+
+    fp = fopen(file, "r");
+    TEST_CHECK(fp != NULL);
+    if (fp != NULL) {
+        fclose(fp);
+    }
+
+    remove(file);
+    flb_test_rmdir(level3);
+    flb_test_rmdir(level2);
+    flb_test_rmdir(level1);
+    flb_test_rmdir(base);
+    flb_test_rmdir(TEST_LOGPATH);
 }
 
 void flb_test_file_tag_escape(void)
