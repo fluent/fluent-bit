@@ -488,6 +488,7 @@ struct flb_tail_config *flb_tail_config_create(struct flb_input_instance *ins,
         }
 
         /* Enable auto-flush routine */
+        ctx->ml_ctx->auto_flush_input = ins;
         ret = flb_ml_auto_flush_init(ctx->ml_ctx);
         if (ret == -1) {
             flb_plg_error(ctx->ins, "could not start multiline auto-flush");
