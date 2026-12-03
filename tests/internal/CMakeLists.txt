@@ -443,10 +443,12 @@ if(TARGET flb-it-input_ingest_alloc)
     ${PROJECT_SOURCE_DIR}/src/flb_input_ingest.c)
   foreach(ingress_api try_resume_log try_resume_metrics enable destroy queue_log queue_log_take
       queue_log_take_records queue_log_processed_take_records queue_metrics
-      queue_metrics_list queue_traces queue_profiles)
+      queue_metrics_list queue_metric_spool queue_traces queue_profiles)
     target_compile_definitions(flb-it-input_ingest_alloc PRIVATE
       flb_input_ingress_${ingress_api}=flb_test_ingress_${ingress_api})
   endforeach()
+  target_compile_definitions(flb-it-input_ingest_alloc PRIVATE
+    flb_input_metric_spool_write=flb_test_metric_spool_write)
   target_link_options(flb-it-input_ingest_alloc PRIVATE
     "-Wl,--wrap=calloc" "-Wl,--wrap=flb_sds_create_len")
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv")

@@ -1,7 +1,12 @@
+import gzip
 import os
+import struct
 import time
+from pathlib import Path
 
 import pytest
+import requests
+import yaml
 
 from utils.fluent_bit_manager import FluentBitManager
 from utils.input_pause_resume import (
@@ -124,6 +129,125 @@ class Service:
         raise TimeoutError(
             f"Timed out waiting for {minimum} occurrences of {pattern} in {path}"
         )
+
+
+def snappy_literal(payload):
+    # A raw Snappy block containing the fixture as one literal.
+    length = len(payload)
+    prefix = bytearray()
+    while length >= 128:
+        prefix.append(128 | (length & 127))
+        length >>= 7
+    prefix.append(length)
+    literal_length = len(payload) - 1
+    width = (literal_length.bit_length() + 7) // 8
+    return bytes(prefix) + bytes([(59 + width) << 2]) + literal_length.to_bytes(width, "little") + payload
+
+
+@pytest.mark.parametrize("budget,body_limit,queue_limit,decode_status", [
+    ("1K", None, None, 413),
+    ("12K", None, None, 201),
+    ("1M", None, None, 201),
+    ("1M", "1K", None, 201),
+    ("1M", None, "1K", 503),
+])
+def test_remote_write_decode_budget(tmp_path, budget, body_limit, queue_limit, decode_status):
+    service = Service("receiver_http1_cleartext.yaml", "sender_cleartext.yaml")
+    config = yaml.safe_load(Path(service.receiver_config).read_text())
+    receiver = config["pipeline"]["inputs"][0]
+    receiver["max_decode_allocation_size"] = budget
+    if body_limit:
+        receiver["http_server.max_decoded_body_size"] = body_limit
+    if queue_limit:
+        receiver["http_server.ingress_queue_byte_limit"] = queue_limit
+    receiver_config = tmp_path / "receiver.yaml"
+    receiver_config.write_text(yaml.safe_dump(config))
+    service.receiver_config = str(receiver_config)
+    repo_root = Path(__file__).resolve().parents[5]
+    payload = repo_root / "lib/cmetrics/tests/prometheus_remote_write_payload.bin"
+    try:
+        service.start(start_sender=False)
+        url = f"http://127.0.0.1:{service.receiver_port}/write"
+        raw = payload.read_bytes()
+        for encoding, body in [(None, raw), ("gzip", gzip.compress(raw)), ("snappy", snappy_literal(raw))]:
+            headers = {"Content-Type": "application/x-protobuf"}
+            if encoding:
+                headers["Content-Encoding"] = encoding
+            response = requests.post(url, data=body, headers=headers, timeout=10)
+            body_rejected = body_limit == "1K"
+            assert response.status_code == (413 if body_rejected else decode_status)
+            if decode_status == 413 and not body_rejected:
+                assert "decode allocation budget exceeded" in response.text
+        assert requests.post(url, data=b"invalid", timeout=10).status_code == 400
+    finally:
+        service.stop()
+
+
+def protobuf_bytes(number, data):
+    size = len(data)
+    length = bytearray()
+    while size >= 128:
+        length.append((size & 127) | 128)
+        size >>= 7
+    length.append(size)
+    return bytes([number * 8 + 2]) + length + data
+
+
+def series(index, label_value):
+    def label(key, value):
+        return protobuf_bytes(1, protobuf_bytes(1, key) + protobuf_bytes(2, value))
+
+    labels = label(b"__name__", b"split_counter") + label(b"slot", label_value)
+    sample = b"\x09" + struct.pack("<d", index + 1) + b"\x10\x01"
+    return protobuf_bytes(1, labels + protobuf_bytes(2, sample))
+
+
+@pytest.mark.parametrize("queue_limit,request_limit,with_processor", [
+    (None, None, False), (None, None, True), ("1K", None, False), (None, "8K", False),
+])
+def test_split_request_admission(tmp_path, queue_limit, request_limit, with_processor):
+    service = Service("receiver_http1_cleartext.yaml", "sender_cleartext.yaml")
+    config = yaml.safe_load(Path(service.receiver_config).read_text())
+    receiver = config["pipeline"]["inputs"][0]
+    receiver["max_decode_allocation_size"] = "4K"
+    if request_limit:
+        receiver["max_request_decode_allocation_size"] = request_limit
+    if with_processor:
+        receiver["processors"] = {"metrics": [{"name": "labels", "upsert": "host split-test"}]}
+    if queue_limit:
+        receiver["http_server.ingress_queue_byte_limit"] = queue_limit
+    receiver_config = tmp_path / "split.yaml"
+    receiver_config.write_text(yaml.safe_dump(config))
+    service.receiver_config = str(receiver_config)
+    metadata = protobuf_bytes(3, b"\x08\x01" + protobuf_bytes(2, b"split_counter") +
+                              protobuf_bytes(4, b"Split counter"))
+    body = b"".join(series(i, str(i).encode()) for i in range(24))
+    try:
+        service.start(start_sender=False)
+        url = f"http://127.0.0.1:{service.receiver_port}/write"
+        if queue_limit or request_limit:
+            expected_status = 503 if queue_limit else 413
+            assert requests.post(url, data=body + metadata, timeout=10).status_code == expected_status
+        else:
+            assert requests.post(url, data=body + protobuf_bytes(1, b"\xff"), timeout=10).status_code == 400
+            assert requests.post(url, data=body + series(24, b"a" * 8192), timeout=10).status_code == 413
+            payload = body + metadata
+            for encoding, data in [(None, payload), ("gzip", gzip.compress(payload)),
+                                   ("snappy", snappy_literal(payload))]:
+                headers = {"Content-Encoding": encoding} if encoding else {}
+                assert requests.post(url, data=data, headers=headers, timeout=10).status_code == 201
+
+        # A later successful sample also marks the point at which earlier
+        # accepted queue entries have been processed.
+        assert requests.post(url, data=series(0, b"end"), timeout=10).status_code == 201
+        service.wait_for_log(service.receiver.log_file, 'slot="end"')
+    finally:
+        service.stop()
+    output = _read_file(service.receiver.log_file)
+    if with_processor:
+        assert output.count('host="split-test"') == 73
+    for i in range(24):
+        assert output.count(f'slot="{i}"') == (0 if queue_limit or request_limit else 3)
 
 
 @pytest.mark.parametrize("workers_enabled", [False, True], ids=["single_listener", "workers_4"])

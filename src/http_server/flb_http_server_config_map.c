@@ -90,12 +90,12 @@ struct flb_config_map flb_http_server_config_map[] = {
     {
      FLB_CONFIG_MAP_SIZE, "http_server.ingress_queue_event_limit", "8192",
      0, FLB_TRUE, offsetof(struct flb_http_server_config, ingress_queue_event_limit),
-     "Set the maximum number of deferred ingress queue events. Applies only when http_server.workers > 1."
+     "Set the maximum number of deferred ingress queue events. Applies to inputs using deferred ingress."
     },
     {
      FLB_CONFIG_MAP_SIZE, "http_server.ingress_queue_byte_limit", "256M",
      0, FLB_TRUE, offsetof(struct flb_http_server_config, ingress_queue_byte_limit),
-     "Set the maximum number of deferred ingress queue bytes. Applies only when http_server.workers > 1."
+     "Set the maximum number of deferred ingress queue bytes. Applies to inputs using deferred ingress."
     },
     {
      FLB_CONFIG_MAP_BOOL, "http2", "true",
