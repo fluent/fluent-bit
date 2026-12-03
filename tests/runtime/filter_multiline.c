@@ -2,6 +2,7 @@
 
 #include <fluent-bit.h>
 #include <fluent-bit/flb_engine.h>
+#include <fluent-bit/flb_processor.h>
 #include <fluent-bit/flb_sds.h>
 #include <fluent-bit/flb_time.h>
 #include "flb_tests_runtime.h"
@@ -1285,7 +1286,185 @@ static void flb_test_ml_buffered_16_streams_pausing()
 
 
 
+#define ML_WORKER_STREAMS 6
+#define ML_WORKER_ROUNDS 12
+#define ML_WORKER_RECORDS (ML_WORKER_STREAMS * ML_WORKER_ROUNDS)
+#define ML_WORKER_START "Exception in thread main java.lang.IllegalStateException: worker-"
+#define ML_WORKER_FRAME "     at com.example.worker-frame"
+
+struct worker_multiline_result {
+    int seen[ML_WORKER_RECORDS];
+    int invalid;
+    int worker_count;
+    pthread_t workers[3];
+};
+
+static int cb_check_worker_multiline(void *record, size_t size, void *data)
+{
+    int i;
+    int id;
+    int match = FLB_FALSE;
+    char expected[160];
+    char *marker;
+    pthread_t worker;
+    struct worker_multiline_result *result = data;
+
+    id = -1;
+    marker = strstr(record, ML_WORKER_START);
+    if (marker != NULL && sscanf(marker + strlen(ML_WORKER_START), "%d", &id) == 1 &&
+        id >= 0 && id < ML_WORKER_RECORDS) {
+        snprintf(expected, sizeof(expected), "\"log\":\"%s%d\\n%s\"",
+                 ML_WORKER_START, id, ML_WORKER_FRAME);
+        match = strstr(record, expected) != NULL;
+    }
+
+    worker = pthread_self();
+    pthread_mutex_lock(&result_mutex);
+    for (i = 0; i < result->worker_count; i++) {
+        if (pthread_equal(worker, result->workers[i])) {
+            break;
+        }
+    }
+    if (i == result->worker_count && i < 3) {
+        result->workers[result->worker_count++] = worker;
+    }
+    if (match == FLB_TRUE) {
+        result->seen[id]++;
+    }
+    else {
+        result->invalid++;
+    }
+    num_output++;
+    pthread_mutex_unlock(&result_mutex);
+
+    flb_free(record);
+    return 0;
+}
+
+static flb_ctx_t *create_worker_multiline_pipeline(struct flb_lib_out_cb *cb,
+                                                  const char *workers,
+                                                  const char *flush_ms)
+{
+    int output;
+    flb_ctx_t *flb;
+    struct flb_processor *processor;
+    struct flb_processor_unit *unit;
+
+    flb = flb_create();
+    TEST_ASSERT(flb != NULL);
+    TEST_ASSERT(flb_service_set(flb, "flush", "0.05", "grace", "2",
+                                "log_level", "error", NULL) == 0);
+
+    output = flb_output(flb, "lib", cb);
+    TEST_ASSERT(output >= 0);
+    TEST_ASSERT(flb_output_set(flb, output, "match", "worker.*", "format", "json",
+                               "workers", workers, NULL) == 0);
+
+    processor = flb_processor_create(flb->config, "worker_multiline", NULL, 0);
+    TEST_ASSERT(processor != NULL);
+    TEST_ASSERT(flb_output_set_processor(flb, output, processor) == 0);
+
+    unit = flb_processor_unit_create(processor, FLB_PROCESSOR_LOGS, "multiline");
+    TEST_ASSERT(unit != NULL);
+    TEST_ASSERT(flb_processor_unit_set_property_str(unit, "multiline.parser", "java") == 0);
+    TEST_ASSERT(flb_processor_unit_set_property_str(unit, "multiline.key_content", "log") == 0);
+    TEST_ASSERT(flb_processor_unit_set_property_str(unit, "buffer", "on") == 0);
+    TEST_ASSERT(flb_processor_unit_set_property_str(unit, "flush_ms", flush_ms) == 0);
+
+    return flb;
+}
+
+static void flb_test_multiline_output_workers_timer(void)
+{
+    int i;
+    int id;
+    int len;
+    int round;
+    int records;
+    int inputs[ML_WORKER_STREAMS];
+    char tag[32];
+    char payload[256];
+    flb_ctx_t *flb;
+    struct worker_multiline_result expected = {0};
+    struct flb_lib_out_cb callback = {cb_check_worker_multiline, &expected};
+
+    clear_output_num();
+    flb = create_worker_multiline_pipeline(&callback, "3", "500");
+    for (i = 0; i < ML_WORKER_STREAMS; i++) {
+        inputs[i] = flb_input(flb, "lib", NULL);
+        TEST_ASSERT(inputs[i] >= 0);
+        snprintf(tag, sizeof(tag), "worker.%d", i);
+        TEST_ASSERT(flb_input_set(flb, inputs[i], "tag", tag, NULL) == 0);
+    }
+    TEST_ASSERT(flb_start(flb) == 0);
+
+    /*
+     * Interleave dispatches on independent streams over several timer ticks.
+     * Each pair shares an input chunk. The last pair for every tag has no
+     * following start line, so it must be emitted by the timer before stop.
+     */
+    for (round = 0; round < ML_WORKER_ROUNDS; round++) {
+        for (i = 0; i < ML_WORKER_STREAMS; i++) {
+            id = round * ML_WORKER_STREAMS + i;
+            len = snprintf(payload, sizeof(payload),
+                           "[1,{\"log\":\"%s%d\"}][2,{\"log\":\"%s\"}]",
+                           ML_WORKER_START, id, ML_WORKER_FRAME);
+            TEST_CHECK(flb_lib_push(flb, inputs[i], payload, len) == len);
+        }
+        flb_time_msleep(110);
+    }
+
+    wait_with_timeout(5000, &records, ML_WORKER_RECORDS);
+    TEST_CHECK(records == ML_WORKER_RECORDS);
+    TEST_CHECK(flb_stop(flb) == 0);
+    TEST_CHECK(get_output_num() == ML_WORKER_RECORDS);
+    TEST_CHECK(expected.worker_count == 3);
+    TEST_CHECK(expected.invalid == 0);
+    for (id = 0; id < ML_WORKER_RECORDS; id++) {
+        TEST_CHECK(expected.seen[id] == 1);
+    }
+    flb_destroy(flb);
+}
+
+static void flb_test_multiline_output_workers_shutdown(void)
+{
+    int input;
+    int records;
+    const char *payload =
+        "[1,{\"log\":\"Exception in thread main java.lang.IllegalStateException: "
+        "first-complete-marker\"}]"
+        "[2,{\"log\":\"     at com.example.first-stack-frame\"}]"
+        "[3,{\"log\":\"Exception in thread main java.lang.RuntimeException: "
+        "dangling-shutdown-marker\"}]";
+    flb_ctx_t *flb;
+    struct shutdown_flush_result expected = {0};
+    struct flb_lib_out_cb callback = {cb_check_shutdown_flush, &expected};
+
+    clear_output_num();
+    flb = create_worker_multiline_pipeline(&callback, "3", "60000");
+    input = flb_input(flb, "lib", NULL);
+    TEST_ASSERT(input >= 0);
+    TEST_ASSERT(flb_input_set(flb, input, "tag", "worker.shutdown", NULL) == 0);
+    TEST_ASSERT(flb_start(flb) == 0);
+    TEST_CHECK(flb_lib_push(flb, input, payload, strlen(payload)) == strlen(payload));
+
+    wait_with_timeout(5000, &records, 1);
+    TEST_CHECK(records == 1);
+    TEST_CHECK(flb_engine_exit(flb->config) >= 0);
+    wait_with_timeout(5000, &records, 2);
+    TEST_CHECK(records == 2);
+    TEST_CHECK(flb_stop(flb) == 0);
+
+    TEST_CHECK(get_output_num() == 2);
+    TEST_CHECK(expected.complete_records == 1);
+    TEST_CHECK(expected.dangling_records == 1);
+    TEST_CHECK(expected.invalid_records == 0);
+    flb_destroy(flb);
+}
+
 TEST_LIST = {
+    {"multiline_output_workers_timer", flb_test_multiline_output_workers_timer},
+    {"multiline_output_workers_shutdown", flb_test_multiline_output_workers_shutdown},
     {"ml_buffered_two_streams" , flb_test_ml_buffered_two_streams},
     {"ml_buffered_16_streams" , flb_test_ml_buffered_16_streams},
 
