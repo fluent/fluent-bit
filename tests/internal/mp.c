@@ -2403,6 +2403,13 @@ static void test_group_boundaries_follow_the_input(void)
     TEST_CHECK(flags == (FLB_MP_GROUPS_KEEP_LEADING_END | FLB_MP_GROUPS_KEEP_TRAILING_OPEN));
     flb_log_event_encoder_destroy(encoder);
 
+    encoder = flb_log_event_encoder_create(FLB_LOG_EVENT_FORMAT_DEFAULT);
+    TEST_ASSERT(encoder != NULL);
+    encode_group_layout(encoder, "r0 E");
+    flags = flb_mp_log_group_boundaries(encoder->output_buffer, encoder->output_length);
+    TEST_CHECK(flags == (FLB_MP_GROUPS_KEEP_LEADING_END | FLB_MP_GROUPS_LEADING_END_AT_TAIL));
+    flb_log_event_encoder_destroy(encoder);
+
     /* a balanced input keeps nothing, whatever a processor removes later */
     encoder = flb_log_event_encoder_create(FLB_LOG_EVENT_FORMAT_DEFAULT);
     TEST_ASSERT(encoder != NULL);

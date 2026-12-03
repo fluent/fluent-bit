@@ -91,6 +91,8 @@ struct flb_filter_instance {
 #ifdef FLB_HAVE_REGEX
     struct flb_regex *match_regex; /* match rule (regex) based on Tags */
 #endif
+    int track_log_groups;          /* track group boundaries across appends */
+    int input_log_group_open;       /* an earlier append opened a group */
     void *parent_processor;        /* Parent processor         */
     void *context;                 /* Instance local context   */
     void *data;

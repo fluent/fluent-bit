@@ -676,6 +676,9 @@ static void cb_results(const char *name, const char *value,
         meta->podname_len = vlen;
         meta->fields++;
     }
+    else if (meta->pod_uid == NULL && strcmp(name, "pod_uid") == 0) {
+        meta->pod_uid = flb_sds_create_len(value, vlen);
+    }
     else if (meta->namespace == NULL &&
              strcmp(name, "namespace_name") == 0) {
         meta->namespace = flb_strndup(value, vlen);
@@ -1429,6 +1432,49 @@ static int merge_namespace_meta(struct flb_kube_meta *meta, struct flb_kube *ctx
     return 0;
 }
 
+#define KUBE_META_UID_MISMATCH -2
+
+static msgpack_object *pod_metadata_field(msgpack_object *map, const char *key, size_t length)
+{
+    size_t i;
+    msgpack_object_kv *entry;
+
+    if (map == NULL || map->type != MSGPACK_OBJECT_MAP) {
+        return NULL;
+    }
+
+    for (i = 0; i < map->via.map.size; i++) {
+        entry = &map->via.map.ptr[i];
+        if (entry->key.type == MSGPACK_OBJECT_STR && entry->key.via.str.size == length &&
+            memcmp(entry->key.via.str.ptr, key, length) == 0) {
+            return &entry->val;
+        }
+    }
+
+    return NULL;
+}
+
+static int pod_uid_matches(struct flb_kube_meta *meta, msgpack_object *metadata)
+{
+    size_t length;
+    msgpack_object *uid;
+    msgpack_object *annotations;
+    const char mirror_key[] = "kubernetes.io/config.mirror";
+
+    length = flb_sds_len(meta->pod_uid);
+    uid = pod_metadata_field(metadata, "uid", 3);
+    if (uid != NULL && uid->type == MSGPACK_OBJECT_STR && uid->via.str.size == length &&
+        memcmp(uid->via.str.ptr, meta->pod_uid, length) == 0) {
+        return FLB_TRUE;
+    }
+
+    /* The API server exposes the runtime identity of a static Pod on its mirror. */
+    annotations = pod_metadata_field(metadata, "annotations", sizeof("annotations") - 1);
+    uid = pod_metadata_field(annotations, mirror_key, sizeof(mirror_key) - 1);
+    return uid != NULL && uid->type == MSGPACK_OBJECT_STR && uid->via.str.size == length &&
+           memcmp(uid->via.str.ptr, meta->pod_uid, length) == 0;
+}
+
 static int merge_pod_meta(struct flb_kube_meta *meta, struct flb_kube *ctx,
                       const char *api_buf, size_t api_size,
                       char **out_buf, size_t *out_size)
@@ -1522,9 +1568,6 @@ static int merge_pod_meta(struct flb_kube_meta *meta, struct flb_kube *ctx,
                 k = api_map.via.map.ptr[i].key;
                 if (k.via.str.size == 8 && !strncmp(k.via.str.ptr, "metadata", 8)) {
                     meta_val = api_map.via.map.ptr[i].val;
-                    if (ctx->aws_use_pod_association) {
-                        search_workload(meta, ctx, meta_val);
-                    }
                     if (meta_val.type == MSGPACK_OBJECT_MAP) {
                         meta_found = FLB_TRUE;
                     }
@@ -1544,6 +1587,15 @@ static int merge_pod_meta(struct flb_kube_meta *meta, struct flb_kube *ctx,
             }
 
             if (meta_found == FLB_TRUE) {
+                if (ctx->otel_resource_attributes != NULL && ctx->use_journal && meta->pod_uid &&
+                    !pod_uid_matches(meta, &meta_val)) {
+                    msgpack_unpacked_destroy(&api_result);
+                    msgpack_sbuffer_destroy(&mp_sbuf);
+                    return KUBE_META_UID_MISMATCH;
+                }
+                if (ctx->aws_use_pod_association) {
+                    search_workload(meta, ctx, meta_val);
+                }
                 /* Process metadata map value */
                 msgpack_unpacked_init(&meta_result);
                 for (i = 0; i < meta_val.via.map.size; i++) {
@@ -1611,6 +1663,12 @@ static int merge_pod_meta(struct flb_kube_meta *meta, struct flb_kube *ctx,
                 extract_container_hash(meta, status_val);
             }
         }
+    }
+    if (api_buf != NULL && !meta_found && ctx->otel_resource_attributes != NULL &&
+        ctx->use_journal && meta->pod_uid) {
+        msgpack_unpacked_destroy(&api_result);
+        msgpack_sbuffer_destroy(&mp_sbuf);
+        return KUBE_META_UID_MISMATCH;
     }
     if (ctx->aws_use_pod_association) {
         pod_service_found = flb_hash_table_get(ctx->aws_pod_service_hash_table,
@@ -2006,6 +2064,7 @@ static inline int extract_pod_meta(struct flb_kube *ctx,
                                struct flb_kube_meta *meta)
 {
     size_t off = 0;
+    size_t uid_length = 0;
     size_t tmp_service_attr_size = 0;
     ssize_t n;
     int ret;
@@ -2021,6 +2080,10 @@ static inline int extract_pod_meta(struct flb_kube *ctx,
         return ret;
     }
 
+    if (ctx->otel_resource_attributes != NULL && ctx->use_journal && meta->pod_uid) {
+        uid_length = flb_sds_len(meta->pod_uid);
+    }
+
     /* Compose API server cache key */
     if (meta->podname && meta->namespace) {
         /* calculate estimated buffer size */
@@ -2030,6 +2093,9 @@ static inline int extract_pod_meta(struct flb_kube *ctx,
         }
         if (ctx->cache_use_docker_id && meta->docker_id) {
             n += meta->docker_id_len + 1;
+        }
+        if (uid_length > 0) {
+            n += uid_length + 1;
         }
 
         pod_service_found = flb_hash_table_get(ctx->aws_pod_service_hash_table,
@@ -2078,6 +2144,12 @@ static inline int extract_pod_meta(struct flb_kube *ctx,
             meta->cache_key[off++] = ':';
             memcpy(meta->cache_key + off, meta->docker_id, meta->docker_id_len);
             off += meta->docker_id_len;
+        }
+
+        if (uid_length > 0) {
+            meta->cache_key[off++] = ':';
+            memcpy(meta->cache_key + off, meta->pod_uid, uid_length);
+            off += uid_length;
         }
 
         if (pod_service_found != -1 && tmp_service_attributes != NULL) {
@@ -2561,11 +2633,28 @@ static inline int lookup_pod_meta(struct flb_kube *ctx,
 {
     int id;
     int ret;
+    void *rejected_uid;
     const char *hash_meta_buf;
     char *tmp_hash_meta_buf;
     size_t off = 0;
     size_t hash_meta_size;
     msgpack_unpacked result;
+
+    /* A custom journal parser may recognize the container without its pod UID. */
+    if (ctx->otel_resource_attributes != NULL && ctx->use_journal &&
+        !ctx->use_tag_for_meta && !meta->pod_uid) {
+        *out_buf = NULL;
+        *out_size = 0;
+        return 0;
+    }
+
+    if (ctx->journal_uid_rejections != NULL && meta->pod_uid &&
+        flb_hash_table_get(ctx->journal_uid_rejections, meta->cache_key, meta->cache_key_len,
+                           &rejected_uid, &hash_meta_size) >= 0) {
+        *out_buf = NULL;
+        *out_size = 0;
+        return 0;
+    }
 
     /* Check if we have some data associated to the cache key */
     ret = flb_hash_table_get(ctx->hash_table,
@@ -2575,7 +2664,11 @@ static inline int lookup_pod_meta(struct flb_kube *ctx,
         /* Retrieve API server meta and merge with local meta */
         ret = get_and_merge_pod_meta(ctx, meta,
                                  &tmp_hash_meta_buf, &hash_meta_size);
-        if (ret == -1) {
+        if (ret != 0) {
+            if (ret == KUBE_META_UID_MISMATCH && ctx->journal_uid_rejections != NULL) {
+                flb_hash_table_add(ctx->journal_uid_rejections, meta->cache_key,
+                                   meta->cache_key_len, "", 1);
+            }
             *out_buf = NULL;
             *out_size = 0;
             return 0;
@@ -2883,6 +2976,10 @@ int flb_kube_meta_release(struct flb_kube_meta *meta)
     if (meta->namespace) {
         flb_free(meta->namespace);
         r++;
+    }
+
+    if (meta->pod_uid) {
+        flb_sds_destroy(meta->pod_uid);
     }
 
     if (meta->podname) {
