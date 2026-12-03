@@ -2108,7 +2108,6 @@ def test_in_opentelemetry_shutdown_while_paused(config_file):
             input_name="opentelemetry.0",
             success_status=201,
             connection_factory=open_stalled_tcp_connection,
-            pause_trigger_requests=64,
             http_mode="http2-prior-knowledge",
         )
     finally:
