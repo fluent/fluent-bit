@@ -345,6 +345,113 @@ def _item_throttle_response(retry_after_source):
     return _response
 
 
+@pytest.mark.parametrize("plugin", ["es", "opensearch"])
+@pytest.mark.parametrize(
+    ("output_options", "expected_index"),
+    [
+        pytest.param(
+            {"index": "events-%%"}, "events-%", id="batch-index-format"
+        ),
+        pytest.param(
+            {"index": "events-%%", "generate_id": "on", "current_time_index": "on"},
+            "events-%",
+            id="generated-id-index-format",
+        ),
+        pytest.param(
+            {
+                "logstash_format": "on",
+                "logstash_prefix": "p" * 250,
+                "logstash_prefix_separator": "--",
+                "logstash_dateformat": "date",
+            },
+            "p" * 250 + "-date",
+            id="logstash-separator-fallback",
+        ),
+        pytest.param(
+            {
+                "logstash_format": "on",
+                "logstash_prefix": "events",
+                "logstash_dateformat": "",
+            },
+            "events-",
+            id="logstash-empty-dateformat",
+        ),
+        pytest.param(
+            {
+                "logstash_format": "on",
+                "logstash_prefix": "events",
+                "logstash_prefix_separator": "_",
+                "logstash_dateformat": "",
+            },
+            "events_",
+            id="logstash-empty-dateformat-custom-separator",
+        ),
+        pytest.param(
+            {
+                "logstash_format": "on",
+                "logstash_prefix": "events",
+                "logstash_prefix_separator": "",
+                "logstash_dateformat": "date",
+            },
+            "eventsdate",
+            id="logstash-empty-separator",
+        ),
+        pytest.param(
+            {
+                "logstash_format": "on",
+                "logstash_prefix": "p" * 255,
+                "logstash_dateformat": "date",
+            },
+            None,
+            id="logstash-index-without-suffix-space",
+        ),
+    ],
+)
+def test_index_formatting(tmp_path, plugin, output_options, expected_index):
+    config = {
+        "service": {
+            "flush": 1,
+            "grace": 1,
+            "http_server": "on",
+            "http_port": "${FLUENT_BIT_HTTP_MONITORING_PORT}",
+        },
+        "pipeline": {
+            "inputs": [{"name": "dummy", "tag": "index_test", "samples": 1}],
+            "outputs": [
+                {
+                    "name": plugin,
+                    "match": "index_test",
+                    "host": "127.0.0.1",
+                    "port": "${TEST_SUITE_HTTP_PORT}",
+                    "suppress_type_name": "on",
+                    "retry_limit": 0,
+                    **output_options,
+                }
+            ],
+        },
+    }
+    config_path = tmp_path / "fluent-bit.yaml"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    service = Service(config_path)
+
+    try:
+        service.start()
+        if expected_index is None:
+            service.wait_for_log_text("could not format Logstash index")
+        else:
+            service.wait_for_requests(1)
+    finally:
+        service.stop()
+
+    requests_seen = service.bulk_server.requests
+    if expected_index is None:
+        assert requests_seen == []
+    else:
+        actions = _bulk_actions(requests_seen)
+        assert len(actions) == 1
+        assert actions[0]["create"]["_index"] == expected_index
+
+
 @pytest.mark.parametrize(
     "config_file",
     [
