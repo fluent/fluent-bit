@@ -66,7 +66,7 @@ HTTP inputs carrying the `http_server.*` config map (`src/flb_input.c:1494`, fla
 `FLB_INPUT_HTTP_SERVER`): **`in_http`, `in_opentelemetry`, `in_elasticsearch`,
 `in_prometheus_remote_write`, `in_splunk`**.
 
-Admission branch confirmed unchanged at HEAD — [src/http_server/flb_http_server.c:119](../../src/http_server/flb_http_server.c#L119):
+Admission branch at the measured revision — [src/http_server/flb_http_server.c:170–172](https://github.com/fluent/fluent-bit/blob/984519cb4e67041bdf1517bd5183cc063aa203e8/src/http_server/flb_http_server.c#L170-L172):
 
 ```c
 if (server->max_connections == 0) {
@@ -145,15 +145,15 @@ With `http_server.buffer_chunk_size 8M`, **one** connection that sends nothing:
 
 ```
 baseline          heap=   816 kB rss= 21704 kB
-after 1 idle      heap=  8752 kB rss= 22312 kB     <- +7.9 MB address space, +16 kB resident
+after 1 idle      heap=  8752 kB rss= 22312 kB     <- +7.9 MB address space, +608 kB resident
 after headers     heap=  8752 kB rss= 22516 kB     <- no further chunk allocation
 ```
 
 Mechanism: `downstream_conn_event_start()` registers the fd and then calls
-[flb_downstream.c:76-97](../../src/flb_downstream.c#L76) `flb_downstream_conn_async_event_loop()`, which
+[flb_downstream.c:76-97](https://github.com/fluent/fluent-bit/blob/984519cb4e67041bdf1517bd5183cc063aa203e8/src/flb_downstream.c#L76-L97) `flb_downstream_conn_async_event_loop()`, which
 invokes `connection->event_callback(connection)` **once unconditionally** before waiting for a readiness
 edge. For HTTP that is the activity handler → `flb_http_server_session_read()` → the chunk allocation at
-[flb_http_server.c:279-294](../../src/http_server/flb_http_server.c#L279). Consequence for capacity
+[flb_http_server.c:279-294](https://github.com/fluent/fluent-bit/blob/984519cb4e67041bdf1517bd5183cc063aa203e8/src/http_server/flb_http_server.c#L279-L294). Consequence for capacity
 planning and for the finding's threat model: **completing a TCP handshake is sufficient to incur the full
 per-client allocation**; no request bytes, no TLS, no authentication.
 
@@ -253,7 +253,7 @@ drained through an in-memory counter, never written to disk):
 | after releasing clients | 0.00 cores | 0 lines | **20/20 fresh connects served** |
 
 The flood is not the `accept4` path here but an unthrottled warning per failed wake-up injection,
-[src/flb_downstream.c:459-461](../../src/flb_downstream.c#L459):
+[src/flb_downstream.c:459-461](https://github.com/fluent/fluent-bit/blob/984519cb4e67041bdf1517bd5183cc063aa203e8/src/flb_downstream.c#L459-L461):
 
 ```c
 ret = mk_event_inject(connection->evl, &connection->event, connection->event.mask, FLB_TRUE);
@@ -509,7 +509,7 @@ All 84 runs returned HTTP 201 for every POST and delivered exactly 32 records to
 
 The OTLP input now increases the next HTTP/1 read size after the headers are complete and the buffered request exceeds the ordinary 10 KiB read chunk. The next read can be as large as the data already received, up to 128 KiB. Each listener worker allocates one reusable scratch buffer on demand. A silent connection uses the existing 256-byte stack probe and allocates no heap read buffer. A connection that fills the probe can retain the ordinary per-session chunk. After a large transfer, the worker can retain 128 KiB until destruction regardless of how many peers are idle.
 
-An explicit `http_server.buffer_chunk_size` or its compatibility alias selects the existing fixed-size behavior. HTTP/2 uses its existing reader. Every adaptive read goes through the existing deadline check, shared receive-capacity reservation and completed-request buffer release. The aggregate budget covers accumulated HTTP/1 request capacity. The bounded worker scratch is separate. If the scratch is busy or its allocation fails, the connection uses its ordinary buffer.
+An explicit `http_server.buffer_chunk_size` or its compatibility alias selects the existing fixed-size behavior. HTTP/2 uses its existing reader. Every adaptive read goes through the existing deadline check, shared receive-capacity reservation and completed-request buffer release. In the measured build the aggregate budget covered accumulated HTTP/1 request capacity. A subsequent review change also charges persistent per-session read buffers. The bounded worker scratch is separate. If the scratch is busy or its allocation fails, the connection uses its ordinary buffer.
 
 **Fixed-core comparison.** The clean executable was the same unmodified build of `56897ce0c2`. The adaptive executable's SHA-256 was `0ca1666f0363d67fb1cd6c253af05cc00f6b54727dd9866c020862c303601d8b`. CPU 4 drove 32 serial 1 MiB log records over one HTTP/1.1 connection to Fluent Bit on CPU 2. The adaptive binary used the 60 s deadline and 256 MiB aggregate budget. The table uses eight alternating pairs per setting, per-build medians for rates and CPU, and within-pair differences for the percentage column.
 
