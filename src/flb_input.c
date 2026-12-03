@@ -995,6 +995,18 @@ int flb_input_set_property(struct flb_input_instance *ins,
     else if (prop_key_check("tls.ciphers", k, len) == 0) {
         flb_utils_set_plugin_string_property("tls.ciphers", &ins->tls_ciphers, tmp);
     }
+    else if (prop_key_check("tls.spiffe.fd_path", k, len) == 0) {
+        flb_utils_set_plugin_string_property("tls.spiffe.fd_path", &ins->tls_spiffe_fd_path, tmp);
+    }
+    else if (prop_key_check("tls.spiffe.allowed_ids", k, len) == 0) {
+        flb_utils_set_plugin_string_property("tls.spiffe.allowed_ids",
+                                             &ins->tls_spiffe_allowed_ids, tmp);
+    }
+    else if (prop_key_check("tls.spiffe.allowed_id_prefixes", k, len) == 0) {
+        flb_utils_set_plugin_string_property("tls.spiffe.allowed_id_prefixes",
+                                             &ins->tls_spiffe_allowed_id_prefixes,
+                                             tmp);
+    }
 #endif
     else if (prop_key_check("storage.type", k, len) == 0 && tmp) {
         /* Set the storage type */
@@ -1264,6 +1276,15 @@ void flb_input_instance_destroy(struct flb_input_instance *ins)
 
     if (ins->tls_ciphers) {
         flb_sds_destroy(ins->tls_ciphers);
+    }
+    if (ins->tls_spiffe_fd_path) {
+        flb_sds_destroy(ins->tls_spiffe_fd_path);
+    }
+    if (ins->tls_spiffe_allowed_ids) {
+        flb_sds_destroy(ins->tls_spiffe_allowed_ids);
+    }
+    if (ins->tls_spiffe_allowed_id_prefixes) {
+        flb_sds_destroy(ins->tls_spiffe_allowed_id_prefixes);
     }
 
     /* release the tag if any */
@@ -1928,8 +1949,23 @@ int flb_input_instance_init(struct flb_input_instance *ins,
 
 #ifdef FLB_HAVE_TLS
     if (ins->use_tls == FLB_TRUE) {
+        if (ins->tls_spiffe_fd_path != NULL &&
+            (ins->tls_ca_path != NULL || ins->tls_ca_file != NULL ||
+             ins->tls_crt_file != NULL || ins->tls_key_file != NULL ||
+             ins->tls_key_passwd != NULL)) {
+            flb_error("[input %s] 'tls.spiffe.fd_path' cannot be combined with "
+                      "tls.ca_path, tls.ca_file, tls.crt_file, tls.key_file "
+                      "or tls.key_passwd",
+                      ins->name);
+
+            return -1;
+        }
+
         if ((p->flags & FLB_INPUT_NET_SERVER) != 0) {
-            if (ins->tls_crt_file == NULL) {
+            if (ins->tls_spiffe_fd_path != NULL) {
+                /* certificate and private key come from the SPIFFE folder */
+            }
+            else if (ins->tls_crt_file == NULL) {
                 flb_error("[input %s] error initializing TLS context "
                           "(certificate file missing)",
                           ins->name);
@@ -1950,21 +1986,54 @@ int flb_input_instance_init(struct flb_input_instance *ins,
             tls_session_mode = FLB_TLS_CLIENT_MODE;
         }
 
-        ins->tls = flb_tls_create(tls_session_mode,
-                                  ins->tls_verify,
-                                  ins->tls_debug,
-                                  ins->tls_vhost,
-                                  ins->tls_ca_path,
-                                  ins->tls_ca_file,
-                                  ins->tls_crt_file,
-                                  ins->tls_key_file,
-                                  ins->tls_key_passwd);
+        if (ins->tls_spiffe_fd_path != NULL) {
+            ins->tls = flb_tls_create_spiffe(tls_session_mode,
+                                             ins->tls_verify,
+                                             ins->tls_debug,
+                                             ins->tls_vhost,
+                                             ins->tls_spiffe_fd_path);
+        }
+        else {
+            ins->tls = flb_tls_create(tls_session_mode,
+                                      ins->tls_verify,
+                                      ins->tls_debug,
+                                      ins->tls_vhost,
+                                      ins->tls_ca_path,
+                                      ins->tls_ca_file,
+                                      ins->tls_crt_file,
+                                      ins->tls_key_file,
+                                      ins->tls_key_passwd);
+        }
 
         if (ins->tls == NULL) {
             flb_error("[input %s] error initializing TLS context",
                       ins->name);
 
             return -1;
+        }
+
+        if (ins->tls_spiffe_allowed_ids != NULL) {
+            ret = flb_tls_set_spiffe_allowed_ids(ins->tls,
+                                                 ins->tls_spiffe_allowed_ids);
+            if (ret != 0) {
+                flb_error("[input %s] error setting up the allowed SPIFFE IDs "
+                          "in TLS context",
+                          ins->name);
+
+                return -1;
+            }
+        }
+
+        if (ins->tls_spiffe_allowed_id_prefixes != NULL) {
+            ret = flb_tls_set_spiffe_allowed_id_prefixes(ins->tls,
+                                                         ins->tls_spiffe_allowed_id_prefixes);
+            if (ret != 0) {
+                flb_error("[input %s] error setting up the allowed SPIFFE ID "
+                          "prefixes in TLS context",
+                          ins->name);
+
+                return -1;
+            }
         }
 
         if (ins->tls_verify_hostname == FLB_TRUE) {

@@ -121,6 +121,29 @@ struct flb_config_map tls_configmap[] = {
     },
 
     {
+     FLB_CONFIG_MAP_STR, "tls.spiffe.fd_path", NULL,
+     0, FLB_FALSE, 0,
+     "Absolute path to a SPIFFE Filesystem Delivery credential folder. The "
+     "certificate, private key and per trust domain bundles are loaded from "
+     "it and reloaded when they rotate. It cannot be combined with "
+     "tls.ca_file, tls.ca_path, tls.crt_file, tls.key_file or tls.key_passwd"
+    },
+
+    {
+     FLB_CONFIG_MAP_STR, "tls.spiffe.allowed_ids", NULL,
+     0, FLB_FALSE, 0,
+     "Comma separated list of SPIFFE IDs. The peer certificate must carry "
+     "one of them as its URI SAN"
+    },
+
+    {
+     FLB_CONFIG_MAP_STR, "tls.spiffe.allowed_id_prefixes", NULL,
+     0, FLB_FALSE, 0,
+     "Comma separated list of SPIFFE ID prefixes. A peer is also accepted if "
+     "its SPIFFE ID is one of them followed by more path segments"
+    },
+
+    {
      FLB_CONFIG_MAP_STR, "tls.proxy.ca_file", NULL,
      0, FLB_FALSE, 0,
      "Absolute path to CA certificate file used to verify the HTTPS proxy "
@@ -449,6 +472,184 @@ struct flb_tls *flb_tls_create(int mode,
     return tls;
 }
 
+struct flb_tls *flb_tls_create_spiffe(int mode,
+                                      int verify,
+                                      int debug,
+                                      const char *vhost,
+                                      const char *spiffe_fd_path)
+{
+    void *backend;
+    struct flb_tls *tls;
+    struct flb_tls_spiffe_snapshot *snapshot;
+
+    if (spiffe_fd_path == NULL) {
+        return NULL;
+    }
+
+    snapshot = flb_tls_spiffe_snapshot_load(spiffe_fd_path);
+    if (snapshot == NULL) {
+        flb_error("[tls] spiffe: could not read the credential bundle '%s' "
+                  "from '%s'", FLB_TLS_SPIFFE_CREDENTIAL_FILE, spiffe_fd_path);
+        return NULL;
+    }
+
+    backend = tls_context_create_spiffe(verify, debug, mode, vhost, snapshot);
+    if (!backend) {
+        flb_error("[tls] spiffe: could not create TLS backend from '%s'",
+                  spiffe_fd_path);
+        flb_tls_spiffe_snapshot_destroy(snapshot);
+        return NULL;
+    }
+
+    tls = flb_calloc(1, sizeof(struct flb_tls));
+    if (!tls) {
+        flb_errno();
+        tls_context_destroy(backend);
+        flb_tls_spiffe_snapshot_destroy(snapshot);
+        return NULL;
+    }
+
+    tls->ctx = backend;
+    tls->api = &tls_openssl;
+    pthread_mutex_init(&tls->reload_mutex, NULL);
+
+    tls->verify = verify;
+    tls->debug = debug;
+    tls->mode = mode;
+    tls->verify_hostname = FLB_FALSE;
+    tls->system_certificates_loaded = FLB_FALSE;
+    tls->spiffe_snapshot = snapshot;
+    tls->spiffe_redacted = FLB_FALSE;
+    tls->spiffe_refresh_interval = FLB_TLS_SPIFFE_REFRESH_INTERVAL;
+    tls->spiffe_last_check = time(NULL);
+
+    if (tls_store_string(&tls->vhost, vhost) != 0 ||
+        tls_store_string(&tls->spiffe_fd_path, spiffe_fd_path) != 0) {
+        flb_tls_destroy(tls);
+        return NULL;
+    }
+
+    return tls;
+}
+
+static int tls_spiffe_allowed_set(struct flb_tls *tls, const char *ids,
+                                  int prefixes)
+{
+    int ret;
+    char **slot;
+
+    if (!tls || !tls->ctx || ids == NULL) {
+        return -1;
+    }
+
+    if (tls->verify == FLB_FALSE) {
+        flb_error("[tls] '%s' requires 'tls.verify' to be enabled",
+                  prefixes ? "tls.spiffe.allowed_id_prefixes" :
+                  "tls.spiffe.allowed_ids");
+        return -1;
+    }
+
+    ret = tls_context_set_spiffe_allowed_ids(tls->ctx, ids, prefixes);
+    if (ret != 0) {
+        return ret;
+    }
+
+    slot = prefixes ? &tls->spiffe_allowed_id_prefixes :
+                      &tls->spiffe_allowed_ids;
+    if (tls_store_string(slot, ids) != 0) {
+        return -1;
+    }
+
+    /*
+     * A server cannot check the SPIFFE ID of a client which sends no
+     * certificate, so require one.
+     */
+    if (tls->mode == FLB_TLS_SERVER_MODE) {
+        return flb_tls_set_verify_client(tls, FLB_TRUE);
+    }
+
+    return 0;
+}
+
+int flb_tls_set_spiffe_allowed_ids(struct flb_tls *tls, const char *ids)
+{
+    return tls_spiffe_allowed_set(tls, ids, FLB_FALSE);
+}
+
+int flb_tls_set_spiffe_allowed_id_prefixes(struct flb_tls *tls,
+                                           const char *prefixes)
+{
+    return tls_spiffe_allowed_set(tls, prefixes, FLB_TRUE);
+}
+
+/*
+ * SPIFFE credential folders are checked by content: providers such as
+ * spiffefs do not update file timestamps, so stat(2) cannot tell a rotation.
+ * The caller must hold the reload mutex.
+ */
+static int tls_spiffe_reload_if_needed(struct flb_tls *tls)
+{
+    int ret;
+    time_t now;
+    struct flb_tls_spiffe_snapshot *previous;
+    struct flb_tls_spiffe_snapshot *snapshot;
+
+    now = time(NULL);
+    if (tls->spiffe_refresh_interval > 0 &&
+        now >= tls->spiffe_last_check &&
+        now - tls->spiffe_last_check < tls->spiffe_refresh_interval) {
+        return 0;
+    }
+    tls->spiffe_last_check = now;
+
+    snapshot = flb_tls_spiffe_snapshot_load(tls->spiffe_fd_path);
+    if (snapshot == NULL) {
+        /* It can be a remount or a provider restart: keep what we have */
+        flb_warn("[tls] spiffe: could not read the credential bundle from "
+                 "'%s', keeping the current one", tls->spiffe_fd_path);
+        return -1;
+    }
+
+    if (flb_tls_spiffe_snapshot_equal(snapshot,
+                                      tls->spiffe_snapshot) == FLB_TRUE) {
+        /* Same content as the loaded one: a redaction, if any, is over */
+        tls->spiffe_redacted = FLB_FALSE;
+        flb_tls_spiffe_snapshot_destroy(snapshot);
+        return 0;
+    }
+
+    if (snapshot->credential_size == 0) {
+        /* An empty credential bundle is a deliberate redaction */
+        if (tls->spiffe_redacted == FLB_FALSE) {
+            flb_error("[tls] spiffe: the credential bundle in '%s' was "
+                      "redacted, new TLS sessions are rejected",
+                      tls->spiffe_fd_path);
+        }
+        tls->spiffe_redacted = FLB_TRUE;
+        flb_tls_spiffe_snapshot_destroy(snapshot);
+        return -1;
+    }
+
+    previous = tls->spiffe_snapshot;
+    tls->spiffe_snapshot = snapshot;
+
+    ret = tls->api->context_reload(tls);
+    if (ret != 0) {
+        /* Keep the last good context, the folder is read again later */
+        tls->spiffe_snapshot = previous;
+        flb_tls_spiffe_snapshot_destroy(snapshot);
+        flb_error("[tls] spiffe: detected changes in '%s' but reload failed",
+                  tls->spiffe_fd_path);
+        return -1;
+    }
+
+    tls->spiffe_redacted = FLB_FALSE;
+    flb_tls_spiffe_snapshot_destroy(previous);
+    flb_info("[tls] spiffe: reloaded credentials from '%s'", tls->spiffe_fd_path);
+
+    return 1;
+}
+
 int flb_tls_reload_if_needed(struct flb_tls *tls)
 {
     int ret;
@@ -463,6 +664,12 @@ int flb_tls_reload_if_needed(struct flb_tls *tls)
     }
 
     pthread_mutex_lock(&tls->reload_mutex);
+
+    if (tls->spiffe_fd_path != NULL) {
+        ret = tls_spiffe_reload_if_needed(tls);
+        pthread_mutex_unlock(&tls->reload_mutex);
+        return ret;
+    }
 
     if (tls_should_reload_context(tls,
                                   &ca_path_status,
@@ -581,6 +788,18 @@ int flb_tls_destroy(struct flb_tls *tls)
     if (tls->ciphers != NULL) {
         flb_free(tls->ciphers);
     }
+    if (tls->spiffe_fd_path != NULL) {
+        flb_free(tls->spiffe_fd_path);
+    }
+    if (tls->spiffe_allowed_ids != NULL) {
+        flb_free(tls->spiffe_allowed_ids);
+    }
+    if (tls->spiffe_allowed_id_prefixes != NULL) {
+        flb_free(tls->spiffe_allowed_id_prefixes);
+    }
+    if (tls->spiffe_snapshot != NULL) {
+        flb_tls_spiffe_snapshot_destroy(tls->spiffe_snapshot);
+    }
 
 #if defined(FLB_SYSTEM_WINDOWS)
     if (tls->certstore_name) {
@@ -626,7 +845,8 @@ int flb_tls_set_verify_client(struct flb_tls *tls, int verify_client)
 
     tls->verify_client = verify_client;
 #if defined(FLB_SYSTEM_WINDOWS) || defined(FLB_SYSTEM_MACOS)
-    if (verify_client == FLB_TRUE && tls->ca_path == NULL && tls->ca_file == NULL) {
+    if (verify_client == FLB_TRUE && tls->ca_path == NULL && tls->ca_file == NULL &&
+        tls->spiffe_fd_path == NULL) {
         tls->system_certificates_loaded = FLB_TRUE;
     }
 #endif
@@ -1110,6 +1330,11 @@ int flb_tls_session_create(struct flb_tls *tls,
         return -1;
     }
 #endif
+
+    if (tls->spiffe_redacted == FLB_TRUE) {
+        /* The SPIFFE credential was redacted: it must not be used anymore */
+        return -1;
+    }
 
     session = flb_calloc(1, sizeof(struct flb_tls_session));
 

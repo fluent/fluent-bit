@@ -1,0 +1,9 @@
+[Unit]
+Description=Fluent Bit SPIFFE test sender (@NAME@)
+
+[Service]
+Environment=SENDER_NAME=@NAME@
+ExecStart=/usr/libexec/flb-spiffe-test/fluent-bit -c /etc/flb-spiffe-test/sender.yaml
+# The credential may not be delivered yet on the first start
+Restart=on-failure
+RestartSec=2

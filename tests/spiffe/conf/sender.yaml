@@ -1,0 +1,22 @@
+service:
+  flush: 1
+  log_level: info
+
+pipeline:
+  inputs:
+    - name: dummy
+      tag: spiffe.test
+      dummy: '{"sender":"${SENDER_NAME}"}'
+      rate: 1
+
+  outputs:
+    - name: forward
+      match: '*'
+      host: 127.0.0.1
+      port: 24224
+      # A new TLS session per flush: rotated credentials are picked up when a
+      # session is created.
+      net.keepalive: off
+      tls: on
+      tls.spiffe.fd_path: /run/spiffefs
+      tls.spiffe.allowed_ids: spiffe://example.org/fluent-bit/receiver
