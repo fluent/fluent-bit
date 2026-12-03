@@ -187,13 +187,13 @@ void test_http_server_options_defaults()
     TEST_CHECK(options.buffer_max_size == HTTP_SERVER_MAXIMUM_BUFFER_SIZE);
     TEST_CHECK(options.max_decoded_body_size == HTTP_SERVER_DEFAULT_MAX_DECODED_BODY_SIZE);
     TEST_CHECK(options.http1_max_header_size == HTTP_SERVER_DEFAULT_HTTP1_MAX_HEADER_SIZE);
-    TEST_CHECK(options.max_connections == 0);
+    TEST_CHECK(options.max_connections == HTTP_SERVER_DEFAULT_MAX_CONNECTIONS);
     TEST_CHECK(config.http2 == FLB_TRUE);
     TEST_CHECK(config.idle_timeout == HTTP_SERVER_DEFAULT_IDLE_TIMEOUT);
     TEST_CHECK(config.buffer_max_size == HTTP_SERVER_MAXIMUM_BUFFER_SIZE);
     TEST_CHECK(config.max_decoded_body_size == HTTP_SERVER_DEFAULT_MAX_DECODED_BODY_SIZE);
     TEST_CHECK(strcmp(config.http1_max_header_size, "32KiB") == 0);
-    TEST_CHECK(config.max_connections == 0);
+    TEST_CHECK(config.max_connections == HTTP_SERVER_DEFAULT_MAX_CONNECTIONS);
     TEST_CHECK(flb_http_server_property_is_allowed("http_server.idle_timeout") == FLB_TRUE);
     TEST_CHECK(flb_http_server_property_is_allowed("idle_timeout") == FLB_FALSE);
 }
@@ -1325,7 +1325,36 @@ static void test_http_request_compression_roundtrip(void)
     }
 }
 
+static void test_http_server_shared_buffer_budget(void)
+{
+    struct flb_http_server server = {0};
+    struct flb_http_server_session *first;
+    struct flb_http_server_session *second;
+    unsigned char prefix[] = "GET /";
+    size_t length = sizeof(prefix) - 1;
+
+    server.buffer_max_size = 1024;
+    server.buffer_budget = length * 2;
+    server.buffer_counter = &server.buffered_bytes;
+    first = flb_http_server_session_create(HTTP_PROTOCOL_VERSION_11);
+    second = flb_http_server_session_create(HTTP_PROTOCOL_VERSION_11);
+    TEST_ASSERT(first && second);
+    first->parent = &server;
+    second->parent = &server;
+
+    TEST_CHECK(flb_http_server_session_ingest(first, prefix, length) == HTTP_SERVER_SUCCESS);
+    TEST_CHECK(flb_http_server_session_ingest(second, prefix, length) == HTTP_SERVER_SUCCESS);
+    TEST_CHECK(server.buffered_bytes == server.buffer_budget);
+    TEST_CHECK(flb_http_server_session_ingest(second, (unsigned char *) "x", 1) ==
+               HTTP_SERVER_BUFFER_BUDGET_EXCEEDED);
+    flb_http_server_session_destroy(first);
+    TEST_CHECK(flb_http_server_session_ingest(second, (unsigned char *) "x", 1) == HTTP_SERVER_SUCCESS);
+    flb_http_server_session_destroy(second);
+    TEST_CHECK(server.buffered_bytes == 0);
+}
+
 TEST_LIST = {
+    { "http_server_shared_buffer_budget", test_http_server_shared_buffer_budget },
     { "http_request_compression_roundtrip", test_http_request_compression_roundtrip },
     { "http_server_rejects_invalid_decoded_body_limit",
       test_http_server_rejects_invalid_decoded_body_limit },
