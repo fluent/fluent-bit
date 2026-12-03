@@ -56,13 +56,6 @@ static int prom_rw_init(struct flb_input_instance *ins,
          * including for an input with a single listener.
          */
         http_server_options.use_caller_event_loop = FLB_FALSE;
-        if (http_server_options.max_decoded_body_size == 0) {
-            http_server_options.max_decoded_body_size = HTTP_SERVER_DEFAULT_MAX_DECODED_BODY_SIZE;
-        }
-        if (http_server_options.max_decoded_body_size != SIZE_MAX &&
-            http_server_options.max_decoded_body_size > ctx->max_decode_allocation_size) {
-            http_server_options.max_decoded_body_size = ctx->max_decode_allocation_size;
-        }
         ret = flb_input_ingress_enable(ins);
     }
     if (ret == 0) {
@@ -168,8 +161,13 @@ static struct flb_config_map config_map[] = {
     {
      FLB_CONFIG_MAP_STR, "max_decode_allocation_size", "64M",
      0, FLB_TRUE, offsetof(struct flb_prom_remote_write, decode_budget_setting),
-     "Per-request size limit for protobuf unpacking and metric model construction. "
-     "Also caps the inflated HTTP body independently. Larger batches may require a higher limit."
+     "Maximum decoder allocation budget per metrics batch, including shared request metadata."
+    },
+    {
+     FLB_CONFIG_MAP_STR, "max_request_decode_allocation_size", NULL,
+     0, FLB_TRUE, offsetof(struct flb_prom_remote_write, request_budget_setting),
+     "Cumulative decoder allocation budget per request, including batch retries. "
+     "Defaults to the larger of 256M and max_decode_allocation_size."
     },
 
     /* EOF */

@@ -32,6 +32,8 @@
 struct flb_prom_remote_write {
     const char *decode_budget_setting;
     size_t max_decode_allocation_size;
+    const char *request_budget_setting;
+    size_t max_request_decode_allocation_size;
     int successful_response_code;
     flb_sds_t listen;
     flb_sds_t tcp_port;
