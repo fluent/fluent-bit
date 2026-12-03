@@ -219,6 +219,8 @@ def test_request_parser_limits(tmp_path, workers):
 
 @pytest.mark.parametrize("plugin,option,value", [
     ("http", "parser.max_records", "1x"),
+    ("http", "parser.max_records", "2GiB"),
+    ("http", "parser.max_records", "1KiB2"),
     ("elasticsearch", "parser.max_form_fields", "2"),
     ("dummy", "parser.max_json_tokens", "8"),
 ])
@@ -236,3 +238,30 @@ def test_parser_limit_config_map_rejects_invalid_settings(tmp_path, plugin, opti
     with pytest.raises(FluentBitStartupError):
         service.start()
     assert option in Path(service.flb.log_file).read_text()
+
+
+def test_parser_limit_binary_units(tmp_path):
+    config = {
+        "service": {"flush": 0.1, "grace": 1, "http_server": "on",
+                    "http_port": "${FLUENT_BIT_HTTP_MONITORING_PORT}"},
+        "pipeline": {
+            "inputs": [{"name": "http", "listen": "127.0.0.1",
+                        "port": "${FLUENT_BIT_TEST_LISTENER_PORT}",
+                        "parser.max_json_tokens": "1MiB", "parser.max_records": "1KiB",
+                        "parser.max_form_fields": "1kib"}],
+            "outputs": [{"name": "null", "match": "*"}],
+        },
+    }
+    path = tmp_path / "limits.yaml"
+    path.write_text(json.dumps(config))
+    service = FluentBitTestService(str(path))
+    try:
+        service.start()
+        for count, status in ((1024, 201), (1025, 413)):
+            batch = json.dumps([{"message": "ok"}] * count).encode()
+            assert post(service.flb_listener_port, batch, None) == status
+            fields = b"&".join([b"key=value"] * count)
+            assert post(service.flb_listener_port, fields, None,
+                        "application/x-www-form-urlencoded") == status
+    finally:
+        service.stop()
