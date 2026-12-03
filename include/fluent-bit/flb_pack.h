@@ -104,6 +104,8 @@ void flb_pack_state_reset(struct flb_pack_state *s);
 int flb_pack_json_state(const char *js, size_t len,
                         char **buffer, int *size,
                         struct flb_pack_state *state);
+int flb_pack_json_state_limit(const char *js, size_t len, char **buffer, int *size,
+                              struct flb_pack_state *state, int max_tokens, int max_records);
 int flb_pack_json_valid(const char *json, size_t len);
 
 flb_sds_t flb_pack_msgpack_to_json_format(const char *data, uint64_t bytes,

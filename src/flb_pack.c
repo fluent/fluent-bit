@@ -125,19 +125,32 @@ static inline const char *json_find_escapable_simd(const char *s, size_t n)
     return NULL;
 }
 
-int flb_json_tokenise(const char *js, size_t len,
-                      struct flb_pack_state *state)
+static int json_tokenise(const char *js, size_t len, struct flb_pack_state *state,
+                         int limit)
 {
     int ret;
     int capacity;
     int max_tokens;
     int new_tokens;
+    int request_limit = FLB_FALSE;
     size_t new_size;
     void *tmp;
 
     max_tokens = state->tokens_max;
     if (max_tokens <= 0 || max_tokens > FLB_PACK_JSON_TOKENS_MAX) {
         max_tokens = FLB_PACK_JSON_TOKENS_MAX;
+    }
+
+    /*
+     * A caller that sets its own limit gets FLB_ERR_PARSE_LIMIT when the
+     * document needs more tokens, also when its limit is above the limit of
+     * the state. INT_MAX means that the caller did not set a limit.
+     */
+    if (limit < INT_MAX) {
+        request_limit = FLB_TRUE;
+        if (limit < max_tokens) {
+            max_tokens = limit;
+        }
     }
 
     /* The parser never gets more tokens than the limit allows */
@@ -150,6 +163,10 @@ int flb_json_tokenise(const char *js, size_t len,
 
     while (ret == JSMN_ERROR_NOMEM) {
         if (state->tokens_size >= max_tokens) {
+            if (request_limit == FLB_TRUE) {
+                return FLB_ERR_PARSE_LIMIT;
+            }
+
             /*
              * More data can not make this document fit, report it as a
              * document that can not be converted so the callers discard it.
@@ -204,6 +221,11 @@ int flb_json_tokenise(const char *js, size_t len,
     /* always use jsmn_parser.toknext to count tokens */
     state->tokens_count = state->parser.toknext;
     return 0;
+}
+
+int flb_json_tokenise(const char *js, size_t len, struct flb_pack_state *state)
+{
+    return json_tokenise(js, len, state, INT_MAX);
 }
 
 static inline int is_float(const char *buf, int len)
@@ -815,6 +837,12 @@ int flb_pack_json_state(const char *js, size_t len,
                         char **buffer, int *size,
                         struct flb_pack_state *state)
 {
+    return flb_pack_json_state_limit(js, len, buffer, size, state, INT_MAX, 0);
+}
+
+int flb_pack_json_state_limit(const char *js, size_t len, char **buffer, int *size,
+                              struct flb_pack_state *state, int max_tokens, int max_records)
+{
     int ret;
     int out;
     int delim = 0;
@@ -822,8 +850,17 @@ int flb_pack_json_state(const char *js, size_t len,
     int records;
     char *buf;
     jsmntok_t *t;
+    int i;
+    int remaining = max_records;
+    int count;
 
-    ret = flb_json_tokenise(js, len, state);
+    if (max_tokens <= 0 || max_records < 0) {
+        return -1;
+    }
+    if (len > INT_MAX || state->parser.toknext > (unsigned int) max_tokens) {
+        return FLB_ERR_PARSE_LIMIT;
+    }
+    ret = json_tokenise(js, len, state, max_tokens);
     state->multiple = FLB_TRUE;
     if (ret == FLB_ERR_JSON_PART && state->multiple == FLB_TRUE) {
         /*
@@ -841,7 +878,6 @@ int flb_pack_json_state(const char *js, size_t len,
          * A member 'toknext' points next incomplete object token.
          * We use toknext - 1 as an index of last member of complete JSON.
          */
-        int i;
         int found = 0;
 
         if (state->parser.toknext == 0) {
@@ -870,6 +906,20 @@ int flb_pack_json_state(const char *js, size_t len,
     if (state->tokens_count == 0 || state->tokens == NULL) {
         state->last_byte = last;
         return FLB_ERR_JSON_INVAL;
+    }
+
+    /* Check the complete batch before any record can reach the input. */
+    if (max_records > 0) {
+        for (i = 0; i < state->tokens_count; i++) {
+            t = &state->tokens[i];
+            if (t->parent == -1) {
+                count = t->type == JSMN_ARRAY ? t->size : 1;
+                if (count > remaining) {
+                    return FLB_ERR_PARSE_LIMIT;
+                }
+                remaining -= count;
+            }
+        }
     }
 
     buf = tokens_to_msgpack(state, js, &out, &last, &records);
