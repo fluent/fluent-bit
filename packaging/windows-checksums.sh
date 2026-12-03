@@ -6,15 +6,15 @@ set -eu
 SOURCE_DIR=${SOURCE_DIR:?}
 
 pushd "$SOURCE_DIR"
-for i in *.exe
-do
-    echo "$i"
-    sha256sum "$i" > "$i".sha256
-done
+packages=(*.exe *.zip)
 
-for i in *.zip
+# Older releases may not produce MSI packages.
+shopt -s nullglob
+packages+=(*.msi)
+
+for package in "${packages[@]}"
 do
-    echo "$i"
-    sha256sum "$i" > "$i".sha256
+    echo "$package"
+    sha256sum "$package" > "$package.sha256"
 done
 popd
