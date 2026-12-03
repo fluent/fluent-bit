@@ -39,6 +39,29 @@ struct cmt_opentelemetry_decode_context {
     char             **subsystem_identifiers;
 };
 
+#define CMT_DECODE_OPENTELEMETRY_DEFAULT_RESOURCE_BUDGET (2U * 1024U * 1024U)
+
+struct cmt_decode_opentelemetry_options {
+    size_t resource_budget;
+};
+
+#define CMT_DECODE_OPENTELEMETRY_OPTIONS_INIT { CMT_DECODE_OPENTELEMETRY_DEFAULT_RESOURCE_BUDGET }
+
+/* Set the repeated resource metadata budget in bytes. Zero permits only zero-cost copies. */
+int cmt_decode_opentelemetry_set_resource_budget(struct cmt_decode_opentelemetry_options *options,
+                                                 size_t bytes);
+
+/* A NULL options pointer selects the same default as cmt_decode_opentelemetry_create. */
+int cmt_decode_opentelemetry_create_with_options(struct cfl_list *result_context_list,
+                                                 char *in_buf, size_t in_size, size_t *offset,
+                                                 const struct cmt_decode_opentelemetry_options *options);
+
+/*
+ * The decoder accepts up to 2 MiB of repeated resource metadata per request.
+ * Each scope after the first in a ResourceMetrics contributes the packed
+ * resource size plus the resource schema URL length. Exceeding the limit
+ * returns INVALID_ARGUMENT_ERROR with an empty result list.
+ */
 int cmt_decode_opentelemetry_create(struct cfl_list *result_context_list,
                                     char *in_buf, size_t in_size,
                                     size_t *offset);

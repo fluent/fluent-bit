@@ -2174,8 +2174,48 @@ static void destroy_context_list(struct cfl_list *context_list)
     }
 }
 
+/*
+ * Bound the extra copies made when scopes share a resource. The packed size
+ * includes keys, nested values and byte strings. It measures metadata volume,
+ * not heap usage. The first copy is already proportional to the input.
+ */
+static int validate_resource_expansion(
+    Opentelemetry__Proto__Collector__Metrics__V1__ExportMetricsServiceRequest *request,
+    size_t remaining)
+{
+    Opentelemetry__Proto__Metrics__V1__ResourceMetrics *metrics;
+    size_t resource_size;
+    size_t schema_size;
+    size_t copies;
+    size_t index;
+
+    for (index = 0; index < request->n_resource_metrics; index++) {
+        metrics = request->resource_metrics[index];
+        if (metrics == NULL) {
+            return CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR;
+        }
+        if (metrics->n_scope_metrics < 2) {
+            continue;
+        }
+
+        copies = metrics->n_scope_metrics - 1;
+        resource_size = 0;
+        if (metrics->resource != NULL) {
+            resource_size = opentelemetry__proto__resource__v1__resource__get_packed_size(metrics->resource);
+        }
+        schema_size = metrics->schema_url != NULL ? strlen(metrics->schema_url) : 0;
+        if (resource_size > remaining / copies || schema_size > remaining / copies - resource_size) {
+            return CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR;
+        }
+        remaining -= (resource_size + schema_size) * copies;
+    }
+
+    return CMT_DECODE_OPENTELEMETRY_SUCCESS;
+}
+
 static int decode_service_request(struct cfl_list *context_list,
-    Opentelemetry__Proto__Collector__Metrics__V1__ExportMetricsServiceRequest *service_request)
+    Opentelemetry__Proto__Collector__Metrics__V1__ExportMetricsServiceRequest *service_request,
+    size_t resource_budget)
 {
     int    result;
     size_t index;
@@ -2185,6 +2225,11 @@ static int decode_service_request(struct cfl_list *context_list,
     if (service_request->n_resource_metrics > 0) {
         if (service_request->resource_metrics == NULL) {
             return CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR;
+        }
+
+        result = validate_resource_expansion(service_request, resource_budget);
+        if (result != CMT_DECODE_OPENTELEMETRY_SUCCESS) {
+            return result;
         }
 
         for (index = 0 ;
@@ -2203,6 +2248,23 @@ static int decode_service_request(struct cfl_list *context_list,
 int cmt_decode_opentelemetry_create(struct cfl_list *result_context_list,
                                     char *in_buf, size_t in_size,
                                     size_t *offset)
+{
+    return cmt_decode_opentelemetry_create_with_options(result_context_list, in_buf, in_size, offset, NULL);
+}
+
+int cmt_decode_opentelemetry_set_resource_budget(struct cmt_decode_opentelemetry_options *options,
+                                                 size_t bytes)
+{
+    if (options == NULL) {
+        return CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR;
+    }
+    options->resource_budget = bytes;
+    return CMT_DECODE_OPENTELEMETRY_SUCCESS;
+}
+
+int cmt_decode_opentelemetry_create_with_options(struct cfl_list *result_context_list,
+                                                 char *in_buf, size_t in_size, size_t *offset,
+                                                 const struct cmt_decode_opentelemetry_options *options)
 {
     Opentelemetry__Proto__Collector__Metrics__V1__ExportMetricsServiceRequest *service_request;
     int                                                                        result;
@@ -2229,7 +2291,9 @@ int cmt_decode_opentelemetry_create(struct cfl_list *result_context_list,
                                                                                                            (unsigned char *) &in_buf[*offset]);
 
     if (service_request != NULL) {
-        result = decode_service_request(result_context_list, service_request);
+        result = decode_service_request(result_context_list, service_request,
+                                        options ? options->resource_budget :
+                                                  CMT_DECODE_OPENTELEMETRY_DEFAULT_RESOURCE_BUDGET);
 
         opentelemetry__proto__collector__metrics__v1__export_metrics_service_request__free_unpacked(service_request, NULL);
     }
