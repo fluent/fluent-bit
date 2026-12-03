@@ -934,6 +934,52 @@ def test_in_opentelemetry_large_protobuf_logs():
     assert received_record_count == expected_record_count
 
 
+def test_in_opentelemetry_interleaved_large_http_bodies():
+    service = Service("001-fluent-bit.yaml")
+    bodies = ["left" * 65536, "right" * 65536]
+    payloads = []
+    for body in bodies:
+        request = ExportLogsServiceRequest()
+        record = request.resource_logs.add().scope_logs.add().log_records.add()
+        record.time_unix_nano = 1700000000000000000
+        record.body.string_value = body
+        payloads.append(request.SerializeToString())
+
+    def received():
+        return [record.body.string_value for data in data_storage["logs"]
+                for resource in data.resource_logs for scope in resource.scope_logs
+                for record in scope.log_records]
+
+    service.start()
+    clients = [http.client.HTTPConnection("127.0.0.1", service.flb_listener_port, timeout=10)
+               for _ in bodies]
+    try:
+        for client, payload in zip(clients, payloads):
+            client.putrequest("POST", "/v1/logs")
+            client.putheader("Content-Type", "application/x-protobuf")
+            client.putheader("Content-Length", str(len(payload)))
+            client.endheaders()
+
+        # Both connections have incomplete bodies while the same worker reads them.
+        for offset in range(0, max(map(len, payloads)), 32768):
+            for client, payload in zip(clients, payloads):
+                if offset < len(payload):
+                    client.send(payload[offset:offset + 32768])
+
+        for client in clients:
+            response = client.getresponse()
+            assert response.status == 201
+            response.read()
+
+        service.service.wait_for_condition(lambda: len(received()) >= len(bodies),
+                                           timeout=20, description="both large OTLP log bodies")
+        assert sorted(received()) == sorted(bodies)
+    finally:
+        for client in clients:
+            client.close()
+        service.stop()
+
+
 @requires_shared_listener
 def test_in_opentelemetry_batched_protobuf_logs_with_workers():
     service = Service(IN_OPENTELEMETRY_WORKER_PROTOCOL_CONFIGS["http1_cleartext"])
@@ -2062,7 +2108,6 @@ def test_in_opentelemetry_shutdown_while_paused(config_file):
             input_name="opentelemetry.0",
             success_status=201,
             connection_factory=open_stalled_tcp_connection,
-            pause_trigger_requests=64,
             http_mode="http2-prior-knowledge",
         )
     finally:

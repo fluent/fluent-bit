@@ -41,6 +41,7 @@ struct flb_downstream {
     char                  *host;
     unsigned short int     port;
     flb_sockfd_t           server_fd;
+    time_t                 last_wakeup_warning;
     struct flb_connection *dgram_connection;
 
     struct mk_list         busy_queue;

@@ -34,7 +34,9 @@ void flb_http_server_config_init(struct flb_http_server_config *config)
     config->max_decoded_body_size = HTTP_SERVER_DEFAULT_MAX_DECODED_BODY_SIZE;
     config->http1_max_header_size = HTTP_SERVER_DEFAULT_HTTP1_MAX_HEADER_SIZE_STR;
     config->buffer_chunk_size = HTTP_SERVER_INITIAL_BUFFER_SIZE;
-    config->max_connections = 0;
+    config->max_connections = HTTP_SERVER_DEFAULT_MAX_CONNECTIONS;
+    config->request_timeout = HTTP_SERVER_DEFAULT_REQUEST_TIMEOUT;
+    config->buffer_budget = HTTP_SERVER_DEFAULT_BUFFER_BUDGET;
     config->workers = 1;
     config->ingress_queue_event_limit = FLB_HTTP_SERVER_INGRESS_QUEUE_EVENT_LIMIT;
     config->ingress_queue_byte_limit = FLB_HTTP_SERVER_INGRESS_QUEUE_BYTE_LIMIT;
@@ -52,6 +54,16 @@ struct flb_config_map flb_http_server_config_map[] = {
      FLB_CONFIG_MAP_TIME, "http_server.idle_timeout", "10s",
      0, FLB_TRUE, offsetof(struct flb_http_server_config, idle_timeout),
      "Set the maximum idle time for accepted HTTP connections. 0 disables it."
+    },
+    {
+     FLB_CONFIG_MAP_TIME, "http_server.request_timeout", STR(HTTP_SERVER_DEFAULT_REQUEST_TIMEOUT),
+     0, FLB_TRUE, offsetof(struct flb_http_server_config, request_timeout),
+     "Maximum seconds to receive an incomplete HTTP/1 request. 0 disables the deadline."
+    },
+    {
+     FLB_CONFIG_MAP_SIZE, "http_server.buffer_budget", STR(HTTP_SERVER_DEFAULT_BUFFER_BUDGET),
+     0, FLB_TRUE, offsetof(struct flb_http_server_config, buffer_budget),
+     "Maximum combined session read buffer and HTTP/1 input capacity across server workers. 0 disables the budget."
     },
     {
      FLB_CONFIG_MAP_SIZE, "http_server.buffer_max_size", "4M",
@@ -73,12 +85,12 @@ struct flb_config_map flb_http_server_config_map[] = {
      "0 selects the 32 KiB (32768 byte) default. The request buffer limit still applies."
     },
     {
-     FLB_CONFIG_MAP_SIZE, "http_server.buffer_chunk_size", "512K",
+     FLB_CONFIG_MAP_SIZE, "http_server.buffer_chunk_size", STR(HTTP_SERVER_INITIAL_BUFFER_SIZE),
      0, FLB_TRUE, offsetof(struct flb_http_server_config, buffer_chunk_size),
      "Set the buffer chunk size used for HTTP requests"
     },
     {
-     FLB_CONFIG_MAP_SIZE, "http_server.max_connections", "0",
+     FLB_CONFIG_MAP_SIZE, "http_server.max_connections", STR(HTTP_SERVER_DEFAULT_MAX_CONNECTIONS),
      0, FLB_TRUE, offsetof(struct flb_http_server_config, max_connections),
      "Set the maximum number of concurrent active HTTP connections. 0 means unlimited."
     },
@@ -108,12 +120,12 @@ struct flb_config_map flb_http_server_config_map[] = {
      "Compatibility alias for http_server.buffer_max_size"
     },
     {
-     FLB_CONFIG_MAP_SIZE, "buffer_chunk_size", "512K",
+     FLB_CONFIG_MAP_SIZE, "buffer_chunk_size", STR(HTTP_SERVER_INITIAL_BUFFER_SIZE),
      0, FLB_TRUE, offsetof(struct flb_http_server_config, buffer_chunk_size),
      "Compatibility alias for http_server.buffer_chunk_size"
     },
     {
-     FLB_CONFIG_MAP_SIZE, "max_connections", "0",
+     FLB_CONFIG_MAP_SIZE, "max_connections", STR(HTTP_SERVER_DEFAULT_MAX_CONNECTIONS),
      0, FLB_TRUE, offsetof(struct flb_http_server_config, max_connections),
      "Compatibility alias for http_server.max_connections"
     },
