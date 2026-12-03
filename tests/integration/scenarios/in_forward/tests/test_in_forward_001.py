@@ -1104,6 +1104,16 @@ def test_in_forward_batched_records_across_read_buffer_growth(tmp_path):
             records = service.wait_for_record_count(count)
             assert [record["index"] for record in records] == list(range(count))
 
+        # A fresh connection starts with the 4096-byte read buffer.
+        with socket.create_connection(("127.0.0.1", service.flb_listener_port), timeout=5) as sock:
+            message = "large-frame" * 500
+            frame = _message_mode_payload(TEST_TAG, {"index": count, "message": message})
+            assert 4096 < len(frame) < 6000
+            sock.sendall(frame)
+            records = service.wait_for_record_count(count + 1)
+            assert records[count]["index"] == count
+            assert records[count]["message"] == message
+
             sock.sendall(_message_mode_payload(TEST_TAG, {"message": "x" * 6001}))
             try:
                 assert sock.recv(1) == b""
