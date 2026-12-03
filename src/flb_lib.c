@@ -480,11 +480,16 @@ int flb_input_property_check(flb_ctx_t *ctx, int ffd, char *key, char *val)
     }
 
     p = i_ins->p;
-    if (!p->config_map) {
+    if (flb_input_is_parser_property(i_ins, key)) {
+        config_map = flb_parser_limits_get_config_map(ctx->config, p->flags);
+    }
+    else if (p->config_map) {
+        config_map = flb_config_map_create(ctx->config, p->config_map);
+    }
+    else {
         return FLB_LIB_NO_CONFIG_MAP;
     }
 
-    config_map = flb_config_map_create(ctx->config, p->config_map);
     if (!config_map) {
         return FLB_LIB_ERROR;
     }
