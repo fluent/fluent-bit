@@ -300,6 +300,22 @@ int flb_help_input(struct flb_input_instance *ins, void **out_buf, size_t *out_s
         flb_config_map_destroy(config_map);
     }
 
+    if ((ins->p->flags & FLB_INPUT_PARSER_LIMITS) != 0) {
+        config_map = flb_parser_limits_get_config_map(ins->config, ins->p->flags);
+        if (!config_map) {
+            msgpack_sbuffer_destroy(&mp_sbuf);
+            return -1;
+        }
+        flb_mp_map_header_append(&mh);
+        pack_str(&mp_pck, "parser");
+        msgpack_pack_array(&mp_pck, mk_list_size(config_map));
+        mk_list_foreach(head, config_map) {
+            m = mk_list_entry(head, struct flb_config_map, _head);
+            pack_config_map_entry(&mp_pck, m);
+        }
+        flb_config_map_destroy(config_map);
+    }
+
     if (ins->p->flags & FLB_INPUT_NET_SERVER) {
         flb_mp_map_header_append(&mh);
         pack_str(&mp_pck, "networking");
