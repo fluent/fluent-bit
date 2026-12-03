@@ -63,7 +63,7 @@ struct flb_config_map flb_http_server_config_map[] = {
     {
      FLB_CONFIG_MAP_SIZE, "http_server.buffer_budget", STR(HTTP_SERVER_DEFAULT_BUFFER_BUDGET),
      0, FLB_TRUE, offsetof(struct flb_http_server_config, buffer_budget),
-     "Maximum combined HTTP/1 receive buffer capacity across server workers. 0 disables the budget."
+     "Maximum combined session read buffer and HTTP/1 input capacity across server workers. 0 disables the budget."
     },
     {
      FLB_CONFIG_MAP_SIZE, "http_server.buffer_max_size", "4M",

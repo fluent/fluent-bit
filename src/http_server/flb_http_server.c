@@ -290,6 +290,59 @@ static void http_server_free_incoming_data(struct flb_http_server_session *sessi
     }
 }
 
+/* Reserve exactly size bytes against the counter shared by all workers. */
+static int http_server_reserve_buffer(struct flb_http_server *server, size_t size)
+{
+    uint64_t total;
+
+    do {
+        total = cfl_atomic_load(server->buffer_counter);
+        if (total > server->buffer_budget || size > server->buffer_budget - total) {
+            return FLB_FALSE;
+        }
+    } while (!cfl_atomic_compare_exchange(server->buffer_counter, total, total + size));
+
+    return FLB_TRUE;
+}
+
+static void http_server_promote_read_buffer(struct flb_http_server_session *session,
+                                            size_t probe_size)
+{
+    struct flb_http_server *server = session->parent;
+    size_t size = server->buffer_chunk_size;
+    size_t available;
+    uint64_t total;
+
+    if (size == 0) {
+        size = HTTP_SERVER_INITIAL_BUFFER_SIZE;
+    }
+    if (server->buffer_budget > 0) {
+        total = cfl_atomic_load(server->buffer_counter);
+        if (total >= server->buffer_budget) {
+            return;
+        }
+        /* Leave room for the bytes being ingested as well as the next read. */
+        available = (server->buffer_budget - total) / 2;
+        if (size > available) {
+            size = available;
+        }
+        if (size <= probe_size || !http_server_reserve_buffer(server, size)) {
+            return;
+        }
+    }
+    else if (size <= probe_size) {
+        return;
+    }
+
+    session->read_buffer = flb_malloc(size);
+    if (session->read_buffer != NULL) {
+        session->read_buffer_size = size;
+    }
+    else if (server->buffer_budget > 0) {
+        flb_http_server_counter_add(server->buffer_counter, -(int64_t) size);
+    }
+}
+
 static int http_server_read_into(struct flb_http_server_session *session,
                                  unsigned char *buffer, size_t read_buffer_size)
 {
@@ -305,18 +358,7 @@ static int http_server_read_into(struct flb_http_server_session *session,
 
     /* Promote the read buffer only when the peer fills the initial read. */
     if (session->read_buffer == NULL && (size_t) result == read_buffer_size) {
-        read_buffer_size = session->parent->buffer_chunk_size;
-        if (read_buffer_size == 0) {
-            read_buffer_size = HTTP_SERVER_INITIAL_BUFFER_SIZE;
-        }
-        if (read_buffer_size > (size_t) result) {
-            session->read_buffer = flb_malloc(read_buffer_size);
-            if (session->read_buffer == NULL) {
-                flb_errno();
-                return -1;
-            }
-            session->read_buffer_size = read_buffer_size;
-        }
+        http_server_promote_read_buffer(session, read_buffer_size);
     }
 
     if (session->parent->request_timeout > 0 && session->version != HTTP_PROTOCOL_VERSION_20) {
@@ -1967,6 +2009,10 @@ void flb_http_server_session_destroy(struct flb_http_server_session *session)
 
         if (session->read_buffer != NULL) {
             flb_free(session->read_buffer);
+            if (session->parent != NULL && session->parent->buffer_budget > 0) {
+                flb_http_server_counter_add(session->parent->buffer_counter,
+                                            -(int64_t) session->read_buffer_size);
+            }
         }
 
         flb_http1_server_session_destroy(&session->http1);
@@ -1986,7 +2032,6 @@ int flb_http_server_session_ingest(struct flb_http_server_session *session,
     size_t    max_size;
     size_t    used;
     size_t    growth = 0;
-    uint64_t  total;
     struct flb_http_server *server = session->parent;
     cfl_sds_t resized_buffer;
 
@@ -2006,12 +2051,9 @@ int flb_http_server_session_ingest(struct flb_http_server_session *session,
         if (server != NULL && server->buffer_budget > 0 &&
             length > cfl_sds_avail(session->incoming_data)) {
             growth = length - cfl_sds_avail(session->incoming_data);
-            do {
-                total = cfl_atomic_load(server->buffer_counter);
-                if (total > server->buffer_budget || growth > server->buffer_budget - total) {
-                    return HTTP_SERVER_BUFFER_BUDGET_EXCEEDED;
-                }
-            } while (!cfl_atomic_compare_exchange(server->buffer_counter, total, total + growth));
+            if (!http_server_reserve_buffer(server, growth)) {
+                return HTTP_SERVER_BUFFER_BUDGET_EXCEEDED;
+            }
         }
         resized_buffer = cfl_sds_cat(session->incoming_data,
                                      (const char *) buffer,
