@@ -1,5 +1,7 @@
 /* -*- Mode: C; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
 
+#include <errno.h>
+
 #include <fluent-bit/flb_info.h>
 #include <fluent-bit/flb_mem.h>
 #include <fluent-bit/flb_error.h>
@@ -1114,6 +1116,98 @@ void test_http_timeout_setters_preserve_upstream_io_timeout()
     test_ctx_destroy(ctx);
 }
 
+static void test_http_response_buffer_limit(void)
+{
+    size_t sent = 0;
+    size_t header_size;
+    struct test_ctx *ctx;
+    struct flb_http_client *c;
+    struct flb_http_client_response *resp;
+#ifndef FLB_SYSTEM_WINDOWS
+    int pair[2];
+    const char next_response[] = "HTTP/1.1 204 No Content\r\n\r\n";
+#endif
+
+    ctx = test_ctx_create();
+    TEST_ASSERT(ctx != NULL);
+    c = flb_http_client(ctx->u_conn, FLB_HTTP_POST, "/", NULL, 0,
+                        "127.0.0.1", 80, NULL, 0);
+    TEST_ASSERT(c != NULL);
+    resp = &c->resp;
+    TEST_CHECK(resp->buffer_limit_reached == FLB_FALSE);
+
+    append_response_fragment(c, "HTTP/1.1 400 Bad Request\r\nContent-Length: 8192\r\n\r\n");
+    header_size = resp->data_len;
+    resp->data_len = resp->data_size - 2;
+    memset(resp->data + header_size, 'x', resp->data_len - header_size);
+    resp->data[resp->data_len] = '\0';
+    TEST_CHECK(flb_http_client_process_response_buffer(c) == FLB_HTTP_MORE);
+
+    ctx->u_conn->net_error = -1;
+    ctx->u_conn->recycle = FLB_TRUE;
+    TEST_CHECK(flb_http_get_response_data(c, 0) == FLB_HTTP_ERROR);
+    TEST_CHECK(resp->buffer_limit_reached == FLB_TRUE);
+    TEST_CHECK(ctx->u_conn->recycle == FLB_FALSE);
+    TEST_CHECK(resp->data_len == resp->data_size - 2);
+
+    /* A recorded I/O timeout also excludes an otherwise identical cap failure. */
+    ctx->u_conn->net_error = ETIMEDOUT;
+    ctx->u_conn->recycle = FLB_TRUE;
+    TEST_CHECK(flb_http_get_response_data(c, 0) == FLB_HTTP_ERROR);
+    TEST_CHECK(resp->buffer_limit_reached == FLB_FALSE);
+    TEST_CHECK(ctx->u_conn->recycle == FLB_FALSE);
+
+    ctx->u_conn->net_error = -1;
+    ctx->u_conn->recycle = FLB_TRUE;
+    TEST_CHECK(flb_http_get_response_data(c, 0) == FLB_HTTP_ERROR);
+    TEST_CHECK(resp->buffer_limit_reached == FLB_TRUE);
+    TEST_CHECK(ctx->u_conn->recycle == FLB_FALSE);
+
+    /* Expired budgets still take precedence for the failure marker. */
+    TEST_CHECK(flb_http_set_response_timeout(c, 1) == 0);
+    c->ts_start = time(NULL) - 1;
+    TEST_CHECK(flb_http_get_response_data(c, 0) == FLB_HTTP_ERROR);
+    TEST_CHECK(resp->buffer_limit_reached == FLB_FALSE);
+    TEST_CHECK(flb_http_set_response_timeout(c, 0) == 0);
+    TEST_CHECK(flb_http_set_read_idle_timeout(c, 1) == 0);
+    c->last_read_ts = time(NULL) - 1;
+    TEST_CHECK(flb_http_get_response_data(c, 0) == FLB_HTTP_ERROR);
+    TEST_CHECK(resp->buffer_limit_reached == FLB_FALSE);
+
+    /* A timeout with room to read must also leave the marker clear. */
+    resp->data_len = header_size;
+    resp->data[header_size] = '\0';
+    TEST_CHECK(flb_http_get_response_data(c, 0) == FLB_HTTP_ERROR);
+    TEST_CHECK(resp->buffer_limit_reached == FLB_FALSE);
+    TEST_CHECK(flb_http_set_read_idle_timeout(c, 0) == 0);
+
+    c->invalid_header = FLB_TRUE;
+    resp->buffer_limit_reached = FLB_TRUE;
+    TEST_CHECK(flb_http_do_request(c, &sent) == FLB_HTTP_ERROR);
+    TEST_CHECK(resp->buffer_limit_reached == FLB_FALSE);
+    c->invalid_header = FLB_FALSE;
+
+#ifndef FLB_SYSTEM_WINDOWS
+    /* A new connection can carry the next request on the same client. */
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    ctx->u_conn->fd = pair[0];
+    ctx->u_conn->stream = &ctx->u->base;
+    flb_stream_disable_async_mode(&ctx->u->base);
+    TEST_ASSERT(send(pair[1], next_response, sizeof(next_response) - 1, 0) ==
+                sizeof(next_response) - 1);
+    resp->buffer_limit_reached = FLB_TRUE;
+    TEST_CHECK(flb_http_do(c, &sent) == 0);
+    TEST_CHECK(sent > 0);
+    TEST_CHECK(resp->buffer_limit_reached == FLB_FALSE);
+    TEST_CHECK(resp->status == 204);
+    flb_socket_close(pair[0]);
+    flb_socket_close(pair[1]);
+#endif
+
+    flb_http_client_destroy(c);
+    test_ctx_destroy(ctx);
+}
+
 static void test_http_request_target_validation(void)
 {
     struct test_ctx *ctx;
@@ -1328,6 +1422,7 @@ TEST_LIST = {
     { "https_ipv6_zone_id_default_port_host_header", test_https_ipv6_zone_id_default_port_host_header},
     { "https_ipv6_zone_id_non_standard_port_host_header", test_https_ipv6_zone_id_non_standard_port_host_header},
     { "response_header_lookup", test_http_response_header_lookup},
+    { "response_buffer_limit", test_http_response_buffer_limit},
     { "response_chunked_trailers", test_http_response_chunked_trailers},
     { "response_chunked_incremental", test_http_response_chunked_incremental},
     { "response_chunked_invalid_trailer", test_http_response_chunked_invalid_trailer},
