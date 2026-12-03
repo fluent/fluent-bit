@@ -58,6 +58,7 @@ struct flb_emitter {
     int ring_buffer_size;               /* size of the ring buffer */
     struct mk_list i_ins_list;          /* instance list of linked/sending inputs */
     int cycle_reported;                 /* self-emission cycle already logged ? */
+    int paused;                         /* emitter paused (own or propagated) */
     int propagating;                    /* pause/resume propagation in progress */
     int ingesting;                      /* currently publishing a pending chunk */
     int owner_flush_enabled;             /* owner supports lossless shutdown flush */
@@ -68,6 +69,15 @@ struct flb_emitter {
 static inline int shutdown_flush_enabled(struct flb_emitter *ctx)
 {
     if (ctx->ins->config->is_shutting_down == FLB_TRUE) {
+        return FLB_TRUE;
+    }
+
+    return FLB_FALSE;
+}
+
+static inline int emitter_is_paused(struct flb_emitter *ctx)
+{
+    if (ctx->paused == FLB_TRUE || flb_input_buf_paused(ctx->ins) == FLB_TRUE) {
         return FLB_TRUE;
     }
 
@@ -117,6 +127,12 @@ static void em_chunk_destroy(struct flb_emitter *ctx, struct em_chunk *ec)
 
 static int is_queue_overlimit(struct flb_emitter *ctx, size_t append_size)
 {
+    /* Let the chunk layer enforce filesystem limits while it can accept data. */
+    if (ctx->ins->storage_type == FLB_STORAGE_FS &&
+        emitter_is_paused(ctx) == FLB_FALSE) {
+        return FLB_FALSE;
+    }
+
     if (ctx->ins->mem_buf_limit == 0) {
         return FLB_FALSE;
     }
@@ -155,7 +171,7 @@ int static do_in_emitter_add_record(struct em_chunk *ec,
     struct flb_emitter *ctx = (struct flb_emitter *) in->context;
     int ret;
 
-    if (flb_input_buf_paused(ctx->ins) == FLB_TRUE &&
+    if (emitter_is_paused(ctx) == FLB_TRUE &&
         shutdown_flush_enabled(ctx) == FLB_FALSE) {
         flb_plg_debug(ctx->ins, "_emitter %s paused. Not processing records.",
                          ctx->ins->name);
@@ -240,8 +256,8 @@ int in_emitter_add_record(const char *tag, int tag_len,
         i_ref->i_ins = i_ins;
         mk_list_add(&i_ref->_head, &ctx->i_ins_list);
         /* If in_emitter is paused, but new input plugin is not paused, pause it */
-        if (flb_input_buf_paused(ctx->ins) == FLB_TRUE &&
-                flb_input_buf_paused(i_ins) == FLB_FALSE) {
+        if (emitter_is_paused(ctx) == FLB_TRUE &&
+            flb_input_buf_paused(i_ins) == FLB_FALSE) {
             flb_input_pause(i_ins);
         }
     }
@@ -250,7 +266,7 @@ int in_emitter_add_record(const char *tag, int tag_len,
     /* Use the ring buffer first if it exists */
     if (ctx->msgs && ctx->shutdown_flush_active == FLB_FALSE) {
         /* Restricted by mem_buf_limit */
-        if (flb_input_buf_paused(ctx->ins) == FLB_TRUE &&
+        if (emitter_is_paused(ctx) == FLB_TRUE &&
             shutdown_flush_enabled(ctx) == FLB_FALSE) {
             flb_plg_debug(ctx->ins,
                           "emitter memory buffer limit reached. Not accepting record.");
@@ -315,7 +331,7 @@ int in_emitter_add_record(const char *tag, int tag_len,
      * retry the same record. Keep it in the emitter queue so the collector can
      * ingest it after resume instead of forcing callers to drop or retag it.
      */
-    if (flb_input_buf_paused(ctx->ins) == FLB_TRUE) {
+    if (emitter_is_paused(ctx) == FLB_TRUE) {
         flb_plg_debug(ctx->ins,
                       "emitter memory buffer limit reached. Buffering record.");
     }
@@ -532,6 +548,7 @@ static void cb_emitter_pause(void *data, struct flb_config *config)
     }
 
     /* Pause all known senders */
+    ctx->paused = FLB_TRUE;
     flb_input_collector_pause(ctx->coll_fd, ctx->ins);
     mk_list_foreach_safe(head, tmp, &ctx->i_ins_list) {
         i_ref = mk_list_entry(head, struct input_ref, _head);
@@ -555,6 +572,9 @@ static void cb_emitter_resume(void *data, struct flb_config *config)
 
     /* Resume all known senders */
     flb_input_collector_resume(ctx->coll_fd, ctx->ins);
+    if (flb_input_collector_running(ctx->coll_fd, ctx->ins) == FLB_TRUE) {
+        ctx->paused = FLB_FALSE;
+    }
     mk_list_foreach_safe(head, tmp, &ctx->i_ins_list) {
         i_ref = mk_list_entry(head, struct input_ref, _head);
         flb_input_resume(i_ref->i_ins);
