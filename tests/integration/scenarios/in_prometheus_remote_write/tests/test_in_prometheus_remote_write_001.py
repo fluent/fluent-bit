@@ -1,3 +1,4 @@
+import gzip
 import os
 import time
 from pathlib import Path
@@ -129,11 +130,35 @@ class Service:
         )
 
 
-@pytest.mark.parametrize("budget,expected_status", [("1K", 413), ("1M", 201)])
-def test_remote_write_decode_budget(tmp_path, budget, expected_status):
+def snappy_literal(payload):
+    # A raw Snappy block containing the fixture as one literal.
+    length = len(payload)
+    prefix = bytearray()
+    while length >= 128:
+        prefix.append(128 | (length & 127))
+        length >>= 7
+    prefix.append(length)
+    literal_length = len(payload) - 1
+    width = (literal_length.bit_length() + 7) // 8
+    return bytes(prefix) + bytes([(59 + width) << 2]) + literal_length.to_bytes(width, "little") + payload
+
+
+@pytest.mark.parametrize("budget,body_limit,queue_limit,decode_status", [
+    ("1K", None, None, 413),
+    ("12K", None, None, 413),
+    ("1M", None, None, 201),
+    ("1M", "1K", None, 201),
+    ("1M", None, "1K", 503),
+])
+def test_remote_write_decode_budget(tmp_path, budget, body_limit, queue_limit, decode_status):
     service = Service("receiver_http1_cleartext.yaml", "sender_cleartext.yaml")
     config = yaml.safe_load(Path(service.receiver_config).read_text())
-    config["pipeline"]["inputs"][0]["max_decode_allocation_size"] = budget
+    receiver = config["pipeline"]["inputs"][0]
+    receiver["max_decode_allocation_size"] = budget
+    if body_limit:
+        receiver["http_server.max_decoded_body_size"] = body_limit
+    if queue_limit:
+        receiver["http_server.ingress_queue_byte_limit"] = queue_limit
     receiver_config = tmp_path / "receiver.yaml"
     receiver_config.write_text(yaml.safe_dump(config))
     service.receiver_config = str(receiver_config)
@@ -142,10 +167,16 @@ def test_remote_write_decode_budget(tmp_path, budget, expected_status):
     try:
         service.start(start_sender=False)
         url = f"http://127.0.0.1:{service.receiver_port}/write"
-        response = requests.post(url, data=payload.read_bytes(), timeout=10)
-        assert response.status_code == expected_status
-        if expected_status == 413:
-            assert "decode allocation budget exceeded" in response.text
+        raw = payload.read_bytes()
+        for encoding, body in [(None, raw), ("gzip", gzip.compress(raw)), ("snappy", snappy_literal(raw))]:
+            headers = {"Content-Type": "application/x-protobuf"}
+            if encoding:
+                headers["Content-Encoding"] = encoding
+            response = requests.post(url, data=body, headers=headers, timeout=10)
+            inflation_rejected = encoding and (budget == "1K" or body_limit == "1K")
+            assert response.status_code == (413 if inflation_rejected else decode_status)
+            if decode_status == 413 and not inflation_rejected:
+                assert "decode allocation budget exceeded" in response.text
         assert requests.post(url, data=b"invalid", timeout=10).status_code == 400
     finally:
         service.stop()
