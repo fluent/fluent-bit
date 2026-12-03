@@ -309,8 +309,10 @@ function(prepare_unit_tests TEST_PREFIX SOURCEFILES)
         target_link_libraries(${source_file_we} flb-sp)
       endif()
 
-      if("${source_file_we}" STREQUAL "flb-it-network_dns")
-        # Keep upstream calls and DNS thread-local state in the test executable.
+      if("${source_file_we}" STREQUAL "flb-it-network_dns" OR
+         ("${source_file_we}" STREQUAL "flb-it-output_thread" AND FLB_TEST_PTHREAD_CREATE_WRAP))
+        # Keep upstream calls, DNS thread-local state and wrapped thread
+        # creation in the test executable.
         target_link_libraries(${source_file_we} fluent-bit-static cfl-static)
       else()
         target_link_libraries(${source_file_we} ${FLB_TEST_LINK_LIBRARY} cfl-static)
@@ -328,7 +330,17 @@ function(prepare_unit_tests TEST_PREFIX SOURCEFILES)
   endforeach()
 endfunction(prepare_unit_tests)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  set(FLB_TEST_PTHREAD_CREATE_WRAP ON)
+endif()
+
 prepare_unit_tests(flb-it- "${UNIT_TESTS_FILES}")
+
+if(FLB_TEST_PTHREAD_CREATE_WRAP AND TARGET flb-it-output_thread)
+  # Wrapped pthread_create() injects output worker start failures.
+  target_compile_definitions(flb-it-output_thread PRIVATE FLB_TEST_PTHREAD_CREATE_WRAP)
+  target_link_options(flb-it-output_thread PRIVATE "-Wl,--wrap=pthread_create")
+endif()
 
 if(TARGET flb-it-network_dns)
   # Use the real resolver implementation with a test-local c-ares initializer.

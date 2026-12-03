@@ -1856,7 +1856,11 @@ int flb_output_enable_multi_threading(struct flb_output_instance *ins, struct fl
             flb_output_instance_destroy(ins);
             return -1;
         }
-        flb_output_thread_pool_start(ins);
+        if (flb_output_thread_pool_start(ins) != 0) {
+            /* Join the workers that started and release the pool. */
+            flb_output_thread_pool_destroy(ins);
+            return -1;
+        }
     }
 
     return 0;
