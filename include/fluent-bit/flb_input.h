@@ -24,6 +24,7 @@
 #include <fluent-bit/flb_engine_macros.h>
 #include <fluent-bit/flb_coro.h>
 #include <fluent-bit/flb_config.h>
+#include <fluent-bit/flb_parser_limits.h>
 #include <fluent-bit/flb_network.h>
 #include <fluent-bit/flb_downstream.h>
 #include <fluent-bit/flb_upstream.h>
@@ -75,6 +76,9 @@
                                      */
 #define FLB_INPUT_HTTP_SERVER 4096  /* input uses the generic HTTP server     */
 #define FLB_INPUT_SHUTDOWN_FLUSH         8192 /* allow publishing while shutdown flushes */
+
+#define FLB_INPUT_PARSER_LIMITS    16384 /* input uses parser.* limits */
+#define FLB_INPUT_FORM_LIMIT       32768 /* include URL-encoded form field limit */
 
 /* Input status */
 #define FLB_INPUT_RUNNING     1
@@ -557,6 +561,9 @@ struct flb_input_instance {
 
     /* Keep a reference to the original context this instance belongs to */
     struct flb_config *config;
+
+    struct flb_parser_limits parser_limits;
+    struct mk_list parser_properties;
 };
 
 struct flb_input_collector {
@@ -806,6 +813,11 @@ static inline int flb_input_paused(struct flb_input_instance *i)
 #endif
 
     return FLB_FALSE;
+}
+
+static inline int flb_input_is_parser_property(struct flb_input_instance *ins, const char *key)
+{
+    return (ins->flags & FLB_INPUT_PARSER_LIMITS) != 0 && strncasecmp(key, "parser.", 7) == 0;
 }
 
 static inline int flb_input_config_map_set(struct flb_input_instance *ins,
