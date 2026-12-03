@@ -165,3 +165,28 @@ def test_http1_invalid_request_line_releases_slot(listener, fragment):
             with socket.create_connection(("127.0.0.1", listener), timeout=5) as sock:
                 sock.sendall(good_request)
                 assert response(sock) == 200
+
+
+@pytest.mark.parametrize("listener", [(None, 1, "      http_server.request_timeout: 2s\n"
+                                              "      http_server.idle_timeout: 30s\n")], indirect=True)
+def test_http1_request_deadline(listener):
+    address = ("127.0.0.1", listener)
+    with socket.create_connection(address, timeout=8) as sock:
+        sock.sendall(b"GET /health HTTP/1.1\r\n")
+        assert sock.recv(1) == b""
+
+    with socket.create_connection(address, timeout=8) as sock:
+        sock.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        assert response(sock) == 200
+
+
+@pytest.mark.parametrize("listener", [(None, 2, "      http_server.buffer_budget: 64\n")], indirect=True)
+def test_http1_buffer_budget(listener):
+    address = ("127.0.0.1", listener)
+    with socket.create_connection(address, timeout=5) as sock:
+        sock.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\nX-Example: sample value\r\n\r\n")
+        assert response(sock) == 503
+
+    with socket.create_connection(address, timeout=5) as sock:
+        sock.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        assert response(sock) == 200

@@ -811,13 +811,13 @@ def _secure_forward_handshake(sock, *, username, password, shared_key, hostname=
 
 
 def _preflight_config(tmp_path, memory_limit, wire_limit="6M", *, output="http",
-                      signal_limit=None):
+                      signal_limit=None, chunk_size=512):
     template = "in_forward.yaml" if output == "http" else "in_forward_multi_metrics_stdout.yaml"
     source = Path(__file__).resolve().parent.parent / "config" / template
     config = source.read_text().replace(
         "    - name: forward\n",
         f"    - name: forward\n      msgpack_memory_limit: {memory_limit}\n"
-        f"      buffer_max_size: {wire_limit}\n      buffer_chunk_size: 512\n",
+        f"      buffer_max_size: {wire_limit}\n      buffer_chunk_size: {chunk_size}\n",
     )
     if signal_limit is not None:
         config = config.replace(
@@ -1086,6 +1086,29 @@ def test_in_forward_preflight_complete_prefix_fragmented_suffix():
             sock.sendall(second[3:])
         records = service.wait_for_record_count(2)
         assert [record["message"] for record in records] == ["first", "second"]
+    finally:
+        service.stop()
+
+
+def test_in_forward_batched_records_across_read_buffer_growth(tmp_path):
+    # The initial 4096-byte buffer may grow to this wire limit, below the chunk size.
+    config = _preflight_config(tmp_path, "0", "6000", chunk_size=16000)
+    service = Service(config)
+    service.start()
+    try:
+        count = 160
+        frames = [_message_mode_payload(TEST_TAG, {"index": i, "message": "x" * 128})
+                  for i in range(count)]
+        with socket.create_connection(("127.0.0.1", service.flb_listener_port), timeout=5) as sock:
+            sock.sendall(b"".join(frames))
+            records = service.wait_for_record_count(count)
+            assert [record["index"] for record in records] == list(range(count))
+
+            sock.sendall(_message_mode_payload(TEST_TAG, {"message": "x" * 6001}))
+            try:
+                assert sock.recv(1) == b""
+            except ConnectionResetError:
+                pass
     finally:
         service.stop()
 
