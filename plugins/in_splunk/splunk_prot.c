@@ -733,21 +733,13 @@ static int process_hec_raw_payload_ng(struct flb_http_request *request,
                                     remote_addr, remote_addr_len);
 }
 
-int splunk_prot_handle_ng(struct flb_http_request *request,
-                          struct flb_http_response *response)
+int splunk_prot_authorize_ng(struct flb_http_request *request,
+                             struct flb_http_response *response)
 {
     struct flb_splunk *context;
-    struct flb_log_event_encoder encoder;
-    int                ret = -1;
-    flb_sds_t          tag;
-    struct flb_http_server_session *parent_session;
-    char *hval = NULL;
-    size_t hlen = 0;
-    const char *peer;
-    const char *remote_addr = NULL;
-    size_t remote_addr_len = 0;
+    int ret;
 
-    context = (struct flb_splunk *) response->stream->user_data;
+    context = response->stream->user_data;
 
     if (request->path[0] != '/') {
         send_response_ng(response, 400, "error: invalid request\n");
@@ -770,11 +762,10 @@ int splunk_prot_handle_ng(struct flb_http_request *request,
             send_response_ng(response, 400, "error: invalid HTTP endpoint\n");
         }
 
-        return 0;
+        /* The GET response is complete. Skip inflation and payload handling. */
+        return -1;
     }
 
-    /* Under services/collector endpoints are required for
-     * authentication if provided splunk_token */
     ret = validate_auth_header_ng(context, request);
 
     if (ret < 0) {
@@ -796,6 +787,25 @@ int splunk_prot_handle_ng(struct flb_http_request *request,
 
         return -1;
     }
+
+    return 0;
+}
+
+int splunk_prot_handle_ng(struct flb_http_request *request,
+                          struct flb_http_response *response)
+{
+    struct flb_splunk *context;
+    struct flb_log_event_encoder encoder;
+    int                ret = -1;
+    flb_sds_t          tag;
+    struct flb_http_server_session *parent_session;
+    char *hval = NULL;
+    size_t hlen = 0;
+    const char *peer;
+    const char *remote_addr = NULL;
+    size_t remote_addr_len = 0;
+
+    context = (struct flb_splunk *) response->stream->user_data;
 
     parent_session = (struct flb_http_server_session *) request->stream->parent;
     if (parent_session != NULL) {
