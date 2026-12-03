@@ -1,7 +1,10 @@
 import os
 import time
+from pathlib import Path
 
 import pytest
+import requests
+import yaml
 
 from utils.fluent_bit_manager import FluentBitManager
 from utils.input_pause_resume import (
@@ -124,6 +127,28 @@ class Service:
         raise TimeoutError(
             f"Timed out waiting for {minimum} occurrences of {pattern} in {path}"
         )
+
+
+@pytest.mark.parametrize("budget,expected_status", [("1K", 413), ("1M", 201)])
+def test_remote_write_decode_budget(tmp_path, budget, expected_status):
+    service = Service("receiver_http1_cleartext.yaml", "sender_cleartext.yaml")
+    config = yaml.safe_load(Path(service.receiver_config).read_text())
+    config["pipeline"]["inputs"][0]["max_decode_allocation_size"] = budget
+    receiver_config = tmp_path / "receiver.yaml"
+    receiver_config.write_text(yaml.safe_dump(config))
+    service.receiver_config = str(receiver_config)
+    repo_root = Path(__file__).resolve().parents[5]
+    payload = repo_root / "lib/cmetrics/tests/prometheus_remote_write_payload.bin"
+    try:
+        service.start(start_sender=False)
+        url = f"http://127.0.0.1:{service.receiver_port}/write"
+        response = requests.post(url, data=payload.read_bytes(), timeout=10)
+        assert response.status_code == expected_status
+        if expected_status == 413:
+            assert "decode allocation budget exceeded" in response.text
+        assert requests.post(url, data=b"invalid", timeout=10).status_code == 400
+    finally:
+        service.stop()
 
 
 @pytest.mark.parametrize("workers_enabled", [False, True], ids=["single_listener", "workers_4"])
