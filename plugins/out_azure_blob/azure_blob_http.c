@@ -24,9 +24,26 @@
 #include <fluent-bit/flb_hmac.h>
 #include <fluent-bit/flb_sds.h>
 #include <fluent-bit/flb_kv.h>
+#include <fluent-bit/flb_oauth2.h>
 
 #include "azure_blob.h"
 #include "azure_blob_uri.h"
+
+int azb_http_do(struct flb_azure_blob *ctx, struct flb_http_client *c, size_t *bytes)
+{
+    int ret;
+
+    ret = flb_http_do(c, bytes);
+    if (ret == 0 && c->resp.status == 401 &&
+        ctx->atype == AZURE_BLOB_AUTH_SERVICE_PRINCIPAL) {
+        pthread_mutex_lock(&ctx->token_mutex);
+        /* The next attempt must obtain a fresh token before sending. */
+        flb_oauth2_invalidate_token(ctx->o);
+        pthread_mutex_unlock(&ctx->token_mutex);
+    }
+
+    return ret;
+}
 
 static int hmac_sha256_sign(unsigned char out[32],
                             unsigned char *key, size_t key_len,
@@ -36,6 +53,62 @@ static int hmac_sha256_sign(unsigned char out[32],
                            key, key_len,
                            msg, msg_len,
                            out, 32);
+}
+
+/*
+ * Get the current Azure Blob bearer token as a formatted string.
+ * Acquires the token mutex, refreshes the token when needed, and returns
+ * a copy of the token string in the format "<token_type> <access_token>".
+ * The caller must destroy the returned flb_sds_t.
+ */
+static int azb_get_oauth2_authorization_header(struct flb_azure_blob *ctx,
+                                               flb_sds_t *out_auth_header)
+{
+    int ret;
+    flb_sds_t token;
+    flb_sds_t auth_header = NULL;
+
+    if (!out_auth_header) {
+        return -1;
+    }
+
+    /* Acquire token mutex */
+    ret = pthread_mutex_lock(&ctx->token_mutex);
+    if (ret != 0) {
+        flb_plg_error(ctx->ins, "failed to lock token mutex");
+        return -1;
+    }
+
+    /* OAuth2 owns the token. Copy it into the header while holding the lock. */
+    ret = flb_oauth2_get_access_token(ctx->o, &token, FLB_FALSE);
+    if (ret != 0) {
+        pthread_mutex_unlock(&ctx->token_mutex);
+        flb_plg_error(ctx->ins, "failed to retrieve OAuth2 access token");
+        return -1;
+    }
+
+    /* Build Authorization header while holding lock */
+    auth_header = flb_sds_create_size(flb_sds_len(ctx->o->token_type) +
+                                      flb_sds_len(token) + 2);
+    if (!auth_header) {
+        pthread_mutex_unlock(&ctx->token_mutex);
+        flb_plg_error(ctx->ins, "failed to allocate authorization header");
+        return -1;
+    }
+
+    ret = flb_sds_snprintf(&auth_header, flb_sds_alloc(auth_header),
+                          "%s %s", ctx->o->token_type, token);
+    if (ret < 0) {
+        flb_sds_destroy(auth_header);
+        pthread_mutex_unlock(&ctx->token_mutex);
+        flb_plg_error(ctx->ins, "failed to format authorization header");
+        return -1;
+    }
+
+    pthread_mutex_unlock(&ctx->token_mutex);
+
+    *out_auth_header = auth_header;
+    return 0;
 }
 
 static flb_sds_t canonical_headers(struct flb_http_client *c)
@@ -300,6 +373,7 @@ int azb_http_client_setup(struct flb_azure_blob *ctx, struct flb_http_client *c,
                           ssize_t content_length, int blob_type,
                           int content_type, int content_encoding)
 {
+    int ret;
     int len;
     time_t now;
     struct tm tm;
@@ -358,6 +432,7 @@ int azb_http_client_setup(struct flb_azure_blob *ctx, struct flb_http_client *c,
     /* Azure header: x-ms-version */
     flb_http_add_header(c, "x-ms-version", 12, "2019-12-12", 10);
 
+
     if (ctx->atype == AZURE_BLOB_AUTH_KEY) {
         can_req = azb_http_canonical_request(ctx, c, content_length, content_type,
                                              content_encoding);
@@ -372,6 +447,20 @@ int azb_http_client_setup(struct flb_azure_blob *ctx, struct flb_http_client *c,
 
         /* Release buffers */
         flb_sds_destroy(can_req);
+        flb_sds_destroy(auth);
+    }
+    else if (ctx->atype == AZURE_BLOB_AUTH_SERVICE_PRINCIPAL) {
+        /* Get OAuth2 authorization header (thread-safe) */
+        ret = azb_get_oauth2_authorization_header(ctx, &auth);
+        if (ret != 0) {
+            flb_plg_error(ctx->ins, "failed to get OAuth2 authorization header");
+            return -1;
+        }
+
+        /* Azure header: authorization */
+        flb_http_add_header(c, "Authorization", 13, auth, flb_sds_len(auth));
+
+        /* Release buffer */
         flb_sds_destroy(auth);
     }
 
