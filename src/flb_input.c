@@ -552,6 +552,7 @@ struct flb_input_instance *flb_input_new(struct flb_config *config,
         /* Initialize properties list */
         flb_kv_init(&instance->properties);
         flb_kv_init(&instance->net_properties);
+        flb_kv_init(&instance->parser_properties);
        flb_kv_init(&instance->http_server_properties);
         flb_kv_init(&instance->oauth2_jwt_properties);
         mk_list_init(&instance->ingress_queue);
@@ -863,6 +864,7 @@ int flb_input_set_property(struct flb_input_instance *ins,
     unsigned long long parsed;
 #endif
     struct flb_kv *kv;
+    struct mk_list *properties;
 
     len = strlen(k);
     /* Resolve environment variables in the provided value */
@@ -1183,7 +1185,11 @@ int flb_input_set_property(struct flb_input_instance *ins,
             }
         }
 
-        kv = flb_kv_item_create(&ins->properties, (char *) k, NULL);
+        properties = &ins->properties;
+        if (flb_input_is_parser_property(ins, k)) {
+            properties = &ins->parser_properties;
+        }
+        kv = flb_kv_item_create(properties, (char *) k, NULL);
         if (!kv) {
             if (tmp) {
                 flb_sds_destroy(tmp);
@@ -1199,6 +1205,9 @@ int flb_input_set_property(struct flb_input_instance *ins,
 const char *flb_input_get_property(const char *key,
                                    struct flb_input_instance *ins)
 {
+    if (flb_input_is_parser_property(ins, key)) {
+        return flb_config_prop_get(key, &ins->parser_properties);
+    }
     return flb_config_prop_get(key, &ins->properties);
 }
 
@@ -1331,6 +1340,7 @@ void flb_input_instance_destroy(struct flb_input_instance *ins)
     /* release properties */
     flb_kv_release(&ins->properties);
     flb_kv_release(&ins->net_properties);
+    flb_kv_release(&ins->parser_properties);
     flb_kv_release(&ins->http_server_properties);
     flb_kv_release(&ins->oauth2_jwt_properties);
 
@@ -1552,6 +1562,13 @@ int flb_input_plugin_property_check(struct flb_input_instance *ins,
     struct flb_kv *kv;
     struct flb_kv *moved;
     struct flb_input_plugin *p = ins->p;
+
+    if ((p->flags & FLB_INPUT_PARSER_LIMITS) != 0) {
+        ret = flb_parser_limits_configure(ins);
+        if (ret != 0) {
+            return -1;
+        }
+    }
 
     if ((p->flags & FLB_INPUT_HTTP_SERVER) != 0) {
         mk_list_foreach_safe(head, tmp, &ins->properties) {
