@@ -19,6 +19,7 @@
 
 #include <cfl/cfl.h>
 #include <stddef.h>
+#include <string.h>
 #include "cfl_tests_internal.h"
 
 static void test_sds_header_compatibility()
@@ -204,7 +205,38 @@ static void test_sds_in_buffer_slice_boundaries()
     cfl_sds_destroy(s);
 }
 
+/* Appending to an arena string many times leaves a bounded amount behind. */
+static void test_sds_arena_growth(void)
+{
+    int index;
+    char seed[1100];
+    cfl_sds_t string;
+    cfl_sds_t grown;
+    struct cfl_arena *arena;
+
+    memset(seed, 'a', sizeof(seed));
+    arena = cfl_arena_create(65536);
+    TEST_CHECK(arena != NULL);
+    string = cfl_sds_create_len_in(arena, seed, sizeof(seed));
+    TEST_CHECK(string != NULL);
+
+    for (index = 0; index < 20000 && string != NULL; index++) {
+        grown = cfl_sds_cat(string, "b", 1);
+        TEST_CHECK(grown != NULL);
+        string = grown;
+    }
+    TEST_CHECK(string != NULL && cfl_sds_len(string) == sizeof(seed) + 20000);
+    TEST_CHECK(string != NULL && string[sizeof(seed) + 19999] == 'b' && string[0] == 'a');
+
+    /* a 21 KiB string: one copy per append would be hundreds of megabytes */
+    TEST_CHECK(cfl_arena_bytes_reserved(arena) < 1024 * 1024);
+    TEST_MSG("reserved %zu bytes", cfl_arena_bytes_reserved(arena));
+
+    cfl_arena_destroy(arena);
+}
+
 TEST_LIST = {
+    {"test_sds_arena_growth", test_sds_arena_growth},
     { "sds_header_compatibility", test_sds_header_compatibility},
     { "sds_usage" , test_sds_usage},
     { "sds_printf", test_sds_printf},
