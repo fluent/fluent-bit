@@ -33,6 +33,30 @@
 #define CMT_DECODE_PROMETHEUS_REMOTE_WRITE_UNPACK_ERROR            6
 #define CMT_DECODE_PROMETHEUS_REMOTE_WRITE_UNSUPPORTED_METRIC_TYPE 7
 
+#define CMT_DECODE_PROMETHEUS_REMOTE_WRITE_BUDGET_EXCEEDED         8
+#define CMT_DECODE_PROMETHEUS_REMOTE_WRITE_DEFAULT_BUDGET          64000000
+
+#define CMT_DECODE_PROMETHEUS_REMOTE_WRITE_BATCH_ERROR             9
+
+/* The callback owns each context on every return path. Early batches are
+ * provisional until this function succeeds. A nonzero callback result aborts.
+ * Metadata is shared across batches and must fit alongside a single series.
+ * The request budget includes allocations spent retrying a series at a boundary.
+ */
+typedef int (*cmt_remote_write_batch_callback)(struct cmt *batch, int final, void *user_data);
+
+int cmt_decode_prometheus_remote_write_batches(const uint8_t *data, size_t size,
+                                               size_t batch_budget, size_t request_budget,
+                                               cmt_remote_write_batch_callback callback,
+                                               void *user_data);
+
+/* Per-request budget for protobuf unpack allocations and conservative reservations
+ * for metric families, labels, samples and histogram buckets. Excludes the input
+ * buffer, fixed context setup and allocator overhead. Exhaustion yields no model.
+ */
+int cmt_decode_prometheus_remote_write_create_with_budget(struct cmt **out_cmt,
+                                                         char *in_buf, size_t in_size,
+                                                         size_t budget);
 int cmt_decode_prometheus_remote_write_create(struct cmt **out_cmt, char *in_buf, size_t in_size);
 void cmt_decode_prometheus_remote_write_destroy(struct cmt *cmt);
 
