@@ -30,6 +30,7 @@
 #define HTTP_BUFFER_CHUNK_SIZE  "512K"
 
 struct flb_prom_remote_write {
+    size_t max_decode_allocation_size;
     int successful_response_code;
     flb_sds_t listen;
     flb_sds_t tcp_port;

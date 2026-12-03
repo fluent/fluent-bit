@@ -168,6 +168,12 @@ static struct flb_config_map config_map[] = {
      "Set successful response code. 200, 201 and 204 are supported."
     },
 
+    {
+     FLB_CONFIG_MAP_SIZE, "max_decode_allocation_size", "64M",
+     0, FLB_TRUE, offsetof(struct flb_prom_remote_write, max_decode_allocation_size),
+     "Maximum cumulative protobuf allocation bytes per remote write request."
+    },
+
     /* EOF */
     {0}
 };

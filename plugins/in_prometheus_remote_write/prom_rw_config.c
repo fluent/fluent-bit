@@ -28,6 +28,8 @@
 struct flb_prom_remote_write *prom_rw_config_create(struct flb_input_instance *ins)
 {
     int ret;
+    int64_t budget;
+    const char *value;
     char port[8];
     struct flb_prom_remote_write *ctx;
 
@@ -43,6 +45,16 @@ struct flb_prom_remote_write *prom_rw_config_create(struct flb_input_instance *i
     if (ret == -1) {
         flb_free(ctx);
         return NULL;
+    }
+
+    value = flb_input_get_property("max_decode_allocation_size", ins);
+    if (value != NULL) {
+        budget = flb_utils_size_to_bytes(value);
+        if (budget <= 0 || (uint64_t) budget > SIZE_MAX) {
+            flb_plg_error(ins, "max_decode_allocation_size must be a positive size");
+            flb_free(ctx);
+            return NULL;
+        }
     }
 
     /* Listen interface (if not set, defaults to 0.0.0.0:80) */

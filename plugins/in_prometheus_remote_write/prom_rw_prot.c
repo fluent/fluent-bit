@@ -42,6 +42,9 @@ static int send_response_ng(struct flb_http_response *response,
     else if (http_status == 400) {
         flb_http_response_set_message(response, "Bad Request");
     }
+    else if (http_status == 413) {
+        flb_http_response_set_message(response, "Payload Too Large");
+    }
     else if (http_status == 500) {
         flb_http_response_set_message(response, "Internal Server Error");
     }
@@ -66,9 +69,11 @@ static int process_payload_metrics_ng(struct flb_prom_remote_write *ctx,
     struct cmt *context;
     int         result;
 
-    result = cmt_decode_prometheus_remote_write_create(&context,
-                                                       request->body,
-                                                       cfl_sds_len(request->body));
+    result = cmt_decode_prometheus_remote_write_create_with_budget(
+                 &context, request->body, cfl_sds_len(request->body), ctx->max_decode_allocation_size);
+    if (result == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_BUDGET_EXCEEDED) {
+        return 413;
+    }
 
     if (result != CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS) {
         return 400;
@@ -131,6 +136,9 @@ int prom_rw_prot_handle_ng(struct flb_http_request *request,
     if (result != 0) {
         if (result >= 500) {
             send_response_ng(response, result, "error: could not ingest metrics\n");
+        }
+        else if (result == 413) {
+            send_response_ng(response, result, "error: decode allocation budget exceeded\n");
         }
         else {
             send_response_ng(response, result, "error: invalid request\n");
