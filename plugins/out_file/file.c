@@ -1252,20 +1252,63 @@ static void print_metrics_text(struct flb_output_instance *ins,
     cmt_encode_text_destroy(text);
 }
 
+static inline int mkpath_is_separator(char c)
+{
+#ifdef FLB_SYSTEM_WINDOWS
+    return c == '\\' || c == '/';
+#else
+    return c == '/';
+#endif
+}
+
+static int mkpath_create(struct flb_output_instance *ins, const char *dir)
+{
+#ifdef FLB_SYSTEM_WINDOWS
+    DWORD err;
+
+    flb_plg_debug(ins, "creating directory %s", dir);
+    if (!CreateDirectoryA(dir, NULL)) {
+        err = GetLastError();
+        if (err != ERROR_ALREADY_EXISTS) {
+            flb_plg_error(ins, "could not create directory '%s' (error=%lu)",
+                          dir, err);
+            return -1;
+        }
+    }
+
+    return 0;
+#else
+    struct stat st;
+
+    flb_plg_debug(ins, "creating directory %s", dir);
+    if (mkdir(dir, 0755) == 0) {
+        return 0;
+    }
+
+    /* another writer may have created the directory in the meantime */
+    if (errno == EEXIST && stat(dir, &st) == 0 && S_ISDIR(st.st_mode)) {
+        return 0;
+    }
+
+    return -1;
+#endif
+}
+
+/*
+ * Create a directory and its missing parents. The path is handled in a loop
+ * over a private copy: walk back to the deepest directory that exists, then
+ * walk forward creating one level at a time.
+ */
 static int mkpath(struct flb_output_instance *ins, const char *dir)
 {
-    struct stat st;
-    char *dup_dir = NULL;
-#ifdef FLB_SYSTEM_MACOS
-    char *parent_dir = NULL;
-#endif
-#ifdef FLB_SYSTEM_WINDOWS
-    char parent_path[MAX_PATH];
-    DWORD err;
-    char *p;
-    char *sep;
-#endif
     int ret;
+    int exists = FLB_FALSE;
+    size_t pos;
+    size_t cut;
+    size_t end;
+    size_t root = 0;
+    char *path;
+    struct stat st;
 
     if (!dir) {
         errno = EINVAL;
@@ -1286,92 +1329,71 @@ static int mkpath(struct flb_output_instance *ins, const char *dir)
         return -1;
     }
 
+    path = flb_strdup(dir);
+    if (!path) {
+        flb_errno();
+        return -1;
+    }
+
 #ifdef FLB_SYSTEM_WINDOWS
-    if (strncpy_s(parent_path, MAX_PATH, dir, _TRUNCATE) != 0) {
-        flb_plg_error(ins, "path is too long: %s", dir);
-        return -1;
-    }
-
-    p = parent_path;
-
     /* Skip the drive letter if present (e.g., "C:") */
-    if (p[1] == ':') {
-        p += 2;
+    if (path[0] != '\0' && path[1] == ':') {
+        root = 2;
     }
-
-    /* Normalize all forward slashes to backslashes */
-    while (*p != '\0') {
-        if (*p == '/') {
-            *p = '\\';
-        }
-        p++;
-    }
-
-    flb_plg_debug(ins, "processing path '%s'", parent_path);
-    sep = strstr(parent_path, FLB_PATH_SEPARATOR);
-    if (sep != NULL && PathRemoveFileSpecA(parent_path)) {
-        flb_plg_debug(ins, "creating directory (recursive) %s", parent_path);
-        ret = mkpath(ins, parent_path);
-        if (ret != 0) {
-            /* If creating the parent failed, we cannot continue. */
-            return -1;
-        }
-    }
-
-    flb_plg_debug(ins, "attempting to create final directory '%s'", dir);
-    if (!CreateDirectoryA(dir, NULL)) {
-        err = GetLastError();
-
-        if (err != ERROR_ALREADY_EXISTS) {
-            flb_plg_error(ins, "could not create directory '%s' (error=%lu)",
-                          dir, err);
-            return -1;
-        }
-    }
-
-    return 0;
-#elif FLB_SYSTEM_MACOS
-    dup_dir = strdup(dir);
-    if (!dup_dir) {
-        return -1;
-    }
-
-    /* macOS's dirname(3) should return current directory when slash
-     * charachter is not included in passed string.
-     * And note that macOS's dirname(3) does not modify passed string.
-     */
-    parent_dir = dirname(dup_dir);
-    if (stat(parent_dir, &st) == 0 && strncmp(parent_dir, ".", 1)) {
-        if (S_ISDIR (st.st_mode)) {
-            flb_plg_debug(ins, "creating directory %s", dup_dir);
-            ret = mkdir(dup_dir, 0755);
-            free(dup_dir);
-            return ret;
-        }
-    }
-
-    ret = mkpath(ins, dirname(dup_dir));
-    if (ret != 0) {
-        free(dup_dir);
-        return ret;
-    }
-    flb_plg_debug(ins, "creating directory %s", dup_dir);
-    ret = mkdir(dup_dir, 0755);
-    free(dup_dir);
-    return ret;
-#else
-    dup_dir = strdup(dir);
-    if (!dup_dir) {
-        return -1;
-    }
-    ret = mkpath(ins, dirname(dup_dir));
-    free(dup_dir);
-    if (ret != 0) {
-        return ret;
-    }
-    flb_plg_debug(ins, "creating directory %s", dir);
-    return mkdir(dir, 0755);
 #endif
+
+    /* a trailing separator does not name another level */
+    end = strlen(path);
+    while (end > root + 1 && mkpath_is_separator(path[end - 1])) {
+        end--;
+    }
+    path[end] = '\0';
+
+    /* walk back: cut the last component until an existing parent is found */
+    pos = end;
+    while (exists == FLB_FALSE) {
+        cut = pos;
+        while (cut > root && !mkpath_is_separator(path[cut - 1])) {
+            cut--;
+        }
+        while (cut > root && mkpath_is_separator(path[cut - 1])) {
+            cut--;
+        }
+
+        /* no parent left to check: relative name or filesystem root */
+        if (cut == root) {
+            break;
+        }
+
+        path[cut] = '\0';
+        pos = cut;
+
+        if (stat(path, &st) == 0) {
+            if (!S_ISDIR(st.st_mode)) {
+                flb_plg_error(ins, "%s is not a directory", path);
+                flb_free(path);
+                errno = ENOTDIR;
+                return -1;
+            }
+            exists = FLB_TRUE;
+        }
+    }
+
+    /* walk forward: create every missing level */
+    ret = 0;
+    if (exists == FLB_FALSE) {
+        ret = mkpath_create(ins, path);
+    }
+
+    while (ret == 0 && pos < end) {
+        path[pos] = dir[pos];
+        pos += strlen(path + pos);
+        ret = mkpath_create(ins, path);
+    }
+
+    flb_free(path);
+
+    return ret;
 }
 
 static FILE *open_output_file(struct flb_file_conf *ctx, const char *output)
