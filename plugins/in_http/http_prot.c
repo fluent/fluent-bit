@@ -523,7 +523,7 @@ static int http_header_lookup(struct flb_http_request *request, char *key,
 
 static int send_response_ng(struct flb_http_response *response,
                             int http_status,
-                            char *message)
+                            const char *message)
 {
     struct mk_list            *header_iterator;
     struct flb_slist_entry    *header_value;
@@ -821,7 +821,7 @@ static ssize_t parse_payload_json_ng(flb_sds_t tag,
 
 static int process_payload_ng(flb_sds_t tag,
                               struct flb_http_request *request,
-                              struct flb_http_response *response)
+                              const char **error_message)
 {
     int type = -1;
     int ret;
@@ -832,7 +832,7 @@ static int process_payload_ng(flb_sds_t tag,
     ctx = (struct flb_http *) request->stream->user_data;
 
     if (request->content_type == NULL) {
-        send_response_ng(response, 400, "error: header 'Content-Type' is not set\n");
+        *error_message = "error: header 'Content-Type' is not set\n";
         return -1;
     }
 
@@ -845,13 +845,13 @@ static int process_payload_ng(flb_sds_t tag,
     }
 
     if (type == -1) {
-        send_response_ng(response, 400, "error: invalid 'Content-Type'\n");
+        *error_message = "error: invalid 'Content-Type'\n";
         return -1;
     }
 
     if (request->body == NULL ||
         cfl_sds_len(request->body) == 0) {
-        send_response_ng(response, 400, "error: no payload found\n");
+        *error_message = "error: no payload found\n";
         return -1;
     }
 
@@ -920,6 +920,7 @@ int http_prot_handle_ng(struct flb_http_request *request,
     int                             i;
     int                             ret;
     int                             len;
+    const char                     *error_message;
     flb_sds_t                       health;
     flb_sds_t                       tag;
     struct flb_http                *ctx;
@@ -984,7 +985,8 @@ int http_prot_handle_ng(struct flb_http_request *request,
         return -1;
     }
 
-    ret = process_payload_ng(tag, request, response);
+    error_message = "error: unable to process records\n";
+    ret = process_payload_ng(tag, request, &error_message);
     flb_sds_destroy(tag);
 
     if (ret == 0) {
@@ -994,7 +996,7 @@ int http_prot_handle_ng(struct flb_http_request *request,
         send_response_ng(response, 503, "error: deferred ingress queue is full\n");
     }
     else {
-        send_response_ng(response, 400, "error: unable to process records\n");
+        send_response_ng(response, 400, error_message);
     }
 
     return ret;

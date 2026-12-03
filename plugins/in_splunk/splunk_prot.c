@@ -703,12 +703,7 @@ static int process_hec_raw_payload_ng(struct flb_http_request *request,
     size_t size = 0;
     char *auth_header;
 
-    if (request->content_type == NULL) {
-        send_response_ng(response, 400, "error: header 'Content-Type' is not set\n");
-
-        return -1;
-    }
-    else if (strcasecmp(request->content_type, "text/plain") != 0) {
+    if (strcasecmp(request->content_type, "text/plain") != 0) {
         /* Not necessary to specify content-type for Splunk HEC. */
         flb_plg_debug(ctx->ins, "Mark as unknown type for ingested payloads");
     }
@@ -739,6 +734,7 @@ int splunk_prot_handle_ng(struct flb_http_request *request,
     struct flb_splunk *context;
     struct flb_log_event_encoder encoder;
     int                ret = -1;
+    int                raw_endpoint;
     flb_sds_t          tag;
     struct flb_http_server_session *parent_session;
     char *hval = NULL;
@@ -823,6 +819,13 @@ int splunk_prot_handle_ng(struct flb_http_request *request,
         return -1;
     }
 
+    raw_endpoint = strcasecmp(request->path, "/services/collector/raw/1.0") == 0 ||
+                   strcasecmp(request->path, "/services/collector/raw") == 0;
+    if (raw_endpoint && request->content_type == NULL) {
+        send_response_ng(response, 400, "error: header 'Content-Type' is not set\n");
+        return -1;
+    }
+
     tag = flb_sds_create(context->ins->tag);
 
     if (tag == NULL) {
@@ -836,8 +839,7 @@ int splunk_prot_handle_ng(struct flb_http_request *request,
         return -1;
     }
 
-    if (strcasecmp(request->path, "/services/collector/raw/1.0") == 0 ||
-        strcasecmp(request->path, "/services/collector/raw") == 0) {
+    if (raw_endpoint) {
         ret = process_hec_raw_payload_ng(request, response, tag, context, &encoder,
                                          remote_addr, remote_addr_len);
         if (ret == -2) {
