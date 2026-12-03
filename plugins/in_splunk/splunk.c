@@ -60,6 +60,7 @@ static int in_splunk_init(struct flb_input_instance *ins,
             splunk_prot_handle_ng,
             ctx);
     if (ret == 0) {
+        http_server_options.authorization_callback = splunk_prot_authorize_ng;
         if (http_server_options.workers > 1) {
             ret = flb_input_ingress_enable(ins);
         }
