@@ -40,6 +40,7 @@
 /* PRIVATE */
 
 #define FLB_HTTP_SERVER_ACCEPT_BATCH_SIZE 64
+#define HTTP_SERVER_LARGE_READ_SIZE (128 * 1024)
 
 struct flb_http_server_worker_context {
     struct flb_http_server server;
@@ -238,7 +239,16 @@ static int flb_http_server_apply_options(struct flb_http_server *session,
     session->max_decoded_body_size = options->max_decoded_body_size;
     session->http1_max_header_size = options->http1_max_header_size;
     session->buffer_chunk_size = options->buffer_chunk_size;
+    session->large_read_buffer = NULL;
+    session->large_read_in_use = FLB_FALSE;
     session->max_connections = options->max_connections;
+    session->request_timeout = options->request_timeout;
+    session->buffer_budget = options->buffer_budget;
+    cfl_atomic_store(&session->buffered_bytes, 0);
+    session->buffer_counter = &session->buffered_bytes;
+    if (options->buffer_counter != NULL) {
+        session->buffer_counter = options->buffer_counter;
+    }
     cfl_atomic_store(&session->active_connections, 0);
     if (options->connection_counter != NULL) {
         session->connection_counter = options->connection_counter;
@@ -261,60 +271,98 @@ static int flb_http_server_apply_options(struct flb_http_server *session,
     cfl_list_init(&session->clients);
     cfl_list_init(&session->detached_clients);
 
-    MK_EVENT_NEW(&session->listener_event);
+    memset(&session->listener_event, 0, sizeof(session->listener_event));
+    memset(&session->maintenance_event, 0, sizeof(session->maintenance_event));
 
     session->status = HTTP_SERVER_INITIALIZED;
 
     return 0;
 }
 
-static int flb_http_server_session_read(struct flb_http_server_session *session)
+static void http_server_free_incoming_data(struct flb_http_server_session *session)
 {
-    size_t sent;
-    size_t read_buffer_size;
-    ssize_t result;
-    char *request_too_large = "HTTP/1.1 413 Request Entity Too Large\r\n"
-                              "Content-Length: 0\r\n"
-                              "Connection: close\r\n\r\n";
+    size_t capacity = cfl_sds_alloc(session->incoming_data);
 
-    if (session->read_buffer == NULL) {
-        if (session->parent != NULL &&
-            session->parent->buffer_chunk_size > 0) {
-            read_buffer_size = session->parent->buffer_chunk_size;
-        }
-        else {
-            read_buffer_size = HTTP_SERVER_INITIAL_BUFFER_SIZE;
-        }
-
-        session->read_buffer = flb_malloc(read_buffer_size);
-        if (session->read_buffer == NULL) {
-            flb_errno();
-            return -1;
-        }
-
-        session->read_buffer_size = read_buffer_size;
+    cfl_sds_destroy(session->incoming_data);
+    session->incoming_data = NULL;
+    if (capacity > 0 && session->parent != NULL && session->parent->buffer_budget > 0) {
+        flb_http_server_counter_add(session->parent->buffer_counter, -(int64_t) capacity);
     }
+}
 
-    result = flb_io_net_read(session->connection,
-                             (void *) session->read_buffer,
-                             session->read_buffer_size);
+static int http_server_read_into(struct flb_http_server_session *session,
+                                 unsigned char *buffer, size_t read_buffer_size)
+{
+    time_t now;
+    size_t sent;
+    ssize_t result;
+    const char *response;
 
+    result = flb_io_net_read(session->connection, buffer, read_buffer_size);
     if (result <= 0) {
         return -1;
+    }
+
+    /* Promote the read buffer only when the peer fills the initial read. */
+    if (session->read_buffer == NULL && (size_t) result == read_buffer_size) {
+        read_buffer_size = session->parent->buffer_chunk_size;
+        if (read_buffer_size == 0) {
+            read_buffer_size = HTTP_SERVER_INITIAL_BUFFER_SIZE;
+        }
+        if (read_buffer_size > (size_t) result) {
+            session->read_buffer = flb_malloc(read_buffer_size);
+            if (session->read_buffer == NULL) {
+                flb_errno();
+                return -1;
+            }
+            session->read_buffer_size = read_buffer_size;
+        }
+    }
+
+    if (session->parent->request_timeout > 0 && session->version != HTTP_PROTOCOL_VERSION_20) {
+        now = time(NULL);
+        if (session->request_started == 0) {
+            session->request_started = now;
+        }
+        else if (difftime(now, session->request_started) >= session->parent->request_timeout) {
+            return -1;
+        }
     }
 
     /* A timeout is an error until the newly received request is fully drained. */
     session->connection->io_timeout_log_error = FLB_TRUE;
 
     result = (ssize_t) flb_http_server_session_ingest(session,
-                                                      session->read_buffer,
+                                                      buffer,
                                                       result);
 
-    if (result == HTTP_SERVER_BUFFER_LIMIT_EXCEEDED) {
-        flb_io_net_write(session->connection,
-                         (void *) request_too_large,
-                         strlen(request_too_large),
-                         &sent);
+    if (session->version == HTTP_PROTOCOL_VERSION_20) {
+        session->request_started = 0;
+    }
+    else if (!cfl_list_is_empty(&session->request_queue)) {
+        if (cfl_sds_len(session->incoming_data) > 0) {
+            session->request_started = time(NULL);
+        }
+        else {
+            session->request_started = 0;
+            if (cfl_sds_alloc(session->incoming_data) > session->parent->buffer_chunk_size) {
+                http_server_free_incoming_data(session);
+                session->incoming_data = cfl_sds_create_size(0);
+                if (session->incoming_data == NULL) {
+                    return -1;
+                }
+            }
+        }
+    }
+
+    if (result == HTTP_SERVER_BUFFER_LIMIT_EXCEEDED || result == HTTP_SERVER_BUFFER_BUDGET_EXCEEDED) {
+        if (result == HTTP_SERVER_BUFFER_BUDGET_EXCEEDED) {
+            response = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        }
+        else {
+            response = "HTTP/1.1 413 Request Entity Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        }
+        flb_io_net_write(session->connection, (void *) response, strlen(response), &sent);
         return -1;
     }
     else if (result < 0) {
@@ -322,6 +370,45 @@ static int flb_http_server_session_read(struct flb_http_server_session *session)
     }
 
     return 0;
+}
+
+static int flb_http_server_session_read(struct flb_http_server_session *session)
+{
+    struct flb_http_server *server = session->parent;
+    unsigned char initial_buffer[256];
+    size_t size;
+    int result;
+
+    if (session->read_buffer == NULL) {
+        size = sizeof(initial_buffer);
+        if (server->buffer_chunk_size > 0 && server->buffer_chunk_size < size) {
+            size = server->buffer_chunk_size;
+        }
+        return http_server_read_into(session, initial_buffer, size);
+    }
+
+    /* Grow reads with observed HTTP/1 body data. Each worker lends at most one
+     * scratch buffer, even if a TLS read or request callback yields. */
+    if ((server->flags & FLB_HTTP_SERVER_FLAG_ADAPTIVE_READ) &&
+        session->http1.headers_complete && !server->large_read_in_use) {
+        size = cfl_sds_len(session->incoming_data);
+        if (size > HTTP_SERVER_LARGE_READ_SIZE) {
+            size = HTTP_SERVER_LARGE_READ_SIZE;
+        }
+        if (size > session->read_buffer_size) {
+            if (server->large_read_buffer == NULL) {
+                server->large_read_buffer = flb_malloc(HTTP_SERVER_LARGE_READ_SIZE);
+            }
+            if (server->large_read_buffer != NULL) {
+                server->large_read_in_use = FLB_TRUE;
+                result = http_server_read_into(session, server->large_read_buffer, size);
+                server->large_read_in_use = FLB_FALSE;
+                return result;
+            }
+        }
+    }
+
+    return http_server_read_into(session, session->read_buffer, session->read_buffer_size);
 }
 
 static int flb_http_server_session_write(struct flb_http_server_session *session)
@@ -808,8 +895,40 @@ static int flb_http_server_handoff_event_handler(void *data)
     return 0;
 }
 
-/* Accept from this worker listener and give each socket to the least loaded worker */
-static int flb_http_server_balanced_accept(struct flb_http_server *server)
+/* The timer is registered at startup so recovery needs no spare descriptor. */
+static int http_server_maintenance(void *data)
+{
+    struct mk_event *event = data;
+    struct flb_http_server *server;
+    struct flb_http_server_session *session;
+    struct cfl_list *head;
+    struct cfl_list *tmp;
+    time_t now;
+
+    server = mk_list_entry(event, struct flb_http_server, maintenance_event);
+#ifndef FLB_EVENT_LOOP_KQUEUE
+    flb_utils_timer_consume(event->fd);
+#endif
+    if (!MK_EVENT_IS_REGISTERED((&server->listener_event))) {
+        mk_event_add(server->event_loop, server->downstream->server_fd,
+                     FLB_ENGINE_EV_CUSTOM, MK_EVENT_READ, &server->listener_event);
+    }
+
+    if (server->request_timeout > 0) {
+        now = time(NULL);
+        cfl_list_foreach_safe(head, tmp, &server->clients) {
+            session = cfl_list_entry(head, struct flb_http_server_session, _head);
+            if (session->request_started &&
+                difftime(now, session->request_started) >= server->request_timeout) {
+                session->request_started = 0;
+                flb_downstream_conn_release(session->connection);
+            }
+        }
+    }
+    return 0;
+}
+
+static int flb_http_server_accept_batch(struct flb_http_server *server)
 {
     int accepted;
     flb_sockfd_t fd;
@@ -818,11 +937,23 @@ static int flb_http_server_balanced_accept(struct flb_http_server *server)
     for (accepted = 0; accepted < FLB_HTTP_SERVER_ACCEPT_BATCH_SIZE; accepted++) {
         fd = flb_net_accept(server->downstream->server_fd);
         if (fd == FLB_INVALID_SOCKET) {
+#ifdef _WIN32
+            if (WSAGetLastError() == WSAEMFILE) {
+#else
+            if (errno == EMFILE || errno == ENFILE) {
+#endif
+                mk_event_del(server->event_loop, &server->listener_event);
+            }
             break;
         }
 
         if (server->downstream->paused == FLB_TRUE) {
             flb_socket_close(fd);
+            continue;
+        }
+
+        if (server->balancer == NULL || server->handoff == NULL) {
+            flb_http_server_connection_adopt(server, fd);
             continue;
         }
 
@@ -850,7 +981,6 @@ static int flb_http_server_balanced_accept(struct flb_http_server *server)
 
 static int flb_http_server_client_connection_event_handler(void *data)
 {
-    int accepted_connections;
     int result;
     struct flb_connection *connection;
     struct flb_http_server *server;
@@ -883,29 +1013,7 @@ static int flb_http_server_client_connection_event_handler(void *data)
         return result;
     }
 
-    if (server->balancer != NULL && server->handoff != NULL) {
-        return flb_http_server_balanced_accept(server);
-    }
-
-    accepted_connections = 0;
-
-    do {
-        result = flb_downstream_conn_event_accept(
-                     server->downstream,
-                     flb_http_server_client_connection_initialize,
-                     server,
-                     flb_http_server_client_activity_event_handler,
-                     MK_EVENT_READ);
-        accepted_connections++;
-    } while (result == 0 &&
-             accepted_connections < FLB_HTTP_SERVER_ACCEPT_BATCH_SIZE);
-
-    /*
-     * EAGAIN is the normal termination condition. The batch limit prevents a
-     * continuously refilled accept queue from starving control and timeout
-     * events; a still-readable listener will be dispatched again.
-     */
-    return 0;
+    return flb_http_server_accept_batch(server);
 }
 
 static void flb_http_server_worker_maintenance(struct flb_downstream_worker *worker,
@@ -1080,6 +1188,9 @@ static int flb_http_server_worker_initialize(struct flb_downstream_worker *worke
     options.http1_max_header_size = parent->http1_max_header_size;
     options.buffer_chunk_size = parent->buffer_chunk_size;
     options.max_connections = parent->max_connections;
+    options.buffer_budget = parent->buffer_budget;
+    options.buffer_counter = parent->buffer_counter;
+    options.request_timeout = parent->request_timeout;
     options.connection_counter = parent->connection_counter;
     options.workers = 1;
     options.use_caller_event_loop = FLB_TRUE;
@@ -1267,7 +1378,9 @@ void flb_http_server_options_init(struct flb_http_server_options *options)
     options->http1_max_header_size = HTTP_SERVER_DEFAULT_HTTP1_MAX_HEADER_SIZE;
     options->buffer_chunk_size = HTTP_SERVER_INITIAL_BUFFER_SIZE;
     options->idle_timeout = HTTP_SERVER_DEFAULT_IDLE_TIMEOUT;
-    options->max_connections = 0;
+    options->max_connections = HTTP_SERVER_DEFAULT_MAX_CONNECTIONS;
+    options->buffer_budget = HTTP_SERVER_DEFAULT_BUFFER_BUDGET;
+    options->request_timeout = HTTP_SERVER_DEFAULT_REQUEST_TIMEOUT;
     options->workers = 1;
     options->use_caller_event_loop = FLB_TRUE;
     options->reuse_port = FLB_FALSE;
@@ -1305,7 +1418,6 @@ int flb_http_server_options_init_from_input(struct flb_http_server_options *opti
     options->system_context = input_instance->config;
     options->buffer_max_size = buffer_max_size;
     options->buffer_chunk_size = HTTP_SERVER_INITIAL_BUFFER_SIZE;
-    options->max_connections = 0;
     options->reuse_port = input_instance->net_setup.share_port;
 
     return 0;
@@ -1395,6 +1507,8 @@ int flb_input_http_server_options_init(struct flb_http_server_options *options,
             options->buffer_chunk_size = server_config->buffer_chunk_size;
         }
         options->max_connections = server_config->max_connections;
+        options->buffer_budget = server_config->buffer_budget;
+        options->request_timeout = server_config->request_timeout;
         options->workers = server_config->workers;
     }
 
@@ -1406,6 +1520,11 @@ int flb_http_server_init_with_options(
     struct flb_http_server_options *options)
 {
     if (session == NULL || options == NULL) {
+        return -1;
+    }
+
+    if (options->request_timeout < 0 || options->buffer_budget == SIZE_MAX) {
+        flb_error("[http server] invalid request timeout or buffer budget");
         return -1;
     }
 
@@ -1497,11 +1616,20 @@ int flb_http_server_start(struct flb_http_server *session)
         return -1;
     }
 
+    result = mk_event_timeout_create(session->event_loop, 1, 0, &session->maintenance_event);
+    if (result == -1) {
+        mk_event_del(session->event_loop, &session->listener_event);
+        return -1;
+    }
+    session->maintenance_event.type = FLB_ENGINE_EV_CUSTOM;
+    session->maintenance_event.handler = http_server_maintenance;
+
     if (session->cb_worker_init != NULL) {
         result = session->cb_worker_init(session,
                                          session->user_data);
 
         if (result != 0) {
+            mk_event_timeout_destroy(session->event_loop, &session->maintenance_event);
             mk_event_del(session->event_loop, &session->listener_event);
             flb_downstream_destroy(session->downstream);
             session->downstream = NULL;
@@ -1623,6 +1751,7 @@ int flb_http_server_stop(struct flb_http_server *server)
     }
 
     if (server->status == HTTP_SERVER_RUNNING) {
+        mk_event_timeout_destroy(server->event_loop, &server->maintenance_event);
         if (MK_EVENT_IS_REGISTERED((&server->listener_event))) {
             mk_event_del(server->event_loop, &server->listener_event);
         }
@@ -1650,6 +1779,8 @@ int flb_http_server_stop(struct flb_http_server *server)
 int flb_http_server_destroy(struct flb_http_server *server)
 {
     flb_http_server_stop(server);
+    flb_free(server->large_read_buffer);
+    server->large_read_buffer = NULL;
 
     if (server->downstream != NULL) {
         flb_downstream_destroy(server->downstream);
@@ -1734,7 +1865,7 @@ int flb_http_server_session_init(struct flb_http_server_session *session, int ve
     cfl_list_init(&session->request_queue);
     cfl_list_entry_init(&session->_head);
 
-    session->incoming_data = cfl_sds_create_size(HTTP_SERVER_INITIAL_BUFFER_SIZE);
+    session->incoming_data = cfl_sds_create_size(0);
 
     if (session->incoming_data == NULL) {
         return -1;
@@ -1827,7 +1958,7 @@ void flb_http_server_session_destroy(struct flb_http_server_session *session)
         }
 
         if (session->incoming_data != NULL) {
-            cfl_sds_destroy(session->incoming_data);
+            http_server_free_incoming_data(session);
         }
 
         if (session->outgoing_data != NULL) {
@@ -1853,20 +1984,43 @@ int flb_http_server_session_ingest(struct flb_http_server_session *session,
 {
     int       result;
     size_t    max_size;
+    size_t    used;
+    size_t    growth = 0;
+    uint64_t  total;
+    struct flb_http_server *server = session->parent;
     cfl_sds_t resized_buffer;
 
-    max_size = flb_http_server_get_buffer_max_size(session->parent);
-    if (session->parent != NULL && cfl_sds_len(session->incoming_data) + length > max_size) {
-        return HTTP_SERVER_BUFFER_LIMIT_EXCEEDED;
+    if (server != NULL) {
+        max_size = flb_http_server_get_buffer_max_size(server);
+        used = cfl_sds_len(session->incoming_data);
+        if (used > max_size || length > max_size - used) {
+            return HTTP_SERVER_BUFFER_LIMIT_EXCEEDED;
+        }
     }
 
     if (session->version == HTTP_PROTOCOL_VERSION_AUTODETECT ||
         session->version <= HTTP_PROTOCOL_VERSION_11) {
+        if (length > INT_MAX) {
+            return HTTP_SERVER_BUFFER_LIMIT_EXCEEDED;
+        }
+        if (server != NULL && server->buffer_budget > 0 &&
+            length > cfl_sds_avail(session->incoming_data)) {
+            growth = length - cfl_sds_avail(session->incoming_data);
+            do {
+                total = cfl_atomic_load(server->buffer_counter);
+                if (total > server->buffer_budget || growth > server->buffer_budget - total) {
+                    return HTTP_SERVER_BUFFER_BUDGET_EXCEEDED;
+                }
+            } while (!cfl_atomic_compare_exchange(server->buffer_counter, total, total + growth));
+        }
         resized_buffer = cfl_sds_cat(session->incoming_data,
                                      (const char *) buffer,
                                      length);
 
         if (resized_buffer == NULL) {
+            if (growth > 0) {
+                flb_http_server_counter_add(server->buffer_counter, -(int64_t) growth);
+            }
             return HTTP_SERVER_ALLOCATION_ERROR;
         }
 
