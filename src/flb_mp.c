@@ -799,6 +799,7 @@ int flb_mp_count_log_records(const void *data, size_t bytes)
  * Report the group markers of a log buffer that belong to neighbouring
  * appends: an end marker before any start (FLB_MP_GROUPS_KEEP_LEADING_END) and
  * a single group still open at the end (FLB_MP_GROUPS_KEEP_TRAILING_OPEN).
+ * FLB_MP_GROUPS_LEADING_END_AT_TAIL also marks when that end is the last event.
  * Returns the flags, or 0 when the buffer cannot be scanned.
  */
 static int log_group_scan(const void *data, size_t bytes, int *starts);
@@ -900,8 +901,11 @@ static int log_group_scan(const void *data, size_t bytes, int *starts)
             if (depth > 0) {
                 depth--;
             }
-            else if (!seen_start) {
+            else if (!seen_start && !(flags & FLB_MP_GROUPS_KEEP_LEADING_END)) {
                 flags |= FLB_MP_GROUPS_KEEP_LEADING_END;
+                if (mpack_reader_remaining(&reader, NULL) == 0) {
+                    flags |= FLB_MP_GROUPS_LEADING_END_AT_TAIL;
+                }
             }
         }
     }
