@@ -40,6 +40,7 @@
  * By default, we define a hash table for 256 entries.
  */
 #define FLB_HASH_TABLE_SIZE 256
+#define FLB_KUBE_JOURNAL_UID_RETRY 5
 
 /*
  * When merging nested JSON strings from Docker logs, we need a temporary
@@ -112,6 +113,8 @@ struct flb_kube {
     int namespace_exclude;
     int namespace_metadata_only;
     int dummy_meta;
+    struct mk_list *otel_resource_attributes;
+    int otel_keep_metadata;
     int tls_debug;
     int tls_verify;
     int tls_verify_hostname;
@@ -248,6 +251,7 @@ struct flb_kube {
     struct flb_config *config;
     struct flb_hash_table *hash_table;
     struct flb_hash_table *namespace_hash_table;
+    struct flb_hash_table *journal_uid_rejections;
     struct flb_upstream *kubelet_upstream;
     struct flb_upstream *kube_api_upstream;
     struct flb_filter_instance *ins;
