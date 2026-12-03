@@ -492,8 +492,9 @@ static ssize_t parse_payload_ndjson(struct flb_in_elasticsearch *ctx, flb_sds_t 
     }
 
     /* Pack JSON as msgpack */
-    ret = flb_pack_json_state(payload, size,
-                              &pack, &out_size, &pack_state);
+    ret = flb_pack_json_state_limit(payload, size, &pack, &out_size, &pack_state,
+                                    ctx->ins->parser_limits.max_json_tokens,
+                                    ctx->ins->parser_limits.max_records);
     if (ret == 0) {
         /* The packer can succeed with a complete prefix of an incomplete request. */
         for (offset = pack_state.last_byte; offset < size; offset++) {
@@ -516,8 +517,8 @@ static ssize_t parse_payload_ndjson(struct flb_in_elasticsearch *ctx, flb_sds_t 
         flb_plg_warn(ctx->ins, "invalid JSON message, skipping");
         return FLB_ERR_JSON_INVAL;
     }
-    else if (ret == -1) {
-        return -1;
+    else if (ret != 0) {
+        return ret;
     }
 
     /* Process the packaged JSON and return the last byte used */
@@ -546,6 +547,9 @@ static int send_response_ng(struct flb_http_response *response,
     }
     else if (http_status == 400) {
         flb_http_response_set_message(response, "Bad Request");
+    }
+    else if (http_status == 413) {
+        flb_http_response_set_message(response, "Payload Too Large");
     }
 
     if (content_type != NULL) {
@@ -664,6 +668,9 @@ static int process_payload_ng(struct flb_http_request *request,
                                cfl_sds_len(request->body), bulk_statuses);
     if (ret == FLB_ERR_JSON_INVAL) {
         send_response_ng(response, 400, NULL, "error: invalid bulk payload\n");
+    }
+    else if (ret == FLB_ERR_PARSE_LIMIT) {
+        send_response_ng(response, 413, NULL, "error: request exceeds parser limits\n");
     }
     else if (ret != 0 && ret != FLB_INPUT_INGRESS_BUSY) {
         send_response_ng(response, 500, NULL, "error: could not ingest bulk payload\n");
