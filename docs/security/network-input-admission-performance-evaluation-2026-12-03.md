@@ -6,8 +6,8 @@
   unbounded connection admission with large per-client allocations"* (rule
   `resource-exhaustion.unbounded-input-connections`, CWE-770), scan `3c3a3748`, commit `54b97f8`.
 - **Scope requested:** evaluate the *performance* characteristics and perform root-cause analysis.
-  **No file in the code base was modified for this evaluation.** All harness code lives outside the tree
-  (session scratchpad `httpconn/`), so nothing here can leak into a commit.
+  Sections 1–11 used the unmodified binary and an out-of-tree harness. Section 12 records
+  the patch comparisons and the [in-tree command verification](#reproducing-the-confirmation-with-the-in-tree-driver).
 - **Target revision:** working tree at `984519cb4e67041bdf1517bd5183cc063aa203e8`. Every cited line was
   re-read at this revision; the finding's four code excerpts still match verbatim.
 - **Binary under test:** in-tree `build/bin/fluent-bit` — `Fluent Bit v5.2.2`, Git commit
@@ -314,30 +314,13 @@ Ordered by measured leverage:
 
 ---
 
-## 10. Reproduction commands (harness outside the repository)
+## 10. Historical harness and current reproduction commands
 
-```sh
-cd <scratchpad>/httpconn            # harness deliberately kept out of the tree
-export FB_BIN=/home/cosmo/Documents/GitHub/fluent-bit-dev/build/bin/fluent-bit   # pin identity
+The original measurements in §§1–9 used out-of-tree scripts on `984519cb4e`.
+Their idle ramps, partial-body measurements and descriptor-ceiling soak are historical.
+For the same-commit confirmation in §12, use the [in-tree benchmark commands](../../benchmarks/network_input/README.md#run-the-comparisons).
+The recovery workload injects three listener errors into a child process and measures the return to service.
 
-# idle cost, reaping behaviour, soak              (in_http / in_forward)
-python3 harness.py ramp --conf conf/in_http_default.conf --counts 256,512,768 --settle 1.5 --soak 20
-python3 harness.py ramp --conf conf/in_fwd.conf         --counts 1024,4096,8192 --settle 2 --soak 30
-
-# chunk-size attribution (proves accept-time allocation and the effective default)
-python3 delta_probe.py 2099 conf/in_http_default.conf 8      # ~605 kB/conn  -> 512K config-map default
-python3 delta_probe.py 2098 conf/in_http_8m.conf 1           # ~7.9 MB on ONE idle connection
-
-# per-connection accumulation ceiling (RSS grows 1:1 to the cap)
-python3 body_probe.py 2105 conf/in_http_default.conf 524288 9   # stops at 4 MiB
-#   in_opentelemetry variant: stops at exactly 64 MiB (+66,620 kB RSS on one connection)
-
-# CPU linearity of fragmented ingest (a drip interval is required)
-python3 harness.py cpu --body 4194304 --frags 512 --gap 0.002
-
-# descriptor ceiling: CPU spin + stderr flood, with recovery check
-python3 ceiling_probe.py conf/in_http_default.conf 2120 1024 3000
-```
 
 ---
 
@@ -369,6 +352,8 @@ python3 ceiling_probe.py conf/in_http_default.conf 2120 1024 3000
 ---
 
 ## 12. Same-commit comparison after mitigation
+
+The [in-tree benchmark toolset](../../benchmarks/network_input/README.md) reproduces the paired completed transfers, synthetic listener recovery and OTLP read profiles below.
 
 On 2026-12-03, both builds ran on Linux 7.0.0-44-generic at v5.2.2 commit `56897ce0c2dbf7f36746be8f748def0b24712710`. The baseline already includes stream admission limits. The historical measurements in §§1–11 used `984519cb4e`.
 
@@ -485,7 +470,7 @@ Rates and CPU columns are per-build medians. Paired changes use adjacent baselin
 
 Consecutive runs of the **same revised executable** in those ten blocks differed by −8.7% to +15.1% in throughput (second run relative to first). That control reproduced a loss as large as the earlier 8.3% fixed-core result with identical code and limits. The profiles localize the observed swings to serial round-trip timing, particularly CPU scheduling in the uninstrumented pairs. They show modest additional work in the protected read path without a repeatable server-processing slowdown. The earlier runs did not record scheduler or per-request timings, so their exact breakdown cannot be recovered.
 
-Scratch drivers and raw profiles are under `/tmp/flb-short-prof/`. From the checkout, the runs used `tests/integration/.venv/bin/python /tmp/flb-short-prof/profile.py plain,split,joined 8`, `tests/integration/.venv/bin/python /tmp/flb-short-prof/extra.py`, and `tests/integration/.venv/bin/python /tmp/flb-short-prof/profile.py instructions 1`. The last command zeroed Callgrind before the loop and dumped it after the final response. All 80 runs passed the response, output-count and idle-peer checks.
+All 80 historical runs passed their response, output-count and idle-peer checks. The in-tree driver's `--cases http8 --pairs 8 --client-cpu 4 --server-cpu 2` reruns the ordinary fixed-core throughput comparison. The split/joined client writes, scheduler queue attribution and same-binary controls above used separate diagnostic instrumentation.
 
 ### Fixed-core profile of 32 × 1 MiB OTLP/HTTP POSTs
 
@@ -518,13 +503,7 @@ The smaller default accounts for a repeatable server CPU cost on large completed
 
 **Where the extra time went.** A separate native socket probe matched all 32 POSTs and responses in each of four pairs per setting. At shipped defaults, median successful request reads rose from 484.5 to 3,348 per workload. Accumulated wall time from the first to the last successful read of each request rose from 4.82 to 7.45 ms (+2.63 ms). The interval from the last read to the 201 response send was 36.22 → 35.20 ms. With both builds at `512K`, the same probe counted 483.5 → 479.5 reads and measured 4.59 → 4.62 ms from first to last read. This localizes the excess to receiving and accumulating the HTTP body. The OTLP processing that follows the last read showed no corresponding slowdown. Native and Callgrind read counts differ because instrumentation changes how much data is waiting at each read.
 
-All 84 runs returned HTTP 201 for every POST and delivered exactly 32 records to the null output. Scratch drivers and raw results are in `/tmp/flb-otlp-prof/`. From the checkout, the commands were:
-
-```sh
-tests/integration/.venv/bin/python /tmp/flb-otlp-prof/run.py default,512K,2M,10K 8
-tests/integration/.venv/bin/python /tmp/flb-otlp-prof/run.py instructions,instructions-512K 1
-tests/integration/.venv/bin/python /tmp/flb-otlp-prof/stages.py default,512K 4
-```
+All 84 runs returned HTTP 201 for every POST and delivered exactly 32 records to the null output. To repeat the chunk-size comparison on that revision, use the [OTLP confirmation command](../../benchmarks/network_input/README.md#run-the-comparisons) with the preceding protected executable as `CANDIDATE`. The shipped-default comparison uses `--chunks default`; the matched-size controls use `512K`, `2M` and `10K`. The driver's `--probe` and `--callgrind` options select the socket and instruction profiles in separate runs.
 
 ### OTLP/HTTP after adaptive read growth
 
@@ -554,20 +533,36 @@ A separate two-phase Callgrind run accepted eight silent peers and verified the 
 ```sh
 cmake --build build -j8 --target fluent-bit-bin flb-it-http_server
 ctest --test-dir build -R '^flb-it-http_server$' --output-on-failure
-# check.sh runs the following focused pytest selection
-tests/integration/.venv/bin/python -c 'import sys; sys.modules["google._upb._message"] = None; import pytest; sys.exit(pytest.main())' -q \
-  tests/integration/scenarios/in_opentelemetry/tests/test_in_opentelemetry_001.py \
-  tests/integration/scenarios/in_http/tests/test_http1_header_limits.py \
-  -k 'interleaved_large_http_bodies or large_protobuf_logs or batched_protobuf_logs_with_workers or http1_request_deadline or http1_buffer_budget'
-VALGRIND=1 VALGRIND_STRICT=1 bash /tmp/flb-otlp-adaptive/check.sh
+run_focused_tests() {
+  tests/integration/.venv/bin/python -c 'import sys; sys.modules["google._upb._message"] = None; import pytest; sys.exit(pytest.main())' -q \
+    tests/integration/scenarios/in_opentelemetry/tests/test_in_opentelemetry_001.py \
+    tests/integration/scenarios/in_http/tests/test_http1_header_limits.py \
+    -k 'interleaved_large_http_bodies or large_protobuf_logs or batched_protobuf_logs_with_workers or http1_request_deadline or http1_buffer_budget'
+}
+run_focused_tests
+VALGRIND=1 VALGRIND_STRICT=1 run_focused_tests
 ```
 
-The fixed-core drivers and raw JSONL are in `/tmp/flb-otlp-adaptive/`. From the checkout, the benchmark commands were:
+### Reproducing the confirmation with the in-tree driver
 
-```sh
-tests/integration/.venv/bin/python /tmp/flb-otlp-adaptive/run.py default,512K,2M,10K 8
-tests/integration/.venv/bin/python /tmp/flb-otlp-adaptive/stages.py default 4
-tests/integration/.venv/bin/python /tmp/flb-otlp-adaptive/run.py instructions 1
-tests/integration/.venv/bin/python /tmp/flb-otlp-adaptive/idle.py
-tests/integration/.venv/bin/python /tmp/flb-otlp-adaptive/compare.py
-```
+Run from the candidate checkout using the [setup and executable selection](../../benchmarks/network_input/README.md#setup) and the [benchmark commands](../../benchmarks/network_input/README.md#run-the-comparisons). Each invocation writes its own manifest, raw JSONL, summary and per-run server configurations. The following runs used the clean, earlier protected and adaptive executables identified above. Native timings, socket probes and instruction counts were collected in separate processes.
+
+All six benchmark invocations in the README completed, for 154 fresh-process runs. The saved manifests matched the documented arguments, binary hashes and CPU placement. Each summary below was checked against its individual trial rows. Throughput is the per-build median in records/s; the percentage is the median within-pair change.
+
+| Native comparison | Pairs | Baseline → candidate, records/s | Paired change |
+|---|---:|---:|---:|
+| OTLP fixed cores, default | 8 | 680.1 → 663.0 | -0.59% |
+| OTLP fixed cores, 512K | 8 | 702.2 → 684.0 | +0.28% |
+| OTLP fixed cores, 2M | 8 | 685.5 → 663.8 | -1.55% |
+| OTLP fixed cores, 10K | 8 | 636.9 → 644.8 | +2.93% |
+| OTLP fixed cores, earlier protected → adaptive | 8 | 643.4 → 693.8 | +6.75% |
+| HTTP fixed cores, 4,096 POSTs + 8 idle | 8 | 18,467.9 → 19,158.6 | +2.81% |
+| Unrestricted CPUs, `forward` | 4 | 592,034.6 → 597,539.1 | +0.98% |
+| Unrestricted CPUs, `forward8` | 4 | 594,242.8 → 580,599.9 | -1.88% |
+| Unrestricted CPUs, `http8` | 4 | 16,523.2 → 16,743.0 | -1.35% |
+| Unrestricted CPUs, `http-long8` | 4 | 17,186.7 → 16,527.7 | -0.87% |
+| Unrestricted CPUs, `otlp` | 4 | 655.3 → 578.7 | -14.49% |
+
+In the four recovery pairs, each process received three synthetic descriptor errors and served 20/20 fresh follow-ups (80/80 per build). Median time to the first HTTP 200 was 0.75 ms on clean and 2.573 s on adaptive.
+
+Across four separate socket-probe pairs, median successful reads per 32 OTLP records were 410 → 526.5. The two-phase Callgrind command produced both idle and transfer profiles on each binary, and `callgrind_annotate` read the candidate transfer dump. All ingestion runs, including the instrumented runs, passed their response and output-count checks.
