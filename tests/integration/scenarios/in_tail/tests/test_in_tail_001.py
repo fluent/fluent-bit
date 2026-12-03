@@ -1,3 +1,4 @@
+import codecs
 import gzip
 import os
 import shutil
@@ -10,6 +11,7 @@ from pathlib import Path
 
 import pytest
 import requests
+import yaml
 
 from server.http_server import data_storage, http_server_run
 from utils.fluent_bit_manager import fluent_bit_input_supports_config_property
@@ -1285,6 +1287,216 @@ def test_in_tail_docker_mode_parses_and_flushes_docker_json_stream(workspace):
     assert record["stream"] == "stderr"
     assert record["file"] == str(docker_file)
     assert record["offset"] > 0
+
+
+@pytest.mark.parametrize("setting", ["auto", "UTF-16LE", "UTF-16BE"])
+def test_in_tail_unicode_buffer_boundaries(workspace, setting, monkeypatch):
+    if not fluent_bit_input_supports_config_property("tail", "unicode.encoding"):
+        pytest.skip("Tail was built without Unicode support")
+
+    sources = {
+        "utf-8": b"",
+        "utf-16le": codecs.BOM_UTF16_LE,
+        "utf-16be": codecs.BOM_UTF16_BE,
+    }
+    if setting != "auto":
+        sources = {setting.lower(): sources[setting.lower()]}
+
+    monkeypatch.setenv("TAIL_TEST_ENCODING", setting)
+    config = "tail_unicode.yaml"
+    tail_path = workspace / "*.log"
+    db_path = workspace / "tail.db"
+    expected = {}
+    for encoding, bom in sources.items():
+        path = workspace / f"{encoding}.log"
+        data = bytearray(bom)
+        records = []
+        for i in range(1200):
+            # U+010A contains a newline byte in UTF-16. U+1F600 needs two code units.
+            message = f"seq={i:04} {encoding} \u010a\U0001f600 " + "x" * (i % 73)
+            if i == 0:
+                # Split an emoji in the initial 4k read, before the first newline.
+                padding = 3999 if encoding == "utf-8" else 1998
+                message = "a" * padding + "\U0001f600" + message
+            records.append((message, len(data)))
+            data.extend((message + "\r\n").encode(encoding))
+        # Restart with an incomplete character and line after the last saved offset.
+        final_line = ("partial \U0001f600 line\n").encode(encoding)
+        cut = len("partial ".encode(encoding)) + 1
+        expected[path.name] = (records, len(data), final_line[cut:])
+        path.write_bytes(data + final_line[:cut])
+
+    first = Service(config, tail_path=tail_path, db_path=db_path)
+    try:
+        first.start()
+        records = first.wait_for_records(1200 * len(sources))
+        for name, (lines, _, _) in expected.items():
+            actual = [(r["log"], r["offset"]) for r in records if Path(r["file"]).name == name]
+            assert actual == lines
+    finally:
+        first.stop()
+
+    for name, (_, _, suffix) in expected.items():
+        with (workspace / name).open("ab") as handle:
+            handle.write(suffix)
+
+    resumed = Service(config, tail_path=tail_path, db_path=db_path)
+    try:
+        resumed.start()
+        records = resumed.wait_for_records(len(sources))
+        assert sorted((Path(r["file"]).name, r["log"], r["offset"]) for r in records) == [
+            (name, "partial \U0001f600 line", expected[name][1]) for name in sorted(expected)
+        ]
+        resumed.assert_no_new_records_for(len(sources))
+    finally:
+        resumed.stop()
+
+
+def test_in_tail_unicode_split_bom_and_copytruncate(workspace, monkeypatch):
+    if not fluent_bit_input_supports_config_property("tail", "unicode.encoding"):
+        pytest.skip("Tail was built without Unicode support")
+
+    monkeypatch.setenv("TAIL_TEST_ENCODING", "auto")
+    path = workspace / "installer.log"
+    message = "before truncate " + "\u010a\U0001f600" * 32
+    source = codecs.BOM_UTF16_LE + (message + "\r\n").encode("utf-16le")
+    path.write_bytes(source[:1])
+    service = Service("tail_unicode.yaml", tail_path=path, db_path=workspace / "tail.db")
+    try:
+        service.start()
+        # Static-to-event promotion follows the EOF read. The resumable DB offset
+        # is still zero because Tail must retain the unfinished BOM.
+        service.service.wait_for_condition(
+            lambda: "installer.log promote to TAIL_EVENT" in
+                    Path(service.flb.log_file).read_text(encoding="utf-8"),
+            description="Tail reached EOF after the first BOM byte",
+        )
+        with path.open("ab") as handle:
+            handle.write(source[1:-1])
+        service.assert_no_new_records_for(0, quiet_period=2)
+        with path.open("ab") as handle:
+            handle.write(source[-1:])
+        assert extract_logs(service.wait_for_records(1)) == [message]
+
+        path.write_bytes(codecs.BOM_UTF16_BE + "replacement\n".encode("utf-16be"))
+        assert extract_logs(service.wait_for_records(2)) == [message, "replacement"]
+    finally:
+        service.stop()
+
+
+def unicode_config(workspace, **options):
+    template = Path(__file__).resolve().parents[1] / "config" / "tail_unicode.yaml"
+    config = yaml.safe_load(template.read_text(encoding="utf-8"))
+    config["pipeline"]["inputs"][0].update(options)
+    config_path = workspace / "unicode.yaml"
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    return config_path
+
+
+@pytest.mark.parametrize("encoding", ["utf-16le", "utf-16be"])
+@pytest.mark.parametrize("padding_size", [0, 256])
+def test_in_tail_unicode_padding_and_malformed_line(workspace, encoding, padding_size, monkeypatch):
+    if not fluent_bit_input_supports_config_property("tail", "unicode.encoding"):
+        pytest.skip("Tail was built without Unicode support")
+
+    monkeypatch.setenv("TAIL_TEST_ENCODING", encoding)
+    path = workspace / "installer.log"
+    padding = bytes(padding_size)
+    # The malformed UTF-16 line contains an unpaired surrogate and an embedded
+    # 0x0A. Its raw bytes are valid UTF-8 so the JSON receiver can verify them.
+    if encoding == "utf-16le":
+        malformed = b"A\xd8\x80\x01\x0a\x01"
+    else:
+        malformed = b"\xd8\x80\x01A\x01\x0a"
+    prefix = padding + "before\n".encode(encoding)
+    suffix = "\u010a\U0001f600"
+    after_bad = prefix + malformed + "\n".encode(encoding)
+    path.write_bytes(after_bad + (suffix + "\n").encode(encoding))
+    service = Service(unicode_config(workspace, buffer_chunk_size=64, buffer_max_size=64),
+                      tail_path=path, db_path=workspace / "tail.db")
+    try:
+        service.start()
+        records = service.wait_for_records(3)
+        assert [(r["log"], r["offset"]) for r in records] == [
+            ("before", len(padding)),
+            (malformed.decode("utf-8"), len(prefix)),
+            (suffix, len(after_bad)),
+        ]
+    finally:
+        service.stop()
+
+
+def test_in_tail_unicode_resume_with_two_byte_reads(workspace, monkeypatch):
+    if not fluent_bit_input_supports_config_property("tail", "unicode.encoding"):
+        pytest.skip("Tail was built without Unicode support")
+
+    monkeypatch.setenv("TAIL_TEST_ENCODING", "auto")
+    path = workspace / "installer.log"
+    path.write_bytes(b"ab\n")
+    config = unicode_config(workspace, buffer_chunk_size=2)
+    first = Service(config, tail_path=path, db_path=workspace / "tail.db")
+    try:
+        first.start()
+        assert extract_logs(first.wait_for_records(1)) == ["ab"]
+    finally:
+        first.stop()
+    with path.open("ab") as handle:
+        handle.write(b"c\n")
+    resumed = Service(config, tail_path=path, db_path=workspace / "tail.db")
+    try:
+        resumed.start()
+        assert [(r["log"], r["offset"]) for r in resumed.wait_for_records(1)] == [("c", 3)]
+    finally:
+        resumed.stop()
+
+
+@pytest.mark.parametrize("encoding", ["utf-16le", "utf-16be"])
+def test_in_tail_unicode_expanded_line_fits_source_buffer(workspace, encoding, monkeypatch):
+    if not fluent_bit_input_supports_config_property("tail", "unicode.encoding"):
+        pytest.skip("Tail was built without Unicode support")
+
+    monkeypatch.setenv("TAIL_TEST_ENCODING", encoding)
+    config = unicode_config(workspace, buffer_chunk_size=4000, buffer_max_size=4000,
+                            truncate_long_lines=True)
+    path = workspace / "installer.log"
+    # The line and LF occupy 2802 source bytes and 4201 decoded bytes.
+    message = "界" * 1400
+    first = (message + "\n").encode(encoding)
+    path.write_bytes(first + "next\n".encode(encoding))
+    service = Service(config, tail_path=path, db_path=workspace / "tail.db")
+    try:
+        service.start()
+        records = service.wait_for_records(2)
+        assert [(r["log"], r["offset"]) for r in records] == [(message, 0), ("next", len(first))]
+    finally:
+        service.stop()
+
+
+@pytest.mark.parametrize("action", ["skip", "truncate"])
+def test_in_tail_unicode_long_lines(workspace, action, monkeypatch):
+    if not fluent_bit_input_supports_config_property("tail", "unicode.encoding"):
+        pytest.skip("Tail was built without Unicode support")
+
+    monkeypatch.setenv("TAIL_TEST_ENCODING", "auto")
+    config_path = unicode_config(workspace, buffer_max_size="4k", **{f"{action}_long_lines": True})
+
+    path = workspace / "installer.log"
+    # The high surrogate is the last code unit that fits in the 4000-byte buffer.
+    prefix = "x" * 1999
+    long_line = prefix + "\U0001f600" * 2500 + "\n"
+    source = codecs.BOM_UTF16_LE + ("first\n" + long_line).encode("utf-16le")
+    path.write_bytes(source + "last\n".encode("utf-16le"))
+    expected = [("first", 2), ("last", len(source))]
+    if action == "truncate":
+        expected.insert(1, (prefix, len(codecs.BOM_UTF16_LE + "first\n".encode("utf-16le"))))
+
+    service = Service(config_path, tail_path=path, db_path=workspace / "tail.db")
+    try:
+        service.start()
+        records = service.wait_for_records(len(expected))
+        assert [(r["log"], r["offset"]) for r in records] == expected
+    finally:
+        service.stop()
 
 
 def test_in_tail_generic_encoding_shiftjis(workspace):
