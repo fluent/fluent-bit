@@ -121,13 +121,8 @@ static char *check_delimiter(const char *str)
     return NULL;
 }
 
-/*
- * Convert the user-controlled tag into a safe, relative path. Each component is
- * cleaned so only filesystem-friendly characters remain, ".." segments are
- * collapsed into a single underscore and leading separators are dropped to
- * guarantee the result stays within the configured base path.
- */
-static int sanitize_tag_name(const char *tag, char *buf, size_t size)
+/* An explicit base path allows nested tags. Otherwise use a single filename. */
+static int sanitize_tag_name(const char *tag, char separator, char *buf, size_t size)
 {
     size_t i;
     size_t out_len = 0;
@@ -171,7 +166,7 @@ static int sanitize_tag_name(const char *tag, char *buf, size_t size)
                 break;
             }
 
-            buf[out_len++] = FLB_PATH_SEPARATOR[0];
+            buf[out_len++] = separator;
         }
 
         if ((component_len == 1 && component_start[0] == '.') ||
@@ -631,7 +626,7 @@ static int resolve_dynamic_destination(struct flb_file_conf *ctx,
         file = dynamic_file;
     }
     else if (file == NULL) {
-        ret = sanitize_tag_name(tag, sanitized_tag, sizeof(sanitized_tag));
+        ret = sanitize_tag_name(tag, FLB_PATH_SEPARATOR[0], sanitized_tag, sizeof(sanitized_tag));
         if (ret != 0) {
             flb_sds_destroy(dynamic_path);
             flb_sds_destroy(timestamp_path);
@@ -713,6 +708,11 @@ static int cb_file_init(struct flb_output_instance *ins,
     if (ret == -1) {
         file_conf_destroy(ctx);
         return -1;
+    }
+
+    if (ctx->out_path == NULL && ctx->out_file == NULL &&
+        flb_output_get_property("follow_symlinks", ins) == NULL) {
+        ctx->follow_symlinks = FLB_FALSE;
     }
 
     /* Preserve existing tag behavior unless the limit was explicitly configured. */
@@ -1619,9 +1619,8 @@ static void cb_file_flush(struct flb_event_chunk *event_chunk,
     }
     /* Set the right output file */
     else if (ctx->out_file == NULL) {
-        ret = sanitize_tag_name(event_chunk->tag,
-                                sanitized_tag,
-                                sizeof(sanitized_tag));
+        ret = sanitize_tag_name(event_chunk->tag, ctx->out_path ? FLB_PATH_SEPARATOR[0] : '_',
+                                sanitized_tag, sizeof(sanitized_tag));
 
         if (ret != 0) {
             flb_plg_error(ctx->ins, "failed to sanitize tag for output file");
@@ -1800,7 +1799,8 @@ static struct flb_config_map config_map[] = {
      FLB_CONFIG_MAP_BOOL, "follow_symlinks", "true",
      0, FLB_TRUE, offsetof(struct flb_file_conf, follow_symlinks),
      "Follow symbolic links when accessing files. Set false to reject symbolic links "
-     "and Windows reparse points in file paths."
+     "and Windows reparse points in file paths. Defaults to false when both path "
+     "and file are omitted."
     },
     {
      FLB_CONFIG_MAP_STR, "path", NULL,
@@ -1814,7 +1814,9 @@ static struct flb_config_map config_map[] = {
      FLB_CONFIG_MAP_STR, "file", NULL,
      0, FLB_TRUE, offsetof(struct flb_file_conf, out_file),
      "Name of the target file to write the records. If 'path' is specified, "
-     "the value is prefixed. Log record accessor expressions are supported. When "
+     "the value is prefixed. With neither path nor file, tag components are joined "
+     "with underscores to form a filename in the working directory. "
+     "Log record accessor expressions are supported. When "
      "enable_strftime is true, strftime placeholders use the UTC event timestamp"
     },
 
