@@ -106,6 +106,7 @@ static int in_elasticsearch_bulk_init(struct flb_input_instance *ins,
             in_elasticsearch_bulk_prot_handle_ng,
             ctx);
     if (ret == 0) {
+        http_server_options.authorization_callback = in_elasticsearch_bulk_prot_check_headers;
         if (http_server_options.workers > 1) {
             ret = flb_input_ingress_enable(ins);
         }
