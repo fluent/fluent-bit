@@ -29,9 +29,11 @@
 #include <fluent-bit/flb_lock.h>
 #include <fluent-bit/flb_log_event_decoder.h>
 #include <fluent-bit/flb_record_accessor.h>
+#include <cfl/cfl_hash.h>
 #include <msgpack.h>
 
 #include <ctype.h>
+#include <inttypes.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -43,6 +45,8 @@
 #include <Shlobj.h>
 #include <Shlwapi.h>
 #include <fluent-bit/record_accessor/flb_ra_parser.h>
+#else
+#include <unistd.h>
 #endif
 
 #include "file.h"
@@ -65,6 +69,7 @@ enum {
 
 struct flb_file_conf {
     int follow_symlinks;
+    size_t tag_filename_size;
     const char *out_path;
     const char *out_file;
     const char *fallback_path;
@@ -121,6 +126,31 @@ static char *check_delimiter(const char *str)
     return NULL;
 }
 
+/* Buffer size for a single filename in the working directory, including its NUL. */
+static size_t tag_filename_buffer_size(void)
+{
+#ifdef FLB_SYSTEM_WINDOWS
+    DWORD limit;
+
+    if (!GetVolumeInformationW(NULL, NULL, 0, NULL, &limit, NULL, NULL, 0)) {
+        limit = 255;
+    }
+#else
+    long limit;
+
+    limit = pathconf(".", _PC_NAME_MAX);
+    if (limit <= 0) {
+#ifdef NAME_MAX
+        limit = NAME_MAX;
+#else
+        limit = _POSIX_NAME_MAX;
+#endif
+    }
+#endif
+
+    return limit < PATH_MAX ? (size_t) limit + 1 : PATH_MAX;
+}
+
 /* An explicit base path allows nested tags. Otherwise use a single filename. */
 static int sanitize_tag_name(const char *tag, char separator, char *buf, size_t size)
 {
@@ -163,7 +193,7 @@ static int sanitize_tag_name(const char *tag, char separator, char *buf, size_t 
 
         if (out_len > 0) {
             if (out_len >= size - 1) {
-                break;
+                goto truncated;
             }
 
             buf[out_len++] = separator;
@@ -172,7 +202,7 @@ static int sanitize_tag_name(const char *tag, char separator, char *buf, size_t 
         if ((component_len == 1 && component_start[0] == '.') ||
             (component_len == 2 && component_start[0] == '.' && component_start[1] == '.')) {
             if (out_len >= size - 1) {
-                break;
+                goto truncated;
             }
 
             buf[out_len++] = '_';
@@ -188,7 +218,7 @@ static int sanitize_tag_name(const char *tag, char separator, char *buf, size_t 
             }
 
             if (out_len >= size - 1) {
-                break;
+                goto truncated;
             }
 
             buf[out_len++] = sanitized_char;
@@ -202,6 +232,17 @@ static int sanitize_tag_name(const char *tag, char separator, char *buf, size_t 
     }
 
     buf[out_len] = '\0';
+
+    return 0;
+
+truncated:
+    if (separator == '_') {
+        /* Hash the original tag, including bytes beyond the buffered prefix. */
+        snprintf(buf, size, "%016" PRIx64, (uint64_t) cfl_hash_64bits(tag, strlen(tag)));
+    }
+    else {
+        buf[out_len] = '\0';
+    }
 
     return 0;
 }
@@ -710,9 +751,12 @@ static int cb_file_init(struct flb_output_instance *ins,
         return -1;
     }
 
-    if (ctx->out_path == NULL && ctx->out_file == NULL &&
-        flb_output_get_property("follow_symlinks", ins) == NULL) {
-        ctx->follow_symlinks = FLB_FALSE;
+    ctx->tag_filename_size = PATH_MAX;
+    if (ctx->out_path == NULL && ctx->out_file == NULL) {
+        ctx->tag_filename_size = tag_filename_buffer_size();
+        if (flb_output_get_property("follow_symlinks", ins) == NULL) {
+            ctx->follow_symlinks = FLB_FALSE;
+        }
     }
 
     /* Preserve existing tag behavior unless the limit was explicitly configured. */
@@ -1620,7 +1664,7 @@ static void cb_file_flush(struct flb_event_chunk *event_chunk,
     /* Set the right output file */
     else if (ctx->out_file == NULL) {
         ret = sanitize_tag_name(event_chunk->tag, ctx->out_path ? FLB_PATH_SEPARATOR[0] : '_',
-                                sanitized_tag, sizeof(sanitized_tag));
+                                sanitized_tag, ctx->tag_filename_size);
 
         if (ret != 0) {
             flb_plg_error(ctx->ins, "failed to sanitize tag for output file");
@@ -1815,7 +1859,8 @@ static struct flb_config_map config_map[] = {
      0, FLB_TRUE, offsetof(struct flb_file_conf, out_file),
      "Name of the target file to write the records. If 'path' is specified, "
      "the value is prefixed. With neither path nor file, tag components are joined "
-     "with underscores to form a filename in the working directory. "
+     "with underscores to form a filename in the working directory. Overlong names "
+     "use a hexadecimal hash of the original tag. "
      "Log record accessor expressions are supported. When "
      "enable_strftime is true, strftime placeholders use the UTC event timestamp"
     },
