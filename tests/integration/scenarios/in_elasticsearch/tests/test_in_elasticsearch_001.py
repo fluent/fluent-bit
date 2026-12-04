@@ -105,6 +105,31 @@ def send_request(conn, method, path, headers=None, body=None):
     }
 
 
+def test_in_elasticsearch_checks_headers_before_decode():
+    service = Service("in_elasticsearch_http1_cleartext.yaml")
+    service.start()
+    conn = create_connection("127.0.0.1", service.flb_listener_port)
+    try:
+        cases = [
+            ("GET", "/", "application/json", 200, '"version"'),
+            ("POST", "/unknown", "application/json", 400, "invalid HTTP endpoint"),
+            ("DELETE", "/_bulk", "application/json", 400, "invalid HTTP method"),
+            ("POST", "/_bulk", "text/plain", 400, "invalid 'Content-Type'"),
+            ("POST", "/_bulk", "application/json", 400, ""),
+        ]
+        for method, path, content_type, status, message in cases:
+            headers = {"Content-Type": content_type, "Content-Encoding": "gzip"}
+            response = send_request(conn, method, path, headers, b"not gzip")
+            assert response["status"] == status
+            if message:
+                assert message in response["data"]
+            else:
+                assert response["data"] == ""
+    finally:
+        conn.close()
+        service.stop()
+
+
 def test_in_elasticsearch_root_info():
     service = Service("in_elasticsearch")
     service.start()

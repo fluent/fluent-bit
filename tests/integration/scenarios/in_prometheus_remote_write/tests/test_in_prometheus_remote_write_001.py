@@ -1,3 +1,4 @@
+import http.client
 import os
 import time
 
@@ -124,6 +125,26 @@ class Service:
         raise TimeoutError(
             f"Timed out waiting for {minimum} occurrences of {pattern} in {path}"
         )
+
+
+def test_in_prometheus_remote_write_checks_headers_before_decode():
+    service = Service("receiver_http1_cleartext.yaml", "sender_cleartext.yaml")
+    service.start(start_sender=False)
+    conn = http.client.HTTPConnection("127.0.0.1", service.receiver_port, timeout=10)
+    try:
+        cases = [
+            ("POST", "/unknown", b"error: invalid endpoint\n"),
+            ("GET", "/write", b"error: invalid HTTP method\n"),
+            ("POST", "/write", b""),
+        ]
+        for method, path, message in cases:
+            conn.request(method, path, body=b"not gzip", headers={"Content-Encoding": "gzip"})
+            response = conn.getresponse()
+            assert response.status == 400
+            assert response.read() == message
+    finally:
+        conn.close()
+        service.stop()
 
 
 @pytest.mark.parametrize("workers_enabled", [False, True], ids=["single_listener", "workers_4"])
