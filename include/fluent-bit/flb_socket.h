@@ -31,9 +31,23 @@
 #define flb_socket_error(fd) evutil_socket_geterror(fd)
 
 #define FLB_EINPROGRESS(e)   ((e) == WSAEWOULDBLOCK)
-#define FLB_WOULDBLOCK()     (WSAGetLastError() == WSAEWOULDBLOCK)
+#define FLB_SOCKET_ERRNO()   WSAGetLastError()
+#define FLB_ERR_WOULDBLOCK(e) ((e) == WSAEWOULDBLOCK)
 
 #define FLB_INVALID_SOCKET   ((flb_sockfd_t) -1)
+
+/* A writable notification concerns the socket, not the thread's last error. */
+static inline int flb_socket_pending_error(flb_sockfd_t fd)
+{
+    int error;
+    int len = sizeof(error);
+
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *) &error, &len) == SOCKET_ERROR) {
+        return WSAGetLastError();
+    }
+
+    return error;
+}
 #else
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -43,13 +57,17 @@
 #define flb_socket_close(fd) close(fd)
 
 #define FLB_EINPROGRESS(e)   ((e) == EINTR || (e) == EINPROGRESS)
-#define FLB_WOULDBLOCK()     (errno == EAGAIN || errno == EWOULDBLOCK)
+#define FLB_SOCKET_ERRNO()   errno
+#define FLB_ERR_WOULDBLOCK(e) ((e) == EAGAIN || (e) == EWOULDBLOCK)
 
 #define FLB_INVALID_SOCKET   ((flb_sockfd_t) -1)
 
 int flb_socket_error(int fd);
+#define flb_socket_pending_error(fd) flb_socket_error(fd)
 
 #endif
+
+#define FLB_WOULDBLOCK() FLB_ERR_WOULDBLOCK(FLB_SOCKET_ERRNO())
 
 /* Descriptor fields that do not own an open socket or channel. */
 #define FLB_UNINITIALIZED_SOCKET FLB_INVALID_SOCKET
