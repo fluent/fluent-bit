@@ -46,6 +46,10 @@ struct flb_storage_metrics {
     struct cmt_gauge *cmt_fs_chunks;        /* total number of filesystem chunks */
     struct cmt_gauge *cmt_fs_chunks_up;     /* number of filesystem chunks up in memory */
     struct cmt_gauge *cmt_fs_chunks_down;   /* number of filesystem chunks down */
+    struct cmt_gauge *cmt_pool_slots;       /* file-slot pool slots */
+    struct cmt_gauge *cmt_pool_busy;        /* file-slot pool slots busy */
+    struct cmt_counter *cmt_pool_fallbacks_total;   /* chunks using fallback */
+    struct cmt_counter *cmt_pool_quarantined_total; /* slots quarantined */
 };
 
 /*
