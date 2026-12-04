@@ -27,6 +27,7 @@
 #include <fluent-bit/flb_filter.h>
 #include <fluent-bit/flb_kv.h>
 #include <fluent-bit/flb_sds.h>
+#include <fluent-bit/flb_str.h>
 #include <fluent-bit/flb_mp_chunk.h>
 #include <fluent-bit/flb_log_event_decoder.h>
 #include <fluent-bit/flb_log_event_encoder.h>
@@ -1303,7 +1304,10 @@ int flb_processor_unit_set_property(struct flb_processor_unit *pu, const char *k
                     flb_sds_destroy(str_val);
                 }
                 else if (val->type == CFL_VARIANT_DOUBLE) {
-                    snprintf(buf, sizeof(buf), "%g", val->data.as_double);
+                    /* %g only keeps six significant digits, which silently
+                     * rewrites the value passed to the filter */
+                    flb_str_print_double(buf, sizeof(buf), val->data.as_double,
+                                         FLB_DOUBLE_FMT_PLAIN);
                     str_val = flb_sds_create(buf);
                     ret = (str_val != NULL) ? flb_filter_set_property(pu->ctx, k, str_val) : -1;
                     flb_sds_destroy(str_val);

@@ -23,8 +23,10 @@
 #include <fluent-bit/flb_mem.h>
 #include <fluent-bit/flb_pack.h>
 #include <fluent-bit/flb_sds.h>
+#include <fluent-bit/flb_str.h>
 
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <msgpack.h>
@@ -306,6 +308,49 @@ static int render_msgpack_map(flb_sds_t *buffer,
     return (*buffer == NULL) ? -1 : 0;
 }
 
+/*
+ * Render a double as JSON text for the hand-rolled writers. ProtoJSON has no
+ * number token for non-finite doubles and encodes them with the quoted names
+ * from flb_double_non_finite_name(), which conformant parsers read back as the
+ * same value. A bare nan/inf token makes the whole document unparseable, and
+ * null would be taken for an unset field (0.0), so neither is usable here.
+ */
+static int json_render_double(char *buf, size_t buf_size, double value)
+{
+    const char *special;
+    size_t      special_length;
+
+    special = flb_double_non_finite_name(value, &special_length);
+
+    if (special != NULL) {
+        return snprintf(buf, buf_size, "\"%.*s\"", (int) special_length, special);
+    }
+
+    return snprintf(buf, buf_size, "%.17g", value);
+}
+
+#ifdef FLB_HAVE_YYJSON
+/*
+ * Same rule for the yyjson writer. Handing it a non-finite double makes
+ * yyjson_mut_write() fail the whole document, which then falls back to the
+ * hand-rolled renderer, so the quoted name is passed as a string instead.
+ */
+static yyjson_mut_val *json_new_yyjson_double(yyjson_mut_doc *document,
+                                              double value)
+{
+    const char *special;
+    size_t      special_length;
+
+    special = flb_double_non_finite_name(value, &special_length);
+
+    if (special != NULL) {
+        return yyjson_mut_strncpy(document, special, special_length);
+    }
+
+    return yyjson_mut_real(document, value);
+}
+#endif
+
 static int render_msgpack_array(flb_sds_t *buffer,
                                 msgpack_object_array *array,
                                 int pretty,
@@ -378,7 +423,7 @@ static int render_msgpack_object(flb_sds_t *buffer,
         break;
     case MSGPACK_OBJECT_FLOAT32:
     case MSGPACK_OBJECT_FLOAT64:
-        length = snprintf(tmp, sizeof(tmp), "%.17g", object->via.f64);
+        length = json_render_double(tmp, sizeof(tmp), object->via.f64);
         break;
     case MSGPACK_OBJECT_STR:
         return json_append_escaped_string(buffer,
@@ -458,7 +503,7 @@ static yyjson_mut_val *msgpack_to_yyjson_mut(yyjson_mut_doc *document,
         return yyjson_mut_sint(document, object->via.i64);
     case MSGPACK_OBJECT_FLOAT32:
     case MSGPACK_OBJECT_FLOAT64:
-        return yyjson_mut_real(document, object->via.f64);
+        return json_new_yyjson_double(document, object->via.f64);
     case MSGPACK_OBJECT_STR:
         return yyjson_mut_strncpy(document,
                                   object->via.str.ptr,
@@ -533,7 +578,7 @@ static yyjson_mut_val *mutable_value_to_yyjson(yyjson_mut_doc *document,
     case FLB_JSON_MUT_UINT:
         return yyjson_mut_uint(document, value->data.uint);
     case FLB_JSON_MUT_REAL:
-        return yyjson_mut_real(document, value->data.real);
+        return json_new_yyjson_double(document, value->data.real);
     case FLB_JSON_MUT_NULL:
         return yyjson_mut_null(document);
     default:
@@ -1084,7 +1129,7 @@ static int render_mutable_value(flb_sds_t *buffer,
         length = snprintf(tmp, sizeof(tmp), "%llu", value->data.uint);
         break;
     case FLB_JSON_MUT_REAL:
-        length = snprintf(tmp, sizeof(tmp), "%.17g", value->data.real);
+        length = json_render_double(tmp, sizeof(tmp), value->data.real);
         break;
     case FLB_JSON_MUT_NULL:
         *buffer = flb_sds_cat(*buffer, "null", 4);

@@ -22,6 +22,7 @@
 #include <fluent-bit/flb_hash.h>
 #include <fluent-bit/flb_processor.h>
 #include <fluent-bit/flb_pack.h>
+#include <fluent-bit/flb_str.h>
 #include <cfl/cfl.h>
 
 #include "cm.h"
@@ -167,6 +168,8 @@ int cm_utils_variant_convert(struct cfl_variant *input_value,
     uint64_t as_uint;
     double as_double;
     char buf[64];
+    const char *non_finite;
+    size_t      non_finite_length;
     char *str = NULL;
     char *converstion_canary = NULL;
     struct cfl_variant *tmp = NULL;
@@ -366,7 +369,24 @@ int cm_utils_variant_convert(struct cfl_variant *input_value,
         if (output_type == CFL_VARIANT_STRING ||
             output_type == CFL_VARIANT_BYTES) {
 
-            ret = snprintf(buf, sizeof(buf), "%.17g", input_value->data.as_double);
+            /*
+             * %.17g keeps the exact value but spells non-finite doubles as
+             * "nan"/"inf", which no JSON or OTLP consumer reads back as a
+             * number. Use the canonical names there and keep the precision of
+             * finite values as it is.
+             */
+            non_finite = flb_double_non_finite_name(input_value->data.as_double,
+                                                    &non_finite_length);
+
+            if (non_finite != NULL) {
+                ret = snprintf(buf, sizeof(buf), "%.*s",
+                               (int) non_finite_length, non_finite);
+            }
+            else {
+                ret = snprintf(buf, sizeof(buf), "%.17g",
+                               input_value->data.as_double);
+            }
+
             if (ret < 0 || ret >= sizeof(buf)) {
                 return CFL_FALSE;
             }
@@ -382,6 +402,17 @@ int cm_utils_variant_convert(struct cfl_variant *input_value,
             tmp = cfl_variant_create_from_bool(as_int);
         }
         else if (output_type == CFL_VARIANT_INT) {
+            /*
+             * Rounding first does not make the narrowing safe: converting a
+             * double outside int64_t, NaN and +/-Inf included, is undefined
+             * behaviour. Refuse like the out-of-range integer conversions above
+             * do, so the caller leaves the value alone instead of storing an
+             * arbitrary one.
+             */
+            if (!flb_double_in_llong_range(input_value->data.as_double)) {
+                return CFL_FALSE;
+            }
+
             as_int = (int64_t) round(input_value->data.as_double);
             tmp = cfl_variant_create_from_int64(as_int);
         }

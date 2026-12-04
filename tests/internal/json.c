@@ -18,8 +18,11 @@
  */
 
 #include <fluent-bit/flb_info.h>
+#include <fluent-bit/flb_json.h>
 #include <fluent-bit/flb_json_tree.h>
+#include <fluent-bit/flb_mem.h>
 
+#include <math.h>
 #include <string.h>
 
 #include "flb_tests_internal.h"
@@ -211,6 +214,79 @@ static void test_tree_unavailable()
 }
 #endif
 
+/*
+ * OTLP/JSON is ProtoJSON, which encodes non-finite doubles as the quoted names
+ * "NaN", "Infinity" and "-Infinity". Bare nan/inf tokens make the document
+ * unparseable, and yyjson refuses to write such a document at all, so one bad
+ * metric value used to take down the fast path of every request carrying it.
+ */
+static void test_mut_write_non_finite()
+{
+    char                   *output;
+    size_t                  length = 0;
+    struct flb_json_mut_doc *doc;
+    struct flb_json_mut_val *root;
+
+    doc = flb_json_mut_doc_create();
+    TEST_ASSERT(doc != NULL);
+
+    root = flb_json_mut_obj(doc);
+    TEST_ASSERT(root != NULL);
+    flb_json_mut_doc_set_root(doc, root);
+
+    /* the mut setters return non-zero on success */
+    TEST_CHECK(flb_json_mut_obj_add_real(doc, root, "n", NAN) != 0);
+    TEST_CHECK(flb_json_mut_obj_add_real(doc, root, "p", INFINITY) != 0);
+    TEST_CHECK(flb_json_mut_obj_add_real(doc, root, "m", -INFINITY) != 0);
+
+    output = flb_json_mut_write(doc, &length);
+    if (!TEST_CHECK(output != NULL)) {
+        TEST_MSG("a non-finite value must still produce a document");
+        flb_json_mut_doc_destroy(doc);
+        return;
+    }
+
+    if (!TEST_CHECK(strcmp(output,
+                "{\"n\":\"NaN\",\"p\":\"Infinity\",\"m\":\"-Infinity\"}") == 0)) {
+        TEST_MSG("got '%s'", output);
+    }
+
+    flb_free(output);
+    flb_json_mut_doc_destroy(doc);
+}
+
+/* finite values keep the digits they always had */
+static void test_mut_write_finite()
+{
+    char                   *output;
+    size_t                  length = 0;
+    struct flb_json_mut_doc *doc;
+    struct flb_json_mut_val *root;
+
+    doc = flb_json_mut_doc_create();
+    TEST_ASSERT(doc != NULL);
+
+    root = flb_json_mut_obj(doc);
+    TEST_ASSERT(root != NULL);
+    flb_json_mut_doc_set_root(doc, root);
+
+    /* values chosen so both writers agree digit for digit */
+    TEST_CHECK(flb_json_mut_obj_add_real(doc, root, "a", 1.02) != 0);
+    TEST_CHECK(flb_json_mut_obj_add_real(doc, root, "b", -2.5) != 0);
+    TEST_CHECK(flb_json_mut_obj_add_real(doc, root, "c", 0.5) != 0);
+
+    output = flb_json_mut_write(doc, &length);
+    TEST_ASSERT(output != NULL);
+
+    if (!TEST_CHECK(strcmp(output,
+                "{\"a\":1.02,\"b\":-2.5,\"c\":0.5}") == 0)) {
+        TEST_MSG("got '%s'", output);
+    }
+
+    flb_free(output);
+    flb_json_mut_doc_destroy(doc);
+}
+
 TEST_LIST = {
 #ifdef FLB_HAVE_YYJSON
     { "tree_types", test_tree_types },
@@ -221,5 +297,7 @@ TEST_LIST = {
     { "tree_unavailable", test_tree_unavailable },
 #endif
     { "tree_null_nodes", test_tree_null_nodes },
+    { "mut_write_non_finite", test_mut_write_non_finite },
+    { "mut_write_finite", test_mut_write_finite },
     { 0 }
 };

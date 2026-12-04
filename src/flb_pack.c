@@ -29,6 +29,7 @@
 #include <fluent-bit/flb_utils.h>
 #include <fluent-bit/flb_sds.h>
 #include <fluent-bit/flb_time.h>
+#include <fluent-bit/flb_str.h>
 #include <fluent-bit/flb_pack.h>
 #include <fluent-bit/flb_pack_json.h>
 #include <fluent-bit/flb_unescape.h>
@@ -1051,15 +1052,39 @@ static int msgpack2json_scalar(char *buf, int *off, size_t left,
     case MSGPACK_OBJECT_FLOAT64:
         {
             char temp[512] = {0};
-            if (o->via.f64 == (double)(long long int)o->via.f64) {
-                i = snprintf(temp, sizeof(temp)-1, "%.1f", o->via.f64);
+            const char *non_finite;
+            size_t      non_finite_length;
+
+            /*
+             * Non-finite values must be resolved first: JSON has no token for
+             * them, and the integral test below casts to long long, which is
+             * undefined behaviour for NaN and infinity. Printing them raw also
+             * produced bare nan/inf tokens that strict parsers reject, turning a
+             * single bad float into a rejected request at the sink. Emit valid
+             * JSON instead: null when configured, otherwise the quoted names
+             * shared with the other writers.
+             */
+            if (!isfinite(o->via.f64)) {
+                non_finite = flb_double_non_finite_name(o->via.f64,
+                                                        &non_finite_length);
+
+                if (convert_nan_to_null) {
+                    i = snprintf(temp, sizeof(temp)-1, "null");
+                }
+                else {
+                    i = snprintf(temp, sizeof(temp)-1, "\"%.*s\"",
+                                 (int) non_finite_length, non_finite);
+                }
             }
-            else if (convert_nan_to_null && isnan(o->via.f64) ) {
-                i = snprintf(temp, sizeof(temp)-1, "null");
-            }
+            /*
+             * Integral doubles keep one fractional digit so the value stays a
+             * JSON number instead of collapsing to an integer.
+             */
             else {
-                i = snprintf(temp, sizeof(temp)-1, "%.16g", o->via.f64);
+                i = flb_str_print_double(temp, sizeof(temp)-1, o->via.f64,
+                                         FLB_DOUBLE_FMT_DECIMAL);
             }
+
             ret = try_to_write(buf, off, left, temp, i);
         }
         break;
