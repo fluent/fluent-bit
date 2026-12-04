@@ -548,6 +548,7 @@ static void test_nonblocking_datagram_send_retry(void)
 {
     int ret;
     int tries;
+    int filler;
     int sender;
     int receiver;
     int buffer_size = 1024 * 1024;
@@ -570,6 +571,12 @@ static void test_nonblocking_datagram_send_retry(void)
         flb_socket_close(sender);
         return;
     }
+    filler = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (!TEST_CHECK(filler >= 0)) {
+        flb_socket_close(sender);
+        flb_socket_close(receiver);
+        return;
+    }
 
     address.sun_family = AF_UNIX;
     snprintf(address.sun_path + 1, sizeof(address.sun_path) - 1,
@@ -577,11 +584,12 @@ static void test_nonblocking_datagram_send_retry(void)
     sender_poll.fd = sender;
     sender_poll.events = POLLOUT;
     if (TEST_CHECK(bind(receiver, (struct sockaddr *) &address, sizeof(address)) == 0) &&
-        TEST_CHECK(setsockopt(sender, SOL_SOCKET, SO_SNDBUF,
+        TEST_CHECK(setsockopt(filler, SOL_SOCKET, SO_SNDBUF,
                               &buffer_size, sizeof(buffer_size)) == 0) &&
+        TEST_CHECK(flb_net_socket_nonblocking(filler) == 0) &&
         TEST_CHECK(flb_net_socket_nonblocking(sender) == 0)) {
         for (tries = 0; tries < 8192; tries++) {
-            ret = sendto(sender, &payload, sizeof(payload), 0,
+            ret = sendto(filler, &payload, sizeof(payload), 0,
                          (struct sockaddr *) &address, sizeof(address));
             if (ret < 0) {
                 break;
@@ -589,6 +597,12 @@ static void test_nonblocking_datagram_send_retry(void)
         }
         if (TEST_CHECK(tries < 8192 && ret == -1 && errno == EAGAIN) &&
             TEST_CHECK(poll(&sender_poll, 1, 0) == 1 && (sender_poll.revents & POLLOUT))) {
+            /* The sender has no queued data of its own. */
+            ret = sendto(sender, &payload, sizeof(payload), 0,
+                         (struct sockaddr *) &address, sizeof(address));
+            if (!TEST_CHECK(ret == -1 && errno == EAGAIN)) {
+                goto cleanup;
+            }
             stream.transport = FLB_TRANSPORT_UNIX_DGRAM;
             connection.type = FLB_DOWNSTREAM_CONNECTION;
             connection.stream = &stream;
@@ -607,6 +621,9 @@ static void test_nonblocking_datagram_send_retry(void)
             }
         }
     }
+
+cleanup:
+    flb_socket_close(filler);
     flb_socket_close(sender);
     flb_socket_close(receiver);
 }
