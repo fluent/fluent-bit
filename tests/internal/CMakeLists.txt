@@ -109,7 +109,9 @@ if(FLB_HAVE_LIBYAML)
       )
 endif()
 
-if (NOT WIN32)
+if (WIN32)
+  list(APPEND UNIT_TESTS_FILES io_winsock.c)
+else()
   set(UNIT_TESTS_FILES
     ${UNIT_TESTS_FILES}
     gelf.c
