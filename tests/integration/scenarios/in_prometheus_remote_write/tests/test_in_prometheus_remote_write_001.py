@@ -129,9 +129,10 @@ class Service:
 
 def test_in_prometheus_remote_write_checks_headers_before_decode():
     service = Service("receiver_http1_cleartext.yaml", "sender_cleartext.yaml")
-    service.start(start_sender=False)
-    conn = http.client.HTTPConnection("127.0.0.1", service.receiver_port, timeout=10)
+    conn = None
     try:
+        service.start(start_sender=False)
+        conn = http.client.HTTPConnection("127.0.0.1", service.receiver_port, timeout=10)
         cases = [
             ("POST", "/unknown", b"error: invalid endpoint\n"),
             ("GET", "/write", b"error: invalid HTTP method\n"),
@@ -143,8 +144,11 @@ def test_in_prometheus_remote_write_checks_headers_before_decode():
             assert response.status == 400
             assert response.read() == message
     finally:
-        conn.close()
-        service.stop()
+        try:
+            if conn is not None:
+                conn.close()
+        finally:
+            service.stop()
 
 
 @pytest.mark.parametrize("workers_enabled", [False, True], ids=["single_listener", "workers_4"])
