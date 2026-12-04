@@ -81,6 +81,65 @@ static int cb_ne_collect_start(struct flb_input_instance *ins,
     return cb_ne_collect(ins, config, ctx);
 }
 
+static struct flb_ne_collector *collector_templates[] = {
+    &cpu_collector,
+    &cpufreq_collector,
+    &meminfo_collector,
+    &diskstats_collector,
+    &filesystem_collector,
+    &uname_collector,
+    &stat_collector,
+    &time_collector,
+    &timex_collector,
+    &loadavg_collector,
+    &vmstat_collector,
+    &netdev_collector,
+    &netstat_collector,
+    &sockstat_collector,
+    &filefd_collector,
+    &textfile_collector,
+    &systemd_collector,
+    &processes_collector,
+    &nvme_collector,
+    &thermalzone_collector,
+    &hwmon_collector,
+    &powersupply_collector,
+    NULL
+};
+
+/*
+ * The collector descriptors are global, so every plugin instance works on
+ * its own copy. Linking the globals directly into ctx->collectors breaks as
+ * soon as a second instance links the same list nodes into its own list.
+ */
+static int collector_add(struct flb_ne *ctx, struct flb_ne_collector *tmpl)
+{
+    struct flb_ne_collector *coll;
+
+    coll = flb_malloc(sizeof(struct flb_ne_collector));
+    if (coll == NULL) {
+        flb_errno();
+        return -1;
+    }
+    memcpy(coll, tmpl, sizeof(struct flb_ne_collector));
+    mk_list_add(&coll->_head, &ctx->collectors);
+
+    return 0;
+}
+
+static void collectors_destroy(struct flb_ne *ctx)
+{
+    struct mk_list *tmp;
+    struct mk_list *head;
+    struct flb_ne_collector *coll;
+
+    mk_list_foreach_safe(head, tmp, &ctx->collectors) {
+        coll = mk_list_entry(head, struct flb_ne_collector, _head);
+        mk_list_del(&coll->_head);
+        flb_free(coll);
+    }
+}
+
 static int collectors_common_init(struct flb_ne_collector *coll)
 {
     if (coll == NULL) {
@@ -183,6 +242,7 @@ static int activate_collector(struct flb_ne *ctx, struct flb_config *config,
 static int in_ne_init(struct flb_input_instance *in,
                       struct flb_config *config, void *data)
 {
+    int i;
     int ret;
     struct flb_ne *ctx;
     struct mk_list *head;
@@ -198,28 +258,14 @@ static int in_ne_init(struct flb_input_instance *in,
     }
 
     mk_list_init(&ctx->collectors);
-    mk_list_add(&cpu_collector._head, &ctx->collectors);
-    mk_list_add(&cpufreq_collector._head, &ctx->collectors);
-    mk_list_add(&meminfo_collector._head, &ctx->collectors);
-    mk_list_add(&diskstats_collector._head, &ctx->collectors);
-    mk_list_add(&filesystem_collector._head, &ctx->collectors);
-    mk_list_add(&uname_collector._head, &ctx->collectors);
-    mk_list_add(&stat_collector._head, &ctx->collectors);
-    mk_list_add(&time_collector._head, &ctx->collectors);
-    mk_list_add(&timex_collector._head, &ctx->collectors);
-    mk_list_add(&loadavg_collector._head, &ctx->collectors);
-    mk_list_add(&vmstat_collector._head, &ctx->collectors);
-    mk_list_add(&netdev_collector._head, &ctx->collectors);
-    mk_list_add(&netstat_collector._head, &ctx->collectors);
-    mk_list_add(&sockstat_collector._head, &ctx->collectors);
-    mk_list_add(&filefd_collector._head, &ctx->collectors);
-    mk_list_add(&textfile_collector._head, &ctx->collectors);
-    mk_list_add(&systemd_collector._head, &ctx->collectors);
-    mk_list_add(&processes_collector._head, &ctx->collectors);
-    mk_list_add(&nvme_collector._head, &ctx->collectors);
-    mk_list_add(&thermalzone_collector._head, &ctx->collectors);
-    mk_list_add(&hwmon_collector._head, &ctx->collectors);
-    mk_list_add(&powersupply_collector._head, &ctx->collectors);
+    for (i = 0; collector_templates[i] != NULL; i++) {
+        ret = collector_add(ctx, collector_templates[i]);
+        if (ret != 0) {
+            collectors_destroy(ctx);
+            flb_ne_config_destroy(ctx);
+            return -1;
+        }
+    }
 
     mk_list_foreach(head, &ctx->collectors) {
         coll = mk_list_entry(head, struct flb_ne_collector, _head);
@@ -311,6 +357,7 @@ static int in_ne_exit(void *data, struct flb_config *config)
 
     /* Teardown for timer tied up resources */
 
+    collectors_destroy(ctx);
     flb_ne_config_destroy(ctx);
 
     return 0;
