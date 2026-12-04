@@ -14,6 +14,11 @@
 #include <time.h>
 #ifndef FLB_SYSTEM_WINDOWS
 #include <pthread.h>
+#include <signal.h>
+#endif
+#if defined(FLB_SYSTEM_LINUX) && defined(FLB_HAVE_UNIX_SOCKET)
+#include <poll.h>
+#include <sys/un.h>
 #endif
 #include "flb_tests_internal.h"
 
@@ -369,17 +374,54 @@ static void test_blocking_send_timeout_partial(void)
     flb_socket_close(pair[1]);
 }
 
-/* Drain the initial backlog after the writer encounters nonblocking EAGAIN. */
+struct nonblocking_peer {
+    int fd;
+    size_t remaining;
+};
+
+/* Drain only the initial backlog. Leave the retried payload for the test. */
 static void *drain_nonblocking_peer(void *data)
 {
-    int fd = *(int *) data;
     char buffer[4096];
+    size_t length;
+    ssize_t received;
+    struct nonblocking_peer *peer = data;
 
-    flb_time_msleep(100);
-    while (recv(fd, buffer, sizeof(buffer), 0) > 0) {
+    flb_time_msleep(20);
+    while (peer->remaining > 0) {
+        length = peer->remaining < sizeof(buffer) ? peer->remaining : sizeof(buffer);
+        received = recv(peer->fd, buffer, length, 0);
+        if (received > 0) {
+            peer->remaining -= received;
+        }
+        else if (received == 0 || errno != EINTR) {
+            break;
+        }
     }
 
     return NULL;
+}
+
+static size_t fill_nonblocking_send_buffer(int fd)
+{
+    char filler[4096] = {0};
+    size_t total = 0;
+    ssize_t sent;
+
+    while (total < 8 * 1024 * 1024) {
+        sent = send(fd, filler, sizeof(filler), 0);
+        if (sent > 0) {
+            total += sent;
+        }
+        else if (sent == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return total;
+        }
+        else if (sent == 0 || errno != EINTR) {
+            break;
+        }
+    }
+
+    return 0;
 }
 
 /* Transient nonblocking backpressure must still retry and deliver the payload. */
@@ -388,41 +430,187 @@ static void test_nonblocking_send_retry(void)
     int ret;
     int pair[2];
     int buffer_size = 4096;
-    char filler[4096] = {0};
     char payload[] = "retry";
     char received[sizeof(payload)] = {0};
     size_t written = 0;
     pthread_t reader;
+    struct nonblocking_peer peer;
+    struct timespec start;
+    struct timespec end;
+    double elapsed;
 
     ret = socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
     if (!TEST_CHECK(ret == 0)) {
         return;
     }
 
-    TEST_CHECK(setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF,
-                         &buffer_size, sizeof(buffer_size)) == 0);
-    TEST_CHECK(flb_net_socket_nonblocking(pair[0]) == 0);
-    TEST_CHECK(flb_net_socket_nonblocking(pair[1]) == 0);
-    TEST_CHECK(flb_net_socket_set_sndtimeout(pair[0], 1) == 0);
-    do {
-        ret = send(pair[0], filler, sizeof(filler), 0);
-    } while (ret > 0);
-    TEST_CHECK(ret == -1 && (errno == EAGAIN || errno == EWOULDBLOCK));
+    if (!TEST_CHECK(setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF,
+                               &buffer_size, sizeof(buffer_size)) == 0) ||
+        !TEST_CHECK(flb_net_socket_nonblocking(pair[0]) == 0) ||
+        !TEST_CHECK(flb_net_socket_set_sndtimeout(pair[0], 1) == 0)) {
+        flb_socket_close(pair[0]);
+        flb_socket_close(pair[1]);
+        return;
+    }
+    peer.fd = pair[1];
+    peer.remaining = fill_nonblocking_send_buffer(pair[0]);
 
-    ret = pthread_create(&reader, NULL, drain_nonblocking_peer, &pair[1]);
-    if (TEST_CHECK(ret == 0)) {
-        ret = flb_io_fd_write(pair[0], payload, sizeof(payload), &written);
-        TEST_CHECK(ret == sizeof(payload));
-        TEST_CHECK(written == sizeof(payload));
-        pthread_join(reader, NULL);
-        ret = recv(pair[1], received, sizeof(received), 0);
-        TEST_CHECK(ret == sizeof(payload));
-        TEST_CHECK(memcmp(received, payload, sizeof(payload)) == 0);
+    if (TEST_CHECK(peer.remaining > 0)) {
+        ret = pthread_create(&reader, NULL, drain_nonblocking_peer, &peer);
+        if (TEST_CHECK(ret == 0)) {
+            clock_gettime(CLOCK_MONOTONIC, &start);
+            ret = flb_io_fd_write(pair[0], payload, sizeof(payload), &written);
+            clock_gettime(CLOCK_MONOTONIC, &end);
+            TEST_CHECK(ret == sizeof(payload));
+            TEST_CHECK(written == sizeof(payload));
+            shutdown(pair[0], SHUT_WR);
+            pthread_join(reader, NULL);
+            TEST_CHECK(peer.remaining == 0);
+            ret = recv(pair[1], received, sizeof(received), MSG_WAITALL);
+            TEST_CHECK(ret == sizeof(payload));
+            TEST_CHECK(memcmp(received, payload, sizeof(payload)) == 0);
+            elapsed = (end.tv_sec - start.tv_sec) +
+                      (end.tv_nsec - start.tv_nsec) / 1e9;
+            TEST_CHECK(elapsed < 0.9);
+            TEST_MSG("nonblocking write returned after %.3f seconds", elapsed);
+        }
     }
 
     flb_socket_close(pair[0]);
     flb_socket_close(pair[1]);
 }
+
+static void *close_nonblocking_peer(void *data)
+{
+    int fd = *(int *) data;
+
+    flb_time_msleep(20);
+    flb_socket_close(fd);
+    return NULL;
+}
+
+static void test_nonblocking_send_peer_close(void)
+{
+    int ret;
+    int socket_error;
+    int pair[2];
+    int buffer_size = 4096;
+    char payload[] = "retry";
+    size_t written = 99;
+    pthread_t reader;
+    struct sigaction ignore_action = {0};
+    struct sigaction previous_action;
+
+    if (!TEST_CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0)) {
+        return;
+    }
+    ignore_action.sa_handler = SIG_IGN;
+    sigemptyset(&ignore_action.sa_mask);
+    if (TEST_CHECK(setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF,
+                              &buffer_size, sizeof(buffer_size)) == 0) &&
+        TEST_CHECK(flb_net_socket_nonblocking(pair[0]) == 0) &&
+        TEST_CHECK(fill_nonblocking_send_buffer(pair[0]) > 0) &&
+        TEST_CHECK(sigaction(SIGPIPE, &ignore_action, &previous_action) == 0)) {
+        if (TEST_CHECK(pthread_create(&reader, NULL, close_nonblocking_peer, &pair[1]) == 0)) {
+            ret = flb_io_fd_write(pair[0], payload, sizeof(payload), &written);
+            socket_error = errno;
+            pthread_join(reader, NULL);
+            pair[1] = -1;
+
+            TEST_CHECK(ret == -1);
+            TEST_CHECK(written == 0);
+            TEST_CHECK(socket_error == EPIPE || socket_error == ECONNRESET ||
+                       socket_error == ENOTCONN);
+        }
+        TEST_CHECK(sigaction(SIGPIPE, &previous_action, NULL) == 0);
+    }
+    flb_socket_close(pair[0]);
+    if (pair[1] != -1) {
+        flb_socket_close(pair[1]);
+    }
+}
+
+#if defined(FLB_SYSTEM_LINUX) && defined(FLB_HAVE_UNIX_SOCKET)
+static void *read_one_datagram(void *data)
+{
+    char filler;
+    struct nonblocking_peer *peer = data;
+
+    flb_time_msleep(100);
+    if (recv(peer->fd, &filler, sizeof(filler), MSG_DONTWAIT) == sizeof(filler)) {
+        peer->remaining = 0;
+    }
+    return NULL;
+}
+
+/* A writable datagram socket can still have a full destination queue. */
+static void test_nonblocking_datagram_send_retry(void)
+{
+    int ret;
+    int tries;
+    int sender;
+    int receiver;
+    int buffer_size = 1024 * 1024;
+    char payload = 'r';
+    size_t written = 0;
+    pthread_t reader;
+    struct sockaddr_un address = {0};
+    struct flb_net_setup net = {0};
+    struct flb_stream stream = {0};
+    struct flb_connection connection = {0};
+    struct nonblocking_peer peer;
+    struct pollfd sender_poll = {0};
+
+    sender = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (!TEST_CHECK(sender >= 0)) {
+        return;
+    }
+    receiver = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (!TEST_CHECK(receiver >= 0)) {
+        flb_socket_close(sender);
+        return;
+    }
+
+    address.sun_family = AF_UNIX;
+    snprintf(address.sun_path + 1, sizeof(address.sun_path) - 1,
+             "flb-network-dgram-%ld", (long) getpid());
+    sender_poll.fd = sender;
+    sender_poll.events = POLLOUT;
+    if (TEST_CHECK(bind(receiver, (struct sockaddr *) &address, sizeof(address)) == 0) &&
+        TEST_CHECK(setsockopt(sender, SOL_SOCKET, SO_SNDBUF,
+                              &buffer_size, sizeof(buffer_size)) == 0) &&
+        TEST_CHECK(flb_net_socket_nonblocking(sender) == 0)) {
+        for (tries = 0; tries < 8192; tries++) {
+            ret = sendto(sender, &payload, sizeof(payload), 0,
+                         (struct sockaddr *) &address, sizeof(address));
+            if (ret < 0) {
+                break;
+            }
+        }
+        if (TEST_CHECK(tries < 8192 && ret == -1 && errno == EAGAIN) &&
+            TEST_CHECK(poll(&sender_poll, 1, 0) == 1 && (sender_poll.revents & POLLOUT))) {
+            stream.transport = FLB_TRANSPORT_UNIX_DGRAM;
+            connection.type = FLB_DOWNSTREAM_CONNECTION;
+            connection.stream = &stream;
+            connection.net = &net;
+            connection.fd = sender;
+            memcpy(&connection.raw_remote_host, &address, sizeof(address));
+
+            peer.fd = receiver;
+            peer.remaining = 1;
+            if (TEST_CHECK(pthread_create(&reader, NULL, read_one_datagram, &peer) == 0)) {
+                ret = flb_io_net_write(&connection, &payload, sizeof(payload), &written);
+                pthread_join(reader, NULL);
+                TEST_CHECK(peer.remaining == 0);
+                TEST_CHECK(ret == sizeof(payload));
+                TEST_CHECK(written == sizeof(payload));
+            }
+        }
+    }
+    flb_socket_close(sender);
+    flb_socket_close(receiver);
+}
+#endif
 
 #endif
 
@@ -431,6 +619,10 @@ TEST_LIST = {
     { "blocking_send_timeout", test_blocking_send_timeout },
     { "blocking_send_timeout_partial", test_blocking_send_timeout_partial },
     { "nonblocking_send_retry", test_nonblocking_send_retry },
+    { "nonblocking_send_peer_close", test_nonblocking_send_peer_close },
+#endif
+#if defined(FLB_SYSTEM_LINUX) && defined(FLB_HAVE_UNIX_SOCKET)
+    { "nonblocking_datagram_send_retry", test_nonblocking_datagram_send_retry },
 #endif
     { "ipv4_client_server", test_ipv4_client_server},
     { "ipv6_client_server", test_ipv6_client_server},
