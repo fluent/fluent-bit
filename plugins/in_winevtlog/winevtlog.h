@@ -85,6 +85,16 @@ struct winevtlog_config {
  */
 #define SUBSCRIBE_ARRAY_SIZE 5
 
+/*
+ * Interval for non-blocking speculative EvtNext polling when signal_event
+ * reports WAIT_TIMEOUT, ensuring recovery if an OS wakeup was coalesced.
+ */
+#define WINEVTLOG_SPECULATIVE_POLL_MS 5000ULL
+#define WINEVTLOG_MAX_EVENT_RETRIES   3
+#define WINEVTLOG_SAVE_RETRY_MS       1000ULL
+#define WINEVTLOG_LOAD_ATTEMPTS       3
+#define WINEVTLOG_LOAD_RETRY_MS       200
+
 struct winevtlog_channel {
     EVT_HANDLE subscription;
     EVT_HANDLE bookmark;
@@ -92,6 +102,10 @@ struct winevtlog_channel {
     HANDLE signal_event;
     EVT_HANDLE events[SUBSCRIBE_ARRAY_SIZE];
     int count;
+    int next_event;
+    int event_retry_count;
+    int bookmark_retry_count;
+    int bookmark_recovery_count;
     struct winevtlog_session *session;
 
     /* reconnect */
@@ -100,10 +114,20 @@ struct winevtlog_channel {
     DWORD  last_error;
     DWORD  retry_attempts;
     ULONGLONG next_retry_deadline;
+    ULONGLONG last_pull_tick;
     ULONGLONG prng_state;
 
     char *name;
     char *query;
+    char *saved_bookmark_xml;
+    int has_bookmark;
+    int bookmark_dirty;
+    int db_claimed;
+    int save_pending;
+    ULONGLONG next_save_retry_tick;
+    void *pending_buf;
+    size_t pending_len;
+    unsigned int saved_time_updated;
     unsigned int time_updated;
     unsigned int time_created;
     struct mk_list _head;
@@ -173,6 +197,18 @@ void winevtlog_event_template_cache_destroy(struct winevtlog_config *ctx);
 /*
  * Save the read offset to disk.
  */
+char *winevtlog_normalize_db_path(const char *path);
+struct flb_sqldb *winevtlog_open_sqldb(const char *path,
+                                       const char *desc,
+                                       struct flb_config *config);
+int winevtlog_snapshot_checkpoint(struct winevtlog_channel *ch,
+                                  struct winevtlog_config *ctx);
+int winevtlog_sqlite_claim_channel(struct winevtlog_channel *ch,
+                                   struct winevtlog_config *ctx,
+                                   struct flb_sqldb *db);
+int winevtlog_sqlite_release_channel(struct winevtlog_channel *ch,
+                                     struct winevtlog_config *ctx,
+                                     struct flb_sqldb *db);
 int winevtlog_sqlite_load(struct winevtlog_channel *ch, struct winevtlog_config *ctx, struct flb_sqldb *db);
 int winevtlog_sqlite_save(struct winevtlog_channel *ch, struct winevtlog_config *ctx, struct flb_sqldb *db);
 
@@ -193,8 +229,15 @@ void  winevtlog_request_cancel(struct winevtlog_channel *ch);
     ");"
 
 #define SQL_GET_CHANNEL                                             \
-    "SELECT name, bookmark_xml, time_updated, created"             \
-    " FROM in_winevtlog_channels WHERE name = '%s';"
+    "SELECT name, bookmark_xml, time_updated, created"              \
+    " FROM in_winevtlog_channels WHERE name = ?1;"
+
+#define SQL_LIST_CHANNELS                                           \
+    "SELECT name, bookmark_xml, time_updated, created"              \
+    " FROM in_winevtlog_channels;"
+
+#define SQL_DELETE_CHANNEL                                          \
+    "DELETE FROM in_winevtlog_channels WHERE name = ?1;"
 
 /*
  * This uses UPCERT i.e. execute INSERT first and fall back to
@@ -204,11 +247,25 @@ void  winevtlog_request_cancel(struct winevtlog_channel *ch);
  * https://www.sqlite.org/lang_UPSERT.html
  */
 #define SQL_UPDATE_CHANNEL                                          \
-    "INSERT INTO in_winevtlog_channels"                                \
-    "  (name, bookmark_xml, time_updated, created)"                \
-    "  VALUES ('%s', \"%s\", %u, %llu)"                                   \
+    "INSERT INTO in_winevtlog_channels"                             \
+    "  (name, bookmark_xml, time_updated, created)"                 \
+    "  VALUES (?1, ?2, ?3, ?4)"                                     \
     "  ON CONFLICT(name) DO UPDATE"                                 \
-    "  SET bookmark_xml = excluded.bookmark_xml,"      \
-    "      time_updated = excluded.time_updated"      \
+    "  SET bookmark_xml = excluded.bookmark_xml,"                   \
+    "      time_updated = excluded.time_updated,"                   \
+    "      created = excluded.created;"
+
+#define SQL_CREATE_ACTIVE_CHANNELS                                  \
+    "CREATE TEMP TABLE IF NOT EXISTS flb_winevtlog_active_channels ("\
+    "  name TEXT PRIMARY KEY COLLATE NOCASE"                        \
+    ");"
+
+#define SQL_CLAIM_ACTIVE_CHANNEL                                    \
+    "INSERT INTO temp.flb_winevtlog_active_channels (name)"         \
+    "  VALUES (?1);"
+
+#define SQL_RELEASE_ACTIVE_CHANNEL                                  \
+    "DELETE FROM temp.flb_winevtlog_active_channels"                \
+    "  WHERE name = ?1 COLLATE NOCASE;"
 
 #endif

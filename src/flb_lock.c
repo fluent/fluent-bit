@@ -55,7 +55,8 @@ int flb_lock_acquire(flb_lock_t *lock,
         }
     }
     while (result != 0 &&
-           retry_count < retry_limit);
+           (retry_limit == FLB_LOCK_INFINITE_RETRY_LIMIT ||
+            retry_count < retry_limit));
 
     if (result != 0) {
         result = -1;
@@ -90,7 +91,8 @@ int flb_lock_release(pthread_mutex_t *lock,
         }
     }
     while (result != 0 &&
-           retry_count < retry_limit);
+           (retry_limit == FLB_LOCK_INFINITE_RETRY_LIMIT ||
+            retry_count < retry_limit));
 
     if (result != 0) {
         result = -1;

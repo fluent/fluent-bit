@@ -222,6 +222,13 @@ if(FLB_RIPSER)
     )
 endif()
 
+if(FLB_SQLDB)
+  set(UNIT_TESTS_FILES
+    ${UNIT_TESTS_FILES}
+    sqldb.c
+    )
+endif()
+
 if(FLB_IN_OPENTELEMETRY)
   list(APPEND UNIT_TESTS_FILES opentelemetry_protobuf.c)
 endif()

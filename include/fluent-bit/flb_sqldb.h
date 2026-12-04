@@ -31,6 +31,7 @@ struct flb_sqldb {
     char *path;               /* physical path of the database */
     char *desc;               /* database description          */
     int shared;               /* is it a shared handler ?      */
+    int closed;               /* deferred close while shared   */
     int users;                /* number of active users        */
     void *parent;             /* if shared, ref to parent      */
     sqlite3 *handler;         /* SQLite3 handler               */
