@@ -896,6 +896,8 @@ static int http2_data_chunk_recv_callback(nghttp2_session *inner_session,
     size_t                          required_size;
     size_t                          maximum_size;
     size_t                          target_size;
+    size_t                          initial_size;
+    uint32_t                        grpc_msg_len;
 
     stream = nghttp2_session_get_stream_user_data(inner_session, stream_id);
 
@@ -921,7 +923,49 @@ static int http2_data_chunk_recv_callback(nghttp2_session *inner_session,
     }
 
     if (stream->request.body == NULL) {
-        stream->request.body = cfl_sds_create_size(len);
+        /*
+         * Use Content-Length or the first gRPC message length as a size hint.
+         * Validate the hint before capping speculative allocation; larger
+         * bodies grow geometrically as their data arrives.
+         */
+        if (stream->request.content_length > 0) {
+            initial_size = stream->request.content_length;
+        }
+        else if (len >= 5 &&
+                 stream->request.content_type != NULL &&
+                 strncmp(stream->request.content_type, "application/grpc", 16) == 0) {
+            /* gRPC length-prefixed frame: 1 byte flags + 4 bytes message length */
+            grpc_msg_len = ((uint32_t) data[1] << 24) |
+                           ((uint32_t) data[2] << 16) |
+                           ((uint32_t) data[3] << 8)  |
+                           ((uint32_t) data[4]);
+            if ((size_t) grpc_msg_len > SIZE_MAX - 5) {
+                stream->status = HTTP_STREAM_STATUS_ERROR;
+                return -1;
+            }
+            initial_size = (size_t) grpc_msg_len + 5;
+        }
+        else {
+            initial_size = len;
+        }
+
+        /* A DATA chunk may contain more than one gRPC message. */
+        if (initial_size < len) {
+            initial_size = len;
+        }
+
+        if (http2_request_body_limit_exceeded(stream, initial_size)) {
+            stream->status = HTTP_STREAM_STATUS_ERROR;
+
+            return -1;
+        }
+
+        initial_size = http2_lower_value(initial_size, HTTP_SERVER_INITIAL_BUFFER_SIZE);
+        if (initial_size < len) {
+            initial_size = len;
+        }
+
+        stream->request.body = cfl_sds_create_size(initial_size);
 
         if (stream->request.body == NULL) {
             stream->status = HTTP_STREAM_STATUS_ERROR;
