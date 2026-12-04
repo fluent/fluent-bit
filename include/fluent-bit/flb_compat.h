@@ -43,6 +43,7 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <Wincrypt.h> /* flb_io_tls.c */
+#include <sys/stat.h>
 
 #include <monkey/mk_core/mk_sleep.h>
 #include <fluent-bit/flb_dlfcn_win32.h>
@@ -50,6 +51,9 @@
 #define FLB_DIRCHAR '\\'
 #define FLB_PATH_SEPARATOR "\\"
 #define PATH_MAX MAX_PATH
+#ifndef S_ISDIR
+#define S_ISDIR(m) (((m) & S_IFMT) == S_IFDIR)
+#endif
 #define S_ISREG(m) (((m) & S_IFMT) == S_IFREG)
 #define S_ISLNK(m) (0)  /* Windows doesn't support S_IFLNK */
 #define SHUT_RD   SD_RECEIVE
