@@ -93,13 +93,12 @@ static int process_payload_metrics_ng(struct flb_prom_remote_write *ctx,
     return 0;
 }
 
-int prom_rw_prot_handle_ng(struct flb_http_request *request,
-                           struct flb_http_response *response)
+int prom_rw_prot_check_headers(struct flb_http_request *request,
+                               struct flb_http_response *response)
 {
     struct flb_prom_remote_write *ctx;
-    int                           result;
 
-    ctx = (struct flb_prom_remote_write *) response->stream->user_data;
+    ctx = response->stream->user_data;
 
     if (request->path == NULL || request->path[0] != '/') {
         send_response_ng(response, 400, "error: invalid request\n");
@@ -121,6 +120,17 @@ int prom_rw_prot_handle_ng(struct flb_http_request *request,
         send_response_ng(response, 400, "error: invalid HTTP method\n");
         return -1;
     }
+
+    return 0;
+}
+
+int prom_rw_prot_handle_ng(struct flb_http_request *request,
+                           struct flb_http_response *response)
+{
+    struct flb_prom_remote_write *ctx;
+    int                           result;
+
+    ctx = (struct flb_prom_remote_write *) response->stream->user_data;
 
     if (request->body == NULL || cfl_sds_len(request->body) == 0) {
         send_response_ng(response, 400, "error: invalid payload\n");
