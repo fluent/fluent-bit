@@ -70,6 +70,7 @@ set(UNIT_TESTS_FILES
   unicode.c
   opentelemetry.c
   storage_dlq.c
+  storage_sort.c
   engine_adaptive_flush.c
   engine_dispatch.c
   output_thread.c

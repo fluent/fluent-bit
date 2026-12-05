@@ -76,6 +76,8 @@ static inline char *flb_storage_get_type(int type)
 
 struct flb_input_instance;
 
+int flb_storage_chunk_cmp(const void *a, const void *b);
+
 int flb_storage_create(struct flb_config *ctx);
 int flb_storage_input_create(struct cio_ctx *cio,
                              struct flb_input_instance *in);
