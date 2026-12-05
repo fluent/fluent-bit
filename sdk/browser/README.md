@@ -11,8 +11,11 @@ Configure Fluent Bit with Emscripten 6.0.9 and `FLB_WASM_BROWSER=ON`,
 `FLB_DEBUG=OFF`, `FLB_RELEASE=OFF`, and `CMAKE_BUILD_TYPE=MinSizeRel`.
 Build target `fluent-bit-runtime`. The complete distributable is in
 `build-wasm-6.0.9-release/sdk/browser/`; copy the entire directory, not only the WASM.
+Browser builds require a separate build directory; in-source configurations are
+rejected to keep generated SDK assets from overwriting source files.
 The CMake install component is `wasm-sdk`. No registry publication is performed.
-The package is deliberately private until the release gates below are met.
+The npm package remains private. Validated archives are published as experimental
+GitHub release assets as described below.
 
 Serve on the application origin over HTTPS (localhost is allowed), with:
 
@@ -69,6 +72,90 @@ same YAML as the demo. A `lib` input is needed only for JavaScript `push()`.
 Write Lua/config assets with `writeFile('/config/script.lua', source)` before
 starting. Filesystem asset operations are rejected while the engine runs.
 
+For interactive runs, create one instance and retain it across runs:
+
+```js
+await fluent.start({yaml, graceSeconds: 0});
+await fluent.push({input: 'application', records});
+await fluent.drain(); // Output callbacks have been invoked; no setTimeout is needed.
+await fluent.stop();  // The module and pthread pool remain warm.
+// Repeat start/push/drain/stop with the next YAML, then destroy on final disposal.
+```
+
+A zero-grace stop checks shutdown immediately instead of waiting for a one-second
+shutdown tick. Call `drain()` first when queued local records must finish.
+The regular engine event loop still runs; there is no scheduler-free batch mode
+or guaranteed runtime in milliseconds. Timers/network retries and buffered
+processors cannot be replaced by a general synchronous pipeline call.
+Configure `FLB_WASM_PTHREAD_POOL_SIZE` (3–16, default 3) at build time if a workload
+needs additional pthreads. CMake sets both the runtime pool and worker limit.
+One or two threads cannot host the current SDK's three concurrent C threads.
+
+## Inspecting routing decisions
+
+Three calls report what the engine decides. They never change routing, and each
+is listed in `info.features` (`condition`, `topology`, `trace`) so a caller can
+detect a runtime that lacks them.
+
+```js
+// Which sample log records a route condition takes. Needs no running pipeline.
+const {matched} = await fluent.evaluateCondition({
+  condition: {op: 'or', rules: [{field: '$level', op: 'eq', value: 'error'}]},
+  records: [{level: 'error'}, {level: 'info'}]
+});                                        // [true, false]
+
+await fluent.start({yaml, trace: true});
+// Connections made for this configuration: each route output with the instance
+// it resolved to, whether its fallback was used and why it was skipped
+// (`not_found`, `signal_not_supported`, `already_connected`), plus the outputs
+// and filters whose match selects each input's configured tag.
+const topology = await fluent.getTopology();
+
+await fluent.push({input: 'application', records});
+await fluent.drain();
+// Decisions since the last call: the route each record followed (`route`,
+// `unrouted`), each filter call with record counts in and out, and each chunk
+// an output received (`output`) or that had no destination (`undelivered`).
+const {events, dropped} = await fluent.takeTrace();
+```
+
+A condition the engine rejects fails with `E_CONDITION` and the engine's reason.
+`evaluateCondition` takes log records only; `metadata`, when given, is one entry
+per record. Route events name a record by its position among the log records of
+the appended chunk (`append`, `record`), group markers left out; filter and
+output events are per chunk, identified by the chunk tag, because filters
+rewrite chunks and records carry no identity. Routes with a condition are split
+into chunks tagged with the route name. A route without a condition is not
+split: its outputs receive the input's own chunk with every record, so an input
+that has one reports no record as `unrouted`. The trace
+holds at most 20,000 events or 512 KiB between calls and counts the rest in
+`dropped`. Tracing is off unless `start` asks for it, and the engine checks one
+flag per decision while it is off.
+
+## Metrics and traces
+
+`pushOtlp()` gives a `lib` input one OTLP/JSON export request, as an OTLP
+exporter would send it over HTTP. It is listed in `info.features` as `otlp`.
+
+```js
+await fluent.start({yaml});     // a lib input with `processors.metrics` or `.traces`
+await fluent.pushOtlp({input: 'application', signal: 'metrics',
+                       payload: '{"resourceMetrics":[...]}'});
+await fluent.pushOtlp({input: 'application', signal: 'traces',
+                       payload: {resourceSpans: [...]}});
+await fluent.drain();           // stdout with `format: otlp_json` prints the result
+```
+
+`otlp_json` prints each export request as a single line; create the instance with
+`outputLineLimit` when a result can be longer than 4096 characters.
+
+The engine decodes the request with the decoder of the `opentelemetry` input and
+appends it under the input's tag; the input's processors have run when the
+promise resolves. A string is passed as written, so 64-bit integers written as
+JSON strings or numbers keep every digit; an object is serialized with
+`JSON.stringify`. A request the engine cannot decode, or one without any metric,
+fails with `E_ARGUMENT` and nothing is appended. Logs keep using `push()`.
+
 ## Lifecycle and delivery contract
 
 - Creation resolves when the command worker and C runtime are ready. `start()`
@@ -80,9 +167,19 @@ starting. Filesystem asset operations are rejected while the engine runs.
 - `push()` copies its batch and resolves with bytes/records accepted by the input
   pipe, not records processed or delivered. Timestamps are assigned at submission.
   JSON number precision and JSON serialization semantics apply; BigInt/cycles are
-  rejected. This is a logs API, not an arbitrary MessagePack/OTLP ingestion API.
+  rejected. This is a logs API; `pushOtlp()` takes metrics and traces.
 - A partial input write makes the instance unusable: it cannot be replayed safely.
   Queue-full errors mean the command was not sent and may be retried after draining.
+- `drain()` immediately collects pending `lib` pipe data, flushes chunks through
+  the engine, awaits completion of local output tasks, and invokes queued
+  stdout/stderr callbacks before resolving. It does not await promises returned
+  by those callbacks; applications must track their own asynchronous work.
+  It requires exclusively nonthreaded, memory-backed
+  `lib` inputs and `stdout`/`null` outputs; other pipelines reject with
+  `E_UNSUPPORTED`. Filtered/dropped and unmatched records need not produce output.
+  Filter/processor-private buffered records are outside this engine-chunk barrier.
+  Existing bounded log transport can truncate/drop lines; this is not a lossless
+  output collection API. The operation deadline still applies.
 - `stop()` applies the grace configured by `start({graceSeconds})` (default 5,
   maximum 30), releases the engine, and checkpoints persistent storage. Grace
   expiry may drop outstanding data. A successful stop is not an output receipt.
@@ -107,7 +204,7 @@ load/decoding errors are captured from construction and forwarded as runtime
 errors; `[SDK pthread]` diagnostics identify boot, handler readiness, payload
 receipt and completed initialization. Failed initialization cancels streaming
 WASM work and terminates the created pthread workers before reporting failure.
-The four pthread scripts initialize sequentially before the runtime is created;
+The pthread scripts initialize sequentially before the runtime is created;
 the runtime then reuses those workers. This avoids cancelling sibling module
 loads when a script fails, at the cost of serializing their startup latency.
 
@@ -117,10 +214,12 @@ The API bounds YAML to 64 KiB; batches to 1000 records/1 MiB; pending operations
 to 16/8 MiB. Files are limited to 1 MiB each, 32 files/8 MiB total beneath
 `/config/`. Log delivery has bounded batches and an acknowledgment window;
 individual lines are truncated at 4096 characters and overload is reported as
-`E_LOG_DROPPED`. Configure Fluent Bit chunk/retry/memory limits too: SDK admission
+`E_LOG_DROPPED`. `createFluentBit({outputLineLimit})` raises the line length to at
+most 1 MiB characters, with a window of two such lines, for outputs that print
+one document per line such as `stdout` with `format: otlp_json`. Configure Fluent Bit chunk/retry/memory limits too: SDK admission
 limits alone do not bound downstream backlog. WASM growth is capped at 1 GiB;
 worker and JS heap allocations are additional, not included in that cap.
-The SDK caps its pthread pool at four workers and rejects dedicated threaded
+The SDK defaults to three pthread workers (command, engine, logging) and rejects dedicated threaded
 inputs at startup; set `threaded: false`, including for `event_type` inputs.
 
 `await fluent.getStats()` returns an immutable snapshot of lifetime accepted
@@ -184,6 +283,61 @@ unsanitized browser assets, not a production release or an npm publication.
 Artifact availability does not imply the subsequent browser tests or the ASan
 job passed; check the workflow results before choosing a build.
 
+## Published experimental SDKs
+
+After both optimized and ASan jobs pass all CTest, SDK, browser lifecycle,
+startup-fault and demo tests, master pushes publish a GitHub prerelease named
+`wasm-browser-<full-commit>`. Each snapshot has its own tag and assets; it does
+not replace the latest stable Fluent Bit release. PRs and branch pushes only
+produce Actions artifacts. The `fluent-bit-browser-validated-<source-commit>`
+Actions artifact contains the same release payload after the complete matrix
+passes, including a browser test of the extracted archive and FTS ingestion.
+
+The staging release workflow calls this same build after creating a version
+release. The SDK is built from that release tag, not master. Releases that
+predate the browser profile are skipped. Releases published outside the staging
+workflow also trigger the browser workflow. For recovery, dispatch Browser
+WebAssembly with `release_tag` set to an existing version tag such as `v5.2.0`.
+A manual run without a release tag builds/tests without publishing.
+
+A version release provides these files (snapshots use the full commit instead
+of `v5.2.0`):
+
+- `fluent-bit-browser-experimental-v5.2.0.tar.gz`: complete optimized SDK.
+- `fluent-bit-browser-experimental-v5.2.0.tar.gz.sha256`: archive checksum.
+- `fluent-bit-browser-experimental-v5.2.0.json`: source/build commits, toolchain,
+  SDK version, archive SHA-256, and the successful validation run URL.
+
+Existing assets are never overwritten. Publication downloads the assets again
+and compares them with the validated payload; an existing asset with different
+bytes fails verification. The original archive's `build-info.json` describes
+its build-stage checks; the external JSON manifest records the subsequent
+complete matrix validation. Publication copies the exact tested archive bytes.
+
+### Consume from Fluent Bit Studio
+
+Pin an explicit release or snapshot in Studio's deployment pipeline. Download
+and verify the archive there, then serve the extracted SDK on Studio's own
+origin. Do not load workers directly from GitHub or automatically select a
+moving latest version in an open browser session.
+
+```sh
+flb_tag=v5.2.0
+flb_asset="fluent-bit-browser-experimental-$flb_tag"
+gh release download "$flb_tag" --repo fluent/fluent-bit \
+  --pattern "$flb_asset.tar.gz" --pattern "$flb_asset.tar.gz.sha256" \
+  --pattern "$flb_asset.json"
+sha256sum -c "$flb_asset.tar.gz.sha256"
+mkdir -p "public/wasm/$flb_tag"
+tar -xzf "$flb_asset.tar.gz" --strip-components=1 -C "public/wasm/$flb_tag"
+(cd "public/wasm/$flb_tag" && sha256sum -c SHA256SUMS)
+```
+
+Import `/wasm/v5.2.0/fluent-bit.js` in Studio, keeping the runtime, WASM and both
+worker scripts beside it. Preserve the HTTPS, COOP/COEP, MIME and CSP settings
+above. Use immutable caching for the versioned directory. Published archives
+remain experimental and do not imply a production support guarantee.
+
 ## Typed scripting processor
 
 The default browser artifact includes the `fts` processor using portable Lua 5.4.
@@ -203,7 +357,7 @@ Passing Chromium tests alone is not a claim that all these gates are complete.
 
 The Emscripten 6.0.9 migration passes the optimized/ASan SDK and demo suites.
 The Chrome 151 worker-retention failure is covered by repeated startup fault tests
-against the first and fourth workers. Sequential bootstrap alone was insufficient
+against the first and last workers. Sequential bootstrap alone was insufficient
 in later runs. Failed startup now requests cooperative child shutdown before
 terminating the parent, with a 250 ms fallback for an unresponsive child. Optional ASan
 `detect_stack_use_after_return=1` still fails during the SDK's pthread `munmap`

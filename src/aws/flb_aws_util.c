@@ -543,6 +543,15 @@ struct flb_http_client *request_do(struct flb_aws_client *aws_client,
         }
     }
 
+    if (aws_client->host_header != NULL) {
+        flb_http_remove_header(c, "Host", 4);
+        ret = flb_http_add_header(c, "Host", 4, aws_client->host_header,
+                                  strlen(aws_client->host_header));
+        if (ret < 0) {
+            goto error;
+        }
+    }
+
     if (aws_client->has_auth) {
         if (aws_client->s3_mode == S3_MODE_NONE) {
             normalize_uri = FLB_TRUE;

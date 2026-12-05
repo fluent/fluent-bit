@@ -1,9 +1,11 @@
 /* -*- Mode: C; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
 #include <fluent-bit.h>
+#include <fluent-bit/aws/flb_aws_compress.h>
 #include <fluent-bit/flb_time.h>
 #include <cfl/cfl_atomic.h>
 #include "../../plugins/out_s3/s3.h"
 #include "../../plugins/out_s3/s3_store.h"
+#define TEST_FINI flb_s3_test_env_reset()
 #include "flb_tests_runtime.h"
 #include "../include/flb_tests_tmpdir.h"
 #include <errno.h>
@@ -23,6 +25,7 @@
 #define S3_TEST_WAIT_STEP_MS      10
 #define S3_TEST_WAIT_TIMEOUT_MS 5000
 #define S3_TEST_STARTUP_FILE_COUNT (CIO_MAX_CHUNKS_UP + 2)
+#define S3_TEST_CA_FILE FLB_TESTS_DATA_PATH "/data/tls/ca_certificate.pem"
 
 /* not a real error code, but tests that the code can respond to any error */
 #define ERROR_ACCESS_DENIED "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
@@ -44,6 +47,72 @@ static struct flb_s3 *get_s3_context(flb_ctx_t *ctx)
     ins = mk_list_entry_first(&ctx->config->outputs,
                               struct flb_output_instance, _head);
     return ins->context;
+}
+
+static void flb_test_s3_hostname_verification_propagates(void)
+{
+    flb_ctx_t *ctx;
+    struct flb_s3 *s3;
+    int in_ffd;
+    int out_ffd;
+    int ret;
+    int verify_hostname;
+
+    setenv("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+
+    for (verify_hostname = FLB_FALSE; verify_hostname <= FLB_TRUE; verify_hostname++) {
+        ctx = flb_create();
+        TEST_CHECK(ctx != NULL);
+        if (ctx == NULL) {
+            break;
+        }
+
+        in_ffd = flb_input(ctx, (char *) "lib", NULL);
+        TEST_CHECK(in_ffd >= 0);
+        flb_input_set(ctx, in_ffd, "tag", "test", NULL);
+
+        out_ffd = flb_output(ctx, (char *) "s3", NULL);
+        TEST_CHECK(out_ffd >= 0);
+        flb_output_set(ctx, out_ffd, "match", "*", NULL);
+        flb_output_set(ctx, out_ffd, "region", "us-west-2", NULL);
+        flb_output_set(ctx, out_ffd, "bucket", "fluent", NULL);
+        flb_output_set(ctx, out_ffd, "authorization_endpoint_url",
+                       "https://localhost:1443/authorize", NULL);
+        flb_output_set(ctx, out_ffd, "tls.ca_file", S3_TEST_CA_FILE, NULL);
+        if (verify_hostname == FLB_TRUE) {
+            flb_output_set(ctx, out_ffd, "tls.verify_hostname", "on", NULL);
+        }
+
+        ret = flb_start(ctx);
+        TEST_CHECK(ret == 0);
+        if (ret == 0) {
+            s3 = get_s3_context(ctx);
+            TEST_CHECK(s3 != NULL);
+            if (s3 != NULL) {
+                TEST_CHECK(s3->client_tls != NULL);
+                TEST_CHECK(s3->provider_tls != NULL);
+                TEST_CHECK(s3->authorization_endpoint_tls_context != NULL);
+                if (s3->client_tls != NULL && s3->provider_tls != NULL) {
+                    TEST_CHECK(s3->client_tls->verify_hostname == verify_hostname);
+                    TEST_CHECK(s3->provider_tls->verify_hostname == verify_hostname);
+                }
+                if (s3->authorization_endpoint_tls_context != NULL) {
+                    TEST_CHECK(s3->authorization_endpoint_tls_context->verify == FLB_TRUE);
+                    TEST_CHECK(s3->authorization_endpoint_tls_context->verify_hostname ==
+                               FLB_TRUE);
+                    TEST_CHECK(s3->authorization_endpoint_tls_context->ca_file != NULL);
+                    if (s3->authorization_endpoint_tls_context->ca_file != NULL) {
+                        TEST_CHECK(strcmp(s3->authorization_endpoint_tls_context->ca_file,
+                                          S3_TEST_CA_FILE) == 0);
+                    }
+                }
+            }
+            flb_stop(ctx);
+        }
+        flb_destroy(ctx);
+    }
+
+    unsetenv("FLB_S3_PLUGIN_UNDER_TEST");
 }
 
 static int count_files_recursive(const char *path)
@@ -152,7 +221,7 @@ static int get_s3_call_count(const char *api)
     char *value;
 
     snprintf(name, sizeof(name), "TEST_%s_CALL_COUNT", api);
-    value = getenv(name);
+    value = flb_s3_test_env_get(name);
 
     return value ? atoi(value) : 0;
 }
@@ -445,7 +514,7 @@ void flb_test_s3_multipart_success(void)
     }
 
     /* mocks calls- signals that we are in test mode */
-    setenv("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
 
     ctx = flb_create();
 
@@ -469,18 +538,18 @@ void flb_test_s3_multipart_success(void)
 
     wait_for_s3_call_count("CompleteMultipartUpload", 1);
 
-    call_count_str = getenv("TEST_CompleteMultipartUpload_CALL_COUNT");
+    call_count_str = flb_s3_test_env_get("TEST_CompleteMultipartUpload_CALL_COUNT");
     call_count = call_count_str ? atoi(call_count_str) : 0;
     TEST_CHECK_(call_count == 1,
                 "Expected 1 CompleteMultipartUpload call, got %d", call_count);
 
     flb_stop(ctx);
     flb_destroy(ctx);
-    unsetenv("FLB_S3_PLUGIN_UNDER_TEST");
-    unsetenv("TEST_CreateMultipartUpload_CALL_COUNT");
-    unsetenv("TEST_UploadPart_CALL_COUNT");
-    unsetenv("TEST_CompleteMultipartUpload_CALL_COUNT");
-    unsetenv("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_s3_test_env_unset("TEST_CreateMultipartUpload_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_UploadPart_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_CompleteMultipartUpload_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
     flb_free(store_dir);
 }
 
@@ -494,7 +563,7 @@ void flb_test_s3_putobject_success(void)
     int call_count;
 
     /* mocks calls- signals that we are in test mode */
-    setenv("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
 
     ctx = flb_create();
 
@@ -520,15 +589,15 @@ void flb_test_s3_putobject_success(void)
 
     wait_for_s3_call_count("PutObject", 1);
 
-    call_count_str = getenv("TEST_PutObject_CALL_COUNT");
+    call_count_str = flb_s3_test_env_get("TEST_PutObject_CALL_COUNT");
     call_count = call_count_str ? atoi(call_count_str) : 0;
     TEST_CHECK_(call_count == 1,
                 "Expected 1 PutObject call, got %d", call_count);
 
     flb_stop(ctx);
     flb_destroy(ctx);
-    unsetenv("FLB_S3_PLUGIN_UNDER_TEST");
-    unsetenv("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
 }
 
 void flb_test_s3_putobject_error(void)
@@ -548,8 +617,8 @@ void flb_test_s3_putobject_error(void)
     }
 
     /* mocks calls- signals that we are in test mode */
-    setenv("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
-    setenv("TEST_PUT_OBJECT_ERROR", ERROR_ACCESS_DENIED, 1);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    flb_s3_test_env_set("TEST_PUT_OBJECT_ERROR", ERROR_ACCESS_DENIED, 1);
 
     ctx = flb_create();
 
@@ -576,16 +645,16 @@ void flb_test_s3_putobject_error(void)
 
     wait_for_s3_call_count("PutObject", 1);
 
-    call_count_str = getenv("TEST_PutObject_CALL_COUNT");
+    call_count_str = flb_s3_test_env_get("TEST_PutObject_CALL_COUNT");
     call_count = call_count_str ? atoi(call_count_str) : 0;
     TEST_CHECK_(call_count >= 1,
                 "Expected >= 1 PutObject calls, got %d", call_count);
 
     flb_stop(ctx);
     flb_destroy(ctx);
-    unsetenv("FLB_S3_PLUGIN_UNDER_TEST");
-    unsetenv("TEST_PUT_OBJECT_ERROR");
-    unsetenv("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_s3_test_env_unset("TEST_PUT_OBJECT_ERROR");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
     flb_free(store_dir);
 
 }
@@ -608,8 +677,8 @@ void flb_test_s3_create_upload_error(void)
     }
 
     /* mocks calls- signals that we are in test mode */
-    setenv("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
-    setenv("TEST_CREATE_MULTIPART_UPLOAD_ERROR", ERROR_ACCESS_DENIED, 1);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    flb_s3_test_env_set("TEST_CREATE_MULTIPART_UPLOAD_ERROR", ERROR_ACCESS_DENIED, 1);
 
     ctx = flb_create();
 
@@ -639,7 +708,7 @@ void flb_test_s3_create_upload_error(void)
     wait_for_s3_call_count("CreateMultipartUpload", 2);
     wait_for_file_count_at_most(s3_ctx->stream_active->path, 0);
 
-    call_count_str = getenv("TEST_CreateMultipartUpload_CALL_COUNT");
+    call_count_str = flb_s3_test_env_get("TEST_CreateMultipartUpload_CALL_COUNT");
     call_count = call_count_str ? atoi(call_count_str) : 0;
     TEST_CHECK_(call_count == 2,
                 "Expected CreateMultipartUpload to stop after two attempts, got %d",
@@ -647,19 +716,19 @@ void flb_test_s3_create_upload_error(void)
     TEST_CHECK_(count_files_recursive(s3_ctx->stream_active->path) == 0,
                 "Expected retry-exhausted chunk to be deleted");
 
-    call_count_str = getenv("TEST_UploadPart_CALL_COUNT");
+    call_count_str = flb_s3_test_env_get("TEST_UploadPart_CALL_COUNT");
     call_count = call_count_str ? atoi(call_count_str) : 0;
     TEST_CHECK_(call_count == 0,
                 "Expected 0 UploadPart calls, got %d", call_count);
 
     flb_stop(ctx);
     flb_destroy(ctx);
-    unsetenv("FLB_S3_PLUGIN_UNDER_TEST");
-    unsetenv("TEST_CREATE_MULTIPART_UPLOAD_ERROR");
-    unsetenv("TEST_CreateMultipartUpload_CALL_COUNT");
-    unsetenv("TEST_UploadPart_CALL_COUNT");
-    unsetenv("TEST_CompleteMultipartUpload_CALL_COUNT");
-    unsetenv("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_s3_test_env_unset("TEST_CREATE_MULTIPART_UPLOAD_ERROR");
+    flb_s3_test_env_unset("TEST_CreateMultipartUpload_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_UploadPart_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_CompleteMultipartUpload_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
     flb_free(store_dir);
 }
 
@@ -680,8 +749,8 @@ void flb_test_s3_upload_part_error(void)
     }
 
     /* mocks calls- signals that we are in test mode */
-    setenv("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
-    setenv("TEST_UPLOAD_PART_ERROR", ERROR_ACCESS_DENIED, 1);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    flb_s3_test_env_set("TEST_UPLOAD_PART_ERROR", ERROR_ACCESS_DENIED, 1);
 
     ctx = flb_create();
 
@@ -705,24 +774,24 @@ void flb_test_s3_upload_part_error(void)
 
     wait_for_s3_call_count("UploadPart", 1);
 
-    call_count_str = getenv("TEST_UploadPart_CALL_COUNT");
+    call_count_str = flb_s3_test_env_get("TEST_UploadPart_CALL_COUNT");
     call_count = call_count_str ? atoi(call_count_str) : 0;
     TEST_CHECK_(call_count >= 1,
                 "Expected >= 1 UploadPart calls, got %d", call_count);
 
-    call_count_str = getenv("TEST_CompleteMultipartUpload_CALL_COUNT");
+    call_count_str = flb_s3_test_env_get("TEST_CompleteMultipartUpload_CALL_COUNT");
     call_count = call_count_str ? atoi(call_count_str) : 0;
     TEST_CHECK_(call_count == 0,
                 "Expected 0 CompleteMultipartUpload calls, got %d", call_count);
 
     flb_stop(ctx);
     flb_destroy(ctx);
-    unsetenv("FLB_S3_PLUGIN_UNDER_TEST");
-    unsetenv("TEST_UPLOAD_PART_ERROR");
-    unsetenv("TEST_CreateMultipartUpload_CALL_COUNT");
-    unsetenv("TEST_UploadPart_CALL_COUNT");
-    unsetenv("TEST_CompleteMultipartUpload_CALL_COUNT");
-    unsetenv("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_s3_test_env_unset("TEST_UPLOAD_PART_ERROR");
+    flb_s3_test_env_unset("TEST_CreateMultipartUpload_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_UploadPart_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_CompleteMultipartUpload_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
     flb_free(store_dir);
 }
 
@@ -744,8 +813,8 @@ void flb_test_s3_complete_upload_error(void)
     }
 
     /* mocks calls- signals that we are in test mode */
-    setenv("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
-    setenv("TEST_COMPLETE_MULTIPART_UPLOAD_ERROR", ERROR_ACCESS_DENIED, 1);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    flb_s3_test_env_set("TEST_COMPLETE_MULTIPART_UPLOAD_ERROR", ERROR_ACCESS_DENIED, 1);
 
     ctx = flb_create();
 
@@ -772,7 +841,7 @@ void flb_test_s3_complete_upload_error(void)
 
     wait_for_s3_call_count("CompleteMultipartUpload", 2);
 
-    call_count_str = getenv("TEST_CompleteMultipartUpload_CALL_COUNT");
+    call_count_str = flb_s3_test_env_get("TEST_CompleteMultipartUpload_CALL_COUNT");
     call_count = call_count_str ? atoi(call_count_str) : 0;
     TEST_CHECK_(call_count >= 2,
                 "Expected >= 2 CompleteMultipartUpload calls (retried), got %d",
@@ -784,12 +853,12 @@ void flb_test_s3_complete_upload_error(void)
 
     flb_stop(ctx);
     flb_destroy(ctx);
-    unsetenv("FLB_S3_PLUGIN_UNDER_TEST");
-    unsetenv("TEST_COMPLETE_MULTIPART_UPLOAD_ERROR");
-    unsetenv("TEST_CreateMultipartUpload_CALL_COUNT");
-    unsetenv("TEST_UploadPart_CALL_COUNT");
-    unsetenv("TEST_CompleteMultipartUpload_CALL_COUNT");
-    unsetenv("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_s3_test_env_unset("TEST_COMPLETE_MULTIPART_UPLOAD_ERROR");
+    flb_s3_test_env_unset("TEST_CreateMultipartUpload_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_UploadPart_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_CompleteMultipartUpload_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
     flb_free(store_dir);
 }
 
@@ -808,8 +877,8 @@ void flb_test_s3_ordered_retry_uses_backoff_deadline(void)
         return;
     }
 
-    setenv("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
-    setenv("TEST_UPLOAD_PART_ERROR", ERROR_ACCESS_DENIED, 1);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    flb_s3_test_env_set("TEST_UPLOAD_PART_ERROR", ERROR_ACCESS_DENIED, 1);
 
     ctx = flb_create();
     in_ffd = flb_input(ctx, (char *) "lib", NULL);
@@ -844,10 +913,10 @@ void flb_test_s3_ordered_retry_uses_backoff_deadline(void)
     if (ret != 0) {
         flb_stop(ctx);
         flb_destroy(ctx);
-        unsetenv("FLB_S3_PLUGIN_UNDER_TEST");
-        unsetenv("TEST_UPLOAD_PART_ERROR");
-        unsetenv("TEST_CreateMultipartUpload_CALL_COUNT");
-        unsetenv("TEST_UploadPart_CALL_COUNT");
+        flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+        flb_s3_test_env_unset("TEST_UPLOAD_PART_ERROR");
+        flb_s3_test_env_unset("TEST_CreateMultipartUpload_CALL_COUNT");
+        flb_s3_test_env_unset("TEST_UploadPart_CALL_COUNT");
         flb_free(store_dir);
         return;
     }
@@ -875,10 +944,10 @@ void flb_test_s3_ordered_retry_uses_backoff_deadline(void)
     flb_stop(ctx);
     flb_destroy(ctx);
 
-    unsetenv("FLB_S3_PLUGIN_UNDER_TEST");
-    unsetenv("TEST_UPLOAD_PART_ERROR");
-    unsetenv("TEST_CreateMultipartUpload_CALL_COUNT");
-    unsetenv("TEST_UploadPart_CALL_COUNT");
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_s3_test_env_unset("TEST_UPLOAD_PART_ERROR");
+    flb_s3_test_env_unset("TEST_CreateMultipartUpload_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_UploadPart_CALL_COUNT");
     flb_free(store_dir);
 }
 
@@ -899,9 +968,9 @@ void flb_test_s3_ordered_timer_isolates_tag_backoff(void)
         return;
     }
 
-    setenv("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
-    setenv("TEST_RECORD_S3_URIS", "true", 1);
-    setenv("TEST_PUT_OBJECT_ERROR_TAG", "oldest", 1);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    flb_s3_test_env_set("TEST_RECORD_S3_URIS", "true", 1);
+    flb_s3_test_env_set("TEST_PUT_OBJECT_ERROR_TAG", "oldest", 1);
 
     ctx = flb_create();
     for (index = 0; index < 2; index++) {
@@ -935,7 +1004,7 @@ void flb_test_s3_ordered_timer_isolates_tag_backoff(void)
 
     s3_ctx = get_s3_context(ctx);
     TEST_CHECK(s3_ctx != NULL);
-    setenv("TEST_PUT_OBJECT_ERROR", ERROR_ACCESS_DENIED, 1);
+    flb_s3_test_env_set("TEST_PUT_OBJECT_ERROR", ERROR_ACCESS_DENIED, 1);
     ret = prepare_s3_ordered_files(s3_ctx);
     TEST_CHECK_(ret == 0, "Expected both ordered chunks to be created");
     if (ret != 0) {
@@ -949,18 +1018,18 @@ void flb_test_s3_ordered_timer_isolates_tag_backoff(void)
                 get_s3_call_count("PutObject"));
     TEST_CHECK_(s3_ctx->retry_time == 0,
                 "Expected the healthy upload to preserve the global retry reset behavior");
-    uri = getenv("TEST_PutObject_URI_1");
+    uri = flb_s3_test_env_get("TEST_PutObject_URI_1");
     TEST_CHECK_(uri != NULL && strcmp(uri, "/fluent/queue/oldest") == 0,
                 "Expected oldest timed-out chunk first, got %s",
                 uri ? uri : "(null)");
-    uri = getenv("TEST_PutObject_URI_2");
+    uri = flb_s3_test_env_get("TEST_PutObject_URI_2");
     TEST_CHECK_(uri != NULL && strcmp(uri, "/fluent/queue/later") == 0,
                 "Expected healthy tag during oldest tag's backoff, got %s",
                 uri ? uri : "(null)");
 
-    unsetenv("TEST_PUT_OBJECT_ERROR");
+    flb_s3_test_env_unset("TEST_PUT_OBJECT_ERROR");
     wait_for_s3_call_count("PutObject", 3);
-    uri = getenv("TEST_PutObject_URI_3");
+    uri = flb_s3_test_env_get("TEST_PutObject_URI_3");
     TEST_CHECK_(uri != NULL && strcmp(uri, "/fluent/queue/oldest") == 0,
                 "Expected failed tag to retry at its deadline, got %s",
                 uri ? uri : "(null)");
@@ -969,14 +1038,14 @@ cleanup:
     flb_stop(ctx);
     flb_destroy(ctx);
 
-    unsetenv("FLB_S3_PLUGIN_UNDER_TEST");
-    unsetenv("TEST_PUT_OBJECT_ERROR");
-    unsetenv("TEST_PUT_OBJECT_ERROR_TAG");
-    unsetenv("TEST_RECORD_S3_URIS");
-    unsetenv("TEST_PutObject_CALL_COUNT");
-    unsetenv("TEST_PutObject_URI_1");
-    unsetenv("TEST_PutObject_URI_2");
-    unsetenv("TEST_PutObject_URI_3");
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_s3_test_env_unset("TEST_PUT_OBJECT_ERROR");
+    flb_s3_test_env_unset("TEST_PUT_OBJECT_ERROR_TAG");
+    flb_s3_test_env_unset("TEST_RECORD_S3_URIS");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_PutObject_URI_1");
+    flb_s3_test_env_unset("TEST_PutObject_URI_2");
+    flb_s3_test_env_unset("TEST_PutObject_URI_3");
     flb_free(store_dir);
 }
 
@@ -995,7 +1064,7 @@ void flb_test_s3_ordered_construct_error_exhausts_chunk(void)
         return;
     }
 
-    setenv("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
 
     ctx = flb_create();
     in_ffd = flb_input(ctx, (char *) "lib", NULL);
@@ -1022,7 +1091,7 @@ void flb_test_s3_ordered_construct_error_exhausts_chunk(void)
     TEST_CHECK(ret >= 0);
     s3_ctx = get_s3_context(ctx);
     TEST_CHECK(s3_ctx != NULL);
-    setenv("TEST_CONSTRUCT_REQUEST_BUFFER_ERROR", "true", 1);
+    flb_s3_test_env_set("TEST_CONSTRUCT_REQUEST_BUFFER_ERROR", "true", 1);
     ret = wait_for_s3_file_create_time(s3_ctx, "construct-error", 15,
                                        time(NULL) - 61, NULL, 0);
     TEST_CHECK_(ret == 0, "Expected construct-error chunk to be created");
@@ -1044,12 +1113,12 @@ void flb_test_s3_ordered_construct_error_exhausts_chunk(void)
                 "Expected retry delay to reset after terminal cleanup");
 
 cleanup:
-    unsetenv("TEST_CONSTRUCT_REQUEST_BUFFER_ERROR");
+    flb_s3_test_env_unset("TEST_CONSTRUCT_REQUEST_BUFFER_ERROR");
     flb_stop(ctx);
     flb_destroy(ctx);
 
-    unsetenv("FLB_S3_PLUGIN_UNDER_TEST");
-    unsetenv("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
     flb_free(store_dir);
 }
 
@@ -1070,8 +1139,8 @@ void flb_test_s3_ordered_backoff_does_not_starve_completion(void)
         return;
     }
 
-    setenv("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
-    setenv("TEST_COMPLETE_MULTIPART_UPLOAD_ERROR", ERROR_ACCESS_DENIED, 1);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    flb_s3_test_env_set("TEST_COMPLETE_MULTIPART_UPLOAD_ERROR", ERROR_ACCESS_DENIED, 1);
 
     ctx = flb_create();
     for (index = 0; index < 2; index++) {
@@ -1123,7 +1192,7 @@ void flb_test_s3_ordered_backoff_does_not_starve_completion(void)
         goto cleanup;
     }
     s3_file->create_time = time(NULL) - 61;
-    setenv("TEST_CREATE_MULTIPART_UPLOAD_ERROR", ERROR_ACCESS_DENIED, 1);
+    flb_s3_test_env_set("TEST_CREATE_MULTIPART_UPLOAD_ERROR", ERROR_ACCESS_DENIED, 1);
     ret = flb_lib_push(ctx, input_fds[1], (char *) JSON_TD,
                        (int) sizeof(JSON_TD) - 1);
     TEST_CHECK(ret >= 0);
@@ -1134,16 +1203,16 @@ void flb_test_s3_ordered_backoff_does_not_starve_completion(void)
                 "Expected pending completion to run while queue head was backing off");
 
 cleanup:
-    unsetenv("TEST_CREATE_MULTIPART_UPLOAD_ERROR");
-    unsetenv("TEST_COMPLETE_MULTIPART_UPLOAD_ERROR");
+    flb_s3_test_env_unset("TEST_CREATE_MULTIPART_UPLOAD_ERROR");
+    flb_s3_test_env_unset("TEST_COMPLETE_MULTIPART_UPLOAD_ERROR");
     flb_stop(ctx);
     flb_destroy(ctx);
 
-    unsetenv("FLB_S3_PLUGIN_UNDER_TEST");
-    unsetenv("TEST_CreateMultipartUpload_CALL_COUNT");
-    unsetenv("TEST_UploadPart_CALL_COUNT");
-    unsetenv("TEST_CompleteMultipartUpload_CALL_COUNT");
-    unsetenv("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_s3_test_env_unset("TEST_CreateMultipartUpload_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_UploadPart_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_CompleteMultipartUpload_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
     flb_free(store_dir);
 }
 
@@ -1164,8 +1233,8 @@ void flb_test_s3_ordered_shared_upload_retries_safely(void)
         return;
     }
 
-    setenv("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
-    setenv("TEST_UPLOAD_PART_ERROR", ERROR_ACCESS_DENIED, 1);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    flb_s3_test_env_set("TEST_UPLOAD_PART_ERROR", ERROR_ACCESS_DENIED, 1);
 
     ctx = flb_create();
     in_ffd = flb_input(ctx, (char *) "lib", NULL);
@@ -1247,12 +1316,12 @@ cleanup:
     flb_stop(ctx);
     flb_destroy(ctx);
 
-    unsetenv("FLB_S3_PLUGIN_UNDER_TEST");
-    unsetenv("TEST_UPLOAD_PART_ERROR");
-    unsetenv("TEST_CreateMultipartUpload_CALL_COUNT");
-    unsetenv("TEST_UploadPart_CALL_COUNT");
-    unsetenv("TEST_CompleteMultipartUpload_CALL_COUNT");
-    unsetenv("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_s3_test_env_unset("TEST_UPLOAD_PART_ERROR");
+    flb_s3_test_env_unset("TEST_CreateMultipartUpload_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_UploadPart_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_CompleteMultipartUpload_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
     flb_free(store_dir);
 }
 
@@ -1266,7 +1335,7 @@ void flb_test_s3_compression_gzip(void)
     int call_count;
 
     /* mocks calls- signals that we are in test mode */
-    setenv("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
 
     ctx = flb_create();
 
@@ -1290,18 +1359,18 @@ void flb_test_s3_compression_gzip(void)
 
     wait_for_s3_call_count("CompleteMultipartUpload", 1);
 
-    call_count_str = getenv("TEST_CompleteMultipartUpload_CALL_COUNT");
+    call_count_str = flb_s3_test_env_get("TEST_CompleteMultipartUpload_CALL_COUNT");
     call_count = call_count_str ? atoi(call_count_str) : 0;
     TEST_CHECK_(call_count == 1,
                 "Expected 1 CompleteMultipartUpload call, got %d", call_count);
 
     flb_stop(ctx);
     flb_destroy(ctx);
-    unsetenv("FLB_S3_PLUGIN_UNDER_TEST");
-    unsetenv("TEST_CreateMultipartUpload_CALL_COUNT");
-    unsetenv("TEST_UploadPart_CALL_COUNT");
-    unsetenv("TEST_CompleteMultipartUpload_CALL_COUNT");
-    unsetenv("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_s3_test_env_unset("TEST_CreateMultipartUpload_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_UploadPart_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_CompleteMultipartUpload_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
 }
 
 void flb_test_s3_compression_gzip_putobject(void)
@@ -1314,7 +1383,7 @@ void flb_test_s3_compression_gzip_putobject(void)
     int call_count;
 
     /* mocks calls- signals that we are in test mode */
-    setenv("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
 
     ctx = flb_create();
 
@@ -1340,15 +1409,15 @@ void flb_test_s3_compression_gzip_putobject(void)
 
     wait_for_s3_call_count("PutObject", 1);
 
-    call_count_str = getenv("TEST_PutObject_CALL_COUNT");
+    call_count_str = flb_s3_test_env_get("TEST_PutObject_CALL_COUNT");
     call_count = call_count_str ? atoi(call_count_str) : 0;
     TEST_CHECK_(call_count == 1,
                 "Expected 1 PutObject call, got %d", call_count);
 
     flb_stop(ctx);
     flb_destroy(ctx);
-    unsetenv("FLB_S3_PLUGIN_UNDER_TEST");
-    unsetenv("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
 }
 
 void flb_test_s3_compression_zstd(void)
@@ -1361,7 +1430,7 @@ void flb_test_s3_compression_zstd(void)
     int call_count;
 
     /* mocks calls- signals that we are in test mode */
-    setenv("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
 
     ctx = flb_create();
 
@@ -1385,18 +1454,18 @@ void flb_test_s3_compression_zstd(void)
 
     wait_for_s3_call_count("CompleteMultipartUpload", 1);
 
-    call_count_str = getenv("TEST_CompleteMultipartUpload_CALL_COUNT");
+    call_count_str = flb_s3_test_env_get("TEST_CompleteMultipartUpload_CALL_COUNT");
     call_count = call_count_str ? atoi(call_count_str) : 0;
     TEST_CHECK_(call_count == 1,
                 "Expected 1 CompleteMultipartUpload call, got %d", call_count);
 
     flb_stop(ctx);
     flb_destroy(ctx);
-    unsetenv("FLB_S3_PLUGIN_UNDER_TEST");
-    unsetenv("TEST_CreateMultipartUpload_CALL_COUNT");
-    unsetenv("TEST_UploadPart_CALL_COUNT");
-    unsetenv("TEST_CompleteMultipartUpload_CALL_COUNT");
-    unsetenv("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_s3_test_env_unset("TEST_CreateMultipartUpload_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_UploadPart_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_CompleteMultipartUpload_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
 }
 
 void flb_test_s3_compression_zstd_putobject(void)
@@ -1409,7 +1478,7 @@ void flb_test_s3_compression_zstd_putobject(void)
     int call_count;
 
     /* mocks calls- signals that we are in test mode */
-    setenv("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
 
     ctx = flb_create();
 
@@ -1435,15 +1504,15 @@ void flb_test_s3_compression_zstd_putobject(void)
 
     wait_for_s3_call_count("PutObject", 1);
 
-    call_count_str = getenv("TEST_PutObject_CALL_COUNT");
+    call_count_str = flb_s3_test_env_get("TEST_PutObject_CALL_COUNT");
     call_count = call_count_str ? atoi(call_count_str) : 0;
     TEST_CHECK_(call_count == 1,
                 "Expected 1 PutObject call, got %d", call_count);
 
     flb_stop(ctx);
     flb_destroy(ctx);
-    unsetenv("FLB_S3_PLUGIN_UNDER_TEST");
-    unsetenv("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
 }
 
 void flb_test_s3_compression_snappy(void)
@@ -1456,7 +1525,7 @@ void flb_test_s3_compression_snappy(void)
     int call_count;
 
     /* mocks calls- signals that we are in test mode */
-    setenv("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
 
     ctx = flb_create();
 
@@ -1480,18 +1549,18 @@ void flb_test_s3_compression_snappy(void)
 
     wait_for_s3_call_count("CompleteMultipartUpload", 1);
 
-    call_count_str = getenv("TEST_CompleteMultipartUpload_CALL_COUNT");
+    call_count_str = flb_s3_test_env_get("TEST_CompleteMultipartUpload_CALL_COUNT");
     call_count = call_count_str ? atoi(call_count_str) : 0;
     TEST_CHECK_(call_count == 1,
                 "Expected 1 CompleteMultipartUpload call, got %d", call_count);
 
     flb_stop(ctx);
     flb_destroy(ctx);
-    unsetenv("FLB_S3_PLUGIN_UNDER_TEST");
-    unsetenv("TEST_CreateMultipartUpload_CALL_COUNT");
-    unsetenv("TEST_UploadPart_CALL_COUNT");
-    unsetenv("TEST_CompleteMultipartUpload_CALL_COUNT");
-    unsetenv("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_s3_test_env_unset("TEST_CreateMultipartUpload_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_UploadPart_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_CompleteMultipartUpload_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
 }
 
 void flb_test_s3_compression_snappy_putobject(void)
@@ -1504,7 +1573,7 @@ void flb_test_s3_compression_snappy_putobject(void)
     int call_count;
 
     /* mocks calls- signals that we are in test mode */
-    setenv("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
 
     ctx = flb_create();
 
@@ -1530,15 +1599,15 @@ void flb_test_s3_compression_snappy_putobject(void)
 
     wait_for_s3_call_count("PutObject", 1);
 
-    call_count_str = getenv("TEST_PutObject_CALL_COUNT");
+    call_count_str = flb_s3_test_env_get("TEST_PutObject_CALL_COUNT");
     call_count = call_count_str ? atoi(call_count_str) : 0;
     TEST_CHECK_(call_count == 1,
                 "Expected 1 PutObject call, got %d", call_count);
 
     flb_stop(ctx);
     flb_destroy(ctx);
-    unsetenv("FLB_S3_PLUGIN_UNDER_TEST");
-    unsetenv("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
 }
 
 void flb_test_s3_preserve_data_ordering(void)
@@ -1557,7 +1626,7 @@ void flb_test_s3_preserve_data_ordering(void)
         return;
     }
 
-    setenv("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
 
     ctx = flb_create();
 
@@ -1584,15 +1653,15 @@ void flb_test_s3_preserve_data_ordering(void)
 
     wait_for_s3_call_count("PutObject", 1);
 
-    call_count_str = getenv("TEST_PutObject_CALL_COUNT");
+    call_count_str = flb_s3_test_env_get("TEST_PutObject_CALL_COUNT");
     call_count = call_count_str ? atoi(call_count_str) : 0;
     TEST_CHECK_(call_count == 1,
                 "Expected 1 PutObject call, got %d", call_count);
 
     flb_stop(ctx);
     flb_destroy(ctx);
-    unsetenv("FLB_S3_PLUGIN_UNDER_TEST");
-    unsetenv("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
     flb_free(store_dir);
 }
 
@@ -1617,8 +1686,8 @@ void flb_test_s3_putobject_retry_limit_semantics(void)
     }
 
     /* Use mocks without flush bypass so the plugin's internal retry runs */
-    setenv("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
-    setenv("TEST_PUT_OBJECT_ERROR", ERROR_ACCESS_DENIED, 1);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    flb_s3_test_env_set("TEST_PUT_OBJECT_ERROR", ERROR_ACCESS_DENIED, 1);
 
     ctx = flb_create();
 
@@ -1641,7 +1710,7 @@ void flb_test_s3_putobject_retry_limit_semantics(void)
     TEST_CHECK(ret == 0);
 
     /* Reset counter after startup so we only count test-driven attempts */
-    unsetenv("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
 
     /* Wait until the initial attempt and one retry have run. */
     flb_lib_push(ctx, in_ffd, (char *) JSON_TD, (int) sizeof(JSON_TD) - 1);
@@ -1650,7 +1719,7 @@ void flb_test_s3_putobject_retry_limit_semantics(void)
     flb_stop(ctx);
     flb_destroy(ctx);
 
-    call_count_str = getenv("TEST_PutObject_CALL_COUNT");
+    call_count_str = flb_s3_test_env_get("TEST_PutObject_CALL_COUNT");
     call_count = call_count_str ? atoi(call_count_str) : 0;
 
     /* retry_limit=1: 1 initial attempt + 1 retry = 2 PutObject calls */
@@ -1658,9 +1727,9 @@ void flb_test_s3_putobject_retry_limit_semantics(void)
                 "Expected 2 PutObject calls (1 attempt + 1 retry), got %d",
                 call_count);
 
-    unsetenv("FLB_S3_PLUGIN_UNDER_TEST");
-    unsetenv("TEST_PUT_OBJECT_ERROR");
-    unsetenv("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_s3_test_env_unset("TEST_PUT_OBJECT_ERROR");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
     flb_free(store_dir);
 }
 
@@ -1683,8 +1752,8 @@ void flb_test_s3_default_retry_limit(void)
         return;
     }
 
-    setenv("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
-    setenv("TEST_PUT_OBJECT_ERROR", ERROR_ACCESS_DENIED, 1);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    flb_s3_test_env_set("TEST_PUT_OBJECT_ERROR", ERROR_ACCESS_DENIED, 1);
 
     ctx = flb_create();
 
@@ -1706,7 +1775,7 @@ void flb_test_s3_default_retry_limit(void)
     ret = flb_start(ctx);
     TEST_CHECK(ret == 0);
 
-    unsetenv("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
 
     /* Wait for the initial attempt and all five default retries. */
     flb_lib_push(ctx, in_ffd, (char *) JSON_TD, (int) sizeof(JSON_TD) - 1);
@@ -1715,16 +1784,16 @@ void flb_test_s3_default_retry_limit(void)
     flb_stop(ctx);
     flb_destroy(ctx);
 
-    call_count_str = getenv("TEST_PutObject_CALL_COUNT");
+    call_count_str = flb_s3_test_env_get("TEST_PutObject_CALL_COUNT");
     call_count = call_count_str ? atoi(call_count_str) : 0;
 
     TEST_CHECK_(call_count == 6,
                 "Expected 6 PutObject calls (default retry_limit=5), got %d",
                 call_count);
 
-    unsetenv("FLB_S3_PLUGIN_UNDER_TEST");
-    unsetenv("TEST_PUT_OBJECT_ERROR");
-    unsetenv("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_s3_test_env_unset("TEST_PUT_OBJECT_ERROR");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
     flb_free(store_dir);
 }
 
@@ -1747,8 +1816,8 @@ void flb_test_s3_default_retry_exhausted_action_quarantine(void)
     snprintf(quarantine_dir, sizeof(quarantine_dir),
              "%s/fluent/quarantine", store_dir);
 
-    setenv("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
-    setenv("TEST_PUT_OBJECT_ERROR", ERROR_ACCESS_DENIED, 1);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    flb_s3_test_env_set("TEST_PUT_OBJECT_ERROR", ERROR_ACCESS_DENIED, 1);
 
     ctx = flb_create();
 
@@ -1771,7 +1840,7 @@ void flb_test_s3_default_retry_exhausted_action_quarantine(void)
     ret = flb_start(ctx);
     TEST_CHECK(ret == 0);
 
-    unsetenv("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
     flb_lib_push(ctx, in_ffd, (char *) JSON_TD, (int) sizeof(JSON_TD) - 1);
     wait_for_s3_call_count("PutObject", 2);
     wait_for_file_count(quarantine_dir, 1);
@@ -1784,9 +1853,9 @@ void flb_test_s3_default_retry_exhausted_action_quarantine(void)
                 "Expected quarantined file(s), got %d",
                 file_count);
 
-    unsetenv("FLB_S3_PLUGIN_UNDER_TEST");
-    unsetenv("TEST_PUT_OBJECT_ERROR");
-    unsetenv("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_s3_test_env_unset("TEST_PUT_OBJECT_ERROR");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
 
     flb_free(store_dir);
 }
@@ -1808,9 +1877,9 @@ void flb_test_s3_ordered_index_keeps_global_queue_order(void)
         return;
     }
 
-    setenv("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
-    setenv("TEST_RECORD_S3_URIS", "true", 1);
-    setenv("TEST_PUT_OBJECT_ERROR_TAG", "oldest", 1);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    flb_s3_test_env_set("TEST_RECORD_S3_URIS", "true", 1);
+    flb_s3_test_env_set("TEST_PUT_OBJECT_ERROR_TAG", "oldest", 1);
 
     ctx = flb_create();
     for (index = 0; index < 2; index++) {
@@ -1844,7 +1913,7 @@ void flb_test_s3_ordered_index_keeps_global_queue_order(void)
 
     s3_ctx = get_s3_context(ctx);
     TEST_CHECK(s3_ctx != NULL);
-    setenv("TEST_PUT_OBJECT_ERROR", ERROR_ACCESS_DENIED, 1);
+    flb_s3_test_env_set("TEST_PUT_OBJECT_ERROR", ERROR_ACCESS_DENIED, 1);
     ret = prepare_s3_ordered_files(s3_ctx);
     TEST_CHECK_(ret == 0, "Expected both ordered chunks to be created");
     if (ret != 0) {
@@ -1856,18 +1925,18 @@ void flb_test_s3_ordered_index_keeps_global_queue_order(void)
     TEST_CHECK_(get_s3_call_count("PutObject") == 1,
                 "Expected $INDEX to preserve global stop-at-head ordering, got %d calls",
                 get_s3_call_count("PutObject"));
-    uri = getenv("TEST_PutObject_URI_1");
+    uri = flb_s3_test_env_get("TEST_PutObject_URI_1");
     TEST_CHECK_(uri != NULL && strcmp(uri, "/fluent/queue/oldest/0") == 0,
                 "Expected oldest indexed chunk first, got %s",
                 uri ? uri : "(null)");
 
-    unsetenv("TEST_PUT_OBJECT_ERROR");
+    flb_s3_test_env_unset("TEST_PUT_OBJECT_ERROR");
     wait_for_s3_call_count("PutObject", 3);
-    uri = getenv("TEST_PutObject_URI_2");
+    uri = flb_s3_test_env_get("TEST_PutObject_URI_2");
     TEST_CHECK_(uri != NULL && strcmp(uri, "/fluent/queue/oldest/0") == 0,
                 "Expected failed indexed chunk to retry before later tag, got %s",
                 uri ? uri : "(null)");
-    uri = getenv("TEST_PutObject_URI_3");
+    uri = flb_s3_test_env_get("TEST_PutObject_URI_3");
     TEST_CHECK_(uri != NULL && strcmp(uri, "/fluent/queue/later/1") == 0,
                 "Expected later indexed chunk after retry, got %s",
                 uri ? uri : "(null)");
@@ -1876,14 +1945,14 @@ cleanup:
     flb_stop(ctx);
     flb_destroy(ctx);
 
-    unsetenv("FLB_S3_PLUGIN_UNDER_TEST");
-    unsetenv("TEST_PUT_OBJECT_ERROR");
-    unsetenv("TEST_PUT_OBJECT_ERROR_TAG");
-    unsetenv("TEST_RECORD_S3_URIS");
-    unsetenv("TEST_PutObject_CALL_COUNT");
-    unsetenv("TEST_PutObject_URI_1");
-    unsetenv("TEST_PutObject_URI_2");
-    unsetenv("TEST_PutObject_URI_3");
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_s3_test_env_unset("TEST_PUT_OBJECT_ERROR");
+    flb_s3_test_env_unset("TEST_PUT_OBJECT_ERROR_TAG");
+    flb_s3_test_env_unset("TEST_RECORD_S3_URIS");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_PutObject_URI_1");
+    flb_s3_test_env_unset("TEST_PutObject_URI_2");
+    flb_s3_test_env_unset("TEST_PutObject_URI_3");
     flb_free(store_dir);
 }
 
@@ -1906,7 +1975,7 @@ void flb_test_s3_empty_upload_queue_file_deleted(void)
         return;
     }
 
-    setenv("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
 
     ctx = flb_create();
     in_ffd = flb_input(ctx, (char *) "lib", NULL);
@@ -1959,12 +2028,12 @@ void flb_test_s3_empty_upload_queue_file_deleted(void)
     flb_stop(ctx);
     flb_destroy(ctx);
 
-    unsetenv("FLB_S3_PLUGIN_UNDER_TEST");
-    unsetenv("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
     flb_free(store_dir);
 }
 
-void flb_test_s3_near_full_buffer_append_succeeds(void)
+static void check_near_full_buffer(int uploader)
 {
     int ret;
     int in_ffd;
@@ -1984,7 +2053,7 @@ void flb_test_s3_near_full_buffer_append_succeeds(void)
 
     memset(payload, 'a', sizeof(payload));
     memset(excess_payload, 'b', sizeof(excess_payload));
-    setenv("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
 
     ctx = flb_create();
     in_ffd = flb_input(ctx, (char *) "lib", NULL);
@@ -2002,36 +2071,53 @@ void flb_test_s3_near_full_buffer_append_succeeds(void)
     flb_output_set(ctx, out_ffd, "store_dir", store_dir, NULL);
     flb_output_set(ctx, out_ffd, "store_dir_limit_size", "100", NULL);
 
+    flb_output_set(ctx, out_ffd, "throttle", uploader ? "true" : "false", NULL);
     ret = flb_start(ctx);
     TEST_CHECK(ret == 0);
 
     s3_ctx = get_s3_context(ctx);
     TEST_CHECK(s3_ctx != NULL);
+    pthread_mutex_lock(&s3_ctx->files_mutex);
     ret = s3_store_buffer_put(s3_ctx, NULL, "test", 4, payload,
-                              sizeof(payload), time(NULL));
+                              sizeof(payload) - 1, time(NULL));
     TEST_CHECK_(ret == 0,
                 "Expected a committed near-full append to return success, got %d",
                 ret);
-    TEST_CHECK(cfl_atomic_load(&s3_ctx->current_buffer_size) == sizeof(payload));
-
     s3_file = s3_store_file_get(s3_ctx, "test", 4);
     TEST_CHECK(s3_file != NULL);
+    TEST_CHECK(cio_chunk_down(s3_file->fsf->chunk) == CIO_OK);
+    ret = s3_store_buffer_put(s3_ctx, s3_file, "test", 4, payload, 1, time(NULL));
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(cio_chunk_is_up(s3_file->fsf->chunk) == CIO_FALSE);
     TEST_CHECK(s3_store_file_size_get(s3_file) == sizeof(payload));
 
     ret = s3_store_buffer_put(s3_ctx, s3_file, "test", 4, excess_payload,
                               sizeof(excess_payload), time(NULL));
-    TEST_CHECK_(ret == -1,
+    TEST_CHECK_(ret == (uploader ? S3_STORE_BUFFER_FULL : -1),
                 "Expected an over-limit append to fail, got %d",
                 ret);
     TEST_CHECK(cfl_atomic_load(&s3_ctx->current_buffer_size) == sizeof(payload));
     TEST_CHECK(s3_store_file_size_get(s3_file) == sizeof(payload));
 
+    TEST_CHECK(s3_file->sealed == uploader);
+    pthread_mutex_unlock(&s3_ctx->files_mutex);
+
     flb_stop(ctx);
     flb_destroy(ctx);
 
-    unsetenv("FLB_S3_PLUGIN_UNDER_TEST");
-    unsetenv("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
     flb_free(store_dir);
+}
+
+void flb_test_s3_near_full_buffer_append_succeeds(void)
+{
+    check_near_full_buffer(FLB_FALSE);
+}
+
+static void flb_test_s3_uploader_seals_full_buffer(void)
+{
+    check_near_full_buffer(FLB_TRUE);
 }
 
 void flb_test_s3_startup_index_order_after_failure(void)
@@ -2054,9 +2140,9 @@ void flb_test_s3_startup_index_order_after_failure(void)
         return;
     }
 
-    setenv("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
-    setenv("TEST_PUT_OBJECT_ERROR", ERROR_ACCESS_DENIED, 1);
-    setenv("TEST_RECORD_S3_URIS", "true", 1);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    flb_s3_test_env_set("TEST_PUT_OBJECT_ERROR", ERROR_ACCESS_DENIED, 1);
+    flb_s3_test_env_set("TEST_RECORD_S3_URIS", "true", 1);
 
     ctx = flb_create();
     for (index = 0; index < 2; index++) {
@@ -2096,8 +2182,8 @@ void flb_test_s3_startup_index_order_after_failure(void)
     flb_destroy(ctx);
     flb_time_msleep(1100);
 
-    unsetenv("TEST_PutObject_CALL_COUNT");
-    unsetenv("TEST_PutObject_URI_1");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_PutObject_URI_1");
 
     ctx = flb_create();
     in_ffd = flb_input(ctx, (char *) "lib", NULL);
@@ -2125,7 +2211,7 @@ void flb_test_s3_startup_index_order_after_failure(void)
     TEST_CHECK_(call_count == 1,
                 "Expected $INDEX recovery to stop after one failure, got %d attempts",
                 call_count);
-    uri = getenv("TEST_PutObject_URI_1");
+    uri = flb_s3_test_env_get("TEST_PutObject_URI_1");
     TEST_CHECK_(uri != NULL &&
                 (strcmp(uri, "/fluent/recovery/index-test-0/0") == 0 ||
                  strcmp(uri, "/fluent/recovery/index-test-1/0") == 0),
@@ -2138,18 +2224,18 @@ void flb_test_s3_startup_index_order_after_failure(void)
                 "Expected failed request to roll index back to 0, got %" PRIu64,
                 s3_ctx->seq_index);
 
-    unsetenv("TEST_PUT_OBJECT_ERROR");
+    flb_s3_test_env_unset("TEST_PUT_OBJECT_ERROR");
     ret = flb_lib_push(ctx, in_ffd, (char *) JSON_TD, (int) sizeof(JSON_TD) - 1);
     TEST_CHECK(ret >= 0);
     wait_for_s3_call_count("PutObject", 3);
 
-    uri = getenv("TEST_PutObject_URI_2");
+    uri = flb_s3_test_env_get("TEST_PutObject_URI_2");
     TEST_CHECK_(uri != NULL &&
-                getenv("TEST_PutObject_URI_1") != NULL &&
-                strcmp(uri, getenv("TEST_PutObject_URI_1")) == 0,
+                flb_s3_test_env_get("TEST_PutObject_URI_1") != NULL &&
+                strcmp(uri, flb_s3_test_env_get("TEST_PutObject_URI_1")) == 0,
                 "Expected failed chunk retry to keep its tag and index, got %s",
                 uri ? uri : "(null)");
-    uri = getenv("TEST_PutObject_URI_3");
+    uri = flb_s3_test_env_get("TEST_PutObject_URI_3");
     TEST_CHECK_(uri != NULL &&
                 (strcmp(uri, "/fluent/recovery/index-test-0/1") == 0 ||
                  strcmp(uri, "/fluent/recovery/index-test-1/1") == 0),
@@ -2162,14 +2248,14 @@ void flb_test_s3_startup_index_order_after_failure(void)
     flb_stop(ctx);
     flb_destroy(ctx);
 
-    unsetenv("FLB_S3_PLUGIN_UNDER_TEST");
-    unsetenv("TEST_PUT_OBJECT_ERROR");
-    unsetenv("TEST_RECORD_S3_URIS");
-    unsetenv("TEST_PutObject_CALL_COUNT");
-    unsetenv("TEST_PutObject_URI_1");
-    unsetenv("TEST_PutObject_URI_2");
-    unsetenv("TEST_PutObject_URI_3");
-    unsetenv("TEST_PutObject_URI_4");
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_s3_test_env_unset("TEST_PUT_OBJECT_ERROR");
+    flb_s3_test_env_unset("TEST_RECORD_S3_URIS");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_PutObject_URI_1");
+    flb_s3_test_env_unset("TEST_PutObject_URI_2");
+    flb_s3_test_env_unset("TEST_PutObject_URI_3");
+    flb_s3_test_env_unset("TEST_PutObject_URI_4");
     flb_free(store_dir);
 }
 
@@ -2197,8 +2283,8 @@ void flb_test_s3_startup_buffer_size_accounting(void)
         return;
     }
 
-    setenv("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
-    setenv("TEST_PUT_OBJECT_ERROR", ERROR_ACCESS_DENIED, 1);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    flb_s3_test_env_set("TEST_PUT_OBJECT_ERROR", ERROR_ACCESS_DENIED, 1);
 
     ctx = flb_create();
     for (index = 0; index < S3_TEST_STARTUP_FILE_COUNT; index++) {
@@ -2250,7 +2336,7 @@ void flb_test_s3_startup_buffer_size_accounting(void)
     /* Ensure the next process gets a distinct active stream directory. */
     flb_time_msleep(1100);
 
-    unsetenv("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
 
     ctx = flb_create();
     in_ffd = flb_input(ctx, (char *) "lib", NULL);
@@ -2292,8 +2378,8 @@ void flb_test_s3_startup_buffer_size_accounting(void)
     flb_stop(ctx);
     flb_destroy(ctx);
 
-    unsetenv("TEST_PUT_OBJECT_ERROR");
-    unsetenv("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("TEST_PUT_OBJECT_ERROR");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
 
     ctx = flb_create();
     in_ffd = flb_input(ctx, (char *) "lib", NULL);
@@ -2333,9 +2419,9 @@ void flb_test_s3_startup_buffer_size_accounting(void)
     flb_stop(ctx);
     flb_destroy(ctx);
 
-    unsetenv("FLB_S3_PLUGIN_UNDER_TEST");
-    unsetenv("TEST_PUT_OBJECT_ERROR");
-    unsetenv("TEST_PutObject_CALL_COUNT");
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_s3_test_env_unset("TEST_PUT_OBJECT_ERROR");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
     flb_free(store_dir);
 }
 
@@ -2426,10 +2512,11 @@ static struct flb_http_client *s3_test_concurrent_request(struct flb_aws_client 
 
 static void *s3_test_request_worker(void *data)
 {
+    int deferred;
     struct flb_s3 *ctx = data;
 
     pthread_mutex_lock(&ctx->files_mutex);
-    s3_request(ctx, FLB_HTTP_PUT, "/test", NULL, 0, NULL, 0);
+    s3_request(ctx, FLB_HTTP_PUT, "/test", NULL, 0, NULL, 0, &deferred);
     pthread_mutex_unlock(&ctx->files_mutex);
     return NULL;
 }
@@ -2481,8 +2568,211 @@ static void flb_test_s3_credentials_serialized(void)
     pthread_mutex_destroy(&credentials_test.mutex);
 }
 
+static struct flb_http_client *check_last_part_request(struct flb_s3 *ctx, int method,
+                                                       const char *uri, const char *body, size_t size,
+                                                       struct flb_aws_header *headers, size_t count,
+                                                       int *deferred)
+{
+    TEST_CHECK(strstr(body, "<Part><ETag>last-part</ETag><PartNumber>10000</PartNumber></Part>") != NULL);
+    return mock_s3_call("TEST_COMPLETE_MULTIPART_UPLOAD_ERROR", "CompleteMultipartUpload");
+}
+
+static void flb_test_s3_restore_last_multipart_part(void)
+{
+    flb_ctx_t *ctx;
+    struct flb_s3 *s3;
+    struct multipart_upload *upload;
+    struct flb_fstore_file *manifest;
+    flb_sds_t key;
+    flb_sds_t part;
+    char *dir;
+    int out;
+
+    dir = create_test_store_directory("/flb-s3-manifest-XXXXXX");
+    TEST_ASSERT(dir != NULL);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    ctx = flb_create();
+    flb_input(ctx, "lib", NULL);
+    out = flb_output(ctx, "s3", NULL);
+    flb_output_set(ctx, out, "match", "*", "region", "us-west-2", "bucket", "fluent",
+                   "throttle", "true", "store_dir", dir, NULL);
+    TEST_ASSERT(flb_start(ctx) == 0);
+    s3 = get_s3_context(ctx);
+    pthread_mutex_lock(&s3->files_mutex);
+    key = flb_sds_create("/test-key\ntest-id");
+    part = flb_sds_create("part_number=10000\tetag=last-part\n");
+    TEST_ASSERT(s3_store_file_upload_put(s3, NULL, key, part, NULL) == 0);
+    manifest = s3_store_file_upload_get(s3, key, flb_sds_len(key));
+    TEST_ASSERT(manifest != NULL);
+    TEST_CHECK(cio_chunk_down(manifest->chunk) == CIO_OK);
+    TEST_CHECK(s3_store_file_upload_put(s3, manifest, key, part, NULL) == 0);
+    TEST_CHECK(cio_chunk_is_up(manifest->chunk) == CIO_FALSE);
+
+    TEST_ASSERT(sqlite3_exec(s3->uploader_db, "ALTER TABLE retry RENAME TO unavailable",
+                             NULL, NULL, NULL) == SQLITE_OK);
+    TEST_CHECK(multipart_read_uploads_from_fs(s3) < 0);
+    TEST_CHECK(mk_list_size(&s3->uploads) == 0);
+    TEST_ASSERT(sqlite3_exec(s3->uploader_db, "ALTER TABLE unavailable RENAME TO retry",
+                             NULL, NULL, NULL) == SQLITE_OK);
+    TEST_CHECK(s3_uploader_storage_recover(s3) == 0);
+    TEST_ASSERT(multipart_read_uploads_from_fs(s3) == 0);
+    upload = mk_list_entry_first(&s3->uploads, struct multipart_upload, _head);
+    TEST_CHECK(upload->part_number == S3_MAX_PARTS + 1);
+    TEST_CHECK(strcmp(upload->etags[S3_MAX_PARTS - 1], "last-part") == 0);
+    upload->request = check_last_part_request;
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    TEST_CHECK(complete_multipart_upload(s3, upload, NULL) == 0);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    mk_list_del(&upload->_head);
+    multipart_upload_destroy(upload);
+    flb_sds_destroy(part);
+    part = flb_sds_create("part_number=2\tetag=\n");
+    TEST_ASSERT(s3_store_file_upload_put(s3, NULL, key, part, NULL) == 0);
+    TEST_CHECK(multipart_read_uploads_from_fs(s3) < 0);
+    TEST_CHECK(mk_list_size(&s3->uploads) == 0);
+    flb_sds_destroy(part);
+    flb_sds_destroy(key);
+    pthread_mutex_unlock(&s3->files_mutex);
+    flb_stop(ctx);
+    flb_destroy(ctx);
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_free(dir);
+}
+
+static void flb_test_s3_retry_accepted_part_checkpoint(void)
+{
+    flb_ctx_t *ctx;
+    struct flb_s3 *s3;
+    struct multipart_upload *upload;
+    struct flb_fstore_file *manifest;
+    char held_dir[PATH_MAX];
+    flb_sds_t key;
+    flb_sds_t part;
+    char *dir;
+    int calls;
+    int out;
+
+    dir = create_test_store_directory("/flb-s3-part-checkpoint-XXXXXX");
+    TEST_ASSERT(dir != NULL);
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+    ctx = flb_create();
+    flb_input(ctx, "lib", NULL);
+    out = flb_output(ctx, "s3", NULL);
+    flb_output_set(ctx, out, "match", "*", "region", "us-west-2", "bucket", "fluent",
+                   "throttle", "true", "retry_limit", "0", "store_dir", dir, NULL);
+    TEST_ASSERT(flb_start(ctx) == 0);
+    s3 = get_s3_context(ctx);
+    pthread_mutex_lock(&s3->files_mutex);
+    key = flb_sds_create("/test-key\ntest-id");
+    part = flb_sds_create("part_number=1\tetag=first-part\n");
+    TEST_ASSERT(s3_store_file_upload_put(s3, NULL, key, part, NULL) == 0);
+    TEST_ASSERT(multipart_read_uploads_from_fs(s3) == 0);
+    upload = mk_list_entry_first(&s3->uploads, struct multipart_upload, _head);
+    manifest = s3_store_file_upload_get(s3, key, flb_sds_len(key));
+    TEST_ASSERT(manifest != NULL);
+    if (cio_chunk_is_up(manifest->chunk)) {
+        TEST_ASSERT(cio_chunk_down(manifest->chunk) == CIO_OK);
+    }
+    snprintf(held_dir, sizeof(held_dir), "%s.held", s3->stream_upload->path);
+    TEST_ASSERT(rename(s3->stream_upload->path, held_dir) == 0);
+    calls = get_s3_call_count("UploadPart");
+    TEST_CHECK(upload_part(s3, upload, "body", 4, NULL) == S3_UPLOAD_DEFERRED);
+    TEST_CHECK(s3_uploader_storage_recover(s3) < 0);
+    TEST_CHECK(upload->part_number == 2);
+    TEST_CHECK(upload->etags[1] == NULL);
+    TEST_ASSERT(rename(held_dir, s3->stream_upload->path) == 0);
+    TEST_CHECK(s3_uploader_storage_recover(s3) == 0);
+    TEST_CHECK(upload->part_number == 3);
+    TEST_CHECK(upload->etags[1] != NULL);
+    TEST_CHECK(upload->bytes == 4);
+    TEST_CHECK(get_s3_call_count("UploadPart") == calls + 1);
+    mk_list_del(&upload->_head);
+    multipart_upload_destroy(upload);
+    TEST_ASSERT(multipart_read_uploads_from_fs(s3) == 0);
+    upload = mk_list_entry_first(&s3->uploads, struct multipart_upload, _head);
+    TEST_CHECK(upload->part_number == 3);
+    TEST_CHECK(upload->etags[1] != NULL);
+    flb_sds_destroy(part);
+    flb_sds_destroy(key);
+    pthread_mutex_unlock(&s3->files_mutex);
+    flb_stop(ctx);
+    flb_destroy(ctx);
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_free(dir);
+}
+
+static void flb_test_s3_uploader_spool_format_limit(void)
+{
+    struct flb_s3 ctx = {0};
+
+    ctx.compression = FLB_AWS_COMPRESS_GZIP;
+    ctx.upload_chunk_size = 4294000000ULL;
+    TEST_CHECK(!s3_uploader_should_seal(&ctx, 4293000000ULL, UINT32_MAX - 4293000000ULL));
+    TEST_CHECK(s3_uploader_should_seal(&ctx, 4293000000ULL, UINT32_MAX - 4293000000ULL + 1));
+    TEST_CHECK(s3_uploader_should_seal(&ctx, 4293000000ULL, 3000000));
+    TEST_CHECK(s3_uploader_should_seal(&ctx, ctx.upload_chunk_size, 1));
+}
+
+static void flb_test_s3_uploader_restored_deadline(void)
+{
+    struct flb_s3 ctx = {0};
+    struct flb_output_instance ins = {0};
+    struct s3_retry_state state = {0};
+    char *dir;
+    uint64_t before;
+    int ret;
+
+    dir = create_test_store_directory("/flb-s3-gate-XXXXXX");
+    TEST_CHECK(dir != NULL);
+    if (dir == NULL) {
+        return;
+    }
+    ctx.buffer_dir = dir;
+    ctx.ins = &ins;
+    ins.throttle.enabled = FLB_TRUE;
+    ins.throttle.base_ms = 100;
+    ins.throttle.cap_ms = 1000;
+    mk_list_init(&ctx.pending_checkpoints);
+    ret = s3_uploader_init(&ctx);
+    TEST_CHECK(ret == 0);
+    if (ret == 0) {
+        state.until_ms = INT64_MAX;
+        TEST_CHECK(s3_uploader_state_write(&ctx, "gate", "", &state) == 0);
+        s3_uploader_destroy(&ctx);
+        before = s3_uploader_wall_ms();
+        ret = s3_uploader_init(&ctx);
+        TEST_CHECK(ret == 0);
+        if (ret == 0) {
+            TEST_CHECK(ctx.uploader_gate.until_ms - ctx.uploader_gate.started_ms == 1000);
+            TEST_CHECK(s3_uploader_state_read(&ctx, "gate", "", &state) == 0);
+            TEST_CHECK(state.until_ms >= before + 1000);
+            TEST_CHECK(state.until_ms <= s3_uploader_wall_ms() + 1000);
+            state.until_ms = INT64_MAX;
+            state.failures = 2;
+            TEST_CHECK(s3_uploader_state_write(&ctx, "complete", "old", &state) == 0);
+            TEST_CHECK(s3_uploader_state_write(&ctx, "chunk", "old", &state) == 0);
+            before = flb_output_throttle_now_ms();
+            TEST_CHECK(s3_uploader_state_read(&ctx, "complete", "old", &state) == 0);
+            TEST_CHECK(state.retry_at >= before + 4000);
+            TEST_CHECK(state.retry_at <= flb_output_throttle_now_ms() + 4000);
+            state.retry_at = 0;
+            TEST_CHECK(s3_uploader_state_read(&ctx, "chunk", "old", &state) == 0);
+            TEST_CHECK(state.retry_at >= before + 4000);
+            TEST_CHECK(state.retry_at <= flb_output_throttle_now_ms() + 4000);
+        }
+    }
+    s3_uploader_destroy(&ctx);
+    flb_free(dir);
+}
+
 /* Test list */
 TEST_LIST = {
+    {"uploader_spool_format_limit", flb_test_s3_uploader_spool_format_limit},
+    {"retry_accepted_part_checkpoint", flb_test_s3_retry_accepted_part_checkpoint},
+    {"restore_last_multipart_part", flb_test_s3_restore_last_multipart_part},
+    {"uploader_seals_full_buffer", flb_test_s3_uploader_seals_full_buffer},
+    {"uploader_restored_deadline", flb_test_s3_uploader_restored_deadline},
+    {"hostname_verification_propagates", flb_test_s3_hostname_verification_propagates },
     {"credentials_serialized", flb_test_s3_credentials_serialized },
     {"multipart_success", flb_test_s3_multipart_success },
     {"putobject_success", flb_test_s3_putobject_success },

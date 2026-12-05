@@ -77,6 +77,7 @@ struct flb_aws_client {
     struct flb_upstream *upstream;
 
     char *host;
+    const char *host_header; /* Optional request authority. */
     int port;
     char *proxy;
     int flags;

@@ -78,7 +78,7 @@ static int in_tail_collect_pending(struct flb_input_instance *ins,
         if (file->watch_fd == -1 ||
             (file->offset >= file->size)) {
             /* Gather current file size */
-            ret = fstat(file->fd, &st);
+            ret = tail_file_fstat(file->fd, &st);
             if (ret == -1) {
                 flb_errno();
                 flb_tail_file_remove(file);
@@ -592,6 +592,12 @@ static void in_tail_resume(void *data, struct flb_config *config)
 
 /* Configuration properties map */
 static struct flb_config_map config_map[] = {
+    {
+     FLB_CONFIG_MAP_BOOL, "follow_symlinks", "true",
+     0, FLB_TRUE, offsetof(struct flb_tail_config, follow_symlinks),
+     "Follow symbolic links when accessing files. Set false to reject symbolic links "
+     "and Windows reparse points in file paths."
+    },
     {
      FLB_CONFIG_MAP_CLIST, "path", NULL,
      0, FLB_TRUE, offsetof(struct flb_tail_config, path_list),

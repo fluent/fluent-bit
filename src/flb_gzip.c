@@ -747,6 +747,20 @@ static int flb_gzip_decompressor_process_header(
     return FLB_DECOMPRESSOR_SUCCESS;
 }
 
+static void *gzip_inflate_alloc(void *opaque, size_t items, size_t size)
+{
+    (void) opaque;
+
+    return flb_calloc(items, size);
+}
+
+static void gzip_inflate_free(void *opaque, void *ptr)
+{
+    (void) opaque;
+
+    flb_free(ptr);
+}
+
 static int flb_gzip_decompressor_process_optional_headers(
             struct flb_decompression_context *context)
 {
@@ -858,13 +872,17 @@ static int flb_gzip_decompressor_process_optional_headers(
         inner_context->gzip_header.header_flags &= (~FHCRC);
     }
 
+    /* Start each member with a zeroed inflate history window. */
+    inner_context->miniz_stream.zalloc = gzip_inflate_alloc;
+    inner_context->miniz_stream.zfree = gzip_inflate_free;
     status = mz_inflateInit2(&inner_context->miniz_stream,
                              -Z_DEFAULT_WINDOW_BITS);
 
     if (status != MZ_OK) {
         context->state = FLB_DECOMPRESSOR_STATE_FAILED;
 
-        return FLB_DECOMPRESSOR_FAILURE;
+        return status == MZ_MEM_ERROR ? FLB_DECOMPRESSOR_ALLOCATION_FAILURE :
+                                        FLB_DECOMPRESSOR_FAILURE;
     }
 
     inner_context->body_crc = MZ_CRC32_INIT;
@@ -904,7 +922,8 @@ static int flb_gzip_decompressor_process_body_chunk(
 
         *output_length = 0;
 
-        return FLB_DECOMPRESSOR_FAILURE;
+        return status == MZ_MEM_ERROR ? FLB_DECOMPRESSOR_ALLOCATION_FAILURE :
+                                        FLB_DECOMPRESSOR_FAILURE;
     }
 
     processed_bytes  = context->input_buffer_length;

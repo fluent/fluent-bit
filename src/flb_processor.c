@@ -37,6 +37,26 @@
 #include <fluent-bit/flb_plugin.h>
 #include <fluent-bit/flb_plugin_alias.h>
 #include <cfl/cfl.h>
+#include <cmetrics/cmt_gauge.h>
+
+/* Config-map binding clears kv->val for borrowed variants. Preserve the source
+ * reference for repeatable preflight, and never free it as an SDS on teardown. */
+struct processor_variant_property {
+    struct flb_kv *property;
+    struct cfl_variant *value;
+    struct mk_list _head;
+};
+
+static void processor_restore_variant_properties(struct flb_processor_instance *ins)
+{
+    struct mk_list *head;
+    struct processor_variant_property *entry;
+
+    mk_list_foreach(head, &ins->variant_properties) {
+        entry = mk_list_entry(head, struct processor_variant_property, _head);
+        entry->property->val = (void *) entry->value;
+    }
+}
 
 struct flb_config_map processor_global_properties[] = {
     {
@@ -223,7 +243,167 @@ static int processor_metrics_register(struct flb_processor *proc)
         return -1;
     }
 
+    proc->cmt_items_held = cmt_counter_create(cmt, "fluentbit", "processor",
+        "items_held_total", "Total logical logs admitted to retention.", 5,
+        (char *[]) {"scope", "owner", "processor", "stage", "signal"});
+    proc->cmt_items_held_current = cmt_gauge_create(cmt, "fluentbit", "processor",
+        "items_held_current", "Logical logs currently owned by a processor.", 5,
+        (char *[]) {"scope", "owner", "processor", "stage", "signal"});
+    proc->cmt_accounting_errors = cmt_counter_create(cmt, "fluentbit", "processor",
+        "accounting_errors_total", "Invalid processor retention accounting operations.", 5,
+        (char *[]) {"scope", "owner", "processor", "stage", "signal"});
+    if (proc->cmt_items_held == NULL || proc->cmt_items_held_current == NULL ||
+        proc->cmt_accounting_errors == NULL) {
+        return -1;
+    }
+
     return 0;
+}
+
+static struct flb_processor *processor_hold_parent(struct flb_processor_instance *ins)
+{
+    if (ins == NULL || ins->pu == NULL) {
+        return NULL;
+    }
+    return ins->pu->parent;
+}
+
+static void processor_hold_labels(struct flb_processor_instance *ins,
+                                   char *stage, char **labels)
+{
+    struct flb_processor *proc;
+
+    proc = processor_hold_parent(ins);
+    snprintf(stage, 32, "%zu", ins->pu->stage);
+    labels[0] = (char *) processor_metrics_scope(proc);
+    labels[1] = (char *) processor_metrics_owner(proc);
+    labels[2] = (char *) ins->pu->name;
+    labels[3] = stage;
+    labels[4] = "logs";
+}
+
+/* Materialize settlement series before a holder can transfer any ownership. */
+static int processor_hold_prepare(struct flb_processor_instance *ins)
+{
+    struct flb_processor *proc;
+    char stage[32];
+    char *labels[5];
+    uint64_t now;
+
+    proc = processor_hold_parent(ins);
+    if (proc == NULL || proc->source_plugin_type != FLB_PLUGIN_INPUT ||
+        ins->event_type != FLB_PROCESSOR_LOGS || proc->cmt_items_held == NULL) {
+        return 0;
+    }
+    processor_hold_labels(ins, stage, labels);
+    now = cfl_time_now();
+    if (cmt_counter_add(proc->cmt_items_held, now, 0, 5, labels) != 0 ||
+        cmt_gauge_set(proc->cmt_items_held_current, now, 0, 5, labels) != 0 ||
+        cmt_counter_add(proc->cmt_accounting_errors, now, 0, 5, labels) != 0 ||
+        cmt_counter_add(proc->cmt_items_out, now, 0, 5, labels) != 0 ||
+        cmt_counter_add(proc->cmt_items_drop, now, 0, 5, labels) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int processor_hold_error(struct flb_processor_instance *ins)
+{
+    struct flb_processor *proc;
+    char stage[32];
+    char *labels[5];
+
+    proc = processor_hold_parent(ins);
+    if (ins != NULL && !ins->accounting_error_logged) {
+        ins->accounting_error_logged = FLB_TRUE;
+        flb_error("[processor] invalid retention accounting operation for '%s'", ins->name);
+    }
+    if (proc != NULL && proc->cmt_accounting_errors != NULL &&
+        proc->source_plugin_type == FLB_PLUGIN_INPUT && ins->event_type == FLB_PROCESSOR_LOGS) {
+        processor_hold_labels(ins, stage, labels);
+        cmt_counter_inc(proc->cmt_accounting_errors, cfl_time_now(), 5, labels);
+    }
+    return -1;
+}
+
+static int processor_hold_valid(struct flb_processor_instance *ins)
+{
+    struct flb_processor *proc;
+
+    proc = processor_hold_parent(ins);
+    return proc != NULL && proc->source_plugin_type == FLB_PLUGIN_INPUT &&
+           ins->pu->unit_type == FLB_PROCESSOR_UNIT_NATIVE && ins->event_type == FLB_PROCESSOR_LOGS && ins->p != NULL &&
+           !(ins->p->flags & FLB_PROCESSOR_FLAG_LOGS_WORKER_SAFE);
+}
+
+int flb_processor_log_hold(struct flb_processor_instance *ins, size_t records)
+{
+    struct flb_processor *proc;
+    char stage[32];
+    char *labels[5];
+    uint64_t now;
+
+    if (!processor_hold_valid(ins) || !ins->log_callback_active || ins->input_stopped ||
+        ins->log_held_delta > ins->log_hold_limit ||
+        records > ins->log_hold_limit - ins->log_held_delta ||
+        records > SIZE_MAX - ins->log_held_current) {
+        return processor_hold_error(ins);
+    }
+    ins->log_held_delta += records;
+    ins->log_held_current += records;
+    proc = processor_hold_parent(ins);
+    if (proc->cmt_items_held != NULL) {
+        processor_hold_labels(ins, stage, labels);
+        now = cfl_time_now();
+        cmt_counter_add(proc->cmt_items_held, now, records, 5, labels);
+        cmt_gauge_set(proc->cmt_items_held_current, now, ins->log_held_current, 5, labels);
+    }
+    return 0;
+}
+
+static int processor_log_settle(struct flb_processor_instance *ins, size_t records, int drop)
+{
+    struct flb_processor *proc;
+    char stage[32];
+    char *labels[5];
+    uint64_t now;
+
+    if (!processor_hold_valid(ins) || records > ins->log_held_current ||
+        (ins->input_stopped && !drop)) {
+        return processor_hold_error(ins);
+    }
+    ins->log_held_current -= records;
+    proc = processor_hold_parent(ins);
+    if (proc->cmt_items_held != NULL) {
+        processor_hold_labels(ins, stage, labels);
+        now = cfl_time_now();
+        cmt_counter_add(drop ? proc->cmt_items_drop : proc->cmt_items_out, now, records, 5, labels);
+        cmt_gauge_set(proc->cmt_items_held_current, now, ins->log_held_current, 5, labels);
+    }
+    return 0;
+}
+
+int flb_processor_log_release(struct flb_processor_instance *ins, size_t records)
+{
+    return processor_log_settle(ins, records, FLB_FALSE);
+}
+
+int flb_processor_log_discard(struct flb_processor_instance *ins, size_t records)
+{
+    return processor_log_settle(ins, records, FLB_TRUE);
+}
+
+static void processor_log_begin(struct flb_processor_instance *ins, int records)
+{
+    ins->log_callback_active = FLB_TRUE;
+    ins->log_hold_limit = records > 0 ? records : 0;
+    ins->log_held_delta = 0;
+}
+
+static size_t processor_log_end(struct flb_processor_instance *ins)
+{
+    ins->log_callback_active = FLB_FALSE;
+    return ins->log_held_delta;
 }
 
 static void processor_metrics_update(struct flb_processor *proc,
@@ -233,11 +413,13 @@ static void processor_metrics_update(struct flb_processor *proc,
                                      const char *signal,
                                      int in_items,
                                      int out_items,
+                                     size_t held_items,
                                      int item_metrics_available,
                                      int error)
 {
     char stage_label[32];
     char *labels[5];
+    double produced;
 
     if (proc == NULL || pu == NULL || proc->cmt_invocations == NULL) {
         return;
@@ -261,14 +443,15 @@ static void processor_metrics_update(struct flb_processor *proc,
         cmt_counter_add(proc->cmt_items_in, cfl_time_now(), in_items, 5, labels);
         cmt_counter_add(proc->cmt_items_out, cfl_time_now(), out_items, 5, labels);
 
-        if (in_items > out_items) {
+        produced = (double) out_items + (double) held_items;
+        if (in_items > produced) {
             cmt_counter_add(proc->cmt_items_drop, cfl_time_now(),
-                            (in_items - out_items),
+                            (in_items - produced),
                             5, labels);
         }
-        else if (out_items > in_items) {
+        else if (produced > in_items) {
             cmt_counter_add(proc->cmt_items_add, cfl_time_now(),
-                            (out_items - in_items),
+                            (produced - in_items),
                             5, labels);
         }
     }
@@ -1232,6 +1415,130 @@ int flb_processor_unit_init(struct flb_processor_unit *pu)
     return ret;
 }
 
+/* Validate configuration without initializing any processing unit. */
+static int processor_unit_preflight(struct flb_processor_unit *unit)
+{
+    int ret;
+    int saved_level;
+    struct mk_list *saved_map;
+    struct flb_processor *proc;
+    struct flb_processor_instance *ins;
+    struct flb_filter_instance *filter;
+    const char *active;
+
+    proc = unit->parent;
+    if (unit->unit_type == FLB_PROCESSOR_UNIT_FILTER) {
+        filter = unit->ctx;
+        saved_map = filter->config_map;
+        filter->config_map = NULL;
+        ret = flb_filter_plugin_property_check(filter, proc->config);
+        active = flb_filter_get_property("active", filter);
+        if (ret == 0 && filter->p->cb_pre_run != NULL &&
+            !(active != NULL && (strcasecmp(active, "false") == 0 || strcmp(active, "0") == 0))) {
+            ret = filter->p->cb_pre_run(filter, proc->config, filter->data);
+        }
+        if (filter->config_map) {
+            flb_config_map_destroy(filter->config_map);
+        }
+        filter->config_map = saved_map;
+        return ret;
+    }
+
+    ins = unit->ctx;
+    if (ins->context || ins->cmt) {
+        flb_error("[processor] preflight cannot validate an initialized unit");
+        return -1;
+    }
+    saved_map = ins->config_map;
+    saved_level = ins->log_level;
+    ins->config_map = NULL;
+    if (ins->log_level == -1) {
+        ins->log_level = proc->config->verbose;
+    }
+    ret = flb_processor_instance_check_properties(ins, proc->config);
+    if (ret == 0 && (ins->p->flags & FLB_PROCESSOR_FLAG_PREFLIGHT) &&
+        ins->p->cb_preflight) {
+        ret = ins->p->cb_preflight(ins, proc->config);
+    }
+    if (ins->config_map) {
+        flb_config_map_destroy(ins->config_map);
+    }
+    ins->config_map = saved_map;
+    ins->log_level = saved_level;
+    processor_restore_variant_properties(ins);
+    return ret;
+}
+
+int flb_processor_preflight(struct flb_processor *proc)
+{
+    int ret;
+    size_t i;
+    struct mk_list *lists[4];
+    struct mk_list *head;
+    struct flb_processor_unit *unit;
+
+    if (!proc) {
+        return 0;
+    }
+    if (proc->is_active) {
+        flb_error("[processor] preflight requires an inactive pipeline");
+        return -1;
+    }
+    lists[0] = &proc->logs;
+    lists[1] = &proc->metrics;
+    lists[2] = &proc->traces;
+    lists[3] = &proc->profiles;
+    for (i = 0; i < 4; i++) {
+        mk_list_foreach(head, lists[i]) {
+            unit = mk_list_entry(head, struct flb_processor_unit, _head);
+            ret = processor_unit_preflight(unit);
+            if (ret != 0) {
+                flb_error("[processor] preflight failed for unit '%s'", unit->name);
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Called by input lifecycle paths on the owner thread, never by an output. */
+void flb_processor_input_stop(struct flb_processor *proc)
+{
+    size_t i;
+    int ret;
+    struct mk_list *lists[4];
+    struct mk_list *head;
+    struct flb_processor_unit *unit;
+    struct flb_processor_instance *ins;
+
+    if (proc == NULL || proc->source_plugin_type != FLB_PLUGIN_INPUT) {
+        return;
+    }
+    lists[0] = &proc->logs;
+    lists[1] = &proc->metrics;
+    lists[2] = &proc->traces;
+    lists[3] = &proc->profiles;
+    for (i = 0; i < 4; i++) {
+        mk_list_foreach(head, lists[i]) {
+            unit = mk_list_entry(head, struct flb_processor_unit, _head);
+            if (unit->unit_type != FLB_PROCESSOR_UNIT_NATIVE) {
+                continue;
+            }
+            ins = unit->ctx;
+            if (ins->input_stopped || ins->context == NULL ||
+                !(ins->p->flags & FLB_PROCESSOR_FLAG_INPUT_STOP) ||
+                ins->p->cb_input_stop == NULL) {
+                continue;
+            }
+            ins->input_stopped = FLB_TRUE;
+            ret = ins->p->cb_input_stop(ins, ins->context);
+            if (ret != 0) {
+                flb_error("[processor] input stop failed for unit '%s'", unit->name);
+            }
+        }
+    }
+}
+
 /* Initialize the processor and all the units */
 int flb_processor_init(struct flb_processor *proc)
 {
@@ -1409,7 +1716,7 @@ cleanup:
         unit = instances[index]->pu;
         if (result != FLB_PROCESSOR_RAW_UNSUPPORTED) {
             processor_metrics_update(proc, unit, scope, owner, "logs",
-                                     records, out_records, FLB_TRUE, error);
+                                     records, out_records, 0, FLB_TRUE, error);
         }
         release_lock(&unit->lock, FLB_PROCESSOR_LOCK_RETRY_LIMIT,
                      FLB_PROCESSOR_LOCK_RETRY_DELAY);
@@ -1465,6 +1772,37 @@ static void chunk_codec_destroy(struct chunk_codec *codec)
     codec->ready = FLB_FALSE;
 }
 
+#define CHUNK_MATERIALIZE_OK       0
+#define CHUNK_MATERIALIZE_PARTIAL  1
+
+/*
+ * Decode every record while the per-run codec is private to this call. Keep
+ * the decoded prefix on an error, matching the former lazy callback behavior.
+ * record_next() does not distinguish malformed input from allocation/CFL
+ * conversion failures, so all three use prefix semantics here.
+ */
+static int chunk_cobj_materialize(struct flb_mp_chunk_cobj *chunk_cobj)
+{
+    int ret;
+    int records;
+    struct flb_mp_chunk_record *record;
+
+    while (1) {
+        ret = flb_mp_chunk_cobj_record_next(chunk_cobj, &record);
+        if (ret == FLB_MP_CHUNK_RECORD_EOF) {
+            return CHUNK_MATERIALIZE_OK;
+        }
+        else if (ret != FLB_MP_CHUNK_RECORD_OK) {
+            records = flb_mp_chunk_cobj_count_log_records(chunk_cobj);
+            flb_warn("[processor] failed to decode record, processing %d decoded records",
+                     records);
+            flb_log_event_decoder_reset(chunk_cobj->log_decoder, NULL, 0);
+            chunk_cobj->record_pos = NULL;
+            return CHUNK_MATERIALIZE_PARTIAL;
+        }
+    }
+}
+
 /*
  * Large log buffers, such as complete chunks reaching output processors, are
  * processed in windows when every native unit of the run is record local:
@@ -1483,6 +1821,7 @@ struct log_window_unit {
     struct flb_processor_unit *pu;
     int in_items;
     int out_items;
+    size_t held_items;
     int error;
 };
 
@@ -1535,9 +1874,9 @@ static struct log_window *log_windows_scan(void *data, size_t data_size, int *co
                                    FLB_PROCESSOR_LOG_WINDOW_BYTES,
                                    FLB_PROCESSOR_LOG_WINDOW_RECORDS,
                                    &end, &records) != 0) {
-            /* the single chunk path reports invalid content as usual */
-            flb_free(windows);
-            return NULL;
+            /* Let the final window preserve records before a corrupt tail. */
+            end = data_size;
+            records = 0;
         }
 
         if (*count == capacity) {
@@ -1657,7 +1996,12 @@ static int run_log_windows(struct flb_processor *proc, struct chunk_codec *codec
             goto error;
         }
 
-        records = windows[w].records;
+        ret = chunk_cobj_materialize(chunk_cobj);
+        if (ret == CHUNK_MATERIALIZE_PARTIAL) {
+            units[0].error = FLB_TRUE;
+        }
+
+        records = flb_mp_chunk_cobj_count_log_records(chunk_cobj);
         for (i = 0; i < unit_count; i++) {
             p_ins = units[i].pu->ctx;
 
@@ -1670,7 +2014,9 @@ static int run_log_windows(struct flb_processor *proc, struct chunk_codec *codec
             }
 
             chunk_cobj->condition = units[i].pu->condition;
+            processor_log_begin(p_ins, records);
             ret = p_ins->p->cb_process_logs(p_ins, chunk_cobj, tag, tag_len);
+            units[i].held_items += processor_log_end(p_ins);
             if (ret != FLB_PROCESSOR_SUCCESS) {
                 units[i].error = FLB_TRUE;
                 flb_warn("[processor] failed to process chunk");
@@ -1752,7 +2098,7 @@ exit:
     for (i = 0; i < unit_count; i++) {
         processor_metrics_update(proc, units[i].pu,
                                  metrics_scope, metrics_owner, metrics_signal,
-                                 units[i].in_items, units[i].out_items,
+                                 units[i].in_items, units[i].out_items, units[i].held_items,
                                  FLB_TRUE, units[i].error);
     }
     flb_free(units);
@@ -1777,6 +2123,7 @@ int flb_processor_run(struct flb_processor *proc,
  * or a CMetrics, CTraces or CProfiles context for the other signal types.
  */
 static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
+                                 struct flb_mp_chunk_cobj *input_chunk,
                                  size_t starting_stage,
                                  int type,
                                  const char *tag, size_t tag_len,
@@ -1788,10 +2135,13 @@ static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
     int pu_error;
     int unit_in_items;
     int unit_out_items;
+    size_t unit_held_items;
     int item_metrics_available;
     int finalize;
     int raw_result;
+    int unit_lock_held;
     int log_buffer_normalized = FLB_FALSE;
+    int group_markers = 0;
     int log_buffer_records = input_records;
     void *cur_buf = NULL;
     size_t cur_size;
@@ -1851,6 +2201,18 @@ static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
     cur_buf = data;
     cur_size = data_size;
 
+    /* a chunk built by the caller replaces the msgpack decoding step */
+    if (input_chunk) {
+        if (chunk_codec_prepare(codec) != 0) {
+            flb_mp_chunk_cobj_destroy(input_chunk);
+            return -1;
+        }
+        flb_log_event_decoder_reset(&codec->decoder, NULL, 0);
+        input_chunk->log_encoder = &codec->encoder;
+        input_chunk->log_decoder = &codec->decoder;
+        chunk_cobj = input_chunk;
+    }
+
     /* iterate list units */
     mk_list_foreach(head, list) {
         pu = mk_list_entry(head, struct flb_processor_unit, _head);
@@ -1866,8 +2228,10 @@ static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
         tmp_buf = NULL;
         tmp_size = 0;
         pu_error = FLB_FALSE;
+        unit_lock_held = FLB_FALSE;
         unit_in_items = -1;
         unit_out_items = -1;
+        unit_held_items = 0;
         item_metrics_available = FLB_FALSE;
 
         if (type == FLB_PROCESSOR_LOGS) {
@@ -1953,13 +2317,52 @@ static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
             }
         }
 
+        /*
+         * The decoder and CFL chunk belong to this processor_run() call, not
+         * to a processor instance. Materialize the complete input before
+         * taking the unit lock so concurrent calls do not serialize codec
+         * work behind an otherwise record-local callback.
+         */
+        if (type == FLB_PROCESSOR_LOGS && chunk_cobj == NULL &&
+            pu->unit_type == FLB_PROCESSOR_UNIT_NATIVE) {
+            p_ins = pu->ctx;
+
+            if (p_ins->p->cb_process_logs != NULL) {
+                if (chunk_codec_prepare(codec) != 0) {
+                    if (cur_buf != data) {
+                        flb_free(cur_buf);
+                    }
+                    return -1;
+                }
+
+                flb_log_event_decoder_reset(&codec->decoder, cur_buf, cur_size);
+                chunk_cobj = flb_mp_chunk_cobj_create(&codec->encoder, &codec->decoder);
+                if (chunk_cobj == NULL) {
+                    flb_log_event_decoder_reset(&codec->decoder, NULL, 0);
+                    if (cur_buf != data) {
+                        flb_free(cur_buf);
+                    }
+                    return -1;
+                }
+
+                ret = chunk_cobj_materialize(chunk_cobj);
+                if (ret == CHUNK_MATERIALIZE_PARTIAL) {
+                    pu_error = FLB_TRUE;
+                }
+            }
+        }
+
         ret = acquire_lock(&pu->lock,
                            FLB_PROCESSOR_LOCK_RETRY_LIMIT,
                            FLB_PROCESSOR_LOCK_RETRY_DELAY);
 
         if (ret != FLB_TRUE) {
+            if (chunk_cobj) {
+                flb_mp_chunk_cobj_destroy(chunk_cobj);
+            }
             return -1;
         }
+        unit_lock_held = FLB_TRUE;
 
         /* run the unit */
         if (pu->unit_type == FLB_PROCESSOR_UNIT_FILTER) {
@@ -2026,6 +2429,7 @@ static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
                  * no more data exists to be processed.
                  */
                 if (tmp_size == 0) {
+                    flb_free(tmp_buf);
                     *out_buf = NULL;
                     *out_size = 0;
                     unit_out_items = 0;
@@ -2045,6 +2449,7 @@ static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
                                              metrics_signal,
                                              unit_in_items,
                                              unit_out_items,
+                                             unit_held_items,
                                              item_metrics_available,
                                              pu_error);
                     release_lock(&pu->lock,
@@ -2057,8 +2462,19 @@ static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
                 /* set new buffer */
                 cur_buf = tmp_buf;
                 cur_size = tmp_size;
-                out_records = flb_mp_count_log_records(tmp_buf, tmp_size);
-                log_buffer_normalized = FLB_FALSE;
+
+                /*
+                 * A buffer with no group markers has no groups to normalize,
+                 * the scan that counts the records reports them.
+                 */
+                if (flb_mp_scan_log_events(tmp_buf, tmp_size, &out_records,
+                                           &group_markers) == 0) {
+                    log_buffer_normalized = group_markers == 0;
+                }
+                else {
+                    out_records = flb_mp_count_log_records(tmp_buf, tmp_size);
+                    log_buffer_normalized = FLB_FALSE;
+                }
                 log_buffer_records = out_records;
                 unit_out_items = out_records;
 #ifdef FLB_HAVE_METRICS
@@ -2102,55 +2518,6 @@ static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
             if (type == FLB_PROCESSOR_LOGS) {
                 if (p_ins->p->cb_process_logs != NULL) {
 
-                    /* if no previous chunkj_cobj exist, create instance. Note that this context will last
-                     * until no more processors exists or the next one is a "filter" type processor.
-                     */
-                    if (!chunk_cobj) {
-                        if (chunk_codec_prepare(codec) != 0) {
-                            if (cur_buf != data) {
-                                flb_free(cur_buf);
-                            }
-                            pu_error = FLB_TRUE;
-                            processor_metrics_update(proc, pu,
-                                                     metrics_scope,
-                                                     metrics_owner,
-                                                     metrics_signal,
-                                                     unit_in_items,
-                                                     unit_out_items,
-                                                     item_metrics_available,
-                                                     pu_error);
-                            release_lock(&pu->lock,
-                                         FLB_PROCESSOR_LOCK_RETRY_LIMIT,
-                                         FLB_PROCESSOR_LOCK_RETRY_DELAY);
-                            return -1;
-                        }
-                        flb_log_event_decoder_reset(&codec->decoder, cur_buf, cur_size);
-
-                        /* create the context */
-                        chunk_cobj = flb_mp_chunk_cobj_create(&codec->encoder, &codec->decoder);
-                        if (chunk_cobj == NULL) {
-                            flb_log_event_decoder_reset(&codec->decoder, NULL, 0);
-                            if (cur_buf != data) {
-                                flb_free(cur_buf);
-                            }
-
-                            pu_error = FLB_TRUE;
-                            processor_metrics_update(proc, pu,
-                                                     metrics_scope,
-                                                     metrics_owner,
-                                                     metrics_signal,
-                                                     unit_in_items,
-                                                     unit_out_items,
-                                                     item_metrics_available,
-                                                     pu_error);
-                            release_lock(&pu->lock,
-                                        FLB_PROCESSOR_LOCK_RETRY_LIMIT,
-                                        FLB_PROCESSOR_LOCK_RETRY_DELAY);
-
-                            return -1;
-                        }
-                    }
-
                     /* Set the processor condition if it exists */
                     if (pu->condition) {
                         flb_debug("[processor] setting condition for chunk processing (pu=%s)", pu->name);
@@ -2161,7 +2528,9 @@ static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
                     }
 
                     /* Invoke processor plugin callback */
+                    processor_log_begin(p_ins, flb_mp_chunk_cobj_count_log_records(chunk_cobj));
                     ret = p_ins->p->cb_process_logs(p_ins, chunk_cobj, tag, tag_len);
+                    unit_held_items = processor_log_end(p_ins);
                     if (ret != FLB_PROCESSOR_SUCCESS) {
                         pu_error = FLB_TRUE;
                         flb_warn("[processor] failed to process chunk");
@@ -2170,6 +2539,10 @@ static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
 
                     /* Clear the condition after processing */
                     chunk_cobj->condition = NULL;
+                    release_lock(&pu->lock,
+                                 FLB_PROCESSOR_LOCK_RETRY_LIMIT,
+                                 FLB_PROCESSOR_LOCK_RETRY_DELAY);
+                    unit_lock_held = FLB_FALSE;
                     finalize = FLB_FALSE;
 
                     /* is this processing_unit the last one from the list ? */
@@ -2217,11 +2590,9 @@ static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
                                                      metrics_signal,
                                                      unit_in_items,
                                                      unit_out_items,
+                                                     unit_held_items,
                                                      item_metrics_available,
                                                      pu_error);
-                            release_lock(&pu->lock,
-                                        FLB_PROCESSOR_LOCK_RETRY_LIMIT,
-                                        FLB_PROCESSOR_LOCK_RETRY_DELAY);
                             return 0;
                         }
 
@@ -2236,10 +2607,6 @@ static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
                                 flb_free(cur_buf);
                             }
 
-                            release_lock(&pu->lock,
-                                        FLB_PROCESSOR_LOCK_RETRY_LIMIT,
-                                        FLB_PROCESSOR_LOCK_RETRY_DELAY);
-
                             pu_error = FLB_TRUE;
                             processor_metrics_update(proc, pu,
                                                      metrics_scope,
@@ -2247,6 +2614,7 @@ static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
                                                      metrics_signal,
                                                      unit_in_items,
                                                      unit_out_items,
+                                                     unit_held_items,
                                                      item_metrics_available,
                                                      pu_error);
                             return -1;
@@ -2296,6 +2664,7 @@ static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
                                                  metrics_signal,
                                                  unit_in_items,
                                                  unit_out_items,
+                                                 unit_held_items,
                                                  item_metrics_available,
                                                  pu_error);
                         release_lock(&pu->lock,
@@ -2342,6 +2711,7 @@ static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
                                                  metrics_signal,
                                                  unit_in_items,
                                                  unit_out_items,
+                                                 unit_held_items,
                                                  item_metrics_available,
                                                  pu_error);
                         release_lock(&pu->lock,
@@ -2364,6 +2734,7 @@ static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
                                                      metrics_signal,
                                                      unit_in_items,
                                                      unit_out_items,
+                                                     unit_held_items,
                                                      item_metrics_available,
                                                      pu_error);
                             release_lock(&pu->lock,
@@ -2390,6 +2761,7 @@ static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
                                                  metrics_signal,
                                                  unit_in_items,
                                                  unit_out_items,
+                                                 unit_held_items,
                                                  item_metrics_available,
                                                  pu_error);
                         release_lock(&pu->lock,
@@ -2408,11 +2780,14 @@ static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
                                  metrics_signal,
                                  unit_in_items,
                                  unit_out_items,
+                                 unit_held_items,
                                  item_metrics_available,
                                  pu_error);
-        release_lock(&pu->lock,
-                     FLB_PROCESSOR_LOCK_RETRY_LIMIT,
-                     FLB_PROCESSOR_LOCK_RETRY_DELAY);
+        if (unit_lock_held == FLB_TRUE) {
+            release_lock(&pu->lock,
+                         FLB_PROCESSOR_LOCK_RETRY_LIMIT,
+                         FLB_PROCESSOR_LOCK_RETRY_DELAY);
+        }
     }
 
     /* set output buffer */
@@ -2485,9 +2860,85 @@ int flb_processor_run_with_count(struct flb_processor *proc,
     struct chunk_codec codec;
 
     codec.ready = FLB_FALSE;
-    ret = processor_run(proc, &codec, starting_stage, type, tag, tag_len,
+    ret = processor_run(proc, &codec, NULL, starting_stage, type, tag, tag_len,
                         data, data_size, out_buf, out_size,
                         input_records, output_records);
+    chunk_codec_destroy(&codec);
+
+    return ret;
+}
+
+/*
+ * A logs chunk built directly as CFL records can enter the pipeline when the
+ * every unit is a native processor that processes logs. A worker thread also
+ * requires every unit to be worker-safe. The whole chain is checked before
+ * any unit runs so fallback can never execute an already-processed prefix a
+ * second time. Filters are excluded even in non-worker callers because mixed
+ * native/filter chains cross a serialization boundary between units.
+ */
+int flb_processor_logs_chunk_supported(struct flb_processor *proc,
+                                       int worker_thread)
+{
+    struct mk_list *head;
+    struct flb_processor_unit *pu;
+    struct flb_processor_instance *p_ins;
+
+    if (!proc || !proc->is_active || mk_list_is_empty(&proc->logs) == 0) {
+        return FLB_FALSE;
+    }
+
+    mk_list_foreach(head, &proc->logs) {
+        pu = mk_list_entry(head, struct flb_processor_unit, _head);
+        if (pu->unit_type == FLB_PROCESSOR_UNIT_FILTER) {
+            return FLB_FALSE;
+        }
+
+        p_ins = pu->ctx;
+        if (p_ins->p->cb_process_logs == NULL) {
+            return FLB_FALSE;
+        }
+        if (worker_thread == FLB_TRUE &&
+            (p_ins->p->flags & FLB_PROCESSOR_FLAG_LOGS_WORKER_SAFE) == 0) {
+            return FLB_FALSE;
+        }
+    }
+
+    return FLB_TRUE;
+}
+
+/*
+ * Run the logs processors over a chunk of CFL records. The chunk is always
+ * consumed. On success the output buffer is owned by the caller, it is NULL
+ * with a zero size when every record was dropped.
+ */
+int flb_processor_run_logs_chunk(struct flb_processor *proc,
+                                 const char *tag, size_t tag_len,
+                                 struct flb_mp_chunk_cobj *chunk,
+                                 int worker_thread,
+                                 void **out_buf, size_t *out_size,
+                                 int *output_records)
+{
+    int ret;
+    struct chunk_codec codec;
+
+    *out_buf = NULL;
+    *out_size = 0;
+    if (output_records) {
+        *output_records = -1;
+    }
+
+    if (!chunk) {
+        return -1;
+    }
+
+    if (flb_processor_logs_chunk_supported(proc, worker_thread) == FLB_FALSE) {
+        flb_mp_chunk_cobj_destroy(chunk);
+        return -1;
+    }
+
+    codec.ready = FLB_FALSE;
+    ret = processor_run(proc, &codec, chunk, 0, FLB_PROCESSOR_LOGS, tag, tag_len,
+                        NULL, 0, out_buf, out_size, -1, output_records);
     chunk_codec_destroy(&codec);
 
     return ret;
@@ -2700,6 +3151,7 @@ int flb_processor_instance_set_property(struct flb_processor_instance *ins,
     int len;
     int ret;
     struct flb_kv *kv;
+    struct processor_variant_property *borrowed;
     cfl_sds_t tmp = NULL;
 
     len = strlen(k);
@@ -2765,10 +3217,15 @@ int flb_processor_instance_set_property(struct flb_processor_instance *ins,
             kv->val = tmp;
         }
         else {
-            /* Hacky workaround: We store the variant address in a char * just to pass
-             * the variant reference to the plugin. After this happens,
-             * kv->val must be set to NULL (done in flb_config_map.c) */
-            kv->val = (void *)v;
+            borrowed = flb_calloc(1, sizeof(struct processor_variant_property));
+            if (!borrowed) {
+                flb_kv_item_destroy(kv);
+                return -1;
+            }
+            borrowed->property = kv;
+            borrowed->value = v;
+            mk_list_add(&borrowed->_head, &ins->variant_properties);
+            kv->val = (void *) v;
         }
     }
 
@@ -2809,7 +3266,7 @@ struct flb_processor_instance *flb_processor_instance_create(struct flb_config *
         return NULL;
     }
 
-    instance = flb_calloc(1, sizeof(struct flb_filter_instance));
+    instance = flb_calloc(1, sizeof(struct flb_processor_instance));
     if (!instance) {
         flb_errno();
         return NULL;
@@ -2832,6 +3289,7 @@ struct flb_processor_instance *flb_processor_instance_create(struct flb_config *
     instance->pu = pu;
 
     mk_list_init(&instance->properties);
+    mk_list_init(&instance->variant_properties);
 
     instance->log_encoder = flb_log_event_encoder_create(FLB_LOG_EVENT_FORMAT_DEFAULT);
     if (instance->log_encoder == NULL) {
@@ -2978,6 +3436,11 @@ int flb_processor_instance_init(
         return -1;
     }
 
+    if (processor_hold_prepare(ins) != 0) {
+        flb_error("[processor] could not prepare retention accounting series");
+        return -1;
+    }
+
     /* Initialize the input */
     if (p->cb_init != NULL) {
         ret = p->cb_init(ins,
@@ -3001,6 +3464,10 @@ void flb_processor_instance_set_context(struct flb_processor_instance *ins, void
 
 void flb_processor_instance_destroy(struct flb_processor_instance *ins)
 {
+    struct mk_list *head;
+    struct mk_list *tmp;
+    struct processor_variant_property *entry;
+
     if (ins == NULL) {
         return;
     }
@@ -3008,6 +3475,13 @@ void flb_processor_instance_destroy(struct flb_processor_instance *ins)
     /* destroy config map */
     if (ins->config_map != NULL) {
         flb_config_map_destroy(ins->config_map);
+    }
+
+    mk_list_foreach_safe(head, tmp, &ins->variant_properties) {
+        entry = mk_list_entry(head, struct processor_variant_property, _head);
+        entry->property->val = NULL;
+        mk_list_del(&entry->_head);
+        flb_free(entry);
     }
 
     /* release properties */

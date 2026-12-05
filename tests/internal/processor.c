@@ -375,6 +375,8 @@ static void processor_grouped_filter_counters()
 static void processor_private_inputs_use_main_loop()
 {
     int ret;
+    int collector_count;
+    void *context;
     struct flb_config *config;
     struct flb_input_instance *ins;
     struct mk_event_loop *thread_evl;
@@ -420,6 +422,14 @@ static void processor_private_inputs_use_main_loop()
 
     ret = flb_input_instance_init(ins, config);
     TEST_CHECK(ret == 0);
+
+    /* Initializing a private input again must not replace its owned state. */
+    context = ins->context;
+    collector_count = mk_list_size(&ins->collectors);
+    ret = flb_input_instance_init(ins, config);
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(ins->context == context);
+    TEST_CHECK(mk_list_size(&ins->collectors) == collector_count);
 
     mk_list_foreach(head, &ins->collectors) {
         coll = mk_list_entry(head, struct flb_input_collector, _head);
@@ -693,6 +703,7 @@ static void processor_metrics_failure_clears_output(void)
 #define WINDOW_PLAIN_RECORDS   2000
 #define WINDOW_TOTAL_RECORDS   (WINDOW_GROUPS * WINDOW_GROUP_RECORDS + \
                                 2 * WINDOW_PLAIN_RECORDS)
+#define WINDOW_CORRUPT_RECORDS 3000
 
 static int window_calls;
 static int window_max_records;
@@ -789,6 +800,54 @@ static int create_window_records(char **out_buf, size_t *out_size)
     *out_size = encoder->output_length;
     flb_log_event_encoder_destroy(encoder);
 
+    return 0;
+}
+
+static int create_plain_window_records(char **out_buf, size_t *out_size)
+{
+    int i;
+    int ret = 0;
+    struct flb_log_event_encoder *encoder;
+
+    encoder = flb_log_event_encoder_create(FLB_LOG_EVENT_FORMAT_DEFAULT);
+    if (encoder == NULL) {
+        return -1;
+    }
+
+    for (i = 0; ret == 0 && i < WINDOW_CORRUPT_RECORDS; i++) {
+        ret = append_window_record(encoder, i);
+    }
+    if (ret != 0) {
+        flb_log_event_encoder_destroy(encoder);
+        return -1;
+    }
+
+    *out_buf = flb_malloc(encoder->output_length + 1);
+    if (*out_buf == NULL) {
+        flb_log_event_encoder_destroy(encoder);
+        return -1;
+    }
+
+    memcpy(*out_buf, encoder->output_buffer, encoder->output_length);
+    (*out_buf)[encoder->output_length] = (char) 0xc1;
+    *out_size = encoder->output_length + 1;
+    flb_log_event_encoder_destroy(encoder);
+
+    return 0;
+}
+
+static int append_corrupt_tail(char **buf, size_t *size)
+{
+    char *tmp;
+
+    tmp = flb_realloc(*buf, *size + 1);
+    if (tmp == NULL) {
+        return -1;
+    }
+
+    tmp[*size] = (char) 0xc1;
+    *buf = tmp;
+    *size += 1;
     return 0;
 }
 
@@ -1105,6 +1164,105 @@ static void processor_log_windows_drop_all(void)
     flb_free(input);
     cmt_destroy(owner.cmt);
     window_config_destroy(config);
+}
+
+static void check_marked_output(void *output, size_t output_size, int expected)
+{
+    int count = 0;
+    int type;
+    struct flb_log_event event;
+    struct flb_log_event_decoder decoder;
+
+    TEST_ASSERT(flb_log_event_decoder_init(&decoder, output, output_size) ==
+                FLB_EVENT_DECODER_SUCCESS);
+
+    while (flb_log_event_decoder_next(&decoder, &event) == FLB_EVENT_DECODER_SUCCESS) {
+        TEST_ASSERT(flb_log_event_decoder_get_record_type(&event, &type) == 0);
+        if (type != FLB_LOG_EVENT_NORMAL) {
+            continue;
+        }
+        TEST_CHECK(event.body->type == MSGPACK_OBJECT_MAP);
+        TEST_CHECK(event.body->via.map.size == 3);
+        count++;
+    }
+
+    TEST_CHECK(count == expected);
+    flb_log_event_decoder_destroy(&decoder);
+}
+
+static void run_processor_corrupt_tail(int windowed)
+{
+    int ret;
+    int records = -1;
+    int expected;
+    char *input;
+    size_t input_size;
+    void *output = NULL;
+    size_t output_size = 0;
+    double errors;
+    char stage_label[32];
+    struct flb_config *config;
+    struct flb_processor *proc;
+    struct flb_processor_unit *pu;
+    struct flb_input_instance owner;
+
+    config = window_config_create();
+    TEST_ASSERT(config != NULL);
+    memset(&owner, 0, sizeof(owner));
+    snprintf(owner.name, sizeof(owner.name), "%s", "window_input.0");
+    owner.cmt = cmt_create();
+    TEST_ASSERT(owner.cmt != NULL);
+
+    if (windowed) {
+        TEST_ASSERT(create_plain_window_records(&input, &input_size) == 0);
+        expected = WINDOW_CORRUPT_RECORDS;
+        proc = window_processor_create(config, &owner, "test_window_mark", NULL);
+    }
+    else {
+        TEST_ASSERT(create_msgpack_records(&input, &input_size) == 0);
+        TEST_ASSERT(append_corrupt_tail(&input, &input_size) == 0);
+        expected = 1;
+        proc = window_processor_create(config, &owner, "test_single_mark", NULL);
+    }
+    TEST_ASSERT(proc != NULL);
+
+    window_calls = 0;
+    ret = flb_processor_run_with_count(proc, 0, FLB_PROCESSOR_LOGS, "test", 4,
+                                       input, input_size, &output, &output_size,
+                                       -1, &records);
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(records == expected);
+    TEST_CHECK(output != NULL && output != input);
+    TEST_CHECK(flb_mp_count_log_records(output, output_size) == expected);
+    if (windowed) {
+        TEST_CHECK(window_calls > 1);
+    }
+    else {
+        TEST_CHECK(window_calls == 1);
+    }
+    check_marked_output(output, output_size, expected);
+
+    pu = mk_list_entry(proc->logs.next, struct flb_processor_unit, _head);
+    snprintf(stage_label, sizeof(stage_label), "%zu", pu->stage);
+    TEST_CHECK(get_counter_value_5(proc->cmt_errors, "input", "window_input.0",
+                                   (char *) pu->name, stage_label, "logs", &errors) == 0);
+    TEST_CHECK(errors == 1.0);
+
+    flb_free(output);
+    flb_free(input);
+    flb_processor_destroy(proc);
+    cmt_destroy(owner.cmt);
+    window_config_destroy(config);
+}
+
+static void processor_corrupt_tail_preserves_prefix(void)
+{
+    run_processor_corrupt_tail(FLB_FALSE);
+}
+
+static void processor_window_corrupt_tail_preserves_prefix(void)
+{
+    run_processor_corrupt_tail(FLB_TRUE);
 }
 
 static void processor_log_windows_need_every_unit(void)
@@ -1553,7 +1711,376 @@ static void processor_native_chain_counters(void)
     }
 }
 
+struct preflight_probe_config {
+    struct cfl_variant *rules;
+};
+
+static int preflight_probe_calls;
+static int preflight_probe_initializations;
+static int preflight_probe_fail;
+
+static struct flb_config_map preflight_probe_map[] = {
+    {FLB_CONFIG_MAP_VARIANT, "rules", NULL, 0, FLB_TRUE,
+     offsetof(struct preflight_probe_config, rules), "Borrowed nested configuration"},
+    {0}
+};
+
+static int preflight_probe_validate(struct flb_processor_instance *ins,
+                                    struct flb_config *config)
+{
+    struct preflight_probe_config options = {0};
+
+    preflight_probe_calls++;
+    TEST_CHECK(ins->context == NULL);
+    TEST_CHECK(ins->cmt == NULL);
+    TEST_CHECK(flb_processor_instance_config_map_set(ins, &options) == 0);
+    TEST_ASSERT(options.rules != NULL);
+    TEST_CHECK(options.rules->type == CFL_VARIANT_ARRAY);
+    TEST_CHECK(options.rules->data.as_array->entry_count == 1);
+    return preflight_probe_fail ? -1 : 0;
+}
+
+static int preflight_probe_init(struct flb_processor_instance *ins, void *source,
+                                int type, struct flb_config *config)
+{
+    struct preflight_probe_config options = {0};
+
+    preflight_probe_initializations++;
+    TEST_CHECK(flb_processor_instance_config_map_set(ins, &options) == 0);
+    TEST_ASSERT(options.rules != NULL);
+    TEST_CHECK(options.rules->data.as_array->entry_count == 1);
+    ins->context = ins;
+    return 0;
+}
+
+static void processor_preflight_is_repeatable_and_preserves_variants(void)
+{
+    size_t i;
+    int signals[] = {FLB_PROCESSOR_LOGS, FLB_PROCESSOR_METRICS,
+                     FLB_PROCESSOR_TRACES, FLB_PROCESSOR_PROFILES};
+    struct flb_config *config;
+    struct flb_processor *proc;
+    struct flb_processor_unit *units[4];
+    struct flb_processor_instance *ins;
+    struct cfl_variant *value;
+    struct cfl_array *array;
+    struct flb_processor_plugin plugin = {
+        .name = "preflight_probe",
+        .flags = FLB_PROCESSOR_FLAG_PREFLIGHT,
+        .description = "verify configuration-only validation",
+        .config_map = preflight_probe_map,
+        .cb_preflight = preflight_probe_validate,
+        .cb_init = preflight_probe_init
+    };
+
+    flb_init_env();
+    config = flb_config_init();
+    TEST_ASSERT(config != NULL);
+    mk_list_add(&plugin._head, &config->processor_plugins);
+    proc = flb_processor_create(config, "preflight", NULL, 0);
+    TEST_ASSERT(proc != NULL);
+    array = cfl_array_create(1);
+    TEST_ASSERT(array != NULL);
+    TEST_CHECK(cfl_array_append_string(array, "value") == 0);
+    value = cfl_variant_create_from_array(array);
+    TEST_ASSERT(value != NULL);
+    for (i = 0; i < 4; i++) {
+        units[i] = flb_processor_unit_create(proc, signals[i], plugin.name);
+        TEST_ASSERT(units[i] != NULL);
+        TEST_CHECK(flb_processor_unit_set_property(units[i], "rules", value) == 0);
+    }
+    preflight_probe_calls = 0;
+    plugin.flags = 0;
+    TEST_CHECK(flb_processor_preflight(proc) == 0);
+    TEST_CHECK(preflight_probe_calls == 0);
+    plugin.flags = FLB_PROCESSOR_FLAG_PREFLIGHT;
+    preflight_probe_initializations = 0;
+    preflight_probe_fail = 0;
+    TEST_CHECK(flb_processor_preflight(proc) == 0);
+    TEST_CHECK(flb_processor_preflight(proc) == 0);
+    TEST_CHECK(preflight_probe_calls == 8);
+    TEST_CHECK(preflight_probe_initializations == 0);
+    TEST_CHECK(proc->is_active == FLB_FALSE);
+    for (i = 0; i < 4; i++) {
+        ins = units[i]->ctx;
+        TEST_CHECK(ins->config_map == NULL);
+        TEST_CHECK(ins->context == NULL);
+        TEST_CHECK(ins->cmt == NULL);
+    }
+    preflight_probe_fail = 1;
+    TEST_CHECK(flb_processor_preflight(proc) == -1);
+    preflight_probe_fail = 0;
+    TEST_CHECK(flb_processor_init(proc) == 0);
+    TEST_CHECK(preflight_probe_initializations == 4);
+    TEST_CHECK(flb_processor_preflight(proc) == -1);
+    flb_processor_destroy(proc);
+    cfl_variant_destroy(value);
+    mk_list_del(&plugin._head);
+    flb_config_exit(config);
+}
+
+static void processor_preflight_rejects_filter_properties(void)
+{
+    struct flb_config *config;
+    struct flb_processor *proc;
+    struct flb_processor_unit *unit;
+    struct flb_filter_instance *filter;
+
+    flb_init_env();
+    config = flb_config_init();
+    TEST_ASSERT(config != NULL);
+    proc = flb_processor_create(config, "filter_preflight", NULL, 0);
+    TEST_ASSERT(proc != NULL);
+    unit = flb_processor_unit_create(proc, FLB_PROCESSOR_LOGS, "grep");
+    TEST_ASSERT(unit != NULL);
+    TEST_CHECK(flb_processor_unit_set_property_str(unit, "unknown_property", "value") == 0);
+    TEST_CHECK(flb_processor_preflight(proc) == -1);
+    filter = unit->ctx;
+    TEST_CHECK(filter->config_map == NULL);
+    TEST_CHECK(filter->context == NULL);
+    flb_processor_destroy(proc);
+    flb_config_exit(config);
+}
+
+static void test_ingress_resume_ownership(void)
+{
+    struct flb_input_instance ins;
+    void *buffer;
+    void *original;
+    int ret;
+
+    memset(&ins, 0, sizeof(ins));
+    pthread_mutex_init(&ins.ingress_queue_lock, NULL);
+    pthread_cond_init(&ins.ingress_queue_space_available, NULL);
+    mk_list_init(&ins.ingress_queue);
+    buffer = flb_malloc(4);
+    TEST_ASSERT(buffer != NULL);
+    memcpy(buffer, "test", 4);
+    original = buffer;
+
+    ret = flb_input_ingress_try_resume_log(&ins, 1, NULL, 0, &buffer, 4, 1);
+    TEST_CHECK(ret == -1);
+    TEST_CHECK(buffer == original);
+    TEST_CHECK(memcmp(buffer, "test", 4) == 0);
+
+    ins.ingress_queue_enabled = FLB_TRUE;
+    ins.ingress_queue_signal_pending = FLB_TRUE;
+    ins.ingress_queue_byte_limit = 3;
+    ret = flb_input_ingress_try_resume_log(&ins, 1, NULL, 0, &buffer, 4, 1);
+    TEST_CHECK(ret == FLB_INPUT_INGRESS_BUSY);
+    TEST_CHECK(buffer == original);
+    TEST_CHECK(ins.ingress_queue_pending_bytes == 0);
+
+    ins.ingress_queue_byte_limit = 4;
+    ins.ingress_queue_event_limit = 1;
+    ret = flb_input_ingress_try_resume_log(&ins, 1, "test", 4, &buffer, 4, 1);
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(buffer == NULL);
+    TEST_CHECK(ins.ingress_queue_pending_bytes == 4);
+    TEST_CHECK(ins.ingress_queue_pending_events == 1);
+
+    buffer = flb_malloc(4);
+    TEST_ASSERT(buffer != NULL);
+    memcpy(buffer, "next", 4);
+    original = buffer;
+    ret = flb_input_ingress_try_resume_log(&ins, 1, NULL, 0, &buffer, 4, 1);
+    TEST_CHECK(ret == FLB_INPUT_INGRESS_BUSY);
+    TEST_CHECK(buffer == original);
+    TEST_CHECK(memcmp(buffer, "next", 4) == 0);
+    flb_input_ingress_destroy(&ins);
+    TEST_CHECK(ins.ingress_queue_pending_bytes == 0);
+    TEST_CHECK(ins.ingress_queue_pending_events == 0);
+    ret = flb_input_ingress_try_resume_log(&ins, 1, NULL, 0, &buffer, 4, 1);
+    TEST_CHECK(ret == -1);
+    TEST_CHECK(buffer == original);
+    flb_free(buffer);
+    pthread_mutex_destroy(&ins.ingress_queue_lock);
+    pthread_cond_destroy(&ins.ingress_queue_space_available);
+}
+
+static int input_stop_probe(struct flb_processor_instance *ins, void *data)
+{
+    int *calls;
+
+    (void) ins;
+    calls = data;
+    (*calls)++;
+    return -1;
+}
+
+static void test_input_stop_idempotent_and_opt_in(void)
+{
+    struct flb_processor proc;
+    struct flb_processor_plugin plugin;
+    struct flb_processor_instance instances[4];
+    struct flb_processor_unit units[4];
+    struct mk_list *lists[4];
+    int calls[4] = {0};
+    size_t i;
+
+    memset(&proc, 0, sizeof(proc));
+    memset(&plugin, 0, sizeof(plugin));
+    memset(instances, 0, sizeof(instances));
+    memset(units, 0, sizeof(units));
+    lists[0] = &proc.logs;
+    lists[1] = &proc.metrics;
+    lists[2] = &proc.traces;
+    lists[3] = &proc.profiles;
+    plugin.cb_input_stop = input_stop_probe;
+    proc.source_plugin_type = FLB_PLUGIN_INPUT;
+    for (i = 0; i < 4; i++) {
+        mk_list_init(lists[i]);
+        instances[i].p = &plugin;
+        instances[i].context = &calls[i];
+        units[i].unit_type = FLB_PROCESSOR_UNIT_NATIVE;
+        units[i].ctx = &instances[i];
+        units[i].name = "stop-test";
+        mk_list_add(&units[i]._head, lists[i]);
+    }
+    flb_processor_input_stop(&proc);
+    for (i = 0; i < 4; i++) {
+        TEST_CHECK(calls[i] == 0);
+    }
+    plugin.flags = FLB_PROCESSOR_FLAG_INPUT_STOP;
+    proc.source_plugin_type = FLB_PLUGIN_OUTPUT;
+    flb_processor_input_stop(&proc);
+    for (i = 0; i < 4; i++) {
+        TEST_CHECK(calls[i] == 0);
+    }
+    proc.source_plugin_type = FLB_PLUGIN_INPUT;
+    flb_processor_input_stop(&proc);
+    flb_processor_input_stop(&proc);
+    for (i = 0; i < 4; i++) {
+        TEST_CHECK(calls[i] == 1);
+        TEST_CHECK(instances[i].input_stopped == FLB_TRUE);
+        TEST_CHECK(instances[i].context == &calls[i]);
+    }
+}
+
+static void test_log_hold_bounds(void)
+{
+    struct flb_processor proc;
+    struct flb_processor_plugin plugin;
+    struct flb_processor_instance ins;
+    struct flb_processor_unit unit;
+
+    memset(&proc, 0, sizeof(proc));
+    memset(&plugin, 0, sizeof(plugin));
+    memset(&ins, 0, sizeof(ins));
+    memset(&unit, 0, sizeof(unit));
+    proc.source_plugin_type = FLB_PLUGIN_INPUT;
+    unit.parent = &proc;
+    unit.unit_type = FLB_PROCESSOR_UNIT_NATIVE;
+    ins.p = &plugin;
+    ins.pu = &unit;
+    ins.event_type = FLB_PROCESSOR_LOGS;
+    ins.log_hold_limit = 3;
+    TEST_CHECK(flb_processor_log_hold(&ins, 1) == -1);
+    TEST_CHECK(ins.log_held_current == 0);
+    ins.log_callback_active = FLB_TRUE;
+    TEST_CHECK(flb_processor_log_hold(&ins, 2) == 0);
+    TEST_CHECK(ins.log_held_current == 2 && ins.log_held_delta == 2);
+    TEST_CHECK(flb_processor_log_hold(&ins, 2) == -1);
+    TEST_CHECK(flb_processor_log_release(&ins, 3) == -1);
+    TEST_CHECK(ins.log_held_current == 2 && ins.log_held_delta == 2);
+    TEST_CHECK(flb_processor_log_release(&ins, 1) == 0);
+    ins.input_stopped = FLB_TRUE;
+    TEST_CHECK(flb_processor_log_release(&ins, 1) == -1);
+    TEST_CHECK(flb_processor_log_discard(&ins, 1) == 0);
+    TEST_CHECK(flb_processor_log_discard(&ins, 1) == -1);
+    TEST_CHECK(ins.log_held_current == 0);
+    TEST_CHECK(ins.accounting_error_logged == FLB_TRUE);
+    ins.input_stopped = FLB_FALSE;
+    ins.log_held_delta = 0;
+    ins.log_held_current = SIZE_MAX;
+    TEST_CHECK(flb_processor_log_hold(&ins, 1) == -1);
+    TEST_CHECK(ins.log_held_current == SIZE_MAX);
+    ins.log_held_current = 0;
+    proc.source_plugin_type = FLB_PLUGIN_OUTPUT;
+    TEST_CHECK(flb_processor_log_hold(&ins, 1) == -1);
+    proc.source_plugin_type = FLB_PLUGIN_INPUT;
+    ins.event_type = FLB_PROCESSOR_METRICS;
+    TEST_CHECK(flb_processor_log_hold(&ins, 1) == -1);
+    ins.event_type = FLB_PROCESSOR_LOGS;
+    plugin.flags = FLB_PROCESSOR_FLAG_LOGS_WORKER_SAFE;
+    TEST_CHECK(flb_processor_log_hold(&ins, 1) == -1);
+    TEST_CHECK(ins.log_held_current == 0);
+}
+
+/* A filter may return an owned allocation even when it drops every record. */
+static int filter_empty_allocated_result(const void *data, size_t bytes,
+                                         const char *tag, int tag_len,
+                                         void **out_buf, size_t *out_bytes,
+                                         struct flb_filter_instance *filter,
+                                         struct flb_input_instance *input,
+                                         void *context, struct flb_config *config)
+{
+    (void) data;
+    (void) bytes;
+    (void) tag;
+    (void) tag_len;
+    (void) filter;
+    (void) input;
+    (void) context;
+    (void) config;
+
+    *out_buf = flb_malloc(65536);
+    *out_bytes = 0;
+    if (!TEST_CHECK(*out_buf != NULL)) {
+        return FLB_FILTER_NOTOUCH;
+    }
+    return FLB_FILTER_MODIFIED;
+}
+
+static void processor_filter_empty_allocated_result(void)
+{
+    int ret;
+    char *input;
+    size_t input_size;
+    void *output = NULL;
+    size_t output_size = 0;
+    struct flb_config *config;
+    struct flb_processor *processor;
+    struct flb_processor_unit *unit;
+    struct flb_filter_instance *filter;
+    struct flb_filter_plugin plugin;
+    struct flb_filter_plugin *original_plugin;
+
+    flb_init_env();
+    config = flb_config_init();
+    TEST_ASSERT(config != NULL);
+    processor = flb_processor_create(config, "empty_result", NULL, 0);
+    TEST_ASSERT(processor != NULL);
+    unit = flb_processor_unit_create(processor, FLB_PROCESSOR_LOGS, "stdout");
+    TEST_ASSERT(unit != NULL);
+    TEST_ASSERT(flb_processor_init(processor) == 0);
+    TEST_ASSERT(create_msgpack_records(&input, &input_size) == 0);
+
+    filter = unit->ctx;
+    original_plugin = filter->p;
+    plugin = *original_plugin;
+    plugin.cb_filter = filter_empty_allocated_result;
+    filter->p = &plugin;
+    ret = flb_processor_run(processor, 0, FLB_PROCESSOR_LOGS,
+                            "test", 4, input, input_size, &output, &output_size);
+    filter->p = original_plugin;
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(output == NULL);
+    TEST_CHECK(output_size == 0);
+
+    /* Valgrind must also verify that the callback's allocation was released. */
+    flb_free(input);
+    flb_processor_destroy(processor);
+    flb_config_exit(config);
+}
+
 TEST_LIST = {
+    { "processor_filter_empty_allocated_result", processor_filter_empty_allocated_result },
+    {"log_hold_bounds", test_log_hold_bounds},
+    {"input_stop_idempotent_and_opt_in", test_input_stop_idempotent_and_opt_in},
+    {"ingress_resume_ownership", test_ingress_resume_ownership},
+    {"processor_preflight_repeatable_variants", processor_preflight_is_repeatable_and_preserves_variants},
+    {"processor_preflight_filter_properties", processor_preflight_rejects_filter_properties},
     { "processor_native_chain_counters", processor_native_chain_counters },
     {"processor_metrics_failure_clears_output", processor_metrics_failure_clears_output},
     { "processor_private_inputs_use_main_loop", processor_private_inputs_use_main_loop },
@@ -1562,6 +2089,9 @@ TEST_LIST = {
     { "processor_metrics_counters", processor_metrics_counters },
     { "processor_log_windows_match_single_chunk", processor_log_windows_match_single_chunk },
     { "processor_log_windows_drop_all", processor_log_windows_drop_all },
+    { "processor_corrupt_tail_preserves_prefix", processor_corrupt_tail_preserves_prefix },
+    { "processor_window_corrupt_tail_preserves_prefix",
+      processor_window_corrupt_tail_preserves_prefix },
     { "processor_log_windows_need_every_unit", processor_log_windows_need_every_unit },
     { "processor_chunk_codec_is_per_run", processor_chunk_codec_is_per_run },
     { "processor_group_boundaries_follow_the_input", processor_group_boundaries_follow_the_input },

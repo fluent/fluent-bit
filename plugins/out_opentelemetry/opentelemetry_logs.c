@@ -597,6 +597,7 @@ static int append_v1_logs_metadata_and_fields(struct opentelemetry_context *ctx,
     size_t attr_count = 0;
     struct flb_ra_value *ra_val;
     msgpack_object *otlp_metadata;
+    msgpack_object *count_metadata;
     msgpack_object *event_name;
     Opentelemetry__Proto__Common__V1__KeyValue **attrs = NULL;
 
@@ -854,7 +855,11 @@ static int append_v1_logs_metadata_and_fields(struct opentelemetry_context *ctx,
 
     if (event->metadata && event->metadata->type == MSGPACK_OBJECT_MAP) {
         otlp_metadata = msgpack_map_get_object(&event->metadata->via.map, "otlp");
-        log_record->dropped_attributes_count = dropped_attribute_count(otlp_metadata);
+        count_metadata = msgpack_map_get_object(&event->metadata->via.map, ctx->logs_metadata_key);
+        if (count_metadata == NULL) {
+            count_metadata = otlp_metadata;
+        }
+        log_record->dropped_attributes_count = dropped_attribute_count(count_metadata);
 
         event_name = NULL;
         if (otlp_metadata && otlp_metadata->type == MSGPACK_OBJECT_MAP) {
@@ -1013,7 +1018,9 @@ static void free_resource_logs(Opentelemetry__Proto__Logs__V1__ResourceLogs **re
     flb_free(resource_logs);
 }
 
-static int logs_flush_to_otel(struct opentelemetry_context *ctx, struct flb_event_chunk *event_chunk,
+static int logs_flush_to_otel(struct opentelemetry_context *ctx,
+                              struct flb_event_chunk *event_chunk,
+                              struct flb_output_flush *out_flush,
                               Opentelemetry__Proto__Collector__Logs__V1__ExportLogsServiceRequest *export_logs)
 {
     int ret;
@@ -1038,7 +1045,8 @@ static int logs_flush_to_otel(struct opentelemetry_context *ctx, struct flb_even
                              event_chunk->tag,
                              flb_sds_len(event_chunk->tag),
                              ctx->logs_uri_sanitized,
-                             ctx->grpc_logs_uri);
+                             ctx->grpc_logs_uri,
+                             out_flush);
     flb_free(body);
 
     return ret;
@@ -1436,8 +1444,10 @@ start_resource:
 
                 /* group body: $resource['attributes'] */
                 set_resource_attributes(ctx->ra_resource_attr, event.body, resource_log->resource);
-                resource_log->resource->dropped_attributes_count =
-                    group_dropped_attribute_count(event.body, "resource");
+                if (inside_native_otel_group == FLB_TRUE) {
+                    resource_log->resource->dropped_attributes_count =
+                        group_dropped_attribute_count(event.body, "resource");
+                }
 
                 /* group body: $schema_url */
                 set_resource_schema_url(ctx->ra_resource_schema_url, event.body, resource_log);
@@ -1559,8 +1569,10 @@ start_resource:
 
                 /* group body: $scope['attributes'] */
                 set_scope_attributes(ctx->ra_scope_attr, event.body, scope_log->scope);
-                scope_log->scope->dropped_attributes_count =
-                    group_dropped_attribute_count(event.body, "scope");
+                if (inside_native_otel_group == FLB_TRUE) {
+                    scope_log->scope->dropped_attributes_count =
+                        group_dropped_attribute_count(event.body, "scope");
+                }
 
                 /* group body: $scope['schema_url'] */
                 set_scope_schema_url(ctx->ra_scope_schema_url, event.body, scope_log);
@@ -1671,7 +1683,7 @@ start_resource:
         scope_log->n_log_records = log_record_count;
 
         if (log_record_count >= ctx->batch_size) {
-            ret = logs_flush_to_otel(ctx, event_chunk, &export_logs);
+            ret = logs_flush_to_otel(ctx, event_chunk, out_flush, &export_logs);
             release_sent_log_records(&export_logs);
             log_record_count = 0;
             pending_records = 0;
@@ -1690,7 +1702,7 @@ start_resource:
      * that has no records yet, for example one opened by the previous append.
      */
     if (pending_records > 0 && ret == FLB_OK) {
-        ret = logs_flush_to_otel(ctx, event_chunk, &export_logs);
+        ret = logs_flush_to_otel(ctx, event_chunk, out_flush, &export_logs);
     }
 
     /* release all protobuf resources */

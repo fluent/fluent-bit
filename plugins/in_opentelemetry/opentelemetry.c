@@ -20,6 +20,10 @@
 
 #include <fluent-bit/flb_input_plugin.h>
 #include <fluent-bit/flb_config.h>
+#include <fluent-bit/flb_kv.h>
+
+#include <errno.h>
+#include <limits.h>
 
 #include "opentelemetry.h"
 #include "opentelemetry_prot.h"
@@ -31,6 +35,12 @@ static int in_opentelemetry_init(struct flb_input_instance *ins,
     int                       ret;
     int64_t                   logs_max_size_bytes;
     const char               *logs_max_size;
+    const char               *grpc_max_frames;
+    char                     *end;
+    long                      count;
+    int                       valid_frame_limit;
+    int64_t                   decode_max_size_bytes;
+    const char               *decode_max_size;
     struct flb_opentelemetry *ctx;
     struct flb_http_server_options http_server_options;
 
@@ -51,6 +61,19 @@ static int in_opentelemetry_init(struct flb_input_instance *ins,
         return -1;
     }
 
+    grpc_max_frames = flb_input_get_property("grpc_max_frames", ins);
+    valid_frame_limit = ctx->grpc_max_frames > 0;
+    if (valid_frame_limit && grpc_max_frames != NULL) {
+        errno = 0;
+        count = strtol(grpc_max_frames, &end, 10);
+        valid_frame_limit = errno != ERANGE && *end == '\0' && count > 0 && count <= INT_MAX;
+    }
+    if (!valid_frame_limit) {
+        flb_plg_error(ins, "grpc_max_frames must be a positive integer");
+        opentelemetry_config_destroy(ctx);
+        return -1;
+    }
+
     logs_max_size = flb_input_get_property("logs_max_size", ins);
     logs_max_size_bytes = ctx->logs_max_size;
     if (logs_max_size != NULL) {
@@ -58,6 +81,17 @@ static int in_opentelemetry_init(struct flb_input_instance *ins,
     }
     if (logs_max_size_bytes <= 0 || (uint64_t) logs_max_size_bytes > SIZE_MAX) {
         flb_plg_error(ctx->ins, "logs_max_size must be a valid positive size");
+        opentelemetry_config_destroy(ctx);
+        return -1;
+    }
+
+    decode_max_size = flb_input_get_property("protobuf_decode_max_size", ins);
+    decode_max_size_bytes = ctx->protobuf_decode_max_size;
+    if (decode_max_size != NULL) {
+        decode_max_size_bytes = flb_utils_size_to_bytes(decode_max_size);
+    }
+    if (decode_max_size_bytes <= 0 || (uint64_t) decode_max_size_bytes > SIZE_MAX) {
+        flb_plg_error(ctx->ins, "protobuf_decode_max_size must be a valid positive size");
         opentelemetry_config_destroy(ctx);
         return -1;
     }
@@ -91,6 +125,25 @@ static int in_opentelemetry_init(struct flb_input_instance *ins,
             opentelemetry_prot_handle_ng,
             ctx);
     if (ret == 0) {
+        if (ctx->oauth2_ctx != NULL) {
+            http_server_options.authorization_callback = opentelemetry_prot_authorize_ng;
+        }
+        if (flb_kv_get_key_value("http_server.buffer_max_size", &ins->http_server_properties) == NULL &&
+            flb_kv_get_key_value("buffer_max_size", &ins->http_server_properties) == NULL) {
+            http_server_options.buffer_max_size = FLB_OTEL_REQUEST_MAX_SIZE;
+        }
+        ctx->request_max_size = http_server_options.buffer_max_size;
+        if (flb_kv_get_key_value("http_server.max_decoded_body_size",
+                                 &ins->http_server_properties) == NULL) {
+            http_server_options.max_decoded_body_size = ctx->request_max_size;
+        }
+        if (ctx->request_max_size > SIZE_MAX - FLB_OTEL_HTTP_OVERHEAD_SIZE) {
+            flb_plg_error(ctx->ins, "HTTP buffer limit leaves no room for protocol overhead");
+            opentelemetry_config_destroy(ctx);
+            return -1;
+        }
+        /* The callback enforces payload bytes independently of protocol overhead. */
+        http_server_options.buffer_max_size += FLB_OTEL_HTTP_OVERHEAD_SIZE;
         if (http_server_options.workers > 1) {
             ret = flb_input_ingress_enable(ins);
         }
@@ -216,6 +269,18 @@ static struct flb_config_map config_map[] = {
      FLB_CONFIG_MAP_BOOL, "raw_traces", "false",
      0, FLB_TRUE, offsetof(struct flb_opentelemetry, raw_traces),
      "Forward traces without processing"
+    },
+
+    {
+     FLB_CONFIG_MAP_INT, "grpc_max_frames", "1024",
+     0, FLB_TRUE, offsetof(struct flb_opentelemetry, grpc_max_frames),
+     "Maximum number of gRPC message frames per request. Must be a positive integer."
+    },
+    {
+     FLB_CONFIG_MAP_SIZE, "protobuf_decode_max_size", "134217728",
+     0, FLB_TRUE, offsetof(struct flb_opentelemetry, protobuf_decode_max_size),
+     "Maximum estimated protobuf decode bytes per request across all signals and gRPC frames; "
+     "also caps cumulative logs arena allocations. Must be positive; default 128 MiB"
     },
 
     {

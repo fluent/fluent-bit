@@ -21,6 +21,7 @@ set(UNIT_TESTS_FILES
   unit_sizes.c
   hashtable.c
   http_client.c
+  http_retry_after.c
   utils.c
   gzip.c
   compression.c
@@ -46,9 +47,11 @@ set(UNIT_TESTS_FILES
   ring_buffer.c
   regex.c
   scheduler.c
+  json.c
   parser_json.c
   parser_ltsv.c
   parser_regex.c
+  parser_cri.c
   parser_logfmt.c
   env.c
   log.c
@@ -69,6 +72,8 @@ set(UNIT_TESTS_FILES
   storage_dlq.c
   engine_adaptive_flush.c
   engine_dispatch.c
+  output_thread.c
+  output_throttle.c
   search_bulk.c
 )
 
@@ -262,6 +267,10 @@ macro(FLB_TEST_COPY_DATA path)
   configure_file(${path} ${CMAKE_CURRENT_BINARY_DIR}/${path} COPYONLY)
 endmacro()
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  list(APPEND UNIT_TESTS_FILES input_ingest_alloc.c)
+endif()
+
 foreach(test_data ${UNIT_TESTS_DATA})
   FLB_TEST_COPY_DATA(${test_data})
 endforeach()
@@ -300,7 +309,12 @@ function(prepare_unit_tests TEST_PREFIX SOURCEFILES)
         target_link_libraries(${source_file_we} flb-sp)
       endif()
 
-      target_link_libraries(${source_file_we} ${FLB_TEST_LINK_LIBRARY} cfl-static)
+      if("${source_file_we}" STREQUAL "flb-it-network_dns")
+        # Keep upstream calls and DNS thread-local state in the test executable.
+        target_link_libraries(${source_file_we} fluent-bit-static cfl-static)
+      else()
+        target_link_libraries(${source_file_we} ${FLB_TEST_LINK_LIBRARY} cfl-static)
+      endif()
 
       if(FLB_AVRO_ENCODER)
         target_link_libraries(${source_file_we} avro-static jansson)
@@ -315,6 +329,17 @@ function(prepare_unit_tests TEST_PREFIX SOURCEFILES)
 endfunction(prepare_unit_tests)
 
 prepare_unit_tests(flb-it- "${UNIT_TESTS_FILES}")
+
+if(TARGET flb-it-network_dns)
+  # Use the real resolver implementation with a test-local c-ares initializer.
+  target_sources(flb-it-network_dns PRIVATE ${PROJECT_SOURCE_DIR}/src/flb_network.c)
+  target_compile_definitions(flb-it-network_dns PRIVATE
+    ares_init_options=flb_test_ares_init_options)
+endif()
+
+if(TARGET flb-it-input_chunk)
+  set_tests_properties(flb-it-input_chunk PROPERTIES TIMEOUT 120)
+endif()
 
 if(TARGET flb-it-engine_dispatch)
   target_include_directories(flb-it-engine_dispatch PRIVATE
@@ -410,4 +435,22 @@ if(FLB_PROTOBUF_ENCODER)
     target_compile_features(${test_target} PRIVATE cxx_std_11)
     target_link_libraries(${test_target} protobuf::libprotobuf protobuf::libprotoc)
   endforeach()
+endif()
+
+if(TARGET flb-it-input_ingest_alloc)
+  # Private core copy permits deterministic envelope/tag allocation failures.
+  target_sources(flb-it-input_ingest_alloc PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/flb_input_ingest.c)
+  foreach(ingress_api try_resume_log try_resume_metrics enable destroy queue_log queue_log_take
+      queue_log_take_records queue_log_processed_take_records queue_metrics
+      queue_metrics_list queue_traces queue_profiles)
+    target_compile_definitions(flb-it-input_ingest_alloc PRIVATE
+      flb_input_ingress_${ingress_api}=flb_test_ingress_${ingress_api})
+  endforeach()
+  target_link_options(flb-it-input_ingest_alloc PRIVATE
+    "-Wl,--wrap=calloc" "-Wl,--wrap=flb_sds_create_len")
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv")
+    # LLD before 17 can corrupt wrapped symbol addresses during relaxation.
+    target_link_options(flb-it-input_ingest_alloc PRIVATE "-Wl,--no-relax")
+  endif()
 endif()
