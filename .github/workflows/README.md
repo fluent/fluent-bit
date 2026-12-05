@@ -364,8 +364,8 @@ Containers can be promoted manually too, ensure to include all architectures and
 
 Once the release is published the release workflow computes the Windows checksums from the released files and opens a PR in <https://github.com/fluent/fluent-bit-docs> that updates:
 
-1. Windows checksums: <https://docs.fluentbit.io/manual/installation/windows#installation-packages>
-2. Container versions: <https://docs.fluentbit.io/manual/installation/docker#tags-and-versions>
+1. Windows checksums: <https://docs.fluentbit.io/manual/installation/downloads/windows#installation-packages>
+2. Container versions: <https://docs.fluentbit.io/manual/installation/downloads/docker#tags-and-versions>
 
 Review and merge that PR. It also opens the PR in this repository that moves the source tree to the next patch version.
 
