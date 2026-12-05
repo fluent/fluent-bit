@@ -904,43 +904,257 @@ read_finished:
     return ret;
 }
 
+static uint64_t tls_monotonic_now_ms(void)
+{
+#ifdef FLB_SYSTEM_WINDOWS
+    return (uint64_t) GetTickCount64();
+#else
+    struct timespec now;
+    uint64_t seconds;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 || now.tv_sec < 0) {
+        return (uint64_t) time(NULL) * 1000;
+    }
+
+    seconds = (uint64_t) now.tv_sec;
+    if (seconds > UINT64_MAX / 1000) {
+        return UINT64_MAX;
+    }
+
+    return seconds * 1000 + (uint64_t) now.tv_nsec / 1000000;
+#endif
+}
+
+static int tls_net_wait_ms(struct flb_tls_session *session, int operation,
+                           uint64_t deadline_ms)
+{
+    struct pollfd event;
+    uint64_t now_ms;
+    uint64_t remaining_ms;
+    int timeout;
+    int ret;
+
+    event.fd = session->connection->fd;
+    event.events = operation == FLB_TLS_WANT_WRITE ? POLLOUT : POLLIN;
+
+    while (1) {
+        timeout = -1;
+        if (deadline_ms > 0) {
+            now_ms = tls_monotonic_now_ms();
+            if (now_ms >= deadline_ms) {
+                session->connection->net_error = ETIMEDOUT;
+                return -1;
+            }
+            remaining_ms = deadline_ms - now_ms;
+            timeout = remaining_ms > (uint64_t) INT_MAX ? INT_MAX : (int) remaining_ms;
+        }
+
+        event.revents = 0;
+        ret = flb_tls_poll(&event, 1, timeout);
+        if (ret > 0) {
+            return 0;
+        }
+        if (ret == 0) {
+            session->connection->net_error = ETIMEDOUT;
+            return -1;
+        }
+#ifdef FLB_SYSTEM_WINDOWS
+        if (WSAGetLastError() != WSAEINTR) {
+#else
+        if (errno != EINTR) {
+#endif
+            return -1;
+        }
+    }
+}
+
+static uint64_t tls_deadline_after_ms(uint64_t timeout_ms)
+{
+    uint64_t now_ms;
+
+    now_ms = tls_monotonic_now_ms();
+    if (now_ms > UINT64_MAX - timeout_ms) {
+        return UINT64_MAX;
+    }
+
+    return now_ms + timeout_ms;
+}
+
+static uint64_t tls_openssl_bio_progress(BIO *bio, int is_write)
+{
+    SSL *wrapped_ssl;
+    BIO *next;
+    int depth;
+
+    depth = 0;
+    while (bio != NULL && depth < 8) {
+        wrapped_ssl = NULL;
+        if (BIO_method_type(bio) == BIO_TYPE_SSL &&
+            BIO_get_ssl(bio, &wrapped_ssl) == 1 &&
+            wrapped_ssl != NULL) {
+            bio = is_write ? SSL_get_wbio(wrapped_ssl) : SSL_get_rbio(wrapped_ssl);
+            depth++;
+            continue;
+        }
+
+        next = BIO_next(bio);
+        if (next == NULL) {
+            return is_write ? (uint64_t) BIO_number_written(bio)
+                            : (uint64_t) BIO_number_read(bio);
+        }
+
+        bio = next;
+        depth++;
+    }
+
+    return 0;
+}
+
+static uint64_t tls_session_io_progress(struct flb_tls_session *session)
+{
+    uint64_t progress;
+    struct tls_context *ctx;
+    struct tls_session *backend_session;
+    SSL *ssl;
+
+    if (session == NULL || session->tls == NULL ||
+        session->tls->api != &tls_openssl || session->ptr == NULL) {
+        return 0;
+    }
+
+    backend_session = (struct tls_session *) session->ptr;
+    ctx = backend_session->parent;
+    if (ctx == NULL) {
+        return 0;
+    }
+
+    pthread_mutex_lock(&ctx->mutex);
+    progress = 0;
+    ssl = backend_session->ssl;
+    if (ssl != NULL) {
+        progress = tls_openssl_bio_progress(SSL_get_wbio(ssl), FLB_TRUE) +
+                   tls_openssl_bio_progress(SSL_get_rbio(ssl), FLB_FALSE);
+    }
+    pthread_mutex_unlock(&ctx->mutex);
+
+    return progress;
+}
+
+#define FLB_TLS_SYNC_WRITE_CHUNK_SIZE 16384
+
 int flb_tls_net_write(struct flb_tls_session *session,
                       const void *data, size_t len, size_t *out_len)
 {
-    size_t          total;
+    int             bounded;
     int             ret;
+    int             saved_errno;
+    size_t          to_write;
+    size_t          total;
+    uint64_t        timeout_ms;
+    uint64_t        deadline_ms;
+    uint64_t        io_progress_before;
+    uint64_t        io_progress_after;
     struct flb_tls *tls;
 
     total = 0;
+    ret = 0;
     tls = session->tls;
+    bounded = session->connection != NULL &&
+              session->connection->net != NULL &&
+              session->connection->net->io_timeout > 0;
+    timeout_ms = 0;
+    deadline_ms = 0;
+    io_progress_before = 0;
+    io_progress_after = 0;
 
-retry_write:
-    ret = tls->api->net_write(session,
-                              (unsigned char *) data + total,
-                              len - total);
-
-    if (ret == FLB_TLS_WANT_WRITE) {
-        goto retry_write;
-    }
-    else if (ret == FLB_TLS_WANT_READ) {
-        goto retry_write;
-    }
-    else if (ret < 0) {
-        *out_len = total;
-
-        return -1;
+    if (len == 0) {
+        *out_len = 0;
+        return 0;
     }
 
-    /* Update counter and check if we need to continue writing */
-    total += ret;
+    if (bounded) {
+        timeout_ms = (uint64_t) session->connection->net->io_timeout * 1000;
+        deadline_ms = tls_deadline_after_ms(timeout_ms);
+        /*
+         * Drive bounded writes through nonblocking SSL_write and poll() so an
+         * idle peer hits io_timeout instead of looping on FLB_TLS_WANT_WRITE.
+         */
+        if (flb_net_socket_nonblocking(session->connection->fd) != 0) {
+            *out_len = 0;
+            return -1;
+        }
+    }
 
-    if (total < len) {
-        goto retry_write;
+    while (total < len) {
+        if (bounded && tls_monotonic_now_ms() >= deadline_ms) {
+            session->connection->net_error = ETIMEDOUT;
+            ret = -1;
+            break;
+        }
+
+        to_write = len - total;
+        if (bounded && to_write > FLB_TLS_SYNC_WRITE_CHUNK_SIZE) {
+            to_write = FLB_TLS_SYNC_WRITE_CHUNK_SIZE;
+        }
+
+        if (bounded) {
+            io_progress_before = tls_session_io_progress(session);
+        }
+
+        ret = tls->api->net_write(session,
+                                  (unsigned char *) data + total,
+                                  to_write);
+
+        if (ret == FLB_TLS_WANT_WRITE || ret == FLB_TLS_WANT_READ) {
+            if (bounded) {
+                io_progress_after = tls_session_io_progress(session);
+                if (io_progress_after != io_progress_before) {
+                    deadline_ms = tls_deadline_after_ms(timeout_ms);
+                }
+                if (tls_net_wait_ms(session, ret, deadline_ms) != 0) {
+                    ret = -1;
+                    break;
+                }
+            }
+            continue;
+        }
+        else if (ret <= 0) {
+            ret = -1;
+            break;
+        }
+
+        /* Update counter and refresh the idle deadline on forward progress */
+        total += ret;
+        if (bounded) {
+            deadline_ms = tls_deadline_after_ms(timeout_ms);
+        }
+    }
+
+    if (bounded) {
+        saved_errno = errno;
+        if (flb_net_socket_blocking(session->connection->fd) != 0) {
+            *out_len = total;
+            return -1;
+        }
+        if (ret < 0 && session->connection->net_error == ETIMEDOUT) {
+            errno = ETIMEDOUT;
+        }
+        else {
+            errno = saved_errno;
+        }
     }
 
     *out_len = total;
 
-    return ret;
+    if (ret < 0) {
+        return -1;
+    }
+
+    if (total > INT_MAX) {
+        return INT_MAX;
+    }
+
+    return (int) total;
 }
 
 int flb_tls_net_write_async(struct flb_coro *co,
