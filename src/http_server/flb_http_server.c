@@ -460,7 +460,10 @@ static int flb_http_server_session_is_idle(struct flb_http_server_session *sessi
         return cfl_sds_len(session->incoming_data) == 0;
     }
 
-    /* The HTTP/2 parser can retain an incomplete frame outside these buffers. */
+    if (session->version == HTTP_PROTOCOL_VERSION_20) {
+        return flb_http2_server_session_is_idle(&session->http2);
+    }
+
     return FLB_FALSE;
 }
 

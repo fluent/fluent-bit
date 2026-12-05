@@ -414,6 +414,10 @@ int flb_http2_server_session_init(struct flb_http2_server_session *session,
     session->parent = parent;
     session->initialized = FLB_TRUE;
     session->inner_session = NULL;
+    session->incoming_frame_header_size = 0;
+    session->incoming_bytes_remaining = NGHTTP2_CLIENT_MAGIC_LEN;
+    session->incoming_header_block_pending = FLB_FALSE;
+    session->received_client_settings = FLB_FALSE;
 
     cfl_list_init(&session->streams);
 
@@ -492,7 +496,57 @@ void flb_http2_server_session_destroy(struct flb_http2_server_session *session)
     }
 }
 
-int flb_http2_server_session_ingest(struct flb_http2_server_session *session, 
+/*
+ * Track wire frame boundaries for timeout logging. nghttp2 consumes partial
+ * frames without reporting their progress through its public API.
+ */
+static void http2_track_incoming_frames(struct flb_http2_server_session *session,
+                                        const uint8_t *buffer, size_t length)
+{
+    uint8_t *header;
+    size_t consumed;
+
+    header = session->incoming_frame_header;
+
+    while (length > 0) {
+        if (session->incoming_bytes_remaining > 0) {
+            /* Skip the client magic or the remainder of a frame payload. */
+            consumed = http2_lower_value(length, session->incoming_bytes_remaining);
+            session->incoming_bytes_remaining -= consumed;
+        }
+        else {
+            consumed = http2_lower_value(
+                length, FLB_HTTP2_FRAME_HEADER_SIZE - session->incoming_frame_header_size);
+            memcpy(header + session->incoming_frame_header_size, buffer, consumed);
+            session->incoming_frame_header_size += consumed;
+
+            if (session->incoming_frame_header_size == FLB_HTTP2_FRAME_HEADER_SIZE) {
+                session->incoming_bytes_remaining = ((size_t) header[0] << 16) |
+                                                    ((size_t) header[1] << 8) | header[2];
+                session->incoming_frame_header_size = 0;
+
+                if (header[3] == NGHTTP2_HEADERS || header[3] == NGHTTP2_CONTINUATION) {
+                    session->incoming_header_block_pending =
+                        !(header[4] & NGHTTP2_FLAG_END_HEADERS);
+                }
+            }
+        }
+
+        buffer += consumed;
+        length -= consumed;
+    }
+}
+
+int flb_http2_server_session_is_idle(struct flb_http2_server_session *session)
+{
+    return session->received_client_settings && !session->incoming_header_block_pending &&
+           session->incoming_frame_header_size == 0 && session->incoming_bytes_remaining == 0 &&
+           cfl_list_is_empty(&session->streams) &&
+           nghttp2_session_want_read(session->inner_session) &&
+           !nghttp2_session_want_write(session->inner_session);
+}
+
+int flb_http2_server_session_ingest(struct flb_http2_server_session *session,
                          unsigned char *buffer, 
                          size_t length)
 {
@@ -503,7 +557,9 @@ int flb_http2_server_session_ingest(struct flb_http2_server_session *session,
     if (result < 0) {
         return HTTP_SERVER_PROVIDER_ERROR;
     }
-    
+
+    http2_track_incoming_frames(session, buffer, result);
+
     result = nghttp2_session_send(session->inner_session);
 
     if (result < 0) {
@@ -743,7 +799,15 @@ static int http2_frame_recv_callback(nghttp2_session *inner_session,
                                      void *user_data)
 {
     struct flb_http_server_session  *parent_session;
+    struct flb_http2_server_session *session;
     struct flb_http_stream          *stream;
+
+    if (frame->hd.type == NGHTTP2_SETTINGS && !(frame->hd.flags & NGHTTP2_FLAG_ACK)) {
+        session = user_data;
+        session->received_client_settings = FLB_TRUE;
+
+        return 0;
+    }
 
     stream = nghttp2_session_get_stream_user_data(inner_session, 
                                                   frame->hd.stream_id);

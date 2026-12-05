@@ -24,6 +24,8 @@
 
 #include <nghttp2/nghttp2.h>
 
+#define FLB_HTTP2_FRAME_HEADER_SIZE 9
+
 /* Decoded header-list budgets per stream, including pseudo-headers and trailers. */
 #define FLB_HTTP2_MAX_HEADER_LIST_SIZE 65536
 #define FLB_HTTP2_MAX_HEADER_COUNT     100
@@ -36,6 +38,13 @@ struct flb_http2_server_session {
     int                             initialized;
     struct cfl_list                 streams;
     struct flb_http_server_session *parent;
+
+    /* nghttp2 retains incomplete frames internally. */
+    uint8_t                         incoming_frame_header[FLB_HTTP2_FRAME_HEADER_SIZE];
+    size_t                          incoming_frame_header_size;
+    size_t                          incoming_bytes_remaining;
+    int                             incoming_header_block_pending;
+    int                             received_client_settings;
 };
 
 /* RESPONSE */
@@ -66,6 +75,8 @@ int flb_http2_server_session_init(struct flb_http2_server_session *session,
                        struct flb_http_server_session *parent);
 
 void flb_http2_server_session_destroy(struct flb_http2_server_session *session);
+
+int flb_http2_server_session_is_idle(struct flb_http2_server_session *session);
 
 int flb_http2_server_session_ingest(struct flb_http2_server_session *session, 
                          unsigned char *buffer, 
