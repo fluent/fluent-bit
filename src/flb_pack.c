@@ -1020,6 +1020,10 @@ static int msgpack2json_scalar(char *buf, int *off, size_t left,
     int i;
     int ret = FLB_FALSE;
     int loop;
+    int saved_errno;
+    double value;
+    double parsed;
+    char float_text[512];
 
     switch(o->type) {
     case MSGPACK_OBJECT_NIL:
@@ -1049,19 +1053,31 @@ static int msgpack2json_scalar(char *buf, int *off, size_t left,
         break;
     case MSGPACK_OBJECT_FLOAT32:
     case MSGPACK_OBJECT_FLOAT64:
-        {
-            char temp[512] = {0};
-            if (o->via.f64 == (double)(long long int)o->via.f64) {
-                i = snprintf(temp, sizeof(temp)-1, "%.1f", o->via.f64);
-            }
-            else if (convert_nan_to_null && isnan(o->via.f64) ) {
-                i = snprintf(temp, sizeof(temp)-1, "null");
-            }
-            else {
-                i = snprintf(temp, sizeof(temp)-1, "%.16g", o->via.f64);
-            }
-            ret = try_to_write(buf, off, left, temp, i);
+        value = o->via.f64;
+        /* Check the range before casting. LLONG_MAX rounds up as a double. */
+        if (value >= (double) LLONG_MIN && value < -(double) LLONG_MIN &&
+            value == (double) (long long) value) {
+            i = snprintf(float_text, sizeof(float_text), "%.1f", value);
         }
+        else if (convert_nan_to_null && isnan(value)) {
+            i = snprintf(float_text, sizeof(float_text), "null");
+        }
+        else {
+            i = snprintf(float_text, sizeof(float_text), "%.16g", value);
+            if (i > 0 && (size_t) i < sizeof(float_text) && isfinite(value)) {
+                /* Keep the compact form when it round-trips exactly. */
+                saved_errno = errno;
+                parsed = strtod(float_text, NULL);
+                errno = saved_errno;
+                if (parsed != value) {
+                    i = snprintf(float_text, sizeof(float_text), "%.17g", value);
+                }
+            }
+        }
+        if (i <= 0 || (size_t) i >= sizeof(float_text)) {
+            return -1;
+        }
+        ret = try_to_write(buf, off, left, float_text, i);
         break;
 
     case MSGPACK_OBJECT_STR:
