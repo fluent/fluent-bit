@@ -80,6 +80,32 @@ void test_upstream_create_thread_safe_is_detached()
     flb_config_exit(config);
 }
 
+void test_upstream_tls_requires_context(void)
+{
+    struct flb_config *config;
+    struct flb_upstream *upstream;
+
+    config = flb_config_init();
+    if (!TEST_CHECK(config != NULL)) {
+        return;
+    }
+
+    upstream = flb_upstream_create(config, "127.0.0.1", 443, FLB_IO_TLS, NULL);
+    TEST_CHECK(upstream == NULL);
+    if (upstream != NULL) {
+        flb_upstream_destroy(upstream);
+    }
+
+    upstream = flb_upstream_create_thread_safe(config, "127.0.0.1", 443,
+                                               FLB_IO_TLS | FLB_IO_TCP_KA, NULL);
+    TEST_CHECK(upstream == NULL);
+    if (upstream != NULL) {
+        flb_upstream_destroy(upstream);
+    }
+
+    flb_config_exit(config);
+}
+
 void test_upstream_url_tls_scheme(void)
 {
     int i;
@@ -336,6 +362,7 @@ void test_upstream_create_https_proxy_sets_tls_context(void)
 {
     struct flb_config *config;
     struct flb_upstream *u;
+    struct flb_tls dest_tls = {0};
 
     config = flb_config_init();
     TEST_CHECK(config != NULL);
@@ -346,7 +373,7 @@ void test_upstream_create_https_proxy_sets_tls_context(void)
     config->http_proxy = "https://proxy.example.com:8080";
 
     u = flb_upstream_create(config, "dest.example.com", 443,
-                            FLB_IO_TLS, NULL);
+                            FLB_IO_TLS, &dest_tls);
     TEST_CHECK(u != NULL);
     if (u == NULL) {
         config->http_proxy = NULL;
@@ -650,6 +677,7 @@ void test_upstream_proxy_tls_setup_configures_ca(void)
 {
     struct flb_config *config;
     struct flb_upstream *u;
+    struct flb_tls dest_tls = {0};
     char ca_file[4096];
 
     snprintf(ca_file, sizeof(ca_file), "%sdata/tls/certificate.pem",
@@ -662,7 +690,7 @@ void test_upstream_proxy_tls_setup_configures_ca(void)
     }
 
     config->http_proxy = "https://proxy.example.com:8080";
-    u = flb_upstream_create(config, "dest.example.com", 443, FLB_IO_TLS, NULL);
+    u = flb_upstream_create(config, "dest.example.com", 443, FLB_IO_TLS, &dest_tls);
     config->http_proxy = NULL;
 
     TEST_CHECK(u != NULL);
@@ -1409,6 +1437,7 @@ void test_crl_dispatch_unsupported(void)
 
 TEST_LIST = {
 #ifdef FLB_HAVE_TLS
+    {"upstream_tls_requires_context", test_upstream_tls_requires_context},
     {"upstream_create_thread_safe_is_detached", test_upstream_create_thread_safe_is_detached},
     {"upstream_url_tls_scheme", test_upstream_url_tls_scheme},
     {"prepare_destroy_conn_marks_tls_session_stale", test_prepare_destroy_conn_marks_tls_session_stale},
