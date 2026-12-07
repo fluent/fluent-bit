@@ -28,8 +28,10 @@
 #include <fluent-bit/flb_sds.h>
 #include <fluent-bit/tls/flb_tls.h>
 
+#include <cfl/cfl_atomic.h>
 #include <miniz/miniz.h>
 
+#include <inttypes.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,7 +50,7 @@ static struct flb_aws_header content_type_header = {
     .val_len = 20,
 };
 
-static int mock_call_count;
+static uint64_t mock_call_count;
 
 static int s3tables_plugin_under_test(void)
 {
@@ -57,12 +59,22 @@ static int s3tables_plugin_under_test(void)
 
 void s3tables_mock_call_count_reset(void)
 {
-    mock_call_count = 0;
+    cfl_atomic_store(&mock_call_count, 0);
 }
 
 int s3tables_mock_call_count_get(void)
 {
-    return mock_call_count;
+    return (int) cfl_atomic_load(&mock_call_count);
+}
+
+static void s3tables_mock_call_count_increment(void)
+{
+    uint64_t current;
+
+    do {
+        current = cfl_atomic_load(&mock_call_count);
+    } while (!cfl_atomic_compare_exchange(&mock_call_count, current,
+                                          current + 1));
 }
 
 static struct flb_http_client *s3tables_mock_request(int status,
@@ -84,9 +96,84 @@ static struct flb_http_client *s3tables_mock_request(int status,
     return client;
 }
 
-static int is_retryable_status(int status)
+static int is_retryable_status(int status, const char *payload,
+                               size_t payload_size)
 {
-    return status == 409 || status == 429 || status == 500 || status == 503;
+    if (status == 408 || status == 409 || status == 429 || status == 500 ||
+        status == 502 || status == 503 || status == 504) {
+        return FLB_TRUE;
+    }
+
+    /*
+     * An expired or invalid token is reported as 400 or 403. The AWS client
+     * refreshes the credentials when it sees one, but it does not replay the
+     * request, so retry the chunk to sign it with the refreshed credentials.
+     */
+    if ((status == 400 || status == 403) && payload != NULL &&
+        payload_size > 0 &&
+        flb_aws_is_auth_error((char *) payload, payload_size) == FLB_TRUE) {
+        return FLB_TRUE;
+    }
+
+    return FLB_FALSE;
+}
+
+/*
+ * Read acceptedRows from a PutRows response body. Returns 0 and sets
+ * accepted_rows when the field is present, or -1 when the body is not a JSON
+ * object with an integer acceptedRows field.
+ */
+static int s3tables_accepted_rows(const char *payload, size_t payload_size,
+                                  int64_t *accepted_rows)
+{
+    char *pack;
+    size_t pack_size;
+    int ret;
+    size_t off;
+    size_t index;
+    msgpack_unpacked result;
+    msgpack_object *map;
+    msgpack_object *key;
+    msgpack_object *val;
+
+    if (payload == NULL || payload_size == 0) {
+        return -1;
+    }
+
+    ret = flb_pack_json(payload, payload_size, &pack, &pack_size, NULL, NULL);
+    if (ret != 0) {
+        return -1;
+    }
+
+    ret = -1;
+    off = 0;
+    msgpack_unpacked_init(&result);
+    if (msgpack_unpack_next(&result, pack, pack_size, &off) ==
+        MSGPACK_UNPACK_SUCCESS && result.data.type == MSGPACK_OBJECT_MAP) {
+        map = &result.data;
+        for (index = 0; index < map->via.map.size; index++) {
+            key = &map->via.map.ptr[index].key;
+            val = &map->via.map.ptr[index].val;
+            if (key->type == MSGPACK_OBJECT_STR &&
+                key->via.str.size == 12 &&
+                strncmp(key->via.str.ptr, "acceptedRows", 12) == 0) {
+                if (val->type == MSGPACK_OBJECT_POSITIVE_INTEGER) {
+                    *accepted_rows = (int64_t) val->via.u64;
+                    ret = 0;
+                }
+                else if (val->type == MSGPACK_OBJECT_FLOAT32 ||
+                         val->type == MSGPACK_OBJECT_FLOAT64) {
+                    *accepted_rows = (int64_t) val->via.f64;
+                    ret = 0;
+                }
+                break;
+            }
+        }
+    }
+    msgpack_unpacked_destroy(&result);
+    flb_free(pack);
+
+    return ret;
 }
 
 static int table_arn_account_id(const char *table_arn, char account_id[13])
@@ -153,6 +240,52 @@ static char *s3tables_default_endpoint(const char *table_arn, const char *region
     return endpoint;
 }
 
+/*
+ * Split a custom endpoint of the form [https://]host[:port][/] into a host
+ * name and a port. The port defaults to 443.
+ */
+static int s3tables_parse_endpoint(const char *endpoint, flb_sds_t *host,
+                                   int *port)
+{
+    const char *start;
+    const char *end;
+    const char *colon;
+    char *port_end;
+    long value;
+
+    start = removeProtocol((char *) endpoint, "https://");
+    end = start + strlen(start);
+    while (end > start && end[-1] == '/') {
+        end--;
+    }
+    if (end == start || memchr(start, '/', end - start) != NULL) {
+        return -1;
+    }
+
+    colon = memchr(start, ':', end - start);
+    if (colon != NULL) {
+        if (memchr(colon + 1, ':', end - colon - 1) != NULL || colon + 1 == end) {
+            return -1;
+        }
+        value = strtol(colon + 1, &port_end, 10);
+        if (port_end != end || value < 1 || value > 65535) {
+            return -1;
+        }
+        *port = (int) value;
+        end = colon;
+    }
+    if (end == start) {
+        return -1;
+    }
+
+    *host = flb_sds_create_len(start, end - start);
+    if (*host == NULL) {
+        flb_errno();
+        return -1;
+    }
+    return 0;
+}
+
 static int s3tables_checksum(const char *payload, size_t payload_size,
                              char checksum[9])
 {
@@ -187,10 +320,15 @@ static int s3tables_put_rows(struct flb_s3tables *ctx, const char *payload,
         "{\"__type\":\"TooManyRequestsException\"}";
     static const char validation_payload[] =
         "{\"__type\":\"ValidationException\"}";
+    static const char partial_payload[] = "{\"acceptedRows\":0}";
+    static const char auth_payload[] =
+        "{\"__type\":\"ExpiredTokenException\"}";
     struct flb_aws_header headers[3];
     struct flb_http_client *response;
     flb_sds_t uri;
     char checksum[9];
+    int64_t accepted_rows;
+    int retryable;
     int status;
 
     if (s3tables_checksum(payload, payload_size, checksum) != 0) {
@@ -199,12 +337,18 @@ static int s3tables_put_rows(struct flb_s3tables *ctx, const char *payload,
     }
 
     if (s3tables_plugin_under_test()) {
-        mock_call_count++;
+        s3tables_mock_call_count_increment();
         if (getenv("TEST_S3TABLES_RETRYABLE_ERROR") != NULL) {
             response = s3tables_mock_request(429, retryable_payload);
         }
         else if (getenv("TEST_S3TABLES_VALIDATION_ERROR") != NULL) {
             response = s3tables_mock_request(400, validation_payload);
+        }
+        else if (getenv("TEST_S3TABLES_AUTH_ERROR") != NULL) {
+            response = s3tables_mock_request(400, auth_payload);
+        }
+        else if (getenv("TEST_S3TABLES_PARTIAL_ACCEPT") != NULL) {
+            response = s3tables_mock_request(200, partial_payload);
         }
         else {
             response = s3tables_mock_request(200, success_payload);
@@ -250,6 +394,17 @@ static int s3tables_put_rows(struct flb_s3tables *ctx, const char *payload,
 
     status = response->resp.status;
     if (status == 200) {
+        if (s3tables_accepted_rows(response->resp.payload,
+                                   response->resp.payload_size,
+                                   &accepted_rows) == 0 &&
+            accepted_rows < record_count) {
+            flb_plg_error(ctx->ins,
+                          "PutRows accepted %" PRId64 " of %d records",
+                          accepted_rows, record_count);
+            flb_http_client_destroy(response);
+            return FLB_RETRY;
+        }
+
         flb_plg_debug(ctx->ins, "PutRows accepted %d records", record_count);
         flb_http_client_destroy(response);
         return FLB_OK;
@@ -263,8 +418,10 @@ static int s3tables_put_rows(struct flb_s3tables *ctx, const char *payload,
         flb_plg_error(ctx->ins, "PutRows returned HTTP status %d", status);
     }
 
+    retryable = is_retryable_status(status, response->resp.payload,
+                                    response->resp.payload_size);
     flb_http_client_destroy(response);
-    if (is_retryable_status(status)) {
+    if (retryable == FLB_TRUE) {
         return FLB_RETRY;
     }
     return FLB_ERROR;
@@ -284,12 +441,13 @@ static int s3tables_flush_payload(struct flb_s3tables *ctx, flb_sds_t *payload,
         return ret;
     }
 
-    flb_sds_destroy(*payload);
-    *payload = flb_sds_create_size(ctx->max_payload_size);
-    if (*payload == NULL) {
-        flb_errno();
-        return FLB_RETRY;
-    }
+    /*
+     * Reuse the buffer for the next request. Allocating a new one here could
+     * fail after PutRows has already accepted this request, and the chunk
+     * would then be retried and its rows written twice.
+     */
+    flb_sds_len_set(*payload, 0);
+    (*payload)[0] = '\0';
     *record_count = 0;
     return FLB_OK;
 }
@@ -342,8 +500,13 @@ static int s3tables_send_chunk(struct flb_s3tables *ctx,
         record = flb_msgpack_to_json_str(0, event.body,
                                          config->json_escape_unicode);
         if (record == NULL) {
+            /*
+             * flb_msgpack_to_json_str() returns NULL on allocation failure,
+             * which is transient, and decoded events are always valid
+             * msgpack, so retry the chunk instead of dropping it.
+             */
             flb_plg_error(ctx->ins, "could not serialize log record as JSON");
-            ret = FLB_ERROR;
+            ret = FLB_RETRY;
             break;
         }
 
@@ -426,6 +589,14 @@ static int s3tables_create_client(struct flb_s3tables *ctx,
         return -1;
     }
     flb_tls_set_verify_hostname(ctx->client_tls, ctx->ins->tls_verify_hostname);
+    if (ctx->ins->tls_min_version != NULL || ctx->ins->tls_max_version != NULL) {
+        if (flb_tls_set_minmax_proto(ctx->client_tls, ctx->ins->tls_min_version,
+                                     ctx->ins->tls_max_version) != 0) {
+            flb_plg_error(ctx->ins,
+                          "could not apply tls.min_version/tls.max_version");
+            return -1;
+        }
+    }
 
     ctx->aws_provider = flb_standard_chain_provider_create(
         config, ctx->cred_tls, (char *) ctx->region, ctx->sts_endpoint, NULL,
@@ -480,7 +651,7 @@ static int s3tables_create_client(struct flb_s3tables *ctx,
     ctx->s3tables_client->provider = ctx->aws_provider;
     ctx->s3tables_client->region = (char *) ctx->region;
     ctx->s3tables_client->service = "s3tables";
-    ctx->s3tables_client->port = S3TABLES_DEFAULT_PORT;
+    ctx->s3tables_client->port = ctx->endpoint_port;
     ctx->s3tables_client->flags = FLB_IO_TLS;
     ctx->s3tables_client->static_headers = &content_type_header;
     ctx->s3tables_client->static_headers_len = 1;
@@ -488,7 +659,7 @@ static int s3tables_create_client(struct flb_s3tables *ctx,
     ctx->s3tables_client->host = ctx->endpoint;
 
     upstream = flb_upstream_create(config, ctx->endpoint,
-                                   S3TABLES_DEFAULT_PORT, FLB_IO_TLS,
+                                   ctx->endpoint_port, FLB_IO_TLS,
                                    ctx->client_tls);
     if (upstream == NULL) {
         return -1;
@@ -535,10 +706,14 @@ static int cb_s3tables_init(struct flb_output_instance *ins,
         goto error;
     }
 
+    ctx->endpoint_port = S3TABLES_DEFAULT_PORT;
     endpoint = flb_output_get_property("endpoint", ins);
     if (endpoint != NULL) {
-        ctx->endpoint = removeProtocol((char *) endpoint, "https://");
-        ctx->custom_endpoint = FLB_TRUE;
+        if (s3tables_parse_endpoint(endpoint, &ctx->endpoint,
+                                    &ctx->endpoint_port) != 0) {
+            flb_plg_error(ins, "invalid endpoint '%s'", endpoint);
+            goto error;
+        }
     }
     else {
         ctx->endpoint = s3tables_default_endpoint(ctx->table_arn, ctx->region);
@@ -594,6 +769,10 @@ void flb_s3tables_ctx_destroy(struct flb_s3tables *ctx)
         return;
     }
 
+    /* The client owns the upstream, which uses client_tls. Destroy it first. */
+    if (ctx->s3tables_client != NULL) {
+        flb_aws_client_destroy(ctx->s3tables_client);
+    }
     if (ctx->base_aws_provider != NULL) {
         flb_aws_provider_destroy(ctx->base_aws_provider);
     }
@@ -609,10 +788,7 @@ void flb_s3tables_ctx_destroy(struct flb_s3tables *ctx)
     if (ctx->client_tls != NULL) {
         flb_tls_destroy(ctx->client_tls);
     }
-    if (ctx->s3tables_client != NULL) {
-        flb_aws_client_destroy(ctx->s3tables_client);
-    }
-    if (ctx->custom_endpoint == FLB_FALSE) {
+    if (ctx->endpoint != NULL) {
         flb_sds_destroy(ctx->endpoint);
     }
     flb_free(ctx);

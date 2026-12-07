@@ -32,12 +32,12 @@ struct flb_s3tables {
     const char *role_arn;
     const char *external_id;
     const char *profile;
-    char *endpoint;
+    flb_sds_t endpoint;
     char *sts_endpoint;
     size_t max_payload_size;
     int max_records_per_request;
     int retry_requests;
-    int custom_endpoint;
+    int endpoint_port;
 
     struct flb_tls *cred_tls;
     struct flb_tls *sts_tls;
