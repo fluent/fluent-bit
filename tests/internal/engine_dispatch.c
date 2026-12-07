@@ -744,7 +744,19 @@ static void check_first_dispatch_failure(int fanout)
         TEST_CHECK(mk_list_size(&sibling.singleplex_queue->pending) == 2);
     }
 
-    /* Restore dispatch and process the scheduled wakeup. */
+    /* The wakeup also fails to submit. The same route must survive for another wakeup. */
+    TEST_ASSERT(output.throttle_wakeup != NULL);
+    TEST_CHECK(flb_sched_event_handler(ctx->config, &output.throttle_wakeup->event) == 0);
+    TEST_ASSERT(ctx->config->task_map[task_id].task == task);
+    TEST_CHECK(route->dispatch_state == FLB_TASK_ROUTE_DISPATCH_DEFERRED);
+    TEST_CHECK(task->deferred_routes == 1);
+    TEST_CHECK(output.throttle_deferred_count == 1);
+    TEST_CHECK(task->users == fanout);
+    TEST_CHECK(output.dispatches_inflight == 0);
+    TEST_CHECK(ctx->config->flush_in_flight == 0);
+    TEST_CHECK(mk_list_size(&task->retries) == 0);
+
+    /* Restore dispatch and process the replacement wakeup. */
     TEST_ASSERT(flb_pipe_create(ctx->config->ch_self_events) == 0);
     TEST_ASSERT(output.throttle_wakeup != NULL);
     TEST_CHECK(flb_sched_event_handler(ctx->config, &output.throttle_wakeup->event) == 0);
