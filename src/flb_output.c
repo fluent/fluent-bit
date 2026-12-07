@@ -714,7 +714,9 @@ int flb_output_task_singleplex_enqueue(struct flb_task_queue *queue,
         return -1;
     }
 
-    /* Enqueue task */
+    /* An older pending entry already has a wakeup or completion to drive it. */
+    is_empty = mk_list_is_empty(&queue->pending) == 0 &&
+               mk_list_is_empty(&queue->in_progress) == 0;
     ret = flb_output_task_queue_enqueue(queue, retry, task, out_ins, config);
     if (ret == -1) {
         if (acquired_owner == FLB_TRUE) {
@@ -725,9 +727,8 @@ int flb_output_task_singleplex_enqueue(struct flb_task_queue *queue,
     }
 
     /* Launch task if nothing is running */
-    is_empty = mk_list_is_empty(&out_ins->singleplex_queue->in_progress) == 0;
     if (is_empty) {
-        return flb_output_task_queue_flush_one(out_ins->singleplex_queue);
+        return flb_output_task_queue_flush_one(queue);
     }
 
     return 0;
