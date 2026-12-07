@@ -674,8 +674,47 @@ static void test_delayed_singleplex_failure_releases_task(void)
     test_ctx_destroy(ctx);
 }
 
+/* Drive the engine scan with timer creation unavailable and advance only its deadline. */
+static void check_handoff_backoff_scan(struct test_ctx *ctx, struct flb_output_instance *output)
+{
+    const unsigned int expected_ms[] = {200, 400, 800, 1000, 1000};
+    size_t i;
+    uint64_t start_ms;
+    struct flb_sched *sched;
+
+    flb_output_throttle_wakeup_cancel(output);
+    mk_list_add(&output->_head, &ctx->config->outputs);
+    sched = ctx->config->sched;
+    ctx->config->sched = NULL;
+    TEST_ASSERT(flb_output_throttle_wakeup_schedule(output) == -1);
+
+    for (i = 0; i < sizeof(expected_ms) / sizeof(expected_ms[0]); i++) {
+        output->handoff_retry_at_ms = UINT64_MAX;
+        flb_output_throttle_wakeup_scan(ctx->config);
+        TEST_CHECK(output->handoff_retry_at_ms == UINT64_MAX);
+        TEST_CHECK(output->throttle_wakeup_pending == FLB_TRUE);
+
+        output->handoff_retry_at_ms = 0;
+        start_ms = flb_output_throttle_now_ms();
+        flb_output_throttle_wakeup_scan(ctx->config);
+        TEST_CHECK(output->handoff_backoff_ms == expected_ms[i]);
+        TEST_CHECK(output->handoff_retry_at_ms >= start_ms + expected_ms[i]);
+        TEST_CHECK(output->throttle_deferred_count == 1);
+        TEST_CHECK(output->dispatches_inflight == 0);
+    }
+
+    ctx->config->sched = sched;
+    mk_list_del(&output->_head);
+    output->handoff_retry_at_ms = 0;
+    TEST_ASSERT(flb_output_throttle_wakeup_schedule(output) == 0);
+}
+
 static void check_first_dispatch_failure(int fanout)
 {
+    uint64_t start_ms;
+    uint64_t deadline;
+    int ticks = 0;
+    struct mk_event *event;
     int task_id;
     int older_id;
     struct test_ctx *ctx;
@@ -746,7 +785,10 @@ static void check_first_dispatch_failure(int fanout)
 
     /* The wakeup also fails to submit. The same route must survive for another wakeup. */
     TEST_ASSERT(output.throttle_wakeup != NULL);
+    start_ms = flb_output_throttle_now_ms();
     TEST_CHECK(flb_sched_event_handler(ctx->config, &output.throttle_wakeup->event) == 0);
+    TEST_CHECK(output.handoff_backoff_ms == 100);
+    TEST_CHECK(output.handoff_retry_at_ms >= start_ms + 100);
     TEST_ASSERT(ctx->config->task_map[task_id].task == task);
     TEST_CHECK(route->dispatch_state == FLB_TASK_ROUTE_DISPATCH_DEFERRED);
     TEST_CHECK(task->deferred_routes == 1);
@@ -756,11 +798,29 @@ static void check_first_dispatch_failure(int fanout)
     TEST_CHECK(ctx->config->flush_in_flight == 0);
     TEST_CHECK(mk_list_size(&task->retries) == 0);
 
-    /* Restore dispatch and process the replacement wakeup. */
+    if (fanout) {
+        check_handoff_backoff_scan(ctx, &output);
+        TEST_CHECK(sibling.handoff_backoff_ms == 0);
+    }
+
+    /* Restore dispatch and let the scheduled wakeup drive the recovery. */
     TEST_ASSERT(flb_pipe_create(ctx->config->ch_self_events) == 0);
     TEST_ASSERT(output.throttle_wakeup != NULL);
-    TEST_CHECK(flb_sched_event_handler(ctx->config, &output.throttle_wakeup->event) == 0);
+    deadline = output.handoff_retry_at_ms;
+    do {
+        TEST_ASSERT(mk_event_wait_2(ctx->config->evl, 5000) >= 0);
+        mk_event_foreach(event, ctx->config->evl) {
+            if (event == &output.throttle_wakeup->event) {
+                TEST_ASSERT(++ticks <= 3);
+                TEST_CHECK(flb_sched_event_handler(ctx->config, event) == 0);
+                break;
+            }
+        }
+    } while (output.throttle_wakeup != NULL && flb_output_throttle_now_ms() < start_ms + 5000);
+    TEST_CHECK(flb_output_throttle_now_ms() >= deadline);
     TEST_CHECK(output.throttle_wakeup == NULL);
+    TEST_CHECK(output.handoff_backoff_ms == 0);
+    TEST_CHECK(output.handoff_retry_at_ms == 0);
     TEST_CHECK(task->deferred_routes == 0);
     TEST_CHECK(task->users == 1 + fanout);
     TEST_CHECK(output.dispatches_inflight == 1);
