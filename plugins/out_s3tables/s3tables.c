@@ -119,61 +119,65 @@ static int is_retryable_status(int status, const char *payload,
 }
 
 /*
- * Read acceptedRows from a PutRows response body. Returns 0 and sets
- * accepted_rows when the field is present, or -1 when the body is not a JSON
- * object with an integer acceptedRows field.
+ * Read acceptedRows from a PutRows response body without allocating memory,
+ * so a failed allocation can't be mistaken for a successful response. The
+ * body is a small JSON object such as {"acceptedRows":10}. Returns 0 and sets
+ * accepted_rows when the field is present and numeric, or -1 otherwise.
  */
 static int s3tables_accepted_rows(const char *payload, size_t payload_size,
                                   int64_t *accepted_rows)
 {
-    char *pack;
-    size_t pack_size;
-    int ret;
-    size_t off;
+    static const char key[] = "\"acceptedRows\"";
+    const size_t key_size = sizeof(key) - 1;
+    const char *cursor;
+    const char *end;
+    char number[24];
+    char *number_end;
+    size_t length;
     size_t index;
-    msgpack_unpacked result;
-    msgpack_object *map;
-    msgpack_object *key;
-    msgpack_object *val;
 
-    if (payload == NULL || payload_size == 0) {
+    if (payload == NULL || payload_size < key_size) {
         return -1;
     }
 
-    ret = flb_pack_json(payload, payload_size, &pack, &pack_size, NULL, NULL);
-    if (ret != 0) {
-        return -1;
-    }
-
-    ret = -1;
-    off = 0;
-    msgpack_unpacked_init(&result);
-    if (msgpack_unpack_next(&result, pack, pack_size, &off) ==
-        MSGPACK_UNPACK_SUCCESS && result.data.type == MSGPACK_OBJECT_MAP) {
-        map = &result.data;
-        for (index = 0; index < map->via.map.size; index++) {
-            key = &map->via.map.ptr[index].key;
-            val = &map->via.map.ptr[index].val;
-            if (key->type == MSGPACK_OBJECT_STR &&
-                key->via.str.size == 12 &&
-                strncmp(key->via.str.ptr, "acceptedRows", 12) == 0) {
-                if (val->type == MSGPACK_OBJECT_POSITIVE_INTEGER) {
-                    *accepted_rows = (int64_t) val->via.u64;
-                    ret = 0;
-                }
-                else if (val->type == MSGPACK_OBJECT_FLOAT32 ||
-                         val->type == MSGPACK_OBJECT_FLOAT64) {
-                    *accepted_rows = (int64_t) val->via.f64;
-                    ret = 0;
-                }
-                break;
-            }
+    end = payload + payload_size;
+    cursor = NULL;
+    for (index = 0; index + key_size <= payload_size; index++) {
+        if (memcmp(payload + index, key, key_size) == 0) {
+            cursor = payload + index + key_size;
+            break;
         }
     }
-    msgpack_unpacked_destroy(&result);
-    flb_free(pack);
+    if (cursor == NULL) {
+        return -1;
+    }
 
-    return ret;
+    while (cursor < end && (*cursor == ' ' || *cursor == '\t' ||
+                            *cursor == '\r' || *cursor == '\n')) {
+        cursor++;
+    }
+    if (cursor >= end || *cursor != ':') {
+        return -1;
+    }
+    cursor++;
+    while (cursor < end && (*cursor == ' ' || *cursor == '\t' ||
+                            *cursor == '\r' || *cursor == '\n')) {
+        cursor++;
+    }
+
+    length = 0;
+    while (cursor + length < end && length < sizeof(number) - 1 &&
+           cursor[length] >= '0' && cursor[length] <= '9') {
+        number[length] = cursor[length];
+        length++;
+    }
+    if (length == 0) {
+        return -1;
+    }
+    number[length] = '\0';
+
+    *accepted_rows = (int64_t) strtoll(number, &number_end, 10);
+    return 0;
 }
 
 static int table_arn_account_id(const char *table_arn, char account_id[13])
@@ -241,17 +245,23 @@ static char *s3tables_default_endpoint(const char *table_arn, const char *region
 }
 
 /*
- * Split a custom endpoint of the form [https://]host[:port][/] into a host
- * name and a port. The port defaults to 443.
+ * Split a custom endpoint into a host name and a port. Accepted forms are
+ * [https://]host[:port][/], [https://][ipv6][:port][/], and a bare IPv6
+ * address, which uses the default port. The returned host has no brackets.
+ * The port defaults to 443.
  */
 static int s3tables_parse_endpoint(const char *endpoint, flb_sds_t *host,
                                    int *port)
 {
     const char *start;
     const char *end;
+    const char *host_start;
+    const char *host_end;
+    const char *port_start;
     const char *colon;
     char *port_end;
     long value;
+    int colons;
 
     start = removeProtocol((char *) endpoint, "https://");
     end = start + strlen(start);
@@ -262,23 +272,54 @@ static int s3tables_parse_endpoint(const char *endpoint, flb_sds_t *host,
         return -1;
     }
 
-    colon = memchr(start, ':', end - start);
-    if (colon != NULL) {
-        if (memchr(colon + 1, ':', end - colon - 1) != NULL || colon + 1 == end) {
+    host_start = start;
+    host_end = end;
+    port_start = NULL;
+
+    if (*start == '[') {
+        host_end = memchr(start, ']', end - start);
+        if (host_end == NULL) {
             return -1;
         }
-        value = strtol(colon + 1, &port_end, 10);
+        host_start = start + 1;
+        if (host_end + 1 < end) {
+            if (host_end[1] != ':') {
+                return -1;
+            }
+            port_start = host_end + 2;
+        }
+    }
+    else {
+        colons = 0;
+        for (colon = start; colon < end; colon++) {
+            if (*colon == ':') {
+                colons++;
+            }
+        }
+        if (colons == 1) {
+            colon = memchr(start, ':', end - start);
+            host_end = colon;
+            port_start = colon + 1;
+        }
+        /* Two or more colons without brackets is a bare IPv6 literal. */
+    }
+
+    if (host_end == host_start) {
+        return -1;
+    }
+
+    if (port_start != NULL) {
+        if (port_start == end) {
+            return -1;
+        }
+        value = strtol(port_start, &port_end, 10);
         if (port_end != end || value < 1 || value > 65535) {
             return -1;
         }
         *port = (int) value;
-        end = colon;
-    }
-    if (end == start) {
-        return -1;
     }
 
-    *host = flb_sds_create_len(start, end - start);
+    *host = flb_sds_create_len(host_start, host_end - host_start);
     if (*host == NULL) {
         flb_errno();
         return -1;
