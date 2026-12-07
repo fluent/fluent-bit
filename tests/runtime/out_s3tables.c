@@ -271,6 +271,9 @@ void flb_test_s3tables_endpoint_with_port(void)
 {
     check_start_result("https://localhost:8443", 0);
     check_start_result("localhost:8443/", 0);
+    check_start_result("https://[::1]:8443", 0);
+    check_start_result("[::1]", 0);
+    check_start_result("::1", 0);
 }
 
 void flb_test_s3tables_invalid_endpoint(void)
@@ -278,6 +281,10 @@ void flb_test_s3tables_invalid_endpoint(void)
     check_start_result("https://localhost:notaport", -1);
     check_start_result("https://localhost:70000", -1);
     check_start_result("https://localhost:", -1);
+    check_start_result("https://[::1", -1);
+    check_start_result("https://[::1]8443", -1);
+    check_start_result("https://[::1]:", -1);
+    check_start_result("https://[]:8443", -1);
 }
 
 void flb_test_s3tables_invalid_max_records(void)
