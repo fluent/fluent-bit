@@ -172,7 +172,10 @@ static void output_throttle_wakeup_callback(struct flb_config *config, void *dat
                     flb_task_route_unqueue(task, ins);
                     flb_task_users_dec(task, FLB_FALSE);
                 }
-                flb_task_users_release(task);
+                /* Keep an undelivered route on the list for the next wakeup. */
+                if (flb_task_route_defer(task, ins, FLB_FALSE) == -1) {
+                    flb_task_users_release(task);
+                }
             }
         }
 
