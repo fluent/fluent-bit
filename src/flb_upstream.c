@@ -300,6 +300,11 @@ static struct flb_upstream *upstream_create(struct flb_config *config,
     char *proxy_password = NULL;
     struct flb_upstream *u;
 
+    if ((flags & FLB_IO_TLS) && tls == NULL) {
+        flb_error("[upstream] TLS context required for TLS upstream");
+        return NULL;
+    }
+
 #ifdef __EMSCRIPTEN__
     if ((flags & (FLB_IO_UDP | FLB_IO_DTLS)) || config->http_proxy) {
         flb_error("[upstream] browser transport does not support UDP or proxies");
@@ -549,10 +554,6 @@ struct flb_upstream *flb_upstream_create_url(struct flb_config *config,
     /* Transport is determined by the scheme, even when the URL has a port. */
     if (strcasecmp(prot, "https") == 0) {
         flags |= FLB_IO_TLS;
-        if (tls == NULL) {
-            flb_error("[upstream] TLS context required for URL: %s", url);
-            goto out;
-        }
     }
 
     /* Manage some default ports */
