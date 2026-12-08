@@ -2579,6 +2579,10 @@ static int consume_event(struct flb_cf *conf, struct local_ctx *ctx,
             if (state->variant->type == CFL_VARIANT_KVLIST && state->variant_kvlist_key == NULL) {
                 /* save the key for later */
                 state->variant_kvlist_key = cfl_sds_create((const char *)event->data.scalar.value);
+                if (state->variant_kvlist_key == NULL) {
+                    flb_error("unable to allocate variant key");
+                    return YAML_FAILURE;
+                }
                 break;
             }
 
