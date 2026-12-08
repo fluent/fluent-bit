@@ -674,13 +674,16 @@ static int check_label_layout(int expected_count,
     int       *used_indexes;
     flb_sds_t *ordered_values;
 
+    /* The point keys are consumed on every return path */
     if (expected_count != point_label_count) {
+        destroy_label_arrays(point_label_count, point_keys, NULL);
         return -1;
     }
 
     used_indexes = flb_calloc(point_label_count, sizeof(int));
     if (used_indexes == NULL) {
         flb_errno();
+        destroy_label_arrays(point_label_count, point_keys, NULL);
         return -1;
     }
 
@@ -688,6 +691,7 @@ static int check_label_layout(int expected_count,
     if (ordered_values == NULL) {
         flb_errno();
         flb_free(used_indexes);
+        destroy_label_arrays(point_label_count, point_keys, NULL);
         return -1;
     }
 
@@ -708,7 +712,8 @@ static int check_label_layout(int expected_count,
         }
 
         if (point_index >= point_label_count) {
-            flb_free(ordered_values);
+            /* release the values already moved out of the point array */
+            destroy_label_arrays(point_label_count, point_keys, ordered_values);
             flb_free(used_indexes);
             return -1;
         }
