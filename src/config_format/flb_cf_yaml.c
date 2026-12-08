@@ -213,6 +213,7 @@ enum state {
 /* parser state allocation flags */
 #define HAS_KEY     (1 << 0)
 #define HAS_KEYVALS (1 << 1)
+#define HAS_VALUES  (1 << 2)
 
 struct parser_state {
     /* tokens state */
@@ -260,9 +261,7 @@ static struct parser_state *state_push_variant(struct local_ctx *,
 static struct parser_state *state_push_withvals(struct local_ctx *,
                                                 struct parser_state *,
                                                 enum state);
-static struct parser_state *state_push_witharr(struct local_ctx *,
-                                               struct parser_state *,
-                                               enum state);
+static struct parser_state *state_push_list(struct local_ctx *);
 static struct parser_state *state_push_section(struct local_ctx *, enum state,
                                                enum section);
 static struct parser_state *state_push_key(struct local_ctx *, enum state,
@@ -2283,7 +2282,7 @@ static int consume_event(struct flb_cf *conf, struct local_ctx *ctx,
                 return YAML_FAILURE;
             }
 
-            state = state_push_witharr(ctx, state, STATE_PLUGIN_VAL_LIST);
+            state = state_push_list(ctx);
 
             if (state == NULL) {
                 flb_error("unable to allocate state");
@@ -2383,7 +2382,7 @@ static int consume_event(struct flb_cf *conf, struct local_ctx *ctx,
                 state = state_push_variant(ctx, state, 0);
             }
             else {
-                state = state_push_witharr(ctx, state, STATE_PLUGIN_VAL_LIST);
+                state = state_push_list(ctx);
             }
 
             if (state == NULL) {
@@ -2537,6 +2536,10 @@ static int consume_event(struct flb_cf *conf, struct local_ctx *ctx,
                 flb_error("unable to insert key values");
                 return YAML_FAILURE;
             }
+
+            /* The key/value list now owns the array. */
+            state->allocation_flags &= ~HAS_VALUES;
+            state->values = NULL;
 
             state = state_pop(ctx);
 
@@ -3108,22 +3111,25 @@ static struct parser_state *state_push_withvals(struct local_ctx *ctx,
     return state;
 }
 
-static struct parser_state *state_push_witharr(struct local_ctx *ctx,
-                                               struct parser_state *parent,
-                                               enum state state_num)
+static struct parser_state *state_push_list(struct local_ctx *ctx)
 {
+    struct cfl_array *values;
     struct parser_state *state;
 
-    parent->values = cfl_array_create(4);
-
-    if (parent->values == NULL) {
-        flb_error("parent has no values");
+    values = cfl_array_create(4);
+    if (values == NULL) {
         return NULL;
     }
 
-    cfl_array_resizable(parent->values, CFL_TRUE);
+    state = state_push(ctx, STATE_PLUGIN_VAL_LIST);
+    if (state == NULL) {
+        cfl_array_destroy(values);
+        return NULL;
+    }
 
-    state = state_push(ctx, state_num);
+    cfl_array_resizable(values, CFL_TRUE);
+    state->values = values;
+    state->allocation_flags |= HAS_VALUES;
 
     return state;
 }
@@ -3180,6 +3186,10 @@ static struct parser_state *state_pop_with_cleanup(struct local_ctx *ctx, int de
 
     if (last->allocation_flags & HAS_KEYVALS) {
         cfl_kvlist_destroy(last->keyvals);
+    }
+
+    if (last->allocation_flags & HAS_VALUES) {
+        cfl_array_destroy(last->values);
     }
 
     if (destroy_variants == FLB_TRUE) {
