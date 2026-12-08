@@ -615,7 +615,9 @@ static void flb_test_pod_association_refresh_unreachable()
     /*
      * No preload cache directory: every refresh interval attempts the
      * HTTP fetch against an unreachable endpoint, exercising the pod
-     * association upstream rebuild cycle in the background thread.
+     * association upstream rebuild cycle in the background thread. The
+     * TLS fixtures let initialization succeed so each cycle reaches the
+     * connection attempt instead of failing at TLS setup.
      */
     filter_ffd = flb_filter(ctx, "kubernetes", NULL);
     TEST_CHECK_(filter_ffd >= 0, "initialising filter");
@@ -626,6 +628,12 @@ static void flb_test_pod_association_refresh_unreachable()
                          "AWS_Pod_Association_Host", "127.0.0.1",
                          "AWS_Pod_Association_Port", "1",
                          "AWS_Pod_Service_Map_Refresh_Interval", "1",
+                         "AWS_Pod_Association_Host_Server_CA_File",
+                         FLB_TESTS_DATA_PATH "/data/tls/certificate.pem",
+                         "AWS_Pod_Association_Host_Client_Cert_File",
+                         FLB_TESTS_DATA_PATH "/data/tls/certificate.pem",
+                         "AWS_Pod_Association_Host_Client_Key_File",
+                         FLB_TESTS_DATA_PATH "/data/tls/private_key.pem",
                          NULL);
     TEST_CHECK_(ret == 0, "setting filter options");
 
