@@ -276,6 +276,8 @@ void flb_test_s3tables_endpoint_with_port(void)
     check_start_result("::1", 0);
     check_start_result("2001:db8::1", 0);
     check_start_result("1:2:3:4:5:6:7:8", 0);
+    check_start_result("https://[::ffff:127.0.0.1]:8443", 0);
+    check_start_result("::ffff:7f00:1", 0);
 }
 
 void flb_test_s3tables_invalid_endpoint(void)
