@@ -7,6 +7,10 @@
 #include <fluent-bit/flb_http_client.h>
 #include <fluent-bit/flb_kv.h>
 
+#ifndef FLB_SYSTEM_WINDOWS
+#include <unistd.h>
+#endif
+
 #include "flb_tests_internal.h"
 
 struct test_ctx {
@@ -1300,6 +1304,109 @@ void test_http1_empty_header_serialization(void)
     flb_free(request);
 }
 
+#ifndef FLB_SYSTEM_WINDOWS
+/* Helper: blocking request whose peer sends 'response' and then closes */
+static int do_request_with_peer_close(const char *response, int *out_status)
+{
+    int ret;
+    int fds[2];
+    size_t length;
+    size_t b_sent = 0;
+    ssize_t bytes;
+    struct test_ctx *ctx;
+    struct flb_http_client *c;
+
+    *out_status = 0;
+
+    ctx = test_ctx_create();
+    if (!TEST_CHECK(ctx != NULL)) {
+        exit(EXIT_FAILURE);
+    }
+
+    ret = socketpair(AF_UNIX, SOCK_STREAM, 0, fds);
+    if (!TEST_CHECK(ret == 0)) {
+        flb_errno();
+        test_ctx_destroy(ctx);
+        exit(EXIT_FAILURE);
+    }
+
+    flb_stream_disable_async_mode(&ctx->u->base);
+    ctx->u_conn->type = FLB_UPSTREAM_CONNECTION;
+    ctx->u_conn->stream = &ctx->u->base;
+    ctx->u_conn->fd = fds[0];
+
+    c = flb_http_client(ctx->u_conn, FLB_HTTP_GET, "/", NULL, 0,
+                        "127.0.0.1", 80, NULL, FLB_HTTP_11);
+    if (!TEST_CHECK(c != NULL)) {
+        TEST_MSG("flb_http_client failed");
+        flb_socket_close(fds[0]);
+        flb_socket_close(fds[1]);
+        test_ctx_destroy(ctx);
+        exit(EXIT_FAILURE);
+    }
+
+    /* Queue the reply and the close before the request is sent */
+    length = strlen(response);
+    if (length > 0) {
+        bytes = send(fds[1], response, length, 0);
+        TEST_CHECK(bytes == (ssize_t) length);
+    }
+    shutdown(fds[1], SHUT_WR);
+
+    /* Do not hang the suite if the client keeps reading */
+    alarm(10);
+    ret = flb_http_do(c, &b_sent);
+    alarm(0);
+
+    *out_status = c->resp.status;
+
+    flb_http_client_destroy(c);
+    flb_socket_close(fds[0]);
+    flb_socket_close(fds[1]);
+    test_ctx_destroy(ctx);
+
+    return ret;
+}
+
+void test_http_do_peer_close_incomplete_response()
+{
+    int i;
+    int ret;
+    int status;
+    const char *responses[] = {
+        /* no response at all */
+        "",
+        /* headers cut short */
+        "HTTP/1.1 200 OK\r\n",
+        /* body shorter than Content-Length */
+        "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc",
+        /* chunked body without the last chunk */
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n",
+        NULL
+    };
+
+    for (i = 0; responses[i] != NULL; i++) {
+        ret = do_request_with_peer_close(responses[i], &status);
+        TEST_CHECK(ret == FLB_HTTP_ERROR);
+        TEST_MSG("response #%i: flb_http_do() returned %i", i, ret);
+    }
+}
+
+void test_http_do_peer_close_complete_response()
+{
+    int ret;
+    int status;
+
+    ret = do_request_with_peer_close("HTTP/1.1 200 OK\r\n"
+                                     "Content-Length: 2\r\n"
+                                     "\r\n"
+                                     "ok",
+                                     &status);
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(status == 200);
+}
+#endif
+
 TEST_LIST = {
     { "http1_empty_header_serialization", test_http1_empty_header_serialization},
     { "http1_header_serialization_validation", test_http1_header_serialization_validation},
@@ -1338,5 +1445,9 @@ TEST_LIST = {
     { "response_chunked_invalid_size_suffix", test_http_response_chunked_invalid_size_suffix},
     { "response_chunked_oversized_length", test_http_response_chunked_oversized_length},
     { "timeout_setters_preserve_upstream_io_timeout", test_http_timeout_setters_preserve_upstream_io_timeout},
+#ifndef FLB_SYSTEM_WINDOWS
+    { "do_peer_close_incomplete_response", test_http_do_peer_close_incomplete_response},
+    { "do_peer_close_complete_response", test_http_do_peer_close_complete_response},
+#endif
     { 0 }
 };
