@@ -570,6 +570,11 @@ int flb_oauth2_parse_json_response(const char *json_data, size_t json_size,
              * immediately expired, causing constant refreshes.
              */
             if (parsed_expires_in > FLB_OAUTH2_MAX_EXPIRES_IN) {
+                /*
+                 * Discard any value parsed from an earlier duplicate key
+                 * so the whole response is rejected.
+                 */
+                new_expires_in = 0;
                 break;
             }
 
