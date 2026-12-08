@@ -31,6 +31,7 @@
 #include <cfl/cfl_atomic.h>
 #include <miniz/miniz.h>
 
+#include <ctype.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -245,6 +246,72 @@ static char *s3tables_default_endpoint(const char *table_arn, const char *region
 }
 
 /*
+ * Check that a string is a syntactically valid IPv6 address made of up to
+ * eight groups of one to four hexadecimal digits, with at most one "::" that
+ * stands for the omitted groups. Dotted IPv4 suffixes are not accepted.
+ */
+static int s3tables_is_ipv6(const char *address, size_t length)
+{
+    size_t index;
+    size_t group_length;
+    int groups;
+    int compressed;
+
+    if (length < 2) {
+        return FLB_FALSE;
+    }
+
+    group_length = 0;
+    groups = 0;
+    compressed = 0;
+
+    for (index = 0; index < length; index++) {
+        if (isxdigit((unsigned char) address[index])) {
+            group_length++;
+            if (group_length > 4) {
+                return FLB_FALSE;
+            }
+        }
+        else if (address[index] == ':') {
+            if (group_length > 0) {
+                groups++;
+                group_length = 0;
+            }
+            else if (index == 0) {
+                /* A leading colon must start "::". */
+                if (address[1] != ':') {
+                    return FLB_FALSE;
+                }
+            }
+            else {
+                /* Two colons in a row. ":::" and a second "::" are invalid. */
+                compressed++;
+                if (compressed > 1 ||
+                    (index >= 2 && address[index - 2] == ':')) {
+                    return FLB_FALSE;
+                }
+            }
+        }
+        else {
+            return FLB_FALSE;
+        }
+    }
+
+    if (group_length > 0) {
+        groups++;
+    }
+    else if (address[length - 2] != ':') {
+        /* A trailing colon must end "::". */
+        return FLB_FALSE;
+    }
+
+    if (compressed == 0) {
+        return groups == 8;
+    }
+    return groups <= 7;
+}
+
+/*
  * Split a custom endpoint into a host name and a port. Accepted forms are
  * [https://]host[:port][/], [https://][ipv6][:port][/], and a bare IPv6
  * address, which uses the default port. The returned host has no brackets.
@@ -282,6 +349,9 @@ static int s3tables_parse_endpoint(const char *endpoint, flb_sds_t *host,
             return -1;
         }
         host_start = start + 1;
+        if (s3tables_is_ipv6(host_start, host_end - host_start) == FLB_FALSE) {
+            return -1;
+        }
         if (host_end + 1 < end) {
             if (host_end[1] != ':') {
                 return -1;
@@ -301,7 +371,11 @@ static int s3tables_parse_endpoint(const char *endpoint, flb_sds_t *host,
             host_end = colon;
             port_start = colon + 1;
         }
-        /* Two or more colons without brackets is a bare IPv6 literal. */
+        else if (colons > 1 &&
+                 s3tables_is_ipv6(start, end - start) == FLB_FALSE) {
+            /* Two or more colons without brackets must be a bare IPv6. */
+            return -1;
+        }
     }
 
     if (host_end == host_start) {
