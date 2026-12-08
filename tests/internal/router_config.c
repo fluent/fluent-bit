@@ -770,6 +770,66 @@ static struct cfl_variant *create_duplicate_route_inputs()
     return cfl_variant_create_from_array(inputs);
 }
 
+static struct cfl_variant *create_single_route_inputs(const char *name,
+                                                      const char *output_name)
+{
+    struct cfl_array *inputs;
+    struct cfl_kvlist *input;
+    struct cfl_kvlist *routes;
+    struct cfl_array *log_routes;
+    struct cfl_kvlist *route;
+    struct cfl_kvlist *condition;
+    struct cfl_kvlist *to;
+    struct cfl_array *outputs;
+
+    inputs = cfl_array_create(1);
+    TEST_CHECK(inputs != NULL);
+    if (!inputs) {
+        return NULL;
+    }
+
+    input = cfl_kvlist_create();
+    TEST_CHECK(input != NULL);
+    if (!input) {
+        cfl_array_destroy(inputs);
+        return NULL;
+    }
+
+    TEST_CHECK(cfl_kvlist_insert_string(input, "name", (char *) name) == 0);
+
+    routes = cfl_kvlist_create();
+    TEST_CHECK(routes != NULL);
+    log_routes = cfl_array_create(1);
+    TEST_CHECK(log_routes != NULL);
+
+    route = cfl_kvlist_create();
+    TEST_CHECK(route != NULL);
+    TEST_CHECK(cfl_kvlist_insert_string(route, "name", "default_route") == 0);
+
+    condition = cfl_kvlist_create();
+    TEST_CHECK(condition != NULL);
+    TEST_CHECK(cfl_kvlist_insert_bool(condition, "default", 1) == 0);
+    TEST_CHECK(cfl_kvlist_insert_kvlist(route, "condition", condition) == 0);
+
+    outputs = cfl_array_create(1);
+    TEST_CHECK(outputs != NULL);
+    TEST_CHECK(cfl_array_append_string(outputs, (char *) output_name) == 0);
+
+    to = cfl_kvlist_create();
+    TEST_CHECK(to != NULL);
+    TEST_CHECK(cfl_kvlist_insert_array(to, "outputs", outputs) == 0);
+    TEST_CHECK(cfl_kvlist_insert_kvlist(route, "to", to) == 0);
+
+    TEST_CHECK(cfl_array_append(log_routes,
+                                cfl_variant_create_from_kvlist(route)) == 0);
+    TEST_CHECK(cfl_kvlist_insert_array(routes, "logs", log_routes) == 0);
+    TEST_CHECK(cfl_kvlist_insert_kvlist(input, "routes", routes) == 0);
+    TEST_CHECK(cfl_array_append(inputs,
+                                cfl_variant_create_from_kvlist(input)) == 0);
+
+    return cfl_variant_create_from_array(inputs);
+}
+
 static struct cfl_variant *create_mixed_instance_route_inputs()
 {
     struct cfl_array *inputs;
@@ -2788,6 +2848,180 @@ static void test_router_condition_create_reports_error()
     cfl_variant_destroy(variant);
 }
 
+static void init_test_input_instance(struct flb_config *config,
+                                     struct flb_input_instance *input,
+                                     struct flb_input_plugin *plugin,
+                                     const char *instance_name)
+{
+    memset(input, 0, sizeof(struct flb_input_instance));
+    mk_list_init(&input->_head);
+    cfl_list_init(&input->routes_direct);
+    cfl_list_init(&input->routes);
+    mk_list_init(&input->tasks);
+    mk_list_init(&input->chunks);
+    mk_list_init(&input->collectors);
+    snprintf(input->name, sizeof(input->name), "%s", instance_name);
+    input->p = plugin;
+    input->config = config;
+    mk_list_add(&input->_head, &config->inputs);
+}
+
+/*
+ * An input instance created through the API before the configuration is
+ * loaded occupies the head of config->inputs: the configuration section
+ * must not bind to it when it belongs to a different plugin.
+ */
+void test_router_config_parse_skips_pre_existing_instance()
+{
+    struct flb_config config;
+    struct flb_input_instance pre_existing;
+    struct flb_input_instance config_input;
+    struct flb_output_instance output;
+    struct flb_input_plugin tail_plugin;
+    struct flb_input_plugin dummy_plugin;
+    struct flb_output_plugin output_plugin;
+    struct flb_cf *cf;
+    struct cfl_variant *inputs;
+    struct flb_input_routes *input_routes;
+    int ret;
+
+    memset(&config, 0, sizeof(config));
+    mk_list_init(&config.inputs);
+    mk_list_init(&config.outputs);
+    cfl_list_init(&config.input_routes);
+
+    /* instance created through the API before loading the configuration */
+    memset(&tail_plugin, 0, sizeof(tail_plugin));
+    tail_plugin.name = "tail";
+    init_test_input_instance(&config, &pre_existing, &tail_plugin, "tail.0");
+
+    /* instance created for the configuration input section */
+    memset(&dummy_plugin, 0, sizeof(dummy_plugin));
+    dummy_plugin.name = "dummy";
+    init_test_input_instance(&config, &config_input, &dummy_plugin, "dummy.0");
+
+    memset(&output_plugin, 0, sizeof(output_plugin));
+    output_plugin.name = "stdout";
+    memset(&output, 0, sizeof(output));
+    mk_list_init(&output._head);
+    mk_list_init(&output.properties);
+    mk_list_init(&output.net_properties);
+    snprintf(output.name, sizeof(output.name), "stdout.0");
+    output.alias = flb_sds_create("primary");
+    output.event_type = FLB_OUTPUT_LOGS;
+    output.p = &output_plugin;
+    mk_list_add(&output._head, &config.outputs);
+
+    inputs = create_single_route_inputs("dummy", "primary");
+    TEST_CHECK(inputs != NULL);
+    if (!inputs) {
+        flb_sds_destroy(output.alias);
+        return;
+    }
+
+    cf = cf_from_inputs_variant(inputs);
+    TEST_CHECK(cf != NULL);
+    if (!cf) {
+        cfl_variant_destroy(inputs);
+        flb_sds_destroy(output.alias);
+        return;
+    }
+
+    ret = flb_router_config_parse(cf, &config.input_routes, &config);
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(cfl_list_size(&config.input_routes) == 1);
+
+    if (cfl_list_size(&config.input_routes) == 1) {
+        input_routes = cfl_list_entry(config.input_routes.next,
+                                      struct flb_input_routes, _head);
+        /* must bind the config-created instance, not the API instance */
+        TEST_CHECK(input_routes->instance == &config_input);
+        TEST_CHECK(input_routes->instance != &pre_existing);
+    }
+
+    flb_router_routes_destroy(&config.input_routes);
+    flb_cf_destroy(cf);
+    cfl_variant_destroy(inputs);
+    flb_sds_destroy(output.alias);
+}
+
+/*
+ * When a pre-existing API instance uses the same plugin as the
+ * configuration section, the section must still bind the instance that
+ * was created for it (the most recently registered one), not the
+ * pre-existing instance occupying its positional index.
+ */
+void test_router_config_parse_pre_existing_same_plugin()
+{
+    struct flb_config config;
+    struct flb_input_instance pre_existing;
+    struct flb_input_instance config_input;
+    struct flb_output_instance output;
+    struct flb_input_plugin dummy_plugin;
+    struct flb_output_plugin output_plugin;
+    struct flb_cf *cf;
+    struct cfl_variant *inputs;
+    struct flb_input_routes *input_routes;
+    int ret;
+
+    memset(&config, 0, sizeof(config));
+    mk_list_init(&config.inputs);
+    mk_list_init(&config.outputs);
+    cfl_list_init(&config.input_routes);
+
+    memset(&dummy_plugin, 0, sizeof(dummy_plugin));
+    dummy_plugin.name = "dummy";
+
+    /* instance created through the API before loading the configuration */
+    init_test_input_instance(&config, &pre_existing, &dummy_plugin, "dummy.0");
+
+    /* instance created for the configuration input section */
+    init_test_input_instance(&config, &config_input, &dummy_plugin, "dummy.1");
+
+    memset(&output_plugin, 0, sizeof(output_plugin));
+    output_plugin.name = "stdout";
+    memset(&output, 0, sizeof(output));
+    mk_list_init(&output._head);
+    mk_list_init(&output.properties);
+    mk_list_init(&output.net_properties);
+    snprintf(output.name, sizeof(output.name), "stdout.0");
+    output.alias = flb_sds_create("primary");
+    output.event_type = FLB_OUTPUT_LOGS;
+    output.p = &output_plugin;
+    mk_list_add(&output._head, &config.outputs);
+
+    inputs = create_single_route_inputs("dummy", "primary");
+    TEST_CHECK(inputs != NULL);
+    if (!inputs) {
+        flb_sds_destroy(output.alias);
+        return;
+    }
+
+    cf = cf_from_inputs_variant(inputs);
+    TEST_CHECK(cf != NULL);
+    if (!cf) {
+        cfl_variant_destroy(inputs);
+        flb_sds_destroy(output.alias);
+        return;
+    }
+
+    ret = flb_router_config_parse(cf, &config.input_routes, &config);
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(cfl_list_size(&config.input_routes) == 1);
+
+    if (cfl_list_size(&config.input_routes) == 1) {
+        input_routes = cfl_list_entry(config.input_routes.next,
+                                      struct flb_input_routes, _head);
+        TEST_CHECK(input_routes->instance == &config_input);
+        TEST_CHECK(input_routes->instance != &pre_existing);
+    }
+
+    flb_router_routes_destroy(&config.input_routes);
+    flb_cf_destroy(cf);
+    cfl_variant_destroy(inputs);
+    flb_sds_destroy(output.alias);
+}
+
 TEST_LIST = {
     { "parse_basic", test_router_config_parse_basic },
     { "duplicate_route", test_router_config_duplicate_route },
@@ -2802,6 +3036,10 @@ TEST_LIST = {
     { "apply_config_distinct_instances_without_alias", test_router_apply_config_distinct_instances_without_alias },
     { "apply_config_routes_bind_to_exact_section_without_alias",
       test_router_apply_config_routes_bind_to_exact_section_without_alias },
+    { "parse_skips_pre_existing_instance",
+      test_router_config_parse_skips_pre_existing_instance },
+    { "parse_pre_existing_same_plugin",
+      test_router_config_parse_pre_existing_same_plugin },
     { "apply_config_reports_output_status", test_router_apply_config_reports_output_status },
     { "route_default_precedence", test_router_route_default_precedence },
     { "condition_create_reports_error", test_router_condition_create_reports_error },
