@@ -1024,7 +1024,10 @@ void test_parse_rejects_invalid_expires_in(void)
         /* over FLB_OAUTH2_MAX_EXPIRES_IN: unsafe for time_t arithmetic */
         "{\"access_token\":\"t\",\"token_type\":\"Bearer\",\"expires_in\":315360001}",
         "{\"access_token\":\"t\",\"token_type\":\"Bearer\",\"expires_in\":999999999999}",
-        "{\"access_token\":\"t\",\"token_type\":\"Bearer\",\"expires_in\":18446744073709551615}"
+        "{\"access_token\":\"t\",\"token_type\":\"Bearer\",\"expires_in\":18446744073709551615}",
+        /* a valid duplicate must not mask a later oversized value */
+        "{\"access_token\":\"t\",\"token_type\":\"Bearer\","
+        "\"expires_in\":3600,\"expires_in\":999999999999}"
     };
 
     for (index = 0; index < (int) (sizeof(payloads) / sizeof(payloads[0])); index++) {
