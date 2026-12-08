@@ -955,6 +955,15 @@ int flb_config_set_property(struct flb_config *config,
             else {
                 ret = 0;
                 tmp = flb_env_var_translate(config->env, v);
+                if (tmp == NULL) {
+                    /*
+                     * Translation can fail, e.g. on excessive nested
+                     * default expansion: report a configuration error
+                     * instead of dereferencing NULL below.
+                     */
+                    flb_error("[config] could not translate value of '%s'", k);
+                    return -1;
+                }
                 switch(service_configs[i].type) {
                 case FLB_CONF_TYPE_INT:
                     i_val  = (int*)((char*)config + service_configs[i].offset);
