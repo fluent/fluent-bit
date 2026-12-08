@@ -18,6 +18,7 @@
 #include <fluent-bit/flb_aws_credentials.h>
 #include <fluent-bit/flb_aws_util.h>
 #include <fluent-bit/flb_base64.h>
+#include <fluent-bit/flb_compat.h>
 #include <fluent-bit/flb_config_map.h>
 #include <fluent-bit/flb_http_client.h>
 #include <fluent-bit/flb_log_event_decoder.h>
@@ -31,7 +32,10 @@
 #include <cfl/cfl_atomic.h>
 #include <miniz/miniz.h>
 
-#include <ctype.h>
+#ifdef FLB_SYSTEM_WINDOWS
+#include <ws2tcpip.h>
+#endif
+
 #include <inttypes.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -246,69 +250,25 @@ static char *s3tables_default_endpoint(const char *table_arn, const char *region
 }
 
 /*
- * Check that a string is a syntactically valid IPv6 address made of up to
- * eight groups of one to four hexadecimal digits, with at most one "::" that
- * stands for the omitted groups. Dotted IPv4 suffixes are not accepted.
+ * Check that a string is a valid IPv6 address, using the same inet_pton()
+ * check that the network and HTTP client code applies to the host.
  */
 static int s3tables_is_ipv6(const char *address, size_t length)
 {
-    size_t index;
-    size_t group_length;
-    int groups;
-    int compressed;
+    char buffer[INET6_ADDRSTRLEN];
+    struct in6_addr parsed;
 
-    if (length < 2) {
+    if (length == 0 || length >= sizeof(buffer)) {
         return FLB_FALSE;
     }
 
-    group_length = 0;
-    groups = 0;
-    compressed = 0;
+    memcpy(buffer, address, length);
+    buffer[length] = '\0';
 
-    for (index = 0; index < length; index++) {
-        if (isxdigit((unsigned char) address[index])) {
-            group_length++;
-            if (group_length > 4) {
-                return FLB_FALSE;
-            }
-        }
-        else if (address[index] == ':') {
-            if (group_length > 0) {
-                groups++;
-                group_length = 0;
-            }
-            else if (index == 0) {
-                /* A leading colon must start "::". */
-                if (address[1] != ':') {
-                    return FLB_FALSE;
-                }
-            }
-            else {
-                /* Two colons in a row. ":::" and a second "::" are invalid. */
-                compressed++;
-                if (compressed > 1 ||
-                    (index >= 2 && address[index - 2] == ':')) {
-                    return FLB_FALSE;
-                }
-            }
-        }
-        else {
-            return FLB_FALSE;
-        }
+    if (inet_pton(AF_INET6, buffer, &parsed) == 1) {
+        return FLB_TRUE;
     }
-
-    if (group_length > 0) {
-        groups++;
-    }
-    else if (address[length - 2] != ':') {
-        /* A trailing colon must end "::". */
-        return FLB_FALSE;
-    }
-
-    if (compressed == 0) {
-        return groups == 8;
-    }
-    return groups <= 7;
+    return FLB_FALSE;
 }
 
 /*
