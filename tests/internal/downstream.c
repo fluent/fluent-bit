@@ -71,11 +71,14 @@ void test_destroy_releases_busy_connection(void)
     flb_sockfd_t client_fd;
     int ret;
 
-    downstream_test_network_init();
+    if (!TEST_CHECK(downstream_test_network_init() == 0)) {
+        return;
+    }
 
     config = flb_config_init();
     TEST_CHECK(config != NULL);
     if (config == NULL) {
+        downstream_test_network_cleanup();
         return;
     }
 
@@ -88,6 +91,7 @@ void test_destroy_releases_busy_connection(void)
     TEST_CHECK(stream != NULL);
     if (stream == NULL) {
         flb_config_exit(config);
+        downstream_test_network_cleanup();
         return;
     }
 
