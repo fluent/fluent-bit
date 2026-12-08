@@ -708,8 +708,9 @@ void flb_downstream_destroy(struct flb_downstream *stream)
              * This is the terminal cleanup: no later sweep will run, so
              * busy connections must be released immediately. This also
              * covers accepts parked in a plugin coroutine (no event
-             * coroutine attached) which would otherwise leak together
-             * with their socket descriptor.
+             * coroutine attached) whose connection memory would
+             * otherwise leak; the descriptors themselves were already
+             * closed by prepare_destroy_conn().
              */
             destroy_conn(connection, FLB_TRUE);
         }
