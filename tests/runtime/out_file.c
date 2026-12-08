@@ -6,6 +6,12 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+#ifdef FLB_SYSTEM_WINDOWS
+#ifndef S_ISDIR
+#define S_ISDIR(m)      (((m) & S_IFMT) == S_IFDIR)
+#endif
+#endif
+
 /* Test data */
 #include "data/common/json_invalid.h" /* JSON_INVALID */
 #include "data/common/json_long.h"    /* JSON_LONG    */
