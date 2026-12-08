@@ -638,8 +638,14 @@ void flb_downstream_destroy(struct flb_downstream *stream)
                 mk_list_del(&connection->event._priority_head);
             }
 
-            destroy_conn(connection,
-                         connection->event_coroutine != NULL);
+            /*
+             * This is the terminal cleanup: no later sweep will run, so
+             * busy connections must be released immediately. This also
+             * covers accepts parked in a plugin coroutine (no event
+             * coroutine attached) which would otherwise leak together
+             * with their socket descriptor.
+             */
+            destroy_conn(connection, FLB_TRUE);
         }
 
         /* If the simulated UDP connection reference is set then
