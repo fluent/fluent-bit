@@ -28,6 +28,12 @@
 #include <stdlib.h>
 #include <time.h>
 
+/*
+ * Maximum nesting depth for default value expansion: every level reserves
+ * a sizable stack buffer, so unbounded recursion could exhaust the stack.
+ */
+#define ENV_MAX_DEFAULT_DEPTH 16
+
 static inline flb_sds_t buf_append(flb_sds_t buf, const char *str, int len)
 {
     flb_sds_t tmp;
@@ -331,16 +337,17 @@ const char *flb_env_get(struct flb_env *env, const char *key)
  *   ${name:-word}  — if unset or empty, expand word; do not assign.
  *
  * The default word may contain nested variables, e.g: ${A:-${B}}; they
- * are expanded recursively.
+ * are expanded recursively up to ENV_MAX_DEFAULT_DEPTH levels.
  */
-flb_sds_t flb_env_var_translate(struct flb_env *env, const char *value)
+static flb_sds_t env_var_translate(struct flb_env *env, const char *value,
+                                   int depth)
 {
     int i;
     int len;
     int v_len;
     int e_len;
     int pre_var;
-    int depth;
+    int nest;
     int have_var = FLB_FALSE;
     const char *env_var = NULL;
     char *p;
@@ -355,6 +362,12 @@ flb_sds_t flb_env_var_translate(struct flb_env *env, const char *value)
     flb_sds_t def_exp;
 
     if (!value) {
+        return NULL;
+    }
+
+    if (depth > ENV_MAX_DEFAULT_DEPTH) {
+        flb_error("[env] default value expansion exceeds %i nested levels",
+                  ENV_MAX_DEFAULT_DEPTH);
         return NULL;
     }
 
@@ -375,18 +388,18 @@ flb_sds_t flb_env_var_translate(struct flb_env *env, const char *value)
          * nested ${...} expression that may appear inside a default value,
          * e.g: ${A:-${B}}.
          */
-        depth = 1;
+        nest = 1;
         v_end = NULL;
         p = v_start + 2;
         while (*p) {
             if (p[0] == '$' && p[1] == '{') {
-                depth++;
+                nest++;
                 p += 2;
                 continue;
             }
             if (*p == '}') {
-                depth--;
-                if (depth == 0) {
+                nest--;
+                if (nest == 0) {
                     v_end = p;
                     break;
                 }
@@ -455,7 +468,7 @@ flb_sds_t flb_env_var_translate(struct flb_env *env, const char *value)
                  * ${A:-${B}}; expand them recursively before appending.
                  */
                 if (strstr(def_val, "${") != NULL) {
-                    def_exp = flb_env_var_translate(env, def_val);
+                    def_exp = env_var_translate(env, def_val, depth + 1);
                     if (!def_exp) {
                         flb_sds_destroy(buf);
                         return NULL;
@@ -521,4 +534,9 @@ flb_sds_t flb_env_var_translate(struct flb_env *env, const char *value)
     }
 
     return buf;
+}
+
+flb_sds_t flb_env_var_translate(struct flb_env *env, const char *value)
+{
+    return env_var_translate(env, value, 0);
 }
