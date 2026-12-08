@@ -563,6 +563,16 @@ int flb_oauth2_parse_json_response(const char *json_data, size_t json_size,
                 break;
             }
 
+            /*
+             * Reject intervals that cannot be represented safely by the
+             * time_t expiration calculation: an attacker-controlled huge
+             * value would wrap 'expires_at' and make the token look
+             * immediately expired, causing constant refreshes.
+             */
+            if (parsed_expires_in > FLB_OAUTH2_MAX_EXPIRES_IN) {
+                break;
+            }
+
             new_expires_in = parsed_expires_in;
             new_expires_in -= (new_expires_in / 10);
         }
