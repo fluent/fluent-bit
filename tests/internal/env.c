@@ -560,6 +560,61 @@ void test_expand_nested_default()
 }
 
 
+/* nesting depth of default expansion must be bounded */
+void test_expand_nested_default_depth_limit()
+{
+    struct flb_env *env;
+    flb_sds_t buf = NULL;
+    char value[1024];
+    int i;
+    int shallow = 4;
+    int excessive = 24;
+
+    env = flb_env_create();
+    if (!TEST_CHECK(env != NULL)) {
+        TEST_MSG("flb_env_create failed");
+        return;
+    }
+
+    /* a few nested levels keep expanding to the literal fallback */
+    value[0] = '\0';
+    for (i = 0; i < shallow; i++) {
+        strcat(value, "${FLB_IT_DEPTH_X:-");
+    }
+    strcat(value, "deep");
+    for (i = 0; i < shallow; i++) {
+        strcat(value, "}");
+    }
+    buf = flb_env_var_translate(env, value);
+    if (!TEST_CHECK(buf != NULL)) {
+        TEST_MSG("translate failed");
+        flb_env_destroy(env);
+        return;
+    }
+    if (!TEST_CHECK(strcmp(buf, "deep") == 0)) {
+        TEST_MSG("expected deep, got=%s", buf);
+    }
+    flb_sds_destroy(buf);
+
+    /* excessive nesting must fail instead of exhausting the stack */
+    value[0] = '\0';
+    for (i = 0; i < excessive; i++) {
+        strcat(value, "${FLB_IT_DEPTH_X:-");
+    }
+    strcat(value, "deep");
+    for (i = 0; i < excessive; i++) {
+        strcat(value, "}");
+    }
+    buf = flb_env_var_translate(env, value);
+    if (!TEST_CHECK(buf == NULL)) {
+        TEST_MSG("expected NULL for excessive nesting, got=%s", buf);
+        flb_sds_destroy(buf);
+    }
+
+    flb_env_destroy(env);
+}
+
+
 /* ${name:-} should return an empty string if name is unset or empty */
 void test_expand_empty_default()
 {
@@ -729,6 +784,7 @@ TEST_LIST = {
     { "file_env_var_missing"         , test_file_env_var_missing},
     { "expand_default_hyphen"        , test_expand_default_hyphen},
     { "expand_nested_default"        , test_expand_nested_default},
+    { "expand_nested_default_depth_limit", test_expand_nested_default_depth_limit},
     { "expand_empty_default", test_expand_empty_default},
     { "expand_default_hyphen_from_os", test_expand_default_hyphen_from_os},
     { NULL, NULL }
