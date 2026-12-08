@@ -201,6 +201,45 @@ static void test_partial_config_channels(void)
 
 #endif
 
+/*
+ * A service property value whose translation fails (excessive nested
+ * default expansion) must produce a configuration error instead of a
+ * NULL dereference in the typed conversion.
+ */
+static void test_property_translation_failure()
+{
+    int i;
+    int ret;
+    char value[1024];
+    struct flb_config *config;
+
+    config = flb_config_init();
+    TEST_CHECK(config != NULL);
+    if (config == NULL) {
+        return;
+    }
+
+    /* build a value over the nested default expansion depth limit */
+    value[0] = '\0';
+    for (i = 0; i < 24; i++) {
+        strcat(value, "${FLB_IT_CFG_X:-");
+    }
+    strcat(value, "1");
+    for (i = 0; i < 24; i++) {
+        strcat(value, "}");
+    }
+
+    ret = flb_config_set_property(config, "flush", value);
+    TEST_CHECK(ret == -1);
+
+    /* a translatable value must still be accepted */
+    ret = flb_config_set_property(config, "flush", "${FLB_IT_CFG_X:-5}");
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(config->flush == 5.0);
+
+    flb_config_exit(config);
+}
+
 TEST_LIST = {
     { "channel_initialization", test_channel_initialization },
 #ifndef FLB_SYSTEM_WINDOWS
@@ -208,5 +247,6 @@ TEST_LIST = {
 #endif
     { "log_level_env_and_config", test_log_level_env_and_config },
     { "log_level_config_only",    test_log_level_config_only },
+    { "property_translation_failure", test_property_translation_failure },
     { 0 }
 };
