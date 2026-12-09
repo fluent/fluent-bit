@@ -1122,6 +1122,8 @@ static int template_output_write(struct flb_file_conf *ctx,
                                  const char *key, int size)
 {
     int i;
+    size_t name_size;
+    const char *name;
     msgpack_object_kv *kv;
 
     /*
@@ -1141,11 +1143,24 @@ static int template_output_write(struct flb_file_conf *ctx,
     for (i = 0; i < obj->via.map.size; i++) {
         kv = obj->via.map.ptr + i;
 
-        if (size != kv->key.via.str.size) {
+        /* Only string and binary keys carry a name to compare with */
+        if (kv->key.type == MSGPACK_OBJECT_STR) {
+            name = kv->key.via.str.ptr;
+            name_size = kv->key.via.str.size;
+        }
+        else if (kv->key.type == MSGPACK_OBJECT_BIN) {
+            name = kv->key.via.bin.ptr;
+            name_size = kv->key.via.bin.size;
+        }
+        else {
             continue;
         }
 
-        if (!memcmp(key, kv->key.via.str.ptr, size)) {
+        if (size < 0 || (size_t) size != name_size) {
+            continue;
+        }
+
+        if (!memcmp(key, name, name_size)) {
             if (kv->val.type == MSGPACK_OBJECT_STR) {
                 fwrite(kv->val.via.str.ptr, 1, kv->val.via.str.size, fp);
             }
