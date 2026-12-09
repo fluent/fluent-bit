@@ -657,25 +657,25 @@ static struct flb_config_map config_map[] = {
 
     {
      FLB_CONFIG_MAP_STR, "http_user", NULL,
-     0, FLB_TRUE, offsetof(struct flb_influxdb, http_user),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_influxdb, http_user),
      "HTTP Basic Auth username."
     },
 
     {
      FLB_CONFIG_MAP_STR, "http_passwd", "",
-     0, FLB_TRUE, offsetof(struct flb_influxdb, http_passwd),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_influxdb, http_passwd),
      "HTTP Basic Auth password."
     },
 
     {
      FLB_CONFIG_MAP_STR, "http_token", NULL,
-     0, FLB_TRUE, offsetof(struct flb_influxdb, http_token),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_influxdb, http_token),
      "Set InfluxDB HTTP Token API v2."
     },
 
     {
      FLB_CONFIG_MAP_SLIST_1, "http_header", NULL,
-     FLB_CONFIG_MAP_MULT, FLB_TRUE, offsetof(struct flb_influxdb, headers),
+     FLB_CONFIG_MAP_MULT | FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_influxdb, headers),
      "Add a HTTP header key/value pair. Multiple headers can be set"
     },
 
