@@ -120,24 +120,28 @@ static inline const char *json_find_escapable_simd(const char *s, size_t n)
     return NULL;
 }
 
-int flb_json_tokenise(const char *js, size_t len,
-                      struct flb_pack_state *state)
+static int json_tokenise(const char *js, size_t len, struct flb_pack_state *state,
+                         int max_tokens)
 {
     int ret;
-    int new_tokens = 256;
-    size_t old_size;
+    int capacity;
+    int increment;
     size_t new_size;
     void *tmp;
 
-    ret = jsmn_parse(&state->parser, js, len,
-                     state->tokens, state->tokens_size);
+    capacity = state->tokens_size < max_tokens ? state->tokens_size : max_tokens;
+    ret = jsmn_parse(&state->parser, js, len, state->tokens, capacity);
 
     while (ret == JSMN_ERROR_NOMEM) {
-        /* Get current size of the array in bytes */
-        old_size = state->tokens_size * sizeof(jsmntok_t);
-
-        /* New size: add capacity for new 256 entries */
-        new_size = old_size + (sizeof(jsmntok_t) * new_tokens);
+        if (capacity >= max_tokens) {
+            return FLB_ERR_PARSE_LIMIT;
+        }
+        increment = max_tokens - capacity;
+        capacity += increment < 256 ? increment : 256;
+        if ((size_t) capacity > SIZE_MAX / sizeof(jsmntok_t)) {
+            return -1;
+        }
+        new_size = (size_t) capacity * sizeof(jsmntok_t);
 
         tmp = flb_realloc(state->tokens, new_size);
         if (!tmp) {
@@ -145,7 +149,7 @@ int flb_json_tokenise(const char *js, size_t len,
             return -1;
         }
         state->tokens = tmp;
-        state->tokens_size += new_tokens;
+        state->tokens_size = capacity;
 
         ret = jsmn_parse(&state->parser, js, len,
                          state->tokens, state->tokens_size);
@@ -165,6 +169,11 @@ int flb_json_tokenise(const char *js, size_t len,
     /* always use jsmn_parser.toknext to count tokens */
     state->tokens_count = state->parser.toknext;
     return 0;
+}
+
+int flb_json_tokenise(const char *js, size_t len, struct flb_pack_state *state)
+{
+    return json_tokenise(js, len, state, INT_MAX);
 }
 
 static inline int is_float(const char *buf, int len)
@@ -775,6 +784,12 @@ int flb_pack_json_state(const char *js, size_t len,
                         char **buffer, int *size,
                         struct flb_pack_state *state)
 {
+    return flb_pack_json_state_limit(js, len, buffer, size, state, INT_MAX, 0);
+}
+
+int flb_pack_json_state_limit(const char *js, size_t len, char **buffer, int *size,
+                              struct flb_pack_state *state, int max_tokens, int max_records)
+{
     int ret;
     int out;
     int delim = 0;
@@ -782,8 +797,17 @@ int flb_pack_json_state(const char *js, size_t len,
     int records;
     char *buf;
     jsmntok_t *t;
+    int i;
+    int remaining = max_records;
+    int count;
 
-    ret = flb_json_tokenise(js, len, state);
+    if (max_tokens <= 0 || max_records < 0) {
+        return -1;
+    }
+    if (len > INT_MAX || state->parser.toknext > (unsigned int) max_tokens) {
+        return FLB_ERR_PARSE_LIMIT;
+    }
+    ret = json_tokenise(js, len, state, max_tokens);
     state->multiple = FLB_TRUE;
     if (ret == FLB_ERR_JSON_PART && state->multiple == FLB_TRUE) {
         /*
@@ -801,7 +825,6 @@ int flb_pack_json_state(const char *js, size_t len,
          * A member 'toknext' points next incomplete object token.
          * We use toknext - 1 as an index of last member of complete JSON.
          */
-        int i;
         int found = 0;
 
         if (state->parser.toknext == 0) {
@@ -830,6 +853,20 @@ int flb_pack_json_state(const char *js, size_t len,
     if (state->tokens_count == 0 || state->tokens == NULL) {
         state->last_byte = last;
         return FLB_ERR_JSON_INVAL;
+    }
+
+    /* Check the complete batch before any record can reach the input. */
+    if (max_records > 0) {
+        for (i = 0; i < state->tokens_count; i++) {
+            t = &state->tokens[i];
+            if (t->parent == -1) {
+                count = t->type == JSMN_ARRAY ? t->size : 1;
+                if (count > remaining) {
+                    return FLB_ERR_PARSE_LIMIT;
+                }
+                remaining -= count;
+            }
+        }
     }
 
     buf = tokens_to_msgpack(state, js, &out, &last, &records);

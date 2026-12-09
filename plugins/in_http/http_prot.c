@@ -22,6 +22,7 @@
 #include <fluent-bit/flb_pack.h>
 
 #include <ctype.h>
+#include <limits.h>
 
 #include <fluent-bit/flb_record_accessor.h>
 #include <fluent-bit/flb_ra_key.h>
@@ -400,6 +401,20 @@ static ssize_t parse_payload_urlencoded(struct flb_http *ctx,
     msgpack_packer pck;
     msgpack_sbuffer sbuf;
     const char *field_name;
+    size_t offset;
+    int fields = 1;
+
+    if (size >= INT_MAX) {
+        return FLB_ERR_PARSE_LIMIT;
+    }
+    for (offset = 0; offset < size; offset++) {
+        if (payload[offset] == '&') {
+            if (fields >= ctx->ins->parser_limits.max_form_fields) {
+                return FLB_ERR_PARSE_LIMIT;
+            }
+            fields++;
+        }
+    }
 
     /* initialize buffers */
     msgpack_sbuffer_init(&sbuf);
@@ -792,11 +807,14 @@ static ssize_t parse_payload_json_ng(flb_sds_t tag,
     size = cfl_sds_len(request->body);
 
     /* Initialize packer */
-    flb_pack_state_init(&pack_state);
+    if (flb_pack_state_init(&pack_state) != 0) {
+        return -1;
+    }
 
     /* Pack JSON as msgpack */
-    ret = flb_pack_json_state(payload, size,
-                              &pack, &out_size, &pack_state);
+    ret = flb_pack_json_state_limit(payload, size, &pack, &out_size, &pack_state,
+                                    ctx->ins->parser_limits.max_json_tokens,
+                                    ctx->ins->parser_limits.max_records);
     flb_pack_state_reset(&pack_state);
 
     /* Handle exceptions */
@@ -808,8 +826,8 @@ static ssize_t parse_payload_json_ng(flb_sds_t tag,
         flb_plg_warn(ctx->ins, "invalid JSON message, skipping");
         return -1;
     }
-    else if (ret == -1) {
-        return -1;
+    else if (ret != 0) {
+        return ret;
     }
 
     /* Process the packaged JSON and return the last byte used */
@@ -991,6 +1009,9 @@ int http_prot_handle_ng(struct flb_http_request *request,
 
     if (ret == 0) {
         send_response_ng(response, ctx->successful_response_code, NULL);
+    }
+    else if (ret == FLB_ERR_PARSE_LIMIT) {
+        send_response_ng(response, 413, "error: request exceeds parser limits\n");
     }
     else if (ret == FLB_INPUT_INGRESS_BUSY) {
         send_response_ng(response, 503, "error: deferred ingress queue is full\n");

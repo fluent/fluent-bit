@@ -65,10 +65,10 @@ def encode(payload, codec):
     return result
 
 
-def post(port, payload, encoding):
+def post(port, payload, encoding, content_type="application/json"):
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
     try:
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": content_type}
         if encoding is not None:
             headers["Content-Encoding"] = encoding
         connection.request("POST", "/", payload, headers)
@@ -173,5 +173,95 @@ def test_plain_http_body_uses_wire_limit(tmp_path):
         assert post(service.flb_listener_port, payload, "identity") == 201
         assert post(service.flb_listener_port, payload, None) == 201
         assert post(service.flb_listener_port, gzip.compress(payload), "gzip") == 413
+    finally:
+        service.stop()
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_request_parser_limits(tmp_path, workers):
+    config = {
+        "service": {"flush": 0.1, "grace": 1, "http_server": "on",
+                    "http_port": "${FLUENT_BIT_HTTP_MONITORING_PORT}"},
+        "pipeline": {
+            "inputs": [{"name": "http", "listen": "127.0.0.1",
+                        "port": "${FLUENT_BIT_TEST_LISTENER_PORT}",
+                        "http_server.workers": workers, "parser.max_json_tokens": 257,
+                        "parser.max_records": 2, "parser.max_form_fields": 2}],
+            "outputs": [{"name": "stdout", "match": "*", "format": "json_lines"}],
+        },
+    }
+    path = tmp_path / "http.yaml"
+    path.write_text(json.dumps(config))
+    service = FluentBitTestService(str(path))
+    try:
+        service.start()
+        port = service.flb_listener_port
+        # One object plus one key and value per field reaches the token cap.
+        fields = {str(i): i for i in range(128)}
+        assert post(port, json.dumps(fields).encode(), None) == 201
+        fields["extra"] = 1
+        for codec in ("gzip", "zstd"):
+            body = encode(json.dumps(fields).encode() + b" ", codec)
+            assert post(port, body, codec) == 413
+        assert post(port, b"[" * 258, None) == 413
+        assert post(port, b'[{},{}]', None) == 201
+        for batch in (b'[{"rejected":1},{},{}]', b'{"rejected":1} {} {}'):
+            assert post(port, batch, None) == 413
+        form = "application/x-www-form-urlencoded"
+        assert post(port, gzip.compress(b"a=1&b=2&c=3"), "gzip", form) == 413
+        assert post(port, b"accepted=yes&b=%26", None, form) == 201
+        log = Path(service.flb.log_file)
+        service.wait_for_condition(lambda: '"accepted":"yes"' in log.read_text())
+        assert '"rejected":1' not in log.read_text()
+    finally:
+        service.stop()
+
+
+@pytest.mark.parametrize("plugin,option,value", [
+    ("http", "parser.max_records", "1x"),
+    ("http", "parser.max_records", "2GiB"),
+    ("http", "parser.max_records", "1KiB2"),
+    ("elasticsearch", "parser.max_form_fields", "2"),
+    ("dummy", "parser.max_json_tokens", "8"),
+])
+def test_parser_limit_config_map_rejects_invalid_settings(tmp_path, plugin, option, value):
+    config = {
+        "service": {"http_server": "on", "http_port": "${FLUENT_BIT_HTTP_MONITORING_PORT}"},
+        "pipeline": {
+            "inputs": [{"name": plugin, option: value}],
+            "outputs": [{"name": "null", "match": "*"}],
+        },
+    }
+    path = tmp_path / "invalid.yaml"
+    path.write_text(json.dumps(config))
+    service = FluentBitTestService(str(path))
+    with pytest.raises(FluentBitStartupError):
+        service.start()
+    assert option in Path(service.flb.log_file).read_text()
+
+
+def test_parser_limit_binary_units(tmp_path):
+    config = {
+        "service": {"flush": 0.1, "grace": 1, "http_server": "on",
+                    "http_port": "${FLUENT_BIT_HTTP_MONITORING_PORT}"},
+        "pipeline": {
+            "inputs": [{"name": "http", "listen": "127.0.0.1",
+                        "port": "${FLUENT_BIT_TEST_LISTENER_PORT}",
+                        "parser.max_json_tokens": "1MiB", "parser.max_records": "1KiB",
+                        "parser.max_form_fields": "1kib"}],
+            "outputs": [{"name": "null", "match": "*"}],
+        },
+    }
+    path = tmp_path / "limits.yaml"
+    path.write_text(json.dumps(config))
+    service = FluentBitTestService(str(path))
+    try:
+        service.start()
+        for count, status in ((1024, 201), (1025, 413)):
+            batch = json.dumps([{"message": "ok"}] * count).encode()
+            assert post(service.flb_listener_port, batch, None) == status
+            fields = b"&".join([b"key=value"] * count)
+            assert post(service.flb_listener_port, fields, None,
+                        "application/x-www-form-urlencoded") == status
     finally:
         service.stop()

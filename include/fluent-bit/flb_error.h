@@ -45,6 +45,7 @@
 /* JSON errors */
 #define FLB_ERR_JSON_INVAL           -501
 #define FLB_ERR_JSON_PART            -502
+#define FLB_ERR_PARSE_LIMIT          -503
 
 /* Coroutine errors */
 #define FLB_ERR_CORO_STACK_SIZE      -600
