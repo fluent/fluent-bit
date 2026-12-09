@@ -2010,6 +2010,31 @@ static int tls_net_read(struct flb_tls_session *session,
     return ret;
 }
 
+/*
+ * Return the number of decrypted bytes the session holds that have not been
+ * read yet. No socket readiness event is reported for this data.
+ */
+static int tls_net_pending(struct flb_tls_session *session)
+{
+    int ret;
+    struct tls_context *ctx;
+    struct tls_session *backend_session;
+
+    if (session->ptr == NULL) {
+        return 0;
+    }
+
+    backend_session = (struct tls_session *) session->ptr;
+
+    ctx = backend_session->parent;
+
+    pthread_mutex_lock(&ctx->mutex);
+    ret = SSL_pending(backend_session->ssl);
+    pthread_mutex_unlock(&ctx->mutex);
+
+    return ret;
+}
+
 static int tls_net_write(struct flb_tls_session *session,
                          const void *data, size_t len)
 {
@@ -2285,6 +2310,7 @@ static struct flb_tls_backend tls_openssl = {
     .net_read             = tls_net_read,
     .net_write            = tls_net_write,
     .net_handshake        = tls_net_handshake,
+    .net_pending          = tls_net_pending,
 #if defined(FLB_SYSTEM_WINDOWS)
     .set_certstore_name   = tls_set_certstore_name,
     .set_use_enterprise_store = tls_set_use_enterprise_store,
