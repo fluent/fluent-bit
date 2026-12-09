@@ -225,8 +225,21 @@ static int cb_serial_collect(struct flb_input_instance *in,
         }
         else if (ctx->format == FLB_SERIAL_FORMAT_JSON) {
             /* JSON Format handler */
-            char *pack;
-            int out_size;
+            char *pack = NULL;
+            int out_size = 0;
+
+            /* A previous restart of the parser state might have failed, retry it */
+            if (ctx->pack_state.tokens == NULL) {
+                ret = flb_pack_state_init(&ctx->pack_state);
+                if (ret != 0) {
+                    flb_plg_error(ctx->i_ins,
+                                  "could not initialize the JSON parser state");
+                    ret = -1;
+
+                    break;
+                }
+                ctx->pack_state.multiple = FLB_TRUE;
+            }
 
             ret = flb_pack_json_state(ctx->buf_data, ctx->buf_len,
                                       &pack, &out_size, &ctx->pack_state);
@@ -239,6 +252,22 @@ static int cb_serial_collect(struct flb_input_instance *in,
             }
             else if (ret == FLB_ERR_JSON_INVAL) {
                 flb_debug("[in_serial] invalid JSON message, skipping");
+                flb_pack_state_reset(&ctx->pack_state);
+                flb_pack_state_init(&ctx->pack_state);
+                ctx->pack_state.multiple = FLB_TRUE;
+
+                ret = -1;
+
+                break;
+            }
+            else if (ret != 0) {
+                /*
+                 * Any other failure (e.g: no memory to grow the parser state)
+                 * does not produce an output buffer. Keep the buffered data
+                 * and restart the parser state: it is processed again when
+                 * more data arrives.
+                 */
+                flb_plg_error(ctx->i_ins, "could not convert serial data to msgpack");
                 flb_pack_state_reset(&ctx->pack_state);
                 flb_pack_state_init(&ctx->pack_state);
                 ctx->pack_state.multiple = FLB_TRUE;
@@ -333,7 +362,14 @@ static int cb_serial_init(struct flb_input_instance *in,
 
     /* Initialize JSON pack state */
     if (ctx->format == FLB_SERIAL_FORMAT_JSON) {
-        flb_pack_state_init(&ctx->pack_state);
+        ret = flb_pack_state_init(&ctx->pack_state);
+        if (ret != 0) {
+            flb_plg_error(in, "could not initialize the JSON parser state");
+            flb_log_event_encoder_destroy(ctx->log_encoder);
+            flb_free(ctx);
+
+            return -1;
+        }
         ctx->pack_state.multiple = FLB_TRUE;
     }
 
