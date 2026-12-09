@@ -253,6 +253,9 @@ static int in_kafka_init(struct flb_input_instance *ins,
     char errstr[512];
     (void) data;
     char conf_val[16];
+#ifdef FLB_HAVE_AWS_MSK_IAM
+    struct flb_aws_msk_iam_tls msk_iam_tls = {0};
+#endif
 
     /* Allocate space for the configuration context */
     ctx = flb_calloc(1, sizeof(struct flb_in_kafka_config));
@@ -364,6 +367,18 @@ static int in_kafka_init(struct flb_input_instance *ins,
             flb_plg_error(ins, "failed to setup MSK IAM authentication");
         }
         else {
+            /* The credential endpoints follow the instance TLS settings */
+            msk_iam_tls.verify = ins->tls_verify;
+            msk_iam_tls.verify_hostname = ins->tls_verify_hostname;
+            msk_iam_tls.debug = ins->tls_debug;
+            msk_iam_tls.vhost = ins->tls_vhost;
+            msk_iam_tls.ca_path = ins->tls_ca_path;
+            msk_iam_tls.ca_file = ins->tls_ca_file;
+            msk_iam_tls.crt_file = ins->tls_crt_file;
+            msk_iam_tls.key_file = ins->tls_key_file;
+            msk_iam_tls.key_passwd = ins->tls_key_passwd;
+            flb_aws_msk_iam_set_tls(ctx->msk_iam, &msk_iam_tls);
+
             res = rd_kafka_conf_set(kafka_conf, "sasl.oauthbearer.config",
                                     "principal=admin", errstr, sizeof(errstr));
             if (res != RD_KAFKA_CONF_OK) {
