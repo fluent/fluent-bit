@@ -384,7 +384,7 @@ int flb_plugin_load_config_format(struct flb_cf *cf, struct flb_config *config)
             /* Load plugin with router function */
             ret = flb_plugin_load_router(entry->key, config);
             if (ret == -1) {
-                flb_cf_destroy(cf);
+                /* the config format context is owned by the caller */
                 return -1;
             }
         }
@@ -455,6 +455,7 @@ int flb_plugin_load_config_file(const char *file, struct flb_config *config)
          */
         ret = flb_plugin_load_config_format(cf, config);
         if (ret == -1) {
+            flb_cf_destroy(cf);
             return -1;
         }
     }
