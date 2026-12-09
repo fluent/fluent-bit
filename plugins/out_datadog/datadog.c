@@ -509,12 +509,12 @@ static struct flb_config_map config_map[] = {
     },
     {
      FLB_CONFIG_MAP_SLIST_1, "header", NULL,
-     FLB_CONFIG_MAP_MULT, FLB_TRUE, offsetof(struct flb_out_datadog, headers),
+     FLB_CONFIG_MAP_MULT | FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_out_datadog, headers),
      "Add a HTTP header key/value pair. Multiple headers can be set"
     },
     {
      FLB_CONFIG_MAP_STR, "apikey", NULL,
-     0, FLB_TRUE, offsetof(struct flb_out_datadog, api_key),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_out_datadog, api_key),
      "Datadog API key"
     },
     {
