@@ -203,7 +203,7 @@ static struct flb_config_map config_map[] = {
 
     {
      FLB_CONFIG_MAP_STR, "hostname", "localhost",
-     0, FLB_TRUE, offsetof(struct flb_in_elasticsearch, hostname),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_in_elasticsearch, hostname),
      "Specify hostname or FQDN. This parameter is effective for sniffering node information."
     },
 
