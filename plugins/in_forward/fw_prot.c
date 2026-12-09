@@ -612,6 +612,7 @@ static int check_ping(struct flb_input_instance *ins,
         flb_plg_error(ins, "Invalid shared_key_digest type message");
         flb_free(serverside);
         flb_sds_destroy(hostname);
+        flb_sds_destroy(shared_key_salt);
         msgpack_unpacked_destroy(&result);
         return -1;
     }
