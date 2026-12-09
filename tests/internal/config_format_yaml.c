@@ -1083,6 +1083,32 @@ static void test_other_nested_map_rejected()
     }
 }
 
+/*
+ * A plugin path that cannot be loaded must fail the configuration load and
+ * leave the config format context to the caller, who releases it.
+ */
+static void test_plugins_load_error()
+{
+    int ret;
+    struct flb_cf *cf;
+    struct flb_config *config;
+
+    cf = flb_cf_yaml_create(NULL, FLB_005, NULL, 0);
+    TEST_ASSERT(cf != NULL);
+
+    config = flb_config_init();
+    TEST_ASSERT(config != NULL);
+
+    ret = flb_config_load_config_format(config, cf);
+    TEST_CHECK(ret == -1);
+
+    /* the context must remain valid after the failure */
+    TEST_CHECK(mk_list_size(&cf->plugins) == 1);
+
+    flb_config_exit(config);
+    flb_cf_destroy(cf);
+}
+
 static void test_invalid_property()
 {
     char* test_cases[] = {
@@ -1416,6 +1442,7 @@ TEST_LIST = {
     { "stream_processor", test_stream_processor},
     { "plugins", test_plugins},
     { "plugins_not_a_list", test_plugins_not_a_list},
+    { "plugins_load_error", test_plugins_load_error},
     { "upstream_servers", test_upstream_servers},
     { "extensions_section", test_extensions_section},
     { "other_nested_map_rejected", test_other_nested_map_rejected},
