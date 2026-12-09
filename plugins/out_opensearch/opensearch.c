@@ -1487,12 +1487,12 @@ static struct flb_config_map config_map[] = {
     /* HTTP Authentication */
     {
      FLB_CONFIG_MAP_STR, "http_user", NULL,
-     0, FLB_TRUE, offsetof(struct flb_opensearch, http_user),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_opensearch, http_user),
      "Optional username credential for access"
     },
     {
      FLB_CONFIG_MAP_STR, "http_passwd", "",
-     0, FLB_TRUE, offsetof(struct flb_opensearch, http_passwd),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_opensearch, http_passwd),
      "Password for user defined in 'http_user'"
     },
 
