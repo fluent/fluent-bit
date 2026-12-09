@@ -1,6 +1,8 @@
 """Threaded in_tail must retry failed ring-buffer appends without dropping records."""
 
 from contextlib import closing
+import gzip
+import hashlib
 import json
 import sqlite3
 import time
@@ -33,9 +35,9 @@ def read_db_offset(db_path):
     return rows[0][0] if rows else None
 
 
-@pytest.mark.parametrize("mode", ["static", "event", "multiline"])
+@pytest.mark.parametrize("mode", ["static", "event", "multiline", "gzip"])
 def test_tail_threaded_ring_buffer_append_retry(tmp_path, mode):
-    target = tmp_path / "input.log"
+    target = tmp_path / ("input.log.gz" if mode == "gzip" else "input.log")
     db_path = tmp_path / "tail.db"
     output = tmp_path / "output.json"
     lua_path = tmp_path / "stall.lua"
@@ -70,11 +72,22 @@ end
             for i in range(50)
         ]
         payload = "".join(expected)
+    elif mode == "gzip":
+        # High-entropy lines keep the gzip stream well above buffer_chunk_size (1k).
+        expected = [
+            f"line-{i:04d} "
+            + hashlib.sha256(f"a-{i}".encode()).hexdigest()
+            + hashlib.sha256(f"b-{i}".encode()).hexdigest()
+            for i in range(100)
+        ]
+        payload = "".join(item + "\n" for item in expected)
     else:
         expected = [f"line-{i:04d} " + ("x" * 120) for i in range(100)]
         payload = "".join(item + "\n" for item in expected)
 
-    if mode in ("static", "multiline"):
+    if mode == "gzip":
+        target.write_bytes(gzip.compress(payload.encode("utf-8"), compresslevel=1))
+    elif mode in ("static", "multiline"):
         target.write_text(payload, encoding="utf-8")
     else:
         target.write_text("", encoding="utf-8")
@@ -190,7 +203,7 @@ pipeline:
       path: {target.as_posix()}
       read_from_head: true
       db: {db_path.as_posix()}
-      watcher_interval: 3
+      watcher_interval: 5
       refresh_interval: 1
       buffer_chunk_size: 1k
       buffer_max_size: 4k
@@ -226,6 +239,10 @@ pipeline:
             lambda: read_ring_buffer_retry_failures(service.flb.http_monitoring_port) >= 1.0,
             timeout=15,
         )
+        db_before = read_db_offset(db_path)
+        assert db_before is not None and 0 < db_before < len(orig_bytes), (
+            f"expected pending retry with committed offset in (0, {len(orig_bytes)}), got {db_before}"
+        )
 
         # Overwrite in place with exact same size while the failed batch awaits retry.
         with target.open("r+b") as handle:
@@ -236,6 +253,10 @@ pipeline:
         service.wait_for_condition(
             lambda: all(item in records() for item in replacement),
             timeout=20,
+        )
+        service.wait_for_condition(
+            lambda: read_db_offset(db_path) == len(repl_bytes),
+            timeout=10,
         )
         delivered = records()
         assert original[0] in delivered
