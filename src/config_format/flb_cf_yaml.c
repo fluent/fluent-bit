@@ -538,8 +538,10 @@ static int read_glob(struct flb_cf *conf, struct local_ctx *ctx,
                      struct parser_state *state, const char *path)
 {
     int ret = -1;
+    int relative = FLB_FALSE;
     glob_t glb;
     char tmp[PATH_MAX+1];
+    char pattern[PATH_MAX];
 
     const char *glb_path;
     size_t idx;
@@ -552,10 +554,19 @@ static int read_glob(struct flb_cf *conf, struct local_ctx *ctx,
             return -1;
         }
         glb_path = tmp;
+        relative = FLB_TRUE;
     }
     else {
         glb_path = path;
     }
+
+    /* Bound the work that the pattern can request from glob(3) */
+    ret = flb_cf_include_pattern_normalize(glb_path, pattern, sizeof(pattern));
+    if (ret != 0) {
+        return -1;
+    }
+    glb_path = pattern;
+    ret = -1;
 
     memset(&glb, 0, sizeof(glb));
     ret_glb = glob(glb_path, GLOB_NOSORT, glob_directory_error, &glb);
@@ -576,7 +587,7 @@ static int read_glob(struct flb_cf *conf, struct local_ctx *ctx,
         }
         globfree(&glb);
         /* Preserve optional relative globs, but never hide allocation/I/O errors. */
-        if (ret_glb == GLOB_NOMATCH && glb_path == tmp) {
+        if (ret_glb == GLOB_NOMATCH && relative == FLB_TRUE) {
             return 0;
         }
         return -1;
@@ -625,6 +636,11 @@ static int read_glob(struct flb_cf *conf, struct local_ctx *ctx,
     struct stat st;
     HANDLE hnd;
     WIN32_FIND_DATA data;
+
+    /* Bound the number of directory levels that the pattern can expand */
+    if (flb_cf_include_pattern_normalize(path, NULL, 0) != 0) {
+        return -1;
+    }
 
     if (state->file->path && path[0] != '/' && path[0] != '\\' &&
         !(path[0] != '\0' && path[1] == ':')) {

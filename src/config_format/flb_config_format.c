@@ -17,6 +17,7 @@
  *  limitations under the License.
  */
 #include <ctype.h>
+#include <string.h>
 
 #include <fluent-bit/flb_info.h>
 #include <fluent-bit/flb_mem.h>
@@ -32,6 +33,190 @@
 int flb_cf_file_read()
 {
     return 0;
+}
+
+#define CF_INCLUDE_LITERAL        0
+#define CF_INCLUDE_SEPARATOR      1
+#define CF_INCLUDE_QUOTE          2
+#define CF_INCLUDE_WILDCARD       3
+#define CF_INCLUDE_BRACKET_OPEN   4
+#define CF_INCLUDE_BRACKET_CLOSE  5
+
+static int cf_include_is_separator(char c)
+{
+#ifdef FLB_SYSTEM_WINDOWS
+    return c == '/' || c == '\\';
+#else
+    return c == '/';
+#endif
+}
+
+/* Classify a character of an include pattern the way the expansion reads it */
+static int cf_include_char_type(const char *p)
+{
+    if (cf_include_is_separator(*p)) {
+        return CF_INCLUDE_SEPARATOR;
+    }
+
+    if (*p == '*' || *p == '?') {
+        return CF_INCLUDE_WILDCARD;
+    }
+
+#ifndef FLB_SYSTEM_WINDOWS
+    /* A backslash quotes the character that follows it */
+    if (*p == '\\' && p[1] != '\0' && !cf_include_is_separator(p[1])) {
+        return CF_INCLUDE_QUOTE;
+    }
+
+    if (*p == '[') {
+        return CF_INCLUDE_BRACKET_OPEN;
+    }
+
+    if (*p == ']') {
+        return CF_INCLUDE_BRACKET_CLOSE;
+    }
+#endif
+
+    return CF_INCLUDE_LITERAL;
+}
+
+/*
+ * Validate an include pattern before it is expanded and, when an output buffer
+ * is given, write a copy where every run of path separators is collapsed into a
+ * single one.
+ *
+ * The pattern is rejected if:
+ *
+ * - it does not fit in the output buffer.
+ * - more than FLB_CF_INCLUDE_MAX_WILDCARD_COMPONENTS path components have a
+ *   wildcard: '*', '?' or a bracket expression that is closed in the component.
+ * - more than FLB_CF_INCLUDE_MAX_COMPONENTS path components need to be
+ *   expanded. Those are the components found from the first one that has a
+ *   wildcard or an opening bracket up to the end of the pattern.
+ *
+ * Returns 0 on success, -1 if the pattern is not acceptable.
+ */
+int flb_cf_include_pattern_normalize(const char *pattern, char *out, size_t size)
+{
+    int type;
+    int start;
+    int bracket;
+    int wildcard;
+    int in_expansion;
+    int components;
+    int wildcard_components;
+    size_t len;
+    size_t copy;
+    const char *p;
+
+    if (pattern == NULL || (out != NULL && size == 0)) {
+        return -1;
+    }
+
+    p = pattern;
+    len = 0;
+    start = FLB_TRUE;
+    bracket = FLB_FALSE;
+    wildcard = FLB_FALSE;
+    in_expansion = FLB_FALSE;
+    components = 0;
+    wildcard_components = 0;
+
+#ifdef FLB_SYSTEM_WINDOWS
+    /* Keep the leading separator pair of UNC paths */
+    if (cf_include_is_separator(p[0]) && cf_include_is_separator(p[1]) &&
+        p[2] != '\0' && !cf_include_is_separator(p[2])) {
+        if (out != NULL) {
+            if (size < 2) {
+                goto too_long;
+            }
+            out[len] = *p;
+        }
+        len++;
+        p++;
+    }
+#endif
+
+    while (*p != '\0') {
+        type = cf_include_char_type(p);
+        copy = 1;
+
+        if (type == CF_INCLUDE_SEPARATOR) {
+            /* A run of separators is equivalent to a single one */
+            while (cf_include_is_separator(p[1])) {
+                p++;
+            }
+            start = FLB_TRUE;
+        }
+        else {
+            /* First character of a path component */
+            if (start == FLB_TRUE) {
+                start = FLB_FALSE;
+                bracket = FLB_FALSE;
+                wildcard = FLB_FALSE;
+                if (in_expansion == FLB_TRUE) {
+                    components++;
+                }
+            }
+
+            if (type == CF_INCLUDE_QUOTE) {
+                copy = 2;
+            }
+            else if (type == CF_INCLUDE_BRACKET_OPEN) {
+                bracket = FLB_TRUE;
+            }
+            else if (type == CF_INCLUDE_BRACKET_CLOSE && bracket == FLB_FALSE) {
+                type = CF_INCLUDE_LITERAL;
+            }
+
+            if (type == CF_INCLUDE_WILDCARD || type == CF_INCLUDE_BRACKET_CLOSE) {
+                if (wildcard == FLB_FALSE) {
+                    wildcard = FLB_TRUE;
+                    wildcard_components++;
+                }
+            }
+
+            /* The expansion starts at the first wildcard or opening bracket */
+            if (type >= CF_INCLUDE_WILDCARD && in_expansion == FLB_FALSE) {
+                in_expansion = FLB_TRUE;
+                components++;
+            }
+        }
+
+        if (wildcard_components > FLB_CF_INCLUDE_MAX_WILDCARD_COMPONENTS) {
+            flb_error("[config] include pattern '%.128s' has more than %d path "
+                      "components with wildcards",
+                      pattern, FLB_CF_INCLUDE_MAX_WILDCARD_COMPONENTS);
+            return -1;
+        }
+
+        if (components > FLB_CF_INCLUDE_MAX_COMPONENTS) {
+            flb_error("[config] include pattern '%.128s' has more than %d path "
+                      "components to expand",
+                      pattern, FLB_CF_INCLUDE_MAX_COMPONENTS);
+            return -1;
+        }
+
+        if (out != NULL) {
+            if (len + copy >= size) {
+                goto too_long;
+            }
+            memcpy(out + len, p, copy);
+        }
+        len += copy;
+        p += copy;
+    }
+
+    if (out != NULL) {
+        out[len] = '\0';
+    }
+
+    return 0;
+
+too_long:
+    flb_error("[config] include pattern '%.128s' is longer than %zu bytes",
+              pattern, size - 1);
+    return -1;
 }
 
 /* Retrieve the proper key name, it tries to auto-detect Yaml camelcase and convert it to snake_case */

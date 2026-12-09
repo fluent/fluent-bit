@@ -144,18 +144,31 @@ static int read_glob(struct flb_cf *cf, struct local_ctx *ctx, const char * path
     int ret = -1;
     glob_t glb;
     char tmp[PATH_MAX];
+    char pattern[PATH_MAX];
 
     const char *glb_path;
     size_t i;
     int ret_glb = -1;
 
     if (ctx->root_path && path[0] != '/') {
-        snprintf(tmp, PATH_MAX, "%s/%s", ctx->root_path, path);
+        ret = snprintf(tmp, PATH_MAX, "%s/%s", ctx->root_path, path);
+        if (ret < 0 || ret >= PATH_MAX) {
+            flb_error("[config] include pattern '%.128s' is too long", path);
+            return -1;
+        }
         glb_path = tmp;
     }
     else {
         glb_path = path;
     }
+
+    /* Bound the work that the pattern can request from glob(3) */
+    ret = flb_cf_include_pattern_normalize(glb_path, pattern, sizeof(pattern));
+    if (ret != 0) {
+        return -1;
+    }
+    glb_path = pattern;
+    ret = -1;
 
     ret_glb = glob(glb_path, GLOB_NOSORT, NULL, &glb);
     if (ret_glb != 0) {
@@ -197,6 +210,11 @@ static int read_glob(struct flb_cf *cf, struct local_ctx *ctx, const char *path,
     struct stat st;
     HANDLE h;
     WIN32_FIND_DATA data;
+
+    /* Bound the number of directory levels that the pattern can expand */
+    if (flb_cf_include_pattern_normalize(path, NULL, 0) != 0) {
+        return -1;
+    }
 
     if (ctx->root_path && path[0] != '/' && path[0] != '\\' &&
         !(path[0] != '\0' && path[1] == ':')) {
