@@ -454,8 +454,9 @@ static ssize_t parse_hec_payload_json(struct flb_splunk *ctx,
     }
 
     /* Pack JSON as msgpack */
-    ret = flb_pack_json_state(payload, size,
-                              &pack, &out_size, &pack_state);
+    ret = flb_pack_json_state_limit(payload, size, &pack, &out_size, &pack_state,
+                                    ctx->ins->parser_limits.max_json_tokens,
+                                    ctx->ins->parser_limits.max_records);
     flb_pack_state_reset(&pack_state);
 
     /* Handle exceptions */
@@ -467,7 +468,11 @@ static ssize_t parse_hec_payload_json(struct flb_splunk *ctx,
         flb_plg_warn(ctx->ins, "invalid JSON message, skipping");
         return -1;
     }
-    else if (ret == -1) {
+    else if (ret == FLB_ERR_PARSE_LIMIT) {
+        flb_plg_warn(ctx->ins, "JSON payload exceeds the parser limits, skipping");
+        return ret;
+    }
+    else if (ret != 0) {
         return -1;
     }
 
@@ -587,6 +592,9 @@ static int send_json_message_response_ng(struct flb_http_response *response,
     }
     else if (http_status == 403) {
         flb_http_response_set_message(response, "Forbidden");
+    }
+    else if (http_status == 413) {
+        flb_http_response_set_message(response, "Payload Too Large");
     }
 
     flb_http_response_set_header(response,
@@ -912,6 +920,12 @@ int splunk_prot_handle_ng(struct flb_http_request *request,
         if (ret == FLB_INPUT_INGRESS_BUSY) {
             send_json_message_response_ng(response, 503,
                                           "{\"text\":\"Server overloaded\",\"code\":9}");
+            ret = -1;
+        }
+        else if (ret == FLB_ERR_PARSE_LIMIT) {
+            send_json_message_response_ng(response, 413,
+                                          "{\"text\":\"Request exceeds parser limits\","
+                                          "\"code\":6}");
             ret = -1;
         }
         else if (ret != 0) {
