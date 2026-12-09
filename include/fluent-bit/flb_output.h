@@ -1387,6 +1387,17 @@ static inline void flb_output_return(int ret, struct flb_coro *co) {
     out_flush = (struct flb_output_flush *) co->data;
     o_ins = out_flush->o_ins;
     task = out_flush->task;
+
+    /*
+     * The engine only handles the flush results listed below. Any other
+     * value returned by a plugin (e.g: a negative error code) is an error,
+     * otherwise the task would never be completed.
+     */
+    if (ret != FLB_OK && ret != FLB_RETRY && ret != FLB_ERROR &&
+        ret != FLB_THROTTLE) {
+        ret = FLB_ERROR;
+    }
+
     ret = flb_output_throttle_complete(out_flush, ret);
 
     if (out_flush->processed_event_chunk) {
