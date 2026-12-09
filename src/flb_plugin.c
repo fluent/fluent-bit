@@ -366,6 +366,51 @@ int flb_plugin_load_router(char *path, struct flb_config *config)
     return 0;
 }
 
+/*
+ * Classic mode: every [PLUGINS] section holds 'Path' entries where the value
+ * is the plugin location:
+ *
+ *   [PLUGINS]
+ *       Path /path/to/flb-out_plugin.so
+ *
+ * The configuration context is owned by the caller.
+ */
+static int load_classic_plugins_sections(struct flb_cf *cf,
+                                         struct flb_config *config)
+{
+    int ret;
+    struct mk_list *head;
+    struct cfl_list *head_e;
+    struct flb_cf_section *section;
+    struct cfl_kvpair *entry;
+
+    mk_list_foreach(head, &cf->plugins) {
+        section = mk_list_entry(head, struct flb_cf_section, _head_section);
+
+        cfl_list_foreach(head_e, &section->properties->list) {
+            entry = cfl_list_entry(head_e, struct cfl_kvpair, _head);
+
+            if (strcasecmp(entry->key, "path") != 0) {
+                flb_warn("[plugin] unknown key '%s' in the plugins section, "
+                         "only 'path' is supported", entry->key);
+                continue;
+            }
+
+            if (entry->val == NULL || entry->val->type != CFL_VARIANT_STRING) {
+                flb_error("[plugin] invalid 'path' value in the plugins section");
+                return -1;
+            }
+
+            ret = flb_plugin_load_router(entry->val->data.as_string, config);
+            if (ret == -1) {
+                return -1;
+            }
+        }
+    }
+
+    return 0;
+}
+
 int flb_plugin_load_config_format(struct flb_cf *cf, struct flb_config *config)
 {
     int ret;
@@ -373,6 +418,14 @@ int flb_plugin_load_config_format(struct flb_cf *cf, struct flb_config *config)
     struct cfl_list *head_e;
     struct flb_cf_section *section;
     struct cfl_kvpair *entry;
+
+    /*
+     * In classic mode the plugin location is the value of a 'Path' entry, in
+     * Yaml the section is a list where every entry key is the location.
+     */
+    if (cf->format == FLB_CF_CLASSIC) {
+        return load_classic_plugins_sections(cf, config);
+    }
 
     /* read all 'plugins' sections */
     mk_list_foreach(head, &cf->plugins) {
