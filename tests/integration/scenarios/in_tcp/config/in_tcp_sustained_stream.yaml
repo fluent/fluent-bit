@@ -1,0 +1,30 @@
+service:
+  flush: 0.5
+  grace: 1
+  log_level: info
+  http_server: on
+  http_port: ${FLUENT_BIT_HTTP_MONITORING_PORT}
+
+pipeline:
+  inputs:
+    - name: tcp
+      tag: stream
+      listen: 127.0.0.1
+      port: ${FLUENT_BIT_TEST_LISTENER_PORT}
+      format: none
+
+    - name: dummy
+      tag: heartbeat
+      dummy: '{"message":"heartbeat"}'
+      rate: 10
+
+  outputs:
+    - name: "null"
+      match: stream
+
+    - name: http
+      match: heartbeat
+      host: 127.0.0.1
+      port: ${TEST_SUITE_HTTP_PORT}
+      uri: /data
+      format: json
