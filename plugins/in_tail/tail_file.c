@@ -262,6 +262,109 @@ static void update_resumable_offset_state(struct flb_tail_file *file)
     flb_tail_file_update_offset_marker(file);
 }
 
+#define FLB_TAIL_CONTENT_RETRY (-2)
+
+int flb_tail_file_has_pending_append(struct flb_tail_file *file)
+{
+    if (file->pending_processed_bytes > 0) {
+        return FLB_TRUE;
+    }
+
+    if (file->sl_log_event_encoder != NULL &&
+        file->sl_log_event_encoder->output_length > 0) {
+        return FLB_TRUE;
+    }
+
+    if (file->ml_log_event_encoder != NULL &&
+        file->ml_log_event_encoder->output_length > 0) {
+        return FLB_TRUE;
+    }
+
+    return FLB_FALSE;
+}
+
+void flb_tail_file_schedule_retry(struct flb_tail_file *file)
+{
+    struct flb_tail_config *ctx = file->config;
+
+    if (!file->read_retry_pending) {
+        file->read_retry_pending = FLB_TRUE;
+        mk_list_add(&file->_retry_head, &ctx->files_retry);
+    }
+}
+
+static int tail_file_flush_encoder(struct flb_tail_file *file,
+                                   struct flb_log_event_encoder *encoder,
+                                   size_t records)
+{
+    int ret;
+    struct flb_tail_config *ctx = file->config;
+
+    if (encoder == NULL || encoder->output_length == 0) {
+        return 0;
+    }
+
+    if (records > 0) {
+        ret = flb_input_log_append_records(ctx->ins,
+                                           records,
+                                           file->tag_buf,
+                                           file->tag_len,
+                                           encoder->output_buffer,
+                                           encoder->output_length);
+    }
+    else {
+        ret = flb_input_log_append(ctx->ins,
+                                   file->tag_buf,
+                                   file->tag_len,
+                                   encoder->output_buffer,
+                                   encoder->output_length);
+    }
+
+    if (ret != 0) {
+        flb_plg_warn(ctx->ins,
+                     "failed to append records from %s, will retry",
+                     file->name);
+        return -1;
+    }
+
+    flb_log_event_encoder_reset(encoder);
+    return 0;
+}
+
+int flb_tail_file_flush_pending(struct flb_tail_file *file,
+                                size_t sl_records)
+{
+    if (tail_file_flush_encoder(file, file->ml_log_event_encoder, 0) != 0) {
+        return -1;
+    }
+
+    return tail_file_flush_encoder(file, file->sl_log_event_encoder, sl_records);
+}
+
+static void tail_file_complete_pending_chunk(struct flb_tail_file *file)
+{
+    size_t processed_bytes;
+
+    if (file->pending_processed_bytes == 0) {
+        return;
+    }
+
+    processed_bytes = file->pending_processed_bytes;
+    file->pending_processed_bytes = 0;
+
+    if (processed_bytes > file->buf_len) {
+        processed_bytes = file->buf_len;
+    }
+
+    file->stream_offset += processed_bytes;
+    file->last_processed_bytes = 0;
+    consume_bytes(file->buf_data, processed_bytes, file->buf_len);
+    file->buf_len -= processed_bytes;
+    file->buf_data[file->buf_len] = '\0';
+
+    update_resumable_offset_state(file);
+}
+
 int flb_tail_file_reset_on_truncate(struct flb_tail_file *file,
                                     int64_t size_delta,
                                     const char *caller)
@@ -283,6 +386,7 @@ int flb_tail_file_reset_on_truncate(struct flb_tail_file *file,
     file->stream_offset = offset;
     file->last_processed_bytes = 0;
     file->buf_len = 0;
+    file->pending_processed_bytes = 0;
 
     update_resumable_offset_state(file);
     return 0;
@@ -647,17 +751,8 @@ static int ml_stream_buffer_append(struct flb_tail_file *file, char *buf_data, s
 
 static int ml_stream_buffer_flush(struct flb_tail_config *ctx, struct flb_tail_file *file)
 {
-    if (file->ml_log_event_encoder->output_length > 0) {
-        flb_input_log_append(ctx->ins,
-                             file->tag_buf,
-                             file->tag_len,
-                             file->ml_log_event_encoder->output_buffer,
-                             file->ml_log_event_encoder->output_length);
-
-        flb_log_event_encoder_reset(file->ml_log_event_encoder);
-    }
-
-    return 0;
+    (void) ctx;
+    return tail_file_flush_encoder(file, file->ml_log_event_encoder, 0);
 }
 
 /* Skip leading '\0' quickly. Returns new data pointer and bumps processed_bytes. */
@@ -1039,17 +1134,6 @@ truncation_end:
         else {
             *bytes = processed_bytes;
         }
-
-        if (file->sl_log_event_encoder->output_length > 0) {
-            flb_input_log_append_records(ctx->ins,
-                                         lines,
-                                         file->tag_buf,
-                                         file->tag_len,
-                                         file->sl_log_event_encoder->output_buffer,
-                                         file->sl_log_event_encoder->output_length);
-
-            flb_log_event_encoder_reset(file->sl_log_event_encoder);
-        }
     }
     else if (file->skip_next) {
         *bytes = file->buf_len;
@@ -1057,13 +1141,17 @@ truncation_end:
     else {
         if (original_len > 0) {
             *bytes = original_len;
-        } else {
+        }
+        else {
             *bytes = processed_bytes;
         }
     }
 
-    if (ctx->ml_ctx) {
-        ml_stream_buffer_flush(ctx, file);
+    if (flb_tail_file_has_pending_append(file)) {
+        ret = flb_tail_file_flush_pending(file, lines > 0 ? (size_t) lines : 0);
+        if (ret != 0) {
+            return FLB_TAIL_CONTENT_RETRY;
+        }
     }
 
     return lines;
@@ -1391,7 +1479,9 @@ static int ml_flush_callback(struct flb_ml_parser *parser,
     }
 
     if (mst->forced_flush) {
-        ml_stream_buffer_flush(ctx, file);
+        if (ml_stream_buffer_flush(ctx, file) != 0) {
+            flb_tail_file_schedule_retry(file);
+        }
     }
 
     return 0;
@@ -1797,21 +1887,23 @@ void flb_tail_file_remove(struct flb_tail_file *file)
     flb_plg_debug(ctx->ins, "inode=%"PRIu64" removing file name %s",
                   file->inode, file->name);
 
-    if (file->read_retry_pending) {
-        mk_list_del(&file->_retry_head);
-    }
-
     if (file->decompression_context != NULL) {
         flb_decompression_context_destroy(file->decompression_context);
     }
 
     if (file->sl_log_event_encoder != NULL) {
         flb_log_event_encoder_destroy(file->sl_log_event_encoder);
+        file->sl_log_event_encoder = NULL;
     }
 
     /* remove the multiline.core stream */
     if (ctx->ml_ctx && file->ml_stream_id > 0) {
         flb_ml_stream_id_destroy_all(ctx->ml_ctx, file->ml_stream_id);
+    }
+
+    if (file->read_retry_pending) {
+        mk_list_del(&file->_retry_head);
+        file->read_retry_pending = FLB_FALSE;
     }
 
     if (file->ml_log_event_encoder != NULL) {
@@ -1957,6 +2049,17 @@ int flb_tail_file_chunk(struct flb_tail_file *file)
         return FLB_TAIL_RETRY;
     }
 
+    if (flb_tail_file_has_pending_append(file)) {
+        ret = flb_tail_file_flush_pending(file, 0);
+        if (ret != 0) {
+            flb_tail_file_schedule_retry(file);
+            return FLB_TAIL_RETRY;
+        }
+
+        tail_file_complete_pending_chunk(file);
+        return adjust_counters(ctx, file);
+    }
+
     file_buffer_capacity = (file->buf_size - file->buf_len) - 1;
     stream_data_length = 0;
 
@@ -1967,6 +2070,11 @@ int flb_tail_file_chunk(struct flb_tail_file *file)
          */
         if (ctx->truncate_long_lines == FLB_TRUE) {
             lines = process_content(file, &processed_bytes);
+            if (lines == FLB_TAIL_CONTENT_RETRY) {
+                file->pending_processed_bytes = processed_bytes;
+                flb_tail_file_schedule_retry(file);
+                return FLB_TAIL_RETRY;
+            }
             if (lines < 0) {
                 flb_plg_debug(ctx->ins, "inode=%"PRIu64" file=%s process content ERROR",
                               file->inode, file->name);
@@ -2151,6 +2259,11 @@ int flb_tail_file_chunk(struct flb_tail_file *file)
          * line.
          */
         ret = process_content(file, &processed_bytes);
+        if (ret == FLB_TAIL_CONTENT_RETRY) {
+            file->pending_processed_bytes = processed_bytes;
+            flb_tail_file_schedule_retry(file);
+            return FLB_TAIL_RETRY;
+        }
         if (ret < 0) {
             flb_plg_debug(ctx->ins, "inode=%"PRIu64" file=%s process content ERROR",
                           file->inode, file->name);
@@ -2189,8 +2302,7 @@ int flb_tail_file_chunk(struct flb_tail_file *file)
             || errno == EACCES
 #endif
            ) {
-            file->read_retry_pending = FLB_TRUE;
-            mk_list_add(&file->_retry_head, &ctx->files_retry);
+            flb_tail_file_schedule_retry(file);
             return FLB_TAIL_RETRY;
         }
 

@@ -485,6 +485,7 @@ static int flb_tail_mult_pack_line_body(
 /* Flush any multiline context data into outgoing buffers */
 int flb_tail_mult_flush(struct flb_tail_file *file, struct flb_tail_config *ctx)
 {
+    int ret;
     int result;
 
     /* nothing to flush */
@@ -515,17 +516,23 @@ int flb_tail_mult_flush(struct flb_tail_file *file, struct flb_tail_config *ctx)
     }
 
     if (result == FLB_EVENT_ENCODER_SUCCESS) {
-        flb_input_log_append(ctx->ins,
-                             file->tag_buf,
-                             file->tag_len,
-                             file->ml_log_event_encoder->output_buffer,
-                             file->ml_log_event_encoder->output_length);
+        ret = flb_input_log_append(ctx->ins,
+                                   file->tag_buf,
+                                   file->tag_len,
+                                   file->ml_log_event_encoder->output_buffer,
+                                   file->ml_log_event_encoder->output_length);
+        if (ret != 0) {
+            flb_plg_warn(ctx->ins,
+                         "failed to append multiline records from %s, will retry",
+                         file->name);
+            return -1;
+        }
         result = 0;
     }
     else {
         flb_plg_error(file->config->ins, "error packing event : %d", result);
-
-        result = -1;
+        flb_log_event_encoder_rollback_record(file->ml_log_event_encoder);
+        return -1;
     }
 
     flb_log_event_encoder_reset(file->ml_log_event_encoder);
@@ -546,7 +553,10 @@ static void file_pending_flush(struct flb_tail_config *ctx,
         }
     }
 
-    flb_tail_mult_flush(file, ctx);
+    if (flb_tail_mult_flush(file, ctx) != 0 &&
+        flb_tail_file_has_pending_append(file)) {
+        flb_tail_file_schedule_retry(file);
+    }
 }
 
 int flb_tail_mult_pending_flush_all(struct flb_tail_config *ctx)
