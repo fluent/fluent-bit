@@ -115,6 +115,18 @@ def _drop_partial_connection(port, payload):
         sock.sendall(payload.encode("utf-8"))
 
 
+def _stream_lines(port, duration):
+    """Write complete lines back-to-back on one connection for 'duration' seconds."""
+    block = (("x" * 199) + "\n").encode("utf-8") * 320
+    sent = 0
+    with socket.create_connection(("127.0.0.1", port), timeout=30) as sock:
+        deadline = time.time() + duration
+        while time.time() < deadline:
+            sock.sendall(block)
+            sent += len(block)
+    return sent
+
+
 def _send_tls_line(port, line, cafile):
     context = ssl.create_default_context(cafile=cafile)
     with socket.create_connection(("127.0.0.1", port), timeout=20) as raw_sock:
@@ -256,3 +268,55 @@ def test_in_tcp_tls_workers_drop_bad_handshakes_and_continue():
 
     values = sorted(record["value"] for record in records)
     assert values == list(range(valid_records))
+
+
+def test_in_tcp_sustained_stream_keeps_other_inputs_flowing():
+    stream_seconds = 5
+    service = Service("in_tcp_sustained_stream.yaml")
+    service.start()
+
+    try:
+        # the second input is collected and flushed before the stream starts
+        service.wait_for_record_count(1, timeout=20)
+        before = len(service.flattened_records())
+
+        sent = _stream_lines(service.flb_listener_port, stream_seconds)
+
+        # records of the second input delivered while the client was writing
+        during = len(service.flattened_records()) - before
+    finally:
+        service.stop()
+
+    assert sent > 0
+    # the dummy input emits 10 records per second
+    assert during >= stream_seconds * 2, (
+        f"only {during} records were delivered during a {stream_seconds}s stream"
+    )
+
+
+def test_in_tcp_single_connection_burst_keeps_record_order():
+    total_records = 30000
+    service = Service("in_tcp_parser_json.yaml")
+    service.start()
+
+    try:
+        payload = "".join(
+            f'{{"seq":{i},"pad":"{"p" * 64}"}}\n' for i in range(total_records)
+        ).encode("utf-8")
+        with socket.create_connection(("127.0.0.1", service.flb_listener_port),
+                                      timeout=30) as sock:
+            sock.sendall(payload)
+            sock.shutdown(socket.SHUT_WR)
+        service.wait_for_record_count(total_records, timeout=60)
+        payloads = [p for p in data_storage["payloads"] if isinstance(p, list)]
+    finally:
+        service.stop()
+
+    received = []
+    for chunk in payloads:
+        sequence = [record["seq"] for record in chunk]
+        # the records of a chunk keep the order they had on the connection
+        assert sequence == sorted(sequence)
+        received.extend(sequence)
+
+    assert sorted(received) == list(range(total_records))
