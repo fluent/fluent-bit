@@ -591,11 +591,18 @@ static int store_init(struct flb_calyptia *ctx)
             flb_plg_info(ctx->ins, "session setup OK");
         }
         else {
+            /*
+             * The session is incomplete: discard the partial information
+             * and clear the references, the context is released later and
+             * a new registration might set them again.
+             */
             if (ctx->agent_id) {
                 flb_sds_destroy(ctx->agent_id);
+                ctx->agent_id = NULL;
             }
             if (ctx->agent_token) {
                 flb_sds_destroy(ctx->agent_token);
+                ctx->agent_token = NULL;
             }
         }
         flb_sds_destroy(buf);
