@@ -266,7 +266,7 @@ static int in_lib_init(struct flb_input_instance *in,
     ret = flb_pipe_set_nonblocking(ctx->fd);
     if (ret == -1) {
         flb_plg_error(ctx->ins, "could not set input channel to nonblocking mode");
-        flb_pipe_destroy(in->channel);
+        flb_input_channel_destroy(in);
         flb_free(ctx->buf_data);
         flb_free(ctx);
         return -1;
