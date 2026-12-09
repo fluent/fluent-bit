@@ -326,6 +326,26 @@ struct flb_aws_provider *flb_standard_chain_provider_create(struct flb_config
     return provider;
 }
 
+/* Compose a property name from the caller prefix and a key name */
+static flb_sds_t managed_chain_config_key(const char *prefix, const char *name)
+{
+    flb_sds_t key;
+    flb_sds_t tmp;
+
+    key = flb_sds_create(prefix);
+    if (!key) {
+        return NULL;
+    }
+
+    tmp = flb_sds_cat(key, name, strlen(name));
+    if (!tmp) {
+        flb_sds_destroy(key);
+        return NULL;
+    }
+
+    return tmp;
+}
+
 struct flb_aws_provider *flb_managed_chain_provider_create(struct flb_output_instance
                                                            *ins,
                                                            struct flb_config
@@ -347,8 +367,6 @@ struct flb_aws_provider *flb_managed_chain_provider_create(struct flb_output_ins
     const char *external_id = NULL;
     const char *profile = NULL;
     char *session_name = NULL;
-    int key_prefix_len;
-    int key_max_len;
 
     /* Provider managed dependencies */
     struct flb_aws_provider *aws_provider = NULL;
@@ -356,23 +374,19 @@ struct flb_aws_provider *flb_managed_chain_provider_create(struct flb_output_ins
     struct flb_tls *cred_tls = NULL;
     struct flb_tls *sts_tls = NULL;
 
-    /* Config keys */
-    key_prefix_len = strlen(config_key_prefix);
-    key_max_len = key_prefix_len + 12; /* max length of
-                                              "region", "sts_endpoint", "role_arn",
-                                              "external_id" */
-
     /* Evaluate full config keys */
-    config_key_region = flb_sds_create_len(config_key_prefix, key_max_len);
-    strcpy(config_key_region + key_prefix_len, "region");
-    config_key_sts_endpoint = flb_sds_create_len(config_key_prefix, key_max_len);
-    strcpy(config_key_sts_endpoint + key_prefix_len, "sts_endpoint");
-    config_key_role_arn = flb_sds_create_len(config_key_prefix, key_max_len);
-    strcpy(config_key_role_arn + key_prefix_len, "role_arn");
-    config_key_external_id = flb_sds_create_len(config_key_prefix, key_max_len);
-    strcpy(config_key_external_id + key_prefix_len, "external_id");
-    config_key_profile = flb_sds_create_len(config_key_prefix, key_max_len);
-    strcpy(config_key_profile + key_prefix_len, "profile");
+    config_key_region = managed_chain_config_key(config_key_prefix, "region");
+    config_key_sts_endpoint = managed_chain_config_key(config_key_prefix,
+                                                       "sts_endpoint");
+    config_key_role_arn = managed_chain_config_key(config_key_prefix, "role_arn");
+    config_key_external_id = managed_chain_config_key(config_key_prefix,
+                                                      "external_id");
+    config_key_profile = managed_chain_config_key(config_key_prefix, "profile");
+    if (!config_key_region || !config_key_sts_endpoint || !config_key_role_arn ||
+        !config_key_external_id || !config_key_profile) {
+        flb_errno();
+        goto error;
+    }
 
     /* AWS provider needs a separate TLS instance */
     cred_tls = flb_tls_create(FLB_TLS_CLIENT_MODE,
