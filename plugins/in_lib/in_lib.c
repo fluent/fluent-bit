@@ -299,7 +299,16 @@ static int in_lib_init(struct flb_input_instance *in,
         return -1;
     }
 
-    flb_pack_state_init(&ctx->state);
+    ret = flb_pack_state_init(&ctx->state);
+    if (ret != 0) {
+        flb_plg_error(ctx->ins, "could not initialize the JSON parser state");
+
+        flb_log_event_encoder_destroy(&ctx->log_encoder);
+        flb_free(ctx->buf_data);
+        flb_free(ctx);
+
+        return -1;
+    }
 
     return 0;
 }
