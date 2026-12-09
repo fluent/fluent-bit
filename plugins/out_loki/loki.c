@@ -2365,13 +2365,13 @@ static struct flb_config_map config_map[] = {
 
     {
      FLB_CONFIG_MAP_STR, "http_user", NULL,
-     0, FLB_TRUE, offsetof(struct flb_loki, http_user),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_loki, http_user),
      "Set HTTP auth user"
     },
 
     {
      FLB_CONFIG_MAP_STR, "http_passwd", "",
-     0, FLB_TRUE, offsetof(struct flb_loki, http_passwd),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_loki, http_passwd),
      "Set HTTP auth password"
     },
 
@@ -2383,13 +2383,13 @@ static struct flb_config_map config_map[] = {
 
     {
      FLB_CONFIG_MAP_STR, "bearer_token", NULL,
-     0, FLB_TRUE, offsetof(struct flb_loki, bearer_token),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_loki, bearer_token),
      "Set bearer token auth"
     },
 
     {
      FLB_CONFIG_MAP_SLIST_1, "header", NULL,
-     FLB_CONFIG_MAP_MULT, FLB_TRUE, offsetof(struct flb_loki, headers),
+     FLB_CONFIG_MAP_MULT | FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_loki, headers),
      "Add a HTTP header key/value pair. Multiple headers can be set"
     },
 
