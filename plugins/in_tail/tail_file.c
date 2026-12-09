@@ -354,7 +354,8 @@ static int tail_file_complete_pending_chunk(struct flb_tail_file *file)
         return 0;
     }
 
-    if (flb_tail_file_offset_marker_matches(file) != FLB_TRUE) {
+    if (file->decompression_context == NULL &&
+        flb_tail_file_offset_marker_matches(file) != FLB_TRUE) {
         return flb_tail_file_reset_on_truncate(file, 0,
                                                "tail_file_complete_pending_chunk");
     }
