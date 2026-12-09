@@ -111,7 +111,14 @@ static int in_lib_collect(struct flb_input_instance *ins,
         return 0;
     }
     else if (ret == FLB_ERR_JSON_INVAL) {
-        flb_plg_warn(ctx->ins, "lib data invalid");
+        /*
+         * The buffered data can not be converted and parsing it again would
+         * fail the same way, with or without more data. Discard it so the
+         * next data pushed starts from an empty buffer.
+         */
+        flb_plg_warn(ctx->ins, "lib data invalid, discarding %i buffered bytes",
+                     ctx->buf_len);
+        ctx->buf_len = 0;
         flb_pack_state_reset(&ctx->state);
         flb_pack_state_init(&ctx->state);
         return -1;
