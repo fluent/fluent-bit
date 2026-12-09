@@ -415,8 +415,12 @@ struct flb_aws_provider *flb_managed_chain_provider_create(struct flb_output_ins
 
     role_arn = flb_output_get_property(config_key_role_arn, ins);
     if (role_arn) {
-        /* Use the STS Provider */
+        /*
+         * Use the STS Provider. The standard chain is tracked only as the base
+         * provider from here on, so an error releases it once.
+         */
         base_aws_provider = aws_provider;
+        aws_provider = NULL;
         external_id = flb_output_get_property(config_key_external_id, ins);
 
         session_name = flb_sts_session_name();
