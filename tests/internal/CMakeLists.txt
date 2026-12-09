@@ -274,6 +274,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang
   list(APPEND UNIT_TESTS_FILES input_ingest_alloc.c)
 endif()
 
+if(FLB_AWS AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  list(APPEND UNIT_TESTS_FILES aws_credentials_managed.c)
+endif()
+
 foreach(test_data ${UNIT_TESTS_DATA})
   FLB_TEST_COPY_DATA(${test_data})
 endforeach()
@@ -443,6 +447,14 @@ if(FLB_PROTOBUF_ENCODER)
     target_compile_features(${test_target} PRIVATE cxx_std_11)
     target_link_libraries(${test_target} protobuf::libprotobuf protobuf::libprotoc)
   endforeach()
+endif()
+
+if(TARGET flb-it-aws_credentials_managed)
+  # Private copy lets the test fail the STS session name step of the managed chain.
+  target_sources(flb-it-aws_credentials_managed PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/aws/flb_aws_credentials.c)
+  target_link_options(flb-it-aws_credentials_managed PRIVATE
+    "-Wl,--wrap=flb_sts_session_name")
 endif()
 
 if(TARGET flb-it-input_ingest_alloc)
