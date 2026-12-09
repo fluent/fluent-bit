@@ -1118,13 +1118,13 @@ static struct flb_config_map config_map[] = {
 
     {
      FLB_CONFIG_MAP_STR, "http_user", NULL,
-     0, FLB_TRUE, offsetof(struct flb_splunk, http_user),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_splunk, http_user),
      "Set HTTP auth user"
     },
 
     {
      FLB_CONFIG_MAP_STR, "http_passwd", NULL,
-     0, FLB_TRUE, offsetof(struct flb_splunk, http_passwd),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_splunk, http_passwd),
      "Set HTTP auth password"
     },
 
@@ -1219,7 +1219,7 @@ static struct flb_config_map config_map[] = {
 
     {
      FLB_CONFIG_MAP_STR, "splunk_token", NULL,
-     0, FLB_FALSE, 0,
+     FLB_CONFIG_MAP_SENSITIVE, FLB_FALSE, 0,
      "Specify the Authentication Token for the HTTP Event Collector interface. "
      "If event metadata contains a splunk_token, it will be prioritized to use instead of this token."
     },
