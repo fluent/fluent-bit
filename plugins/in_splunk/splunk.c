@@ -148,7 +148,7 @@ static struct flb_config_map config_map[] = {
 
     {
      FLB_CONFIG_MAP_STR, "splunk_token", NULL,
-     0, FLB_FALSE, 0,
+     FLB_CONFIG_MAP_SENSITIVE, FLB_FALSE, 0,
      "Set valid Splunk HEC tokens for the requests"
     },
 
