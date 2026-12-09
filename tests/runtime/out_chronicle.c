@@ -198,15 +198,72 @@ static void cb_check_format_multiple_records(void *ctx, int ffd,
     flb_sds_destroy(res_data);
 }
 
-static void cb_check_format_log_key_error(void *ctx, int ffd,
-                                          int res_ret, void *res_data,
-                                          size_t res_size, void *data)
+static int count_occurrences(const char *str, const char *pattern)
 {
-    if (res_ret == 0) {
-        set_callback_error("log_key conversion failure was not propagated");
+    int count = 0;
+    size_t len = strlen(pattern);
+    const char *p = str;
+
+    while ((p = strstr(p, pattern)) != NULL) {
+        count++;
+        p += len;
     }
-    if (res_data != NULL || res_size != 0) {
-        set_callback_error("failed extraction returned a partial payload");
+
+    return count;
+}
+
+static void cb_check_format_log_key_rendered(void *ctx, int ffd,
+                                             int res_ret, void *res_data,
+                                             size_t res_size, void *data)
+{
+    char *out_json = res_data;
+
+    if (res_ret != 0 || out_json == NULL) {
+        set_callback_error("formatter returned an error or no output");
+        increment_output_invoked();
+        flb_sds_destroy(res_data);
+        return;
+    }
+
+    if (strstr(out_json, "\"log_text\":\"record one\"") == NULL) {
+        set_callback_error("first record was not found");
+    }
+    if (strstr(out_json, "\"log_text\":\"record four\"") == NULL) {
+        set_callback_error("last record was not found");
+    }
+
+    /* Every element of the rendered values has to be in the payload */
+    if (count_occurrences(out_json, "u0001") != 256) {
+        set_callback_error("the escaped array value is not complete");
+    }
+    if (count_occurrences(out_json, "1.234567890123456e-05") != 100) {
+        set_callback_error("the nested float values are not complete");
+    }
+    if (count_occurrences(out_json, "null") != 100) {
+        set_callback_error("the nested null values are not complete");
+    }
+
+    increment_output_invoked();
+    flb_sds_destroy(res_data);
+}
+
+static void cb_check_format_log_key_small_record(void *ctx, int ffd,
+                                                 int res_ret, void *res_data,
+                                                 size_t res_size, void *data)
+{
+    char *out_json = res_data;
+
+    if (res_ret != 0 || out_json == NULL) {
+        set_callback_error("formatter returned an error or no output");
+        increment_output_invoked();
+        flb_sds_destroy(res_data);
+        return;
+    }
+
+    /* Five array elements, whatever their type */
+    if (strstr(out_json, "\"log_text\":\"[") == NULL ||
+        count_occurrences(out_json, "false") + count_occurrences(out_json, "null") != 5) {
+        set_callback_error("the rendered array value is not complete");
     }
 
     increment_output_invoked();
@@ -709,14 +766,14 @@ void test_format_multiple_records()
     stop_and_check(ctx, 1);
 }
 
-void test_format_with_log_key_conversion_error()
+void test_format_with_log_key_rendered_value()
 {
     flb_ctx_t *ctx;
     int in_ffd, out_ffd;
     int ret;
     int i;
     size_t offset;
-    char records[4096];
+    char records[8192];
 
     ctx = flb_create();
     flb_service_set(ctx, "flush", "0.2", "grace", "1", "log_level", "error", NULL);
@@ -734,28 +791,102 @@ void test_format_with_log_key_conversion_error()
                    "namespace", "tenant-a",
                    "label", "env production",
                    NULL);
-    flb_output_set_test(ctx, out_ffd, "formatter", cb_check_format_log_key_error, NULL, NULL);
+    flb_output_set_test(ctx, out_ffd, "formatter",
+                        cb_check_format_log_key_rendered, NULL, NULL);
 
     flb_start(ctx);
     clear_output_invoked();
 
-    /* JSON escaping exceeds the extraction buffer sized from MessagePack. */
+    /* An array whose JSON form is several times larger than the record */
     offset = snprintf(records, sizeof(records),
                       "[1, {\"message\": \"record one\"}][2, {\"message\": [\"");
     for (i = 0; i < 256; i++) {
         memcpy(records + offset, "\\u0001", 6);
         offset += 6;
     }
-    snprintf(records + offset, sizeof(records) - offset,
-             "\"]}][3, {\"message\": \"record three\"}]");
 
-    /* The failing middle record must abort the batch, preserving it for retry. */
+    /* A nested map holding floats and nulls */
+    offset += snprintf(records + offset, sizeof(records) - offset,
+                       "\"]}][3, {\"message\": {\"f\": [");
+    for (i = 0; i < 100; i++) {
+        offset += snprintf(records + offset, sizeof(records) - offset,
+                           "%s1.234567890123456e-05", i > 0 ? "," : "");
+    }
+    offset += snprintf(records + offset, sizeof(records) - offset,
+                       "], \"n\": {\"n\": [");
+    for (i = 0; i < 100; i++) {
+        offset += snprintf(records + offset, sizeof(records) - offset,
+                           "%snull", i > 0 ? "," : "");
+    }
+    offset += snprintf(records + offset, sizeof(records) - offset,
+                       "]}}}][4, {\"message\": \"record four\"}]");
+    TEST_CHECK(offset < sizeof(records));
+
+    /* Submit one batch so a flush cannot run between the records. */
     ret = flb_lib_push(ctx, in_ffd, records, strlen(records));
     TEST_CHECK(ret == strlen(records));
 
     sleep(1);
 
     stop_and_check(ctx, 1);
+}
+
+/*
+ * Chunks holding a single small record. The arrays have five elements and
+ * differ by one character in their JSON form, so the rendered sizes cover
+ * the values next to the size of such a chunk.
+ */
+void test_format_with_log_key_small_record()
+{
+    flb_ctx_t *ctx;
+    int in_ffd[6];
+    int out_ffd;
+    int ret;
+    int i;
+    int j;
+    size_t offset;
+    char tag[16];
+    char record[128];
+
+    ctx = flb_create();
+    flb_service_set(ctx, "flush", "0.2", "grace", "1", "log_level", "error", NULL);
+
+    for (i = 0; i < 6; i++) {
+        in_ffd[i] = flb_input(ctx, (char *) "lib", NULL);
+        snprintf(tag, sizeof(tag), "test.%d", i);
+        flb_input_set(ctx, in_ffd[i], "tag", tag, NULL);
+    }
+
+    out_ffd = flb_output(ctx, (char *) "chronicle", NULL);
+    flb_output_set(ctx, out_ffd,
+                   "match", "test.*",
+                   "customer_id", "test-customer",
+                   "project_id", "TESTING_FORMAT",
+                   "log_type", "TEST_LOG",
+                   "log_key", "log",
+                   NULL);
+    flb_output_set_test(ctx, out_ffd, "formatter",
+                        cb_check_format_log_key_small_record, NULL, NULL);
+
+    flb_start(ctx);
+    clear_output_invoked();
+
+    for (i = 0; i < 6; i++) {
+        /* i 'false' elements, then 'null' up to five elements */
+        offset = snprintf(record, sizeof(record), "[1, {\"log\": [");
+        for (j = 0; j < 5; j++) {
+            offset += snprintf(record + offset, sizeof(record) - offset, "%s%s",
+                               j > 0 ? "," : "", j < i ? "false" : "null");
+        }
+        snprintf(record + offset, sizeof(record) - offset, "]}]");
+
+        ret = flb_lib_push(ctx, in_ffd[i], record, strlen(record));
+        TEST_CHECK(ret == strlen(record));
+    }
+
+    sleep(1);
+
+    stop_and_check(ctx, 6);
 }
 
 void test_format_partially_suceeded_records()
@@ -1342,7 +1473,8 @@ TEST_LIST = {
     { "format_subsecond_timestamp",  test_format_subsecond_timestamp },
     { "format_with_log_key_found",   test_format_with_log_key_found },
     { "format_with_log_key_not_found", test_format_with_log_key_not_found },
-    { "format_with_log_key_conversion_error", test_format_with_log_key_conversion_error },
+    { "format_with_log_key_rendered_value", test_format_with_log_key_rendered_value },
+    { "format_with_log_key_small_record", test_format_with_log_key_small_record },
     { "format_multiple_records",     test_format_multiple_records },
     { "format_partially_suceeded_records", test_format_partially_suceeded_records },
     { "format_namespace_and_labels", test_format_namespace_and_labels },
