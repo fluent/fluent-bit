@@ -1355,6 +1355,28 @@ int flb_tls_session_destroy(struct flb_tls_session *session)
     return 0;
 }
 
+/*
+ * Return the number of decrypted bytes buffered by the session that the
+ * caller has not read yet, or zero when there are none. The socket does not
+ * report a read event for this data.
+ */
+int flb_tls_session_pending(struct flb_tls_session *session)
+{
+    int ret;
+
+    if (session == NULL || session->tls == NULL || session->ptr == NULL ||
+        session->tls->api->net_pending == NULL) {
+        return 0;
+    }
+
+    ret = session->tls->api->net_pending(session);
+    if (ret < 0) {
+        return 0;
+    }
+
+    return ret;
+}
+
 int flb_tls_session_invalidate(struct flb_tls_session *session)
 {
     if (session == NULL || session->tls == NULL) {
