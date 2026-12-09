@@ -21,6 +21,10 @@
 #include <fluent-bit/flb_sds.h>
 #include <fluent-bit/flb_input_plugin.h>
 
+#include <cmetrics/cmt_counter.h>
+#include <cmetrics/cmt_gauge.h>
+#include <cmetrics/cmt_map.h>
+
 #include "ne.h"
 #include "ne_utils.h"
 
@@ -93,10 +97,9 @@ static void metric_cache_set(struct flb_ne *ctx, void *metric, double factor, in
 }
 
 static void metric_cache_update(struct flb_ne *ctx, int id, flb_sds_t device,
-                                flb_sds_t str_val)
+                                flb_sds_t str_val, uint64_t ts)
 {
     int ret = -1;
-    uint64_t ts;
     double val;
     struct dt_metric *m;
     struct dt_metric *cache;
@@ -114,8 +117,6 @@ static void metric_cache_update(struct flb_ne *ctx, int id, flb_sds_t device,
                       str_val, id, device);
         return;
     }
-
-    ts = cfl_time_now();
 
     if (m->factor > DBL_EPSILON) {
         val *= m->factor;
@@ -351,7 +352,8 @@ static int skip_device(struct flb_ne *ctx, flb_sds_t device)
                            (unsigned char *) device, flb_sds_len(device));
 }
 
-static int update_stats(struct flb_ne *ctx, struct mk_list *list, int parts)
+static int update_stats(struct flb_ne *ctx, struct mk_list *list, int parts,
+                        uint64_t ts)
 {
     int id = 0;
     flb_sds_t device;
@@ -380,7 +382,7 @@ static int update_stats(struct flb_ne *ctx, struct mk_list *list, int parts)
         entry = mk_list_entry(head, struct flb_slist_entry, _head);
 
         /* update the metric */
-        metric_cache_update(ctx, id - 3, device, entry->str);
+        metric_cache_update(ctx, id - 3, device, entry->str, ts);
         id++;
 
         /* Do not process more than the known fields as of this version */
@@ -391,10 +393,38 @@ static int update_stats(struct flb_ne *ctx, struct mk_list *list, int parts)
     return 0;
 }
 
+static void diskstats_expire(struct flb_ne *ctx, uint64_t ts)
+{
+    int id;
+    struct dt_metric *cache;
+    struct cmt_map *map;
+
+    cache = (struct dt_metric *) ctx->dt_metrics;
+    if (cache == NULL) {
+        return;
+    }
+
+    for (id = 0; id < KNOWN_FIELDS; id++) {
+        if (cache[id].metric == NULL) {
+            continue;
+        }
+
+        if (id == 8) {
+            map = ((struct cmt_gauge *) cache[id].metric)->map;
+        }
+        else {
+            map = ((struct cmt_counter *) cache[id].metric)->map;
+        }
+
+        cmt_map_metrics_expire(map, ts);
+    }
+}
+
 static int diskstats_update(struct flb_ne *ctx)
 {
     int ret;
     int parts;
+    uint64_t ts;
     struct mk_list *head;
     struct mk_list list;
     struct mk_list split_list;
@@ -408,6 +438,8 @@ static int diskstats_update(struct flb_ne *ctx)
         return -1;
     }
 
+    ts = cfl_time_now();
+
     mk_list_foreach(head, &list) {
         line = mk_list_entry(head, struct flb_slist_entry, _head);
 
@@ -418,9 +450,12 @@ static int diskstats_update(struct flb_ne *ctx)
         }
         parts = ret;
 
-        update_stats(ctx, &split_list, parts);
+        update_stats(ctx, &split_list, parts, ts);
         flb_slist_destroy(&split_list);
     }
+
+    /* Remove label sets for devices not observed during this scan. */
+    diskstats_expire(ctx, ts);
 
     flb_slist_destroy(&list);
     return 0;
