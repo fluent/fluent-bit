@@ -2049,6 +2049,38 @@ def test_in_forward_secure_forward_auth_failure():
     assert "username/password mismatch" in pong[2]
 
 
+def test_in_forward_secure_forward_rejects_non_string_ping_digest():
+    service = Service("in_forward_secure.yaml")
+    service.start()
+
+    try:
+        for _ in range(3):
+            with socket.create_connection(("127.0.0.1", service.flb_listener_port), timeout=5) as sock:
+                helo = _recv_msgpack_value(sock)
+                assert helo[0] == "HELO"
+
+                sock.sendall(_pack_obj(["PING", "client-node", "client-salt-1234", 1,
+                                        SECURE_USERNAME, ""]))
+                try:
+                    assert sock.recv(1) == b""
+                except ConnectionResetError:
+                    pass
+
+        service.wait_for_log_contains("Invalid shared_key_digest type message")
+
+        with socket.create_connection(("127.0.0.1", service.flb_listener_port), timeout=5) as sock:
+            pong = _secure_forward_handshake(
+                sock,
+                username=SECURE_USERNAME,
+                password=SECURE_PASSWORD,
+                shared_key=SECURE_SHARED_KEY,
+            )
+        assert pong[0] == "PONG"
+        assert pong[1] is True
+    finally:
+        service.stop()
+
+
 @pytest.mark.parametrize("header", [b"\xdd\xff\xff\xff\xff", b"\xdf\xff\xff\xff\xff"])
 def test_in_forward_secure_forward_rejects_large_ping_container(header):
     service = Service("in_forward_secure.yaml")
