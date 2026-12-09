@@ -4,6 +4,7 @@ from contextlib import closing
 import json
 import sqlite3
 import time
+import urllib.error
 import urllib.request
 
 import pytest
@@ -13,8 +14,11 @@ from utils.test_service import FluentBitTestService
 
 def read_ring_buffer_retry_failures(port):
     url = f"http://127.0.0.1:{port}/api/v2/metrics/prometheus"
-    with urllib.request.urlopen(url, timeout=2) as response:
-        text = response.read().decode("utf-8", errors="replace")
+    try:
+        with urllib.request.urlopen(url, timeout=2) as response:
+            text = response.read().decode("utf-8", errors="replace")
+    except urllib.error.URLError:
+        return 0.0
     for line in text.splitlines():
         if line.startswith("fluentbit_input_ring_buffer_retry_failures_total{"):
             return float(line.rsplit(" ", 1)[1])
@@ -142,5 +146,100 @@ pipeline:
         )
         assert records() == expected
         assert read_db_offset(db_path) == file_size
+    finally:
+        service.stop()
+
+
+def test_tail_threaded_retry_detects_same_size_replacement(tmp_path):
+    target = tmp_path / "input.log"
+    db_path = tmp_path / "tail.db"
+    output = tmp_path / "output.json"
+    lua_path = tmp_path / "stall.lua"
+    config = tmp_path / "tail.yaml"
+
+    original = [f"orig-{i:04d} " + ("a" * 120) for i in range(40)]
+    replacement = [f"repl-{i:04d} " + ("b" * 120) for i in range(40)]
+    orig_bytes = "".join(item + "\n" for item in original).encode("utf-8")
+    repl_bytes = "".join(item + "\n" for item in replacement).encode("utf-8")
+    assert len(orig_bytes) == len(repl_bytes)
+
+    target.write_bytes(orig_bytes)
+
+    lua_path.write_text("""stalled = false
+function stall_once(tag, timestamp, record)
+    if not stalled then
+        stalled = true
+        local t0 = os.clock()
+        while os.clock() - t0 < 1.5 do end
+    end
+    return 0, timestamp, record
+end
+""", encoding="utf-8")
+
+    config.write_text(f"""service:
+  flush: 0.2
+  grace: 2
+  log_level: info
+  http_server: on
+  http_listen: 127.0.0.1
+  http_port: ${{FLUENT_BIT_HTTP_MONITORING_PORT}}
+
+pipeline:
+  inputs:
+    - name: tail
+      path: {target.as_posix()}
+      read_from_head: true
+      db: {db_path.as_posix()}
+      watcher_interval: 3
+      refresh_interval: 1
+      buffer_chunk_size: 1k
+      buffer_max_size: 4k
+      threaded: on
+      thread.ring_buffer.capacity: 2
+      tag: retry.tail
+
+  filters:
+    - name: lua
+      match: '*'
+      script: {lua_path.as_posix()}
+      call: stall_once
+
+  outputs:
+    - name: file
+      match: '*'
+      path: {tmp_path.as_posix()}
+      file: {output.name}
+      format: plain
+""", encoding="utf-8")
+
+    def records():
+        if not output.exists():
+            return []
+        return [json.loads(line)["log"]
+                for line in output.read_text(encoding="utf-8").splitlines(keepends=True)
+                if line.endswith("\n")]
+
+    service = FluentBitTestService(str(config))
+    try:
+        service.start()
+        service.wait_for_condition(
+            lambda: read_ring_buffer_retry_failures(service.flb.http_monitoring_port) >= 1.0,
+            timeout=15,
+        )
+
+        # Overwrite in place with exact same size while the failed batch awaits retry.
+        with target.open("r+b") as handle:
+            handle.seek(0)
+            handle.write(repl_bytes)
+            handle.flush()
+
+        service.wait_for_condition(
+            lambda: all(item in records() for item in replacement),
+            timeout=20,
+        )
+        delivered = records()
+        assert original[0] in delivered
+        assert [item for item in delivered if item.startswith("repl-")] == replacement
+        assert read_db_offset(db_path) == len(repl_bytes)
     finally:
         service.stop()
