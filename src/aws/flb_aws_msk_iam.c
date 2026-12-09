@@ -30,6 +30,7 @@
 #include <fluent-bit/aws/flb_aws_msk_iam.h>
 
 #include <fluent-bit/flb_signv4.h>
+#include <fluent-bit/tls/flb_tls.h>
 #include <rdkafka.h>
 
 #include <stdio.h>
@@ -42,6 +43,7 @@ struct flb_aws_msk_iam {
     struct flb_config *flb_config;  /* For creating AWS provider on-demand */
     flb_sds_t region;
     flb_sds_t cluster_arn;
+    struct flb_aws_msk_iam_tls tls; /* TLS settings for the credential endpoints */
 };
 
 /* Utility functions - same as before */
@@ -162,6 +164,62 @@ static char *extract_region(const char *arn)
     return out;
 }
 
+/*
+ * Create the on-demand credential provider. The chain reaches HTTPS endpoints
+ * such as STS, so it always gets its own client TLS context, which the
+ * provider owns and releases when it is destroyed.
+ */
+struct flb_aws_provider *flb_aws_msk_iam_provider_create(struct flb_aws_msk_iam *ctx)
+{
+    struct flb_tls *cred_tls;
+    struct flb_aws_provider *provider;
+
+    if (!ctx) {
+        return NULL;
+    }
+
+    cred_tls = flb_tls_create(FLB_TLS_CLIENT_MODE,
+                              ctx->tls.verify,
+                              ctx->tls.debug,
+                              ctx->tls.vhost,
+                              ctx->tls.ca_path,
+                              ctx->tls.ca_file,
+                              ctx->tls.crt_file,
+                              ctx->tls.key_file,
+                              ctx->tls.key_passwd);
+    if (!cred_tls) {
+        flb_error("[aws_msk_iam] failed to create TLS context for AWS credentials");
+        return NULL;
+    }
+    flb_tls_set_verify_hostname(cred_tls, ctx->tls.verify_hostname);
+
+    provider = flb_standard_chain_provider_create(ctx->flb_config, cred_tls,
+                                                  ctx->region, NULL, NULL,
+                                                  flb_aws_client_generator(),
+                                                  NULL);
+    if (!provider) {
+        flb_tls_destroy(cred_tls);
+        return NULL;
+    }
+
+    /* managed dependency: released by flb_aws_provider_destroy() */
+    provider->cred_tls = cred_tls;
+
+    return provider;
+}
+
+int flb_aws_msk_iam_set_tls(struct flb_aws_msk_iam *ctx,
+                            const struct flb_aws_msk_iam_tls *tls)
+{
+    if (!ctx || !tls) {
+        return -1;
+    }
+
+    ctx->tls = *tls;
+
+    return 0;
+}
+
 /* Stateless payload generator - creates AWS provider on demand */
 static flb_sds_t build_msk_iam_payload(struct flb_aws_msk_iam *config,
                                        const char *host)
@@ -218,10 +276,7 @@ static flb_sds_t build_msk_iam_payload(struct flb_aws_msk_iam *config,
              host, config->region);
 
     /* Create AWS provider on-demand */
-    temp_provider = flb_standard_chain_provider_create(config->flb_config, NULL,
-                                                      config->region, NULL, NULL,
-                                                      flb_aws_client_generator(),
-                                                      NULL);
+    temp_provider = flb_aws_msk_iam_provider_create(config);
     if (!temp_provider) {
         flb_error("[aws_msk_iam] build_msk_iam_payload: failed to create AWS credentials provider");
         return NULL;
@@ -673,10 +728,7 @@ static void oauthbearer_token_refresh_cb(rd_kafka_t *rk,
     }
 
     /* Get credentials for principal (create temporary provider just for this) */
-    temp_provider = flb_standard_chain_provider_create(config->flb_config, NULL,
-                                                      config->region, NULL, NULL,
-                                                      flb_aws_client_generator(),
-                                                      NULL);
+    temp_provider = flb_aws_msk_iam_provider_create(config);
     if (temp_provider) {
         if (temp_provider->provider_vtable->init(temp_provider) == 0) {
             creds = temp_provider->provider_vtable->get_credentials(temp_provider);
@@ -741,6 +793,11 @@ struct flb_aws_msk_iam *flb_aws_msk_iam_register_oauth_cb(struct flb_config *con
 
     /* Store the flb_config for on-demand provider creation */
     ctx->flb_config = config;
+
+    /* Verify the credential endpoints unless the caller sets its own policy */
+    ctx->tls.verify = FLB_TRUE;
+    ctx->tls.verify_hostname = FLB_FALSE;
+    ctx->tls.debug = -1;
 
     ctx->cluster_arn = flb_sds_create(cluster_arn);
     if (!ctx->cluster_arn) {
