@@ -551,7 +551,10 @@ enum chronicle_log_key_result {
     CHRONICLE_LOG_KEY_MISSING = 1
 };
 
-static int flb_pack_msgpack_extract_log_key(void *out_context, uint64_t bytes,
+/* Initial size to render a log_key value as JSON, it grows when needed */
+#define CHRONICLE_LOG_KEY_JSON_SIZE 256
+
+static int flb_pack_msgpack_extract_log_key(void *out_context,
                                            struct flb_log_event log_event,
                                            struct flb_config *config,
                                            flb_sds_t *out_log_text)
@@ -560,40 +563,27 @@ static int flb_pack_msgpack_extract_log_key(void *out_context, uint64_t bytes,
     int map_size;
     int check = FLB_FALSE;
     int log_key_found = FLB_FALSE;
-    int ret;
     struct flb_chronicle *ctx = out_context;
-    char *val_buf;
+    char *json;
     char *key_str = NULL;
     size_t key_str_size = 0;
-    size_t msgpack_size = bytes + bytes / 4;
-    size_t val_offset = 0;
-    flb_sds_t out_buf;
+    flb_sds_t out_buf = NULL;
     msgpack_object map;
     msgpack_object key;
     msgpack_object val;
 
     *out_log_text = NULL;
 
-    /* Allocate buffer to store log_key contents */
-    val_buf = flb_calloc(1, msgpack_size);
-    if (val_buf == NULL) {
-        flb_plg_error(ctx->ins, "Could not allocate enough "
-                      "memory to read record");
-        flb_errno();
-        return CHRONICLE_LOG_KEY_ERROR;
-    }
-
     /* Get the record/map */
     map = *log_event.body;
 
     if (map.type != MSGPACK_OBJECT_MAP) {
-        flb_free(val_buf);
         return CHRONICLE_LOG_KEY_ERROR;
     }
 
     map_size = map.via.map.size;
 
-    /* Extract log_key from record and append to output buffer */
+    /* Extract log_key from record and copy it into the output buffer */
     for (i = 0; i < map_size; i++) {
         key = map.via.map.ptr[i].key;
         val = map.via.map.ptr[i].val;
@@ -614,34 +604,27 @@ static int flb_pack_msgpack_extract_log_key(void *out_context, uint64_t bytes,
                 log_key_found = FLB_TRUE;
 
                 /*
-                 * Copy contents of value into buffer. Necessary to copy
-                 * strings because flb_msgpack_to_json does not handle nested
-                 * JSON gracefully and double escapes them.
+                 * Copy contents of value into a buffer sized from the value
+                 * itself. Necessary to copy strings because flb_msgpack_to_json
+                 * does not handle nested JSON gracefully and double escapes
+                 * them. Any other type is rendered as JSON, which can be
+                 * larger than its MessagePack form.
                  */
                 if (val.type == MSGPACK_OBJECT_BIN) {
-                    memcpy(val_buf + val_offset, val.via.bin.ptr, val.via.bin.size);
-                    val_offset += val.via.bin.size;
-                    val_buf[val_offset] = '\0';
-                    val_offset++;
+                    out_buf = flb_sds_create_len(val.via.bin.ptr, val.via.bin.size);
                 }
                 else if (val.type == MSGPACK_OBJECT_STR) {
-                    memcpy(val_buf + val_offset, val.via.str.ptr, val.via.str.size);
-                    val_offset += val.via.str.size;
-                    val_buf[val_offset] = '\0';
-                    val_offset++;
+                    out_buf = flb_sds_create_len(val.via.str.ptr, val.via.str.size);
                 }
                 else {
-                    ret = flb_msgpack_to_json(val_buf + val_offset,
-                                              msgpack_size - val_offset, &val,
-                                              config->json_escape_unicode);
-                    if (ret <= 0) {
+                    json = flb_msgpack_to_json_str(CHRONICLE_LOG_KEY_JSON_SIZE, &val,
+                                                   config->json_escape_unicode);
+                    if (json == NULL) {
                         flb_plg_error(ctx->ins, "Could not convert log_key value to JSON");
-                        flb_free(val_buf);
                         return CHRONICLE_LOG_KEY_ERROR;
                     }
-                    val_offset += ret;
-                    val_buf[val_offset] = '\0';
-                    val_offset++;
+                    out_buf = flb_sds_create(json);
+                    flb_free(json);
                 }
                 /* Exit early once log_key has been found for current record */
                 break;
@@ -653,26 +636,12 @@ static int flb_pack_msgpack_extract_log_key(void *out_context, uint64_t bytes,
     if (log_key_found == FLB_FALSE) {
         flb_plg_error(ctx->ins, "Could not find log_key '%s' in record",
                       ctx->log_key);
-        flb_free(val_buf);
         return CHRONICLE_LOG_KEY_MISSING;
     }
 
-    /* If nothing was read, destroy buffer */
-    if (val_offset == 0) {
-        flb_free(val_buf);
-        return CHRONICLE_LOG_KEY_ERROR;
-    }
-    val_buf[val_offset] = '\0';
-
-    /* Create output buffer to store contents */
-    out_buf = flb_sds_create(val_buf);
     if (out_buf == NULL) {
         flb_plg_error(ctx->ins, "Error creating buffer to store log_key contents.");
         flb_errno();
-    }
-    flb_free(val_buf);
-
-    if (out_buf == NULL) {
         return CHRONICLE_LOG_KEY_ERROR;
     }
 
@@ -1320,7 +1289,7 @@ static int chronicle_format(const void *data, size_t bytes,
         alloc_size = (off - record_start) + 128; /* JSON is larger than msgpack */
 
         if (ctx->log_key != NULL) {
-            ret = flb_pack_msgpack_extract_log_key(ctx, bytes, log_event, config, &log_text);
+            ret = flb_pack_msgpack_extract_log_key(ctx, log_event, config, &log_text);
             if (ret == CHRONICLE_LOG_KEY_MISSING) {
                 flb_plg_error(ctx->ins, "log_key is missing, skipping record");
                 /* A skipped record must not be retried in the next payload. */
