@@ -61,10 +61,19 @@
 #define FLB_PACK_JSON_FORMAT_OTLP        4
 #define FLB_PACK_JSON_FORMAT_OTLP_PRETTY 5
 
+/*
+ * Maximum number of tokens that a JSON tokenizer state can hold. The tokens
+ * array doubles its capacity on demand up to this value (320MB of 20-byte
+ * tokens). A lower value can be set in the 'tokens_max' field of the state.
+ * A document that needs more tokens is reported as FLB_ERR_JSON_INVAL.
+ */
+#define FLB_PACK_JSON_TOKENS_MAX    16777216
+
 struct flb_pack_state {
     int multiple;         /* support multiple jsons? */
     int tokens_count;     /* number of parsed tokens */
     int tokens_size;      /* total tokens in the array */
+    int tokens_max;       /* maximum tokens in the array */
     int last_byte;        /* last byte of a full msg   */
     jsmntok_t *tokens;    /* tokens array              */
     jsmn_parser parser;   /* parser state              */
