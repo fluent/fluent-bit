@@ -46,38 +46,23 @@ ssize_t (*flb_write)(int fd, const void *buf, size_t count) = write;
 int (*flb_close)(int fd) = close;
 int (*flb_utils_read_file_wrapper)(char *path, char **out_buf, size_t *out_size) = flb_utils_read_file;
 
-/*
- * Check if the key belongs to a sensitive data field, if so report it. We never
- * share any sensitive data.
- */
-static int is_sensitive_property(char *key)
+/* Registration may run before all instance config maps have been created. */
+static int pipeline_property_is_sensitive(const struct flb_config_map *map, const char *key)
 {
-
-    if (strcasecmp(key, "password") == 0 ||
-        strcasecmp(key, "passwd") == 0   ||
-        strcasecmp(key, "user") == 0 ||
-        strcasecmp(key, "http_user") == 0 ||
-        strcasecmp(key, "http_passwd") == 0 ||
-        strcasecmp(key, "shared_key") == 0 ||
-        strcasecmp(key, "endpoint") == 0 ||
-        strcasecmp(key, "apikey") == 0 ||
-        strcasecmp(key, "private_key") == 0 ||
-        strcasecmp(key, "service_account_secret") == 0 ||
-        strcasecmp(key, "splunk_token") == 0 ||
-        strcasecmp(key, "logdna_host") == 0 ||
-        strcasecmp(key, "api_key") == 0 ||
-        strcasecmp(key, "hostname") == 0 ||
-        strcasecmp(key, "license_key") == 0 ||
-        strcasecmp(key, "base_uri") == 0 ||
-        strcasecmp(key, "api") == 0) {
-
-        return FLB_TRUE;
+    for (; map && map->name; map++) {
+        if (strcasecmp(map->name, key) == 0 ||
+            (map->type == FLB_CONFIG_MAP_STR_PREFIX &&
+             strncasecmp(map->name, key, strlen(map->name)) == 0)) {
+            return (map->flags & FLB_CONFIG_MAP_SENSITIVE) != 0;
+        }
     }
 
-    return FLB_FALSE;
+    /* A plugin without a declaration cannot classify this property. */
+    return FLB_TRUE;
 }
 
-static void pipeline_config_add_properties(flb_sds_t *buf, struct mk_list *props)
+static void pipeline_config_add_properties(flb_sds_t *buf, struct mk_list *props,
+                                           const struct flb_config_map *map)
 {
     struct mk_list *head;
     struct flb_kv *kv;
@@ -86,16 +71,8 @@ static void pipeline_config_add_properties(flb_sds_t *buf, struct mk_list *props
         kv = mk_list_entry(head, struct flb_kv, _head);
 
         if (kv->key != NULL && kv->val != NULL) {
-            flb_sds_printf(buf, "    %s ", kv->key);
-
-            if (is_sensitive_property(kv->key)) {
-                flb_sds_cat_safe(buf, "--redacted--", strlen("--redacted--"));
-            }
-            else {
-                flb_sds_cat_safe(buf, kv->val, strlen(kv->val));
-            }
-
-            flb_sds_cat_safe(buf, "\n", 1);
+            flb_sds_printf(buf, "    %s %s\n", kv->key,
+                           pipeline_property_is_sensitive(map, kv->key) ? "--redacted--" : kv->val);
         }
     }
 }
@@ -135,7 +112,7 @@ flb_sds_t custom_calyptia_pipeline_config_get(struct flb_config *ctx)
             flb_sds_printf(&buf, "    mem_buf_limit %s\n", tmp);
         }
 
-        pipeline_config_add_properties(&buf, &i_ins->properties);
+        pipeline_config_add_properties(&buf, &i_ins->properties, i_ins->p->config_map);
     }
     flb_sds_printf(&buf, "\n");
 
@@ -147,7 +124,7 @@ flb_sds_t custom_calyptia_pipeline_config_get(struct flb_config *ctx)
         flb_sds_printf(&buf, "    name  %s\n", f_ins->name);
         flb_sds_printf(&buf, "    match %s\n", f_ins->match);
 
-        pipeline_config_add_properties(&buf, &f_ins->properties);
+        pipeline_config_add_properties(&buf, &f_ins->properties, f_ins->p->config_map);
     }
     flb_sds_printf(&buf, "\n");
 
@@ -206,7 +183,7 @@ flb_sds_t custom_calyptia_pipeline_config_get(struct flb_config *ctx)
             flb_sds_printf(&buf, "    host  --redacted--\n");
         }
 
-        pipeline_config_add_properties(&buf, &o_ins->properties);
+        pipeline_config_add_properties(&buf, &o_ins->properties, o_ins->p->config_map);
         flb_sds_printf(&buf, "\n");
     }
 
