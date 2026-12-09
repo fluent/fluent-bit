@@ -40,12 +40,12 @@ static int in_lib_collect(struct flb_input_instance *ins,
     int dec_ret;
     int enc_ret;
     int bytes;
-    int out_size;
+    int out_size = 0;
     int capacity;
     int size;
     int total_bytes = 0;
     char *ptr;
-    char *pack;
+    char *pack = NULL;
     struct flb_log_event record;
     struct flb_log_event_decoder decoder;
     struct flb_in_lib_config *ctx = in_context;
@@ -94,6 +94,15 @@ static int in_lib_collect(struct flb_input_instance *ins,
         return 0;
     }
 
+    /* A previous restart of the parser state might have failed, retry it */
+    if (ctx->state.tokens == NULL) {
+        ret = flb_pack_state_init(&ctx->state);
+        if (ret != 0) {
+            flb_plg_error(ctx->ins, "could not initialize the JSON parser state");
+            return -1;
+        }
+    }
+
     /* initially we should support json input */
     ret = flb_pack_json_state(ctx->buf_data, ctx->buf_len,
                               &pack, &out_size, &ctx->state);
@@ -107,6 +116,18 @@ static int in_lib_collect(struct flb_input_instance *ins,
         flb_pack_state_init(&ctx->state);
         return -1;
     }
+    else if (ret != 0) {
+        /*
+         * Any other failure (e.g: no memory to grow the parser state) does
+         * not produce an output buffer. Keep the buffered data and restart
+         * the parser state: it is processed again when more data arrives.
+         */
+        flb_plg_error(ctx->ins, "could not convert lib data to msgpack");
+        flb_pack_state_reset(&ctx->state);
+        flb_pack_state_init(&ctx->state);
+        return -1;
+    }
+
     ctx->buf_len -= ctx->state.last_byte;
     memmove(ctx->buf_data,
             ctx->buf_data + ctx->state.last_byte,
