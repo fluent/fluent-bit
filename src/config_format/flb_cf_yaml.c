@@ -1561,6 +1561,12 @@ static int consume_event(struct flb_cf *conf, struct local_ctx *ctx,
             break;
 
         case YAML_SCALAR_EVENT:
+            /* The section exists only once the list of paths has started */
+            if (state->cf_section == NULL) {
+                yaml_error_event(ctx, state, event);
+                return YAML_FAILURE;
+            }
+
             /* Store the path as an entry in the plugins section */
             value = (char *) event->data.scalar.value;
 
