@@ -548,8 +548,7 @@ static struct flb_config_map config_map[] = {
    },
    {
     FLB_CONFIG_MAP_STR_PREFIX, "rdkafka.", NULL,
-    /* FLB_CONFIG_MAP_MULT, FLB_TRUE, offsetof(struct flb_in_kafka_config, rdkafka_opts), */
-    0,  FLB_FALSE, 0,
+    FLB_CONFIG_MAP_SENSITIVE, FLB_FALSE, 0,
     "Set the librdkafka options"
    },
    {
