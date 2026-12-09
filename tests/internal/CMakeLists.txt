@@ -199,6 +199,9 @@ if(FLB_AWS)
       aws_credentials_process.c
       )
   endif()
+  if(FLB_HAVE_AWS_MSK_IAM)
+    list(APPEND UNIT_TESTS_FILES aws_credentials_msk_iam.c)
+  endif()
 endif()
 
 if(FLB_AWS_ERROR_REPORTER)
@@ -410,6 +413,11 @@ if(FLB_METRICS AND FLB_PROCESSOR_METRICS_SELECTOR AND
     FLB_TEST_CMT_CAT_WRAP
     processor_metrics_selector_plugin=flb_test_metrics_selector_plugin)
   target_link_options(flb-it-metrics_selector PRIVATE "-Wl,--wrap=cmt_cat")
+endif()
+
+if(TARGET flb-it-aws_credentials_msk_iam AND DEFINED KAFKA_INCLUDEDIR)
+  target_include_directories(flb-it-aws_credentials_msk_iam PRIVATE
+    ${KAFKA_INCLUDEDIR}/librdkafka)
 endif()
 
 if(FLB_AVRO_ENCODER OR FLB_PROTOBUF_ENCODER)
