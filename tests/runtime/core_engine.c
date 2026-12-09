@@ -25,6 +25,9 @@
 #endif
 #include <fluent-bit/flb_time.h>
 #include <string.h>
+#ifdef __linux__
+#include <dirent.h>
+#endif
 
 #include "flb_tests_runtime.h"
 
@@ -33,11 +36,17 @@
 /* Test functions*/
 void flb_test_engine_wildcard(void);
 void flb_test_engine_input_threaded_after_start(void);
+#ifdef __linux__
+void flb_test_engine_descriptors_released(void);
+#endif
 
 /* Test list */
 TEST_LIST = {
     {"wildcard",    flb_test_engine_wildcard },
     {"input_threaded_after_start", flb_test_engine_input_threaded_after_start },
+#ifdef __linux__
+    {"descriptors_released", flb_test_engine_descriptors_released },
+#endif
     {NULL, NULL}
 };
 
@@ -224,3 +233,101 @@ void flb_test_engine_input_threaded_after_start(void)
     flb_stop(ctx);
     flb_destroy(ctx);
 }
+
+#ifdef __linux__
+/* Number of descriptors currently open by this process */
+static int count_open_descriptors(void)
+{
+    int count = 0;
+    DIR *dir;
+    struct dirent *entry;
+
+    dir = opendir("/proc/self/fd");
+    if (dir == NULL) {
+        return -1;
+    }
+
+    while ((entry = readdir(dir)) != NULL) {
+        if (entry->d_name[0] != '.') {
+            count++;
+        }
+    }
+    closedir(dir);
+
+    return count;
+}
+
+/* Run one context with a lib input and a lib output from start to end */
+static void run_lib_pipeline(void)
+{
+    int ret;
+    int in_ffd;
+    int out_ffd;
+    int64_t start;
+    flb_ctx_t *ctx;
+    char *str = (char *) "[1, {\"key\":\"value\"}]";
+    struct flb_lib_out_cb cb;
+
+    cb.cb = callback_test;
+    cb.data = NULL;
+
+    ctx = flb_create();
+    TEST_CHECK(ctx != NULL);
+
+    in_ffd = flb_input(ctx, (char *) "lib", NULL);
+    TEST_CHECK(in_ffd >= 0);
+    flb_input_set(ctx, in_ffd, "tag", "test", NULL);
+
+    out_ffd = flb_output(ctx, (char *) "lib", &cb);
+    TEST_CHECK(out_ffd >= 0);
+    flb_output_set(ctx, out_ffd, "match", "test", NULL);
+
+    flb_service_set(ctx, "Flush", "0.2", "Grace", "1", NULL);
+
+    ret = flb_start(ctx);
+    TEST_CHECK(ret == 0);
+
+    set_result(0);
+    ret = flb_lib_push(ctx, in_ffd, str, strlen(str));
+    TEST_CHECK(ret == (int) strlen(str));
+
+    start = time_in_ms();
+    while (get_result() == 0 && (time_in_ms() - start < MAX_WAIT_TIME)) {
+        usleep(1000);
+    }
+    TEST_CHECK(get_result() > 0);
+
+    flb_stop(ctx);
+    flb_destroy(ctx);
+}
+
+/*
+ * Every descriptor opened for a context, the data channel of the lib input
+ * included, must be closed once the context is destroyed.
+ */
+void flb_test_engine_descriptors_released(void)
+{
+    int i;
+    int base;
+    int current;
+
+    /* The first run opens what the process keeps for its whole lifetime */
+    run_lib_pipeline();
+
+    base = count_open_descriptors();
+    if (!TEST_CHECK(base > 0)) {
+        TEST_MSG("could not count the open descriptors");
+        return;
+    }
+
+    for (i = 0; i < 5; i++) {
+        run_lib_pipeline();
+
+        current = count_open_descriptors();
+        if (!TEST_CHECK(current == base)) {
+            TEST_MSG("open descriptors: %d, expected %d (run %d)",
+                     current, base, i + 1);
+        }
+    }
+}
+#endif
