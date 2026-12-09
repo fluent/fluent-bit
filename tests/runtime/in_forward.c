@@ -1357,6 +1357,152 @@ void flb_test_fw_auth_shared_key_plus_users_start_ok()
     flb_destroy(ctx);
 }
 
+#define STREAM_DURATION_MS    4000
+#define STREAM_MIN_FLUSHES    2
+#define STREAM_BLOCK_RECORDS  1024
+
+static int cb_count_flush(void *record, size_t size, void *data)
+{
+    (void) size;
+    (void) data;
+
+    set_output_num(get_output_num() + 1);
+    flb_free(record);
+
+    return 0;
+}
+
+/* Write the same block back-to-back on a connection for the given time */
+static int stream_blocks(flb_sockfd_t fd, const char *block, size_t size,
+                         int milliseconds)
+{
+    size_t off;
+    ssize_t bytes;
+    uint64_t end;
+    struct flb_time tm;
+
+    flb_time_get(&tm);
+    end = flb_time_to_nanosec(&tm) + ((uint64_t) milliseconds * 1000000);
+
+    do {
+        off = 0;
+        while (off < size) {
+            bytes = send(fd, block + off, size - off, 0);
+            if (bytes <= 0) {
+                return -1;
+            }
+            off += bytes;
+        }
+        flb_time_get(&tm);
+    } while (flb_time_to_nanosec(&tm) < end);
+
+    return 0;
+}
+
+/*
+ * A client that keeps writing on one connection must not hold the event loop:
+ * the records of another input have to be collected and flushed while the
+ * stream is active.
+ */
+void flb_test_forward_sustained_stream()
+{
+    struct flb_lib_out_cb cb_data;
+    struct test_ctx *ctx;
+    flb_sockfd_t fd;
+    int ret;
+    int in_ffd;
+    int out_ffd;
+    int before;
+    int flushes;
+    size_t size;
+    size_t record_size;
+    char *block;
+    int root_type;
+    char *record;
+    char json[] = "[\"stream\", 1234567890, {\"test\":\"msg\"}]";
+
+    clear_output_num();
+
+    cb_data.cb = cb_count_flush;
+    cb_data.data = NULL;
+
+    ctx = test_ctx_create(&cb_data);
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("test_ctx_create failed");
+        exit(EXIT_FAILURE);
+    }
+
+    /* only the records of the second input reach the test callback */
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "match", "dummy",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    in_ffd = flb_input(ctx->flb, (char *) "dummy", NULL);
+    TEST_CHECK(in_ffd >= 0);
+    ret = flb_input_set(ctx->flb, in_ffd,
+                        "tag", "dummy",
+                        "rate", "20",
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    out_ffd = flb_output(ctx->flb, (char *) "null", NULL);
+    TEST_CHECK(out_ffd >= 0);
+    ret = flb_output_set(ctx->flb, out_ffd,
+                         "match", "stream",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    /* Start the engine */
+    ret = flb_start(ctx->flb);
+    TEST_CHECK(ret == 0);
+
+    /* message mode: the tag of the records is part of every entry */
+    ret = flb_pack_json(&json[0], strlen(json), &record, &record_size,
+                        &root_type, NULL);
+    if (!TEST_CHECK(ret == 0)) {
+        test_ctx_destroy(ctx);
+        exit(EXIT_FAILURE);
+    }
+
+    /* a block of complete records, so every write ends on a record boundary */
+    size = record_size * STREAM_BLOCK_RECORDS;
+    block = flb_malloc(size);
+    if (!TEST_CHECK(block != NULL)) {
+        test_ctx_destroy(ctx);
+        exit(EXIT_FAILURE);
+    }
+    for (ret = 0; ret < STREAM_BLOCK_RECORDS; ret++) {
+        memcpy(block + (ret * record_size), record, record_size);
+    }
+    flb_free(record);
+
+    /* use default host/port */
+    fd = connect_tcp(NULL, -1);
+    if (!TEST_CHECK(fd >= 0)) {
+        flb_free(block);
+        test_ctx_destroy(ctx);
+        exit(EXIT_FAILURE);
+    }
+
+    before = get_output_num();
+    ret = stream_blocks(fd, block, size, STREAM_DURATION_MS);
+    flushes = get_output_num() - before;
+
+    if (!TEST_CHECK(ret == 0)) {
+        TEST_MSG("failed to send, errno=%d", errno);
+    }
+
+    if (!TEST_CHECK(flushes >= STREAM_MIN_FLUSHES)) {
+        TEST_MSG("only %d flushes observed while the stream was active",
+                 flushes);
+    }
+
+    flb_free(block);
+    flb_socket_close(fd);
+    test_ctx_destroy(ctx);
+}
+
 TEST_LIST = {
     {"forward", flb_test_forward},
     {"forward_port", flb_test_forward_port},
@@ -1371,6 +1517,7 @@ TEST_LIST = {
     {"forward_packedforward_payload_exceeds_limit", flb_test_forward_packedforward_payload_exceeds_limit},
     {"forward_decompressed_payload_exceeds_limit", flb_test_forward_decompressed_payload_exceeds_limit},
     {"issue_10946", flb_test_threaded_forward_issue_10946},
+    {"sustained_stream", flb_test_forward_sustained_stream},
     {"fw_auth_users_only_fail_start", flb_test_fw_auth_users_only_fail_start},
     {"fw_auth_empty_shared_key_plus_users_start_ok", flb_test_fw_auth_empty_shared_key_plus_users_start_ok},
     {"fw_auth_shared_key_only_start_ok", flb_test_fw_auth_shared_key_only_start_ok},
