@@ -2,6 +2,7 @@
 
 #include <fluent-bit.h>
 #include <fluent-bit/flb_engine.h>
+#include <fluent-bit/flb_processor.h>
 #include <fluent-bit/flb_sds.h>
 #include <fluent-bit/flb_time.h>
 #include "flb_tests_runtime.h"
@@ -168,6 +169,86 @@ static int cb_check_partial_shutdown(void *record, size_t size, void *data)
 
     flb_free(record);
     return 0;
+}
+
+struct partial_bounds_result {
+    int records;          /* records with the content key */
+    int invalid_records;  /* records with a content of unexpected size */
+    int partial_keys;     /* records that still have the partial_id key */
+    size_t max_size;      /* largest content seen */
+    size_t total_size;    /* sum of all the content sizes */
+};
+
+/*
+ * Collect the size of every 'log' value found in the output. The test
+ * content has no characters that need escaping, so the value ends at the
+ * next double quote.
+ */
+static int cb_check_partial_bounds(void *record, size_t size, void *data)
+{
+    char *p;
+    char *end;
+    size_t len;
+    struct partial_bounds_result *result;
+
+    result = data;
+    p = record;
+
+    pthread_mutex_lock(&result_mutex);
+    while ((p = strstr(p, "\"partial_id\"")) != NULL) {
+        result->partial_keys++;
+        p += 12;
+    }
+
+    p = record;
+    while ((p = strstr(p, "\"log\":\"")) != NULL) {
+        p += 7;
+        end = strchr(p, '"');
+        if (end == NULL) {
+            result->invalid_records++;
+            break;
+        }
+
+        len = end - p;
+        result->records++;
+        result->total_size += len;
+        if (len > result->max_size) {
+            result->max_size = len;
+        }
+        p = end;
+    }
+    pthread_mutex_unlock(&result_mutex);
+
+    flb_free(record);
+    return 0;
+}
+
+static struct partial_bounds_result get_partial_bounds_result(
+    struct partial_bounds_result *expected)
+{
+    struct partial_bounds_result result;
+
+    pthread_mutex_lock(&result_mutex);
+    result = *expected;
+    pthread_mutex_unlock(&result_mutex);
+
+    return result;
+}
+
+static struct partial_bounds_result wait_partial_bounds_records(
+    struct partial_bounds_result *expected, int records, int timeout_ms)
+{
+    int elapsed = 0;
+    struct partial_bounds_result result;
+
+    result = get_partial_bounds_result(expected);
+    while (result.records < records && elapsed < timeout_ms) {
+        flb_time_msleep(50);
+        elapsed += 50;
+        result = get_partial_bounds_result(expected);
+    }
+
+    return result;
 }
 
 static struct backpressure_result get_backpressure_result(
@@ -877,6 +958,332 @@ static void flb_test_multiline_partial_message_concat_two_ids()
 }
 
 
+#define PARTIAL_BOUNDS_FRAGMENT       "0123456789abcdef0123456789abcdef" \
+                                     "0123456789abcdef0123456789abcdef"
+#define PARTIAL_BOUNDS_FRAGMENT_SIZE  64
+#define PARTIAL_BOUNDS_LIMIT          256
+#define PARTIAL_BOUNDS_FRAGMENTS      100
+#define PARTIAL_BOUNDS_BATCH          10
+
+/*
+ * A partial message that never ends: all the fragments have the same
+ * partial_id and none of them is the last one. The flush timer is set far
+ * away, so the records can only come from the buffer limit.
+ */
+static void flb_test_multiline_partial_message_buffer_limit()
+{
+    int i;
+    int j;
+    int len;
+    int ret;
+    int bytes;
+    int expected_records;
+    char one[256];
+    char batch[256 * PARTIAL_BOUNDS_BATCH];
+    struct flb_lib_out_cb cb_data;
+    struct filter_test *ctx;
+    struct partial_bounds_result result = { 0 };
+    struct partial_bounds_result current;
+
+    ctx = filter_test_create((void *) &cb_data);
+    if (!ctx) {
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_service_set(ctx->flb,
+                          "multiline_buffer_limit", "256",
+                          NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_filter_set(ctx->flb, ctx->f_ffd,
+                         "multiline.key_content", "log",
+                         "mode", "partial_message",
+                         "buffer", "on",
+                         "flush_ms", "60000",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    cb_data.cb = cb_check_partial_bounds;
+    cb_data.data = (void *) &result;
+
+    ret = flb_start(ctx->flb);
+    TEST_CHECK(ret == 0);
+
+    /* several fragments per append, so a limit is also hit inside a chunk */
+    for (i = 0; i < PARTIAL_BOUNDS_FRAGMENTS / PARTIAL_BOUNDS_BATCH; i++) {
+        batch[0] = '\0';
+        for (j = 0; j < PARTIAL_BOUNDS_BATCH; j++) {
+            snprintf(one, sizeof(one),
+                     "[0, {\"log\":\"%s\", \"partial_message\":\"true\", "
+                     "\"partial_id\":\"endless\", "
+                     "\"partial_ordinal\":\"%d\", "
+                     "\"partial_last\":\"false\"}]",
+                     PARTIAL_BOUNDS_FRAGMENT,
+                     (i * PARTIAL_BOUNDS_BATCH) + j + 1);
+            strcat(batch, one);
+        }
+        len = strlen(batch);
+        bytes = flb_lib_push(ctx->flb, ctx->i_ffd, batch, len);
+        TEST_CHECK(bytes == len);
+    }
+
+    /* the last fragment: it does not fit either and it closes the message */
+    snprintf(one, sizeof(one),
+             "[0, {\"log\":\"%s\", \"partial_message\":\"true\", "
+             "\"partial_id\":\"endless\", "
+             "\"partial_ordinal\":\"%d\", "
+             "\"partial_last\":\"true\"}]",
+             PARTIAL_BOUNDS_FRAGMENT, PARTIAL_BOUNDS_FRAGMENTS + 1);
+    len = strlen(one);
+    bytes = flb_lib_push(ctx->flb, ctx->i_ffd, one, len);
+    TEST_CHECK(bytes == len);
+
+    /*
+     * Four fragments fit in the limit. Every time a fifth one arrives the
+     * four buffered ones are emitted, and the last fragment is emitted on
+     * its own because it closes the message.
+     */
+    expected_records = (PARTIAL_BOUNDS_FRAGMENTS /
+                        (PARTIAL_BOUNDS_LIMIT / PARTIAL_BOUNDS_FRAGMENT_SIZE)) + 1;
+
+    current = wait_partial_bounds_records(&result, expected_records, 5000);
+    TEST_CHECK(current.records == expected_records);
+    TEST_MSG("records: %d, expected: %d", current.records, expected_records);
+    TEST_CHECK(current.invalid_records == 0);
+    /* no record is larger than the limit and no content is lost */
+    TEST_CHECK(current.max_size == PARTIAL_BOUNDS_LIMIT);
+    TEST_MSG("max size: %zu, limit: %d", current.max_size, PARTIAL_BOUNDS_LIMIT);
+    TEST_CHECK(current.total_size ==
+               (size_t) (PARTIAL_BOUNDS_FRAGMENTS + 1) *
+               PARTIAL_BOUNDS_FRAGMENT_SIZE);
+    TEST_MSG("total size: %zu", current.total_size);
+
+    filter_test_destroy(ctx);
+}
+
+/* The default limit does not affect a message that fits in it */
+static void flb_test_multiline_partial_message_under_buffer_limit()
+{
+    int i;
+    int len;
+    int ret;
+    int bytes;
+    char one[256];
+    struct flb_lib_out_cb cb_data;
+    struct filter_test *ctx;
+    struct partial_bounds_result result = { 0 };
+    struct partial_bounds_result current;
+
+    ctx = filter_test_create((void *) &cb_data);
+    if (!ctx) {
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_filter_set(ctx->flb, ctx->f_ffd,
+                         "multiline.key_content", "log",
+                         "mode", "partial_message",
+                         "buffer", "on",
+                         "flush_ms", "60000",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    cb_data.cb = cb_check_partial_bounds;
+    cb_data.data = (void *) &result;
+
+    ret = flb_start(ctx->flb);
+    TEST_CHECK(ret == 0);
+
+    for (i = 0; i < PARTIAL_BOUNDS_FRAGMENTS; i++) {
+        snprintf(one, sizeof(one),
+                 "[0, {\"log\":\"%s\", \"partial_message\":\"true\", "
+                 "\"partial_id\":\"complete\", "
+                 "\"partial_ordinal\":\"%d\", "
+                 "\"partial_last\":\"%s\"}]",
+                 PARTIAL_BOUNDS_FRAGMENT, i + 1,
+                 i == PARTIAL_BOUNDS_FRAGMENTS - 1 ? "true" : "false");
+        len = strlen(one);
+        bytes = flb_lib_push(ctx->flb, ctx->i_ffd, one, len);
+        TEST_CHECK(bytes == len);
+    }
+
+    current = wait_partial_bounds_records(&result, 1, 5000);
+    TEST_CHECK(current.records == 1);
+    TEST_CHECK(current.total_size ==
+               (size_t) PARTIAL_BOUNDS_FRAGMENTS * PARTIAL_BOUNDS_FRAGMENT_SIZE);
+
+    filter_test_destroy(ctx);
+
+    current = get_partial_bounds_result(&result);
+    TEST_CHECK(current.records == 1);
+}
+
+#define PARTIAL_BOUNDS_MAX_PENDING  4
+#define PARTIAL_BOUNDS_IDS          20
+
+/*
+ * Many partial messages that are open at the same time, each one with its
+ * own partial_id. Only 'partial_message.max_pending' of them are buffered,
+ * the fragments of the other ones continue as they arrived.
+ */
+static void flb_test_multiline_partial_message_max_pending()
+{
+    int i;
+    int len;
+    int ret;
+    int bytes;
+    int expected_records;
+    char one[256];
+    struct flb_lib_out_cb cb_data;
+    struct filter_test *ctx;
+    struct partial_bounds_result result = { 0 };
+    struct partial_bounds_result current;
+
+    ctx = filter_test_create((void *) &cb_data);
+    if (!ctx) {
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_filter_set(ctx->flb, ctx->f_ffd,
+                         "multiline.key_content", "log",
+                         "mode", "partial_message",
+                         "buffer", "on",
+                         "flush_ms", "60000",
+                         "partial_message.max_pending", "4",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    cb_data.cb = cb_check_partial_bounds;
+    cb_data.data = (void *) &result;
+
+    ret = flb_start(ctx->flb);
+    if (!TEST_CHECK(ret == 0)) {
+        flb_destroy(ctx->flb);
+        flb_free(ctx);
+        return;
+    }
+
+    for (i = 0; i < PARTIAL_BOUNDS_IDS; i++) {
+        snprintf(one, sizeof(one),
+                 "[0, {\"log\":\"%s\", \"partial_message\":\"true\", "
+                 "\"partial_id\":\"id-%d\", "
+                 "\"partial_ordinal\":\"1\", "
+                 "\"partial_last\":\"false\"}]",
+                 PARTIAL_BOUNDS_FRAGMENT, i);
+        len = strlen(one);
+        bytes = flb_lib_push(ctx->flb, ctx->i_ffd, one, len);
+        TEST_CHECK(bytes == len);
+    }
+
+    expected_records = PARTIAL_BOUNDS_IDS - PARTIAL_BOUNDS_MAX_PENDING;
+
+    current = wait_partial_bounds_records(&result, expected_records, 5000);
+    TEST_CHECK(current.records == expected_records);
+    TEST_MSG("records: %d, expected: %d", current.records, expected_records);
+    TEST_CHECK(current.invalid_records == 0);
+
+    /* those records are the original fragments, with their partial keys */
+    TEST_CHECK(current.partial_keys == expected_records);
+    TEST_CHECK(current.max_size == PARTIAL_BOUNDS_FRAGMENT_SIZE);
+    TEST_CHECK(current.total_size ==
+               (size_t) expected_records * PARTIAL_BOUNDS_FRAGMENT_SIZE);
+
+    /* the first messages are still pending and can be completed */
+    for (i = 0; i < PARTIAL_BOUNDS_MAX_PENDING; i++) {
+        snprintf(one, sizeof(one),
+                 "[0, {\"log\":\"%s\", \"partial_message\":\"true\", "
+                 "\"partial_id\":\"id-%d\", "
+                 "\"partial_ordinal\":\"2\", "
+                 "\"partial_last\":\"true\"}]",
+                 PARTIAL_BOUNDS_FRAGMENT, i);
+        len = strlen(one);
+        bytes = flb_lib_push(ctx->flb, ctx->i_ffd, one, len);
+        TEST_CHECK(bytes == len);
+    }
+
+    current = wait_partial_bounds_records(&result, PARTIAL_BOUNDS_IDS, 5000);
+    TEST_CHECK(current.records == PARTIAL_BOUNDS_IDS);
+    TEST_MSG("records: %d, expected: %d", current.records, PARTIAL_BOUNDS_IDS);
+    TEST_CHECK(current.partial_keys == expected_records);
+    TEST_CHECK(current.max_size == 2 * PARTIAL_BOUNDS_FRAGMENT_SIZE);
+    TEST_CHECK(current.total_size ==
+               (size_t) (PARTIAL_BOUNDS_IDS + PARTIAL_BOUNDS_MAX_PENDING) *
+               PARTIAL_BOUNDS_FRAGMENT_SIZE);
+
+    filter_test_destroy(ctx);
+}
+
+/*
+ * A negative 'partial_message.max_pending' is rejected when the pipeline
+ * starts, both when the plugin runs as a filter and when it runs as a
+ * processor of an input, and the instance is released without issues.
+ */
+static void flb_test_multiline_partial_message_max_pending_invalid()
+{
+    int ret;
+    int i_ffd;
+    int o_ffd;
+    flb_ctx_t *flb;
+    struct flb_processor *proc;
+    struct flb_processor_unit *pu;
+    struct flb_lib_out_cb cb_data;
+    struct filter_test *ctx;
+    struct partial_bounds_result result = { 0 };
+
+    cb_data.cb = cb_check_partial_bounds;
+    cb_data.data = (void *) &result;
+
+    /* filter */
+    ctx = filter_test_create((void *) &cb_data);
+    if (!ctx) {
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_filter_set(ctx->flb, ctx->f_ffd,
+                         "multiline.key_content", "log",
+                         "mode", "partial_message",
+                         "buffer", "on",
+                         "partial_message.max_pending", "-1",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(ctx->flb);
+    TEST_CHECK(ret != 0);
+
+    flb_destroy(ctx->flb);
+    flb_free(ctx);
+
+    /* processor of an input */
+    flb = flb_create();
+    flb_service_set(flb, "Flush", "0.200000000", "Grace", "1", NULL);
+
+    i_ffd = flb_input(flb, (char *) "lib", NULL);
+    TEST_CHECK(i_ffd >= 0);
+    flb_input_set(flb, i_ffd, "tag", "test", NULL);
+
+    o_ffd = flb_output(flb, (char *) "lib", (void *) &cb_data);
+    TEST_CHECK(o_ffd >= 0);
+    flb_output_set(flb, o_ffd, "match", "test*", "format", "json", NULL);
+
+    proc = flb_processor_create(flb->config, "unit_test", NULL, 0);
+    TEST_CHECK(proc != NULL);
+
+    pu = flb_processor_unit_create(proc, FLB_PROCESSOR_LOGS, "multiline");
+    TEST_CHECK(pu != NULL);
+    flb_processor_unit_set_property_str(pu, "multiline.key_content", "log");
+    flb_processor_unit_set_property_str(pu, "mode", "partial_message");
+    flb_processor_unit_set_property_str(pu, "buffer", "on");
+    flb_processor_unit_set_property_str(pu, "partial_message.max_pending", "-1");
+
+    ret = flb_input_set_processor(flb, i_ffd, proc);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(flb);
+    TEST_CHECK(ret != 0);
+
+    flb_destroy(flb);
+    TEST_CHECK(result.records == 0);
+}
+
 /*
  * create 2 in_lib instances and pass multiline
  * https://github.com/fluent/fluent-bit/issues/5524
@@ -1300,6 +1707,14 @@ TEST_LIST = {
     {"multiline_partial_message_flush_pending_on_shutdown",
      flb_test_multiline_partial_message_flush_pending_on_shutdown},
     {"flb_test_multiline_partial_message_concat_two_ids"  , flb_test_multiline_partial_message_concat_two_ids },
+    {"multiline_partial_message_buffer_limit",
+     flb_test_multiline_partial_message_buffer_limit},
+    {"multiline_partial_message_under_buffer_limit",
+     flb_test_multiline_partial_message_under_buffer_limit},
+    {"multiline_partial_message_max_pending",
+     flb_test_multiline_partial_message_max_pending},
+    {"multiline_partial_message_max_pending_invalid",
+     flb_test_multiline_partial_message_max_pending_invalid},
 
     {"multiline_buffered_backpressure_does_not_flush",
      flb_test_multiline_buffered_backpressure_does_not_flush},
