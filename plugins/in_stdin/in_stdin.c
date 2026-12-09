@@ -245,9 +245,9 @@ static int in_stdin_collect(struct flb_input_instance *ins,
                             struct flb_config *config, void *in_context)
 {
     int bytes = 0;
-    int pack_size;
+    int pack_size = 0;
     int ret;
-    char *pack;
+    char *pack = NULL;
     void *out_buf;
     size_t out_size;
     struct flb_time out_time;
@@ -279,6 +279,17 @@ static int in_stdin_collect(struct flb_input_instance *ins,
     while (ctx->buf_len > 0) {
         /* Try built-in JSON parser */
         if (!ctx->parser) {
+            /* A previous restart of the parser state might have failed, retry it */
+            if (ctx->pack_state.tokens == NULL) {
+                ret = flb_pack_state_init(&ctx->pack_state);
+                if (ret != 0) {
+                    flb_plg_error(ctx->ins,
+                                  "could not initialize the JSON parser state");
+                    return -1;
+                }
+                ctx->pack_state.multiple = FLB_TRUE;
+            }
+
             ret = flb_pack_json_state(ctx->buf, ctx->buf_len,
                                       &pack, &pack_size, &ctx->pack_state);
             if (ret == FLB_ERR_JSON_PART) {
@@ -291,6 +302,19 @@ static int in_stdin_collect(struct flb_input_instance *ins,
                 flb_pack_state_init(&ctx->pack_state);
                 ctx->pack_state.multiple = FLB_TRUE;
                 ctx->buf_len = 0;
+                return -1;
+            }
+            else if (ret != 0) {
+                /*
+                 * Any other failure (e.g: no memory to grow the parser state)
+                 * does not produce an output buffer. Keep the buffered data
+                 * and restart the parser state: it is processed again when
+                 * more data arrives.
+                 */
+                flb_plg_error(ctx->ins, "could not convert stdin data to msgpack");
+                flb_pack_state_reset(&ctx->pack_state);
+                flb_pack_state_init(&ctx->pack_state);
+                ctx->pack_state.multiple = FLB_TRUE;
                 return -1;
             }
 
@@ -488,7 +512,11 @@ static int in_stdin_init(struct flb_input_instance *in,
     ctx->fd = fd;
 
     /* Always initialize built-in JSON pack state */
-    flb_pack_state_init(&ctx->pack_state);
+    ret = flb_pack_state_init(&ctx->pack_state);
+    if (ret != 0) {
+        flb_plg_error(ctx->ins, "could not initialize the JSON parser state");
+        goto init_error;
+    }
     ctx->pack_state.multiple = FLB_TRUE;
 
     /* Set the context */
