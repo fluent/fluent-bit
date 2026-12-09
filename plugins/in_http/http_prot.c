@@ -792,7 +792,10 @@ static ssize_t parse_payload_json_ng(flb_sds_t tag,
     size = cfl_sds_len(request->body);
 
     /* Initialize packer */
-    flb_pack_state_init(&pack_state);
+    ret = flb_pack_state_init(&pack_state);
+    if (ret != 0) {
+        return -1;
+    }
 
     /* Pack JSON as msgpack */
     ret = flb_pack_json_state(payload, size,
