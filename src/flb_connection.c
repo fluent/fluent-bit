@@ -29,6 +29,7 @@ int flb_connection_setup(struct flb_connection *connection,
     connection->event_parent_active      = FLB_FALSE;
     connection->event_wakeup_pending     = FLB_FALSE;
     connection->event_release_pending    = FLB_FALSE;
+    connection->event_budget             = 0;
     connection->io_timeout_log_error     = FLB_TRUE;
 
     connection->net = &connection->stream->net;
