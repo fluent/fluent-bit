@@ -3,6 +3,7 @@
 #include <fluent-bit/flb_info.h>
 #include <fluent-bit/flb_mem.h>
 #include <fluent-bit/flb_kv.h>
+#include <fluent-bit/flb_config.h>
 #include <fluent-bit/flb_config_format.h>
 #include <fluent-bit/flb_sds.h>
 #include <sys/stat.h>
@@ -22,6 +23,8 @@
 
 #define FLB_007 FLB_TESTS_DATA_PATH "/data/config_format/classic/include_glob.conf"
 #define FLB_008 FLB_TESTS_DATA_PATH "/data/config_format/classic/include_glob_wildcards.conf"
+#define FLB_009 FLB_TESTS_DATA_PATH "/data/config_format/classic/plugins_missing_path.conf"
+#define FLB_010 FLB_TESTS_DATA_PATH "/data/config_format/classic/plugins_unknown_key.conf"
 
 #define ERROR_LOG "fluentbit_conf_error.log"
 #define INCLUDE_PATTERN_CONF "fluentbit_conf_include_pattern.conf"
@@ -519,6 +522,58 @@ static void test_entry_stream(void)
     flb_cf_destroy(cf);
 }
 
+static int load_plugins_section(char *file)
+{
+    int ret;
+    int count = 0;
+    struct mk_list *head;
+    struct flb_cf *cf;
+    struct flb_cf_section *s;
+    struct flb_config *config;
+
+    cf = flb_cf_fluentbit_create(NULL, file, NULL, 0);
+    TEST_ASSERT(cf != NULL);
+
+    /* the section is registered as a 'plugins' one with a single entry */
+    TEST_CHECK(mk_list_size(&cf->plugins) == 1);
+    mk_list_foreach(head, &cf->plugins) {
+        s = mk_list_entry(head, struct flb_cf_section, _head_section);
+        count += cfl_list_size(&s->properties->list);
+    }
+    TEST_CHECK(count == 1);
+
+    config = flb_config_init();
+    TEST_ASSERT(config != NULL);
+
+    ret = flb_config_load_config_format(config, cf);
+
+    /* the context is owned by the caller, also on failure */
+    TEST_CHECK(mk_list_size(&cf->plugins) == 1);
+
+    flb_config_exit(config);
+    flb_cf_destroy(cf);
+
+    return ret;
+}
+
+/*
+ * In classic mode the plugin location is the value of the 'Path' entry: a
+ * location that cannot be loaded must fail the configuration load.
+ */
+static void test_plugins_section_path()
+{
+    TEST_CHECK(load_plugins_section(FLB_009) == -1);
+}
+
+/*
+ * Only 'Path' entries are plugin locations: any other key in the section is
+ * skipped and it is not used as a location.
+ */
+static void test_plugins_section_unknown_key()
+{
+    TEST_CHECK(load_plugins_section(FLB_010) == 0);
+}
+
 TEST_LIST = {
     {"entry_stream", test_entry_stream},
     { "basic"    , test_basic},
@@ -531,5 +586,7 @@ TEST_LIST = {
     { "include_glob", test_include_glob},
     { "no_limit_line", test_nolimit_line},
     { "snake_case_key", test_snake_case_key},
+    { "plugins_section_path", test_plugins_section_path},
+    { "plugins_section_unknown_key", test_plugins_section_unknown_key},
     { 0 }
 };
