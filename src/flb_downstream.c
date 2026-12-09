@@ -73,13 +73,68 @@ static void flb_downstream_conn_event_loop(struct flb_connection *connection,
     }
 }
 
+/*
+ * Tell whether the event coroutine of a connection has to give the event loop
+ * a turn before it invokes the event callback again.
+ *
+ * A callback that finds data available never suspends, so a peer that keeps
+ * the socket readable would keep the coroutine running and nothing else that
+ * is served by the same event loop would make progress. Every resume grants
+ * the coroutine a budget of callback invocations, once it is used the
+ * coroutine suspends and it is resumed by the read event of the connection,
+ * which the event loop reports again for as long as the socket has data.
+ *
+ * A positive callback result is the number of bytes it consumed, a large read
+ * is accounted as several invocations.
+ *
+ * The data left in the socket is not touched, so nothing is lost or
+ * reordered. The only data that would not raise a read event is what the TLS
+ * session has already decrypted, in that case the callback is invoked again.
+ */
+static int downstream_conn_event_budget_exhausted(
+    struct flb_connection *connection,
+    int result)
+{
+    int cost;
+
+    cost = 1;
+    if (result > FLB_DOWNSTREAM_EVENT_BUDGET_SIZE) {
+        cost = result / FLB_DOWNSTREAM_EVENT_BUDGET_SIZE;
+    }
+
+    if (connection->event_budget > cost) {
+        connection->event_budget -= cost;
+
+        return FLB_FALSE;
+    }
+
+    connection->event_budget = 0;
+
+    /* without a registered read event nothing would resume the coroutine */
+    if (!MK_EVENT_IS_REGISTERED((&connection->event)) ||
+        (connection->event_registration_mask & MK_EVENT_READ) == 0) {
+        return FLB_FALSE;
+    }
+
+#ifdef FLB_HAVE_TLS
+    if (connection->tls_session != NULL &&
+        flb_tls_session_pending(connection->tls_session) > 0) {
+        return FLB_FALSE;
+    }
+#endif
+
+    return FLB_TRUE;
+}
+
 static void flb_downstream_conn_async_event_loop(
     struct flb_connection *connection,
     struct flb_coro *coro)
 {
+    int result;
+
     while (FLB_TRUE) {
         connection->busy_flag = FLB_TRUE;
-        connection->event_callback(connection);
+        result = connection->event_callback(connection);
         connection->busy_flag = FLB_FALSE;
 
         if (connection->event_release_pending == FLB_TRUE) {
@@ -93,6 +148,17 @@ static void flb_downstream_conn_async_event_loop(
         }
 
         connection->coroutine = coro;
+
+        if (downstream_conn_event_budget_exhausted(connection,
+                                                   result) == FLB_TRUE) {
+            flb_coro_yield(coro, FLB_FALSE);
+
+            /* the connection can be released while the coroutine waits */
+            if (connection->fd == FLB_INVALID_SOCKET) {
+                connection->coroutine = NULL;
+                flb_downstream_conn_event_coro_terminate(coro);
+            }
+        }
     }
 }
 
@@ -1024,6 +1090,7 @@ void flb_downstream_conn_event_resume(struct flb_connection *connection)
 
     previous_coro = flb_coro_get();
     connection->event_wakeup_pending = FLB_FALSE;
+    connection->event_budget = FLB_DOWNSTREAM_EVENT_BUDGET;
 
     while (connection->event_coroutine != NULL) {
         flb_coro_resume(connection->event_coroutine);
