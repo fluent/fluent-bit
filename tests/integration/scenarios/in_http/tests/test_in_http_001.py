@@ -1,3 +1,4 @@
+import gzip
 import http.client
 import json
 import os
@@ -746,6 +747,40 @@ def test_in_http_oauth2_health_endpoint_does_not_require_token():
 
     assert result["status_code"] == 200
     assert payload["status"] == "ok"
+    assert data_storage["payloads"] == []
+
+
+@pytest.mark.parametrize("config_file,http_mode", [
+    ("in_http_oauth2.yaml", "http1.1"),
+    ("in_http_http1_cleartext.yaml", "http1.1"),
+    ("in_http_http2_cleartext.yaml", "http2-prior-knowledge"),
+])
+@pytest.mark.parametrize("body,encoding", [
+    (gzip.compress(b'{"message":"health"}' * 64), "gzip"),
+    (b"not a gzip stream", "gzip"),
+    (b'{"message":"health"}', None),
+], ids=["gzip_body", "undecodable_gzip_body", "plain_body"])
+def test_in_http_health_endpoint_rejects_request_body(config_file, http_mode, body, encoding):
+    headers = ["Content-Type: application/json"]
+    if encoding is not None:
+        headers.append(f"Content-Encoding: {encoding}")
+
+    service = Service(config_file)
+    service.start()
+    try:
+        url = f"http://localhost:{service.flb_listener_port}/health"
+        rejected = run_curl_request(url, body, method="GET", headers=headers,
+                                    http_mode=http_mode)
+        plain = run_curl_request(url, None, method="GET", http_mode=http_mode)
+    finally:
+        service.stop()
+
+    # The endpoint answers before the body is decoded, so an undecodable body
+    # gets the same response as a valid one.
+    assert rejected["status_code"] == 400
+    assert rejected["body"] == "error: health endpoint does not accept a request body\n"
+    assert plain["status_code"] == 200
+    assert json.loads(plain["body"])["status"] == "ok"
     assert data_storage["payloads"] == []
 
 
