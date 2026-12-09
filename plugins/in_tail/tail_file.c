@@ -321,10 +321,15 @@ static int tail_file_flush_encoder(struct flb_tail_file *file,
     }
 
     if (ret != 0) {
-        flb_plg_warn(ctx->ins,
-                     "failed to append records from %s, will retry",
-                     file->name);
-        return -1;
+        if (flb_input_is_threaded(ctx->ins)) {
+            flb_plg_warn(ctx->ins,
+                         "failed to append records from %s, will retry",
+                         file->name);
+            return -1;
+        }
+
+        flb_log_event_encoder_reset(encoder);
+        return 0;
     }
 
     flb_log_event_encoder_reset(encoder);
@@ -341,12 +346,17 @@ int flb_tail_file_flush_pending(struct flb_tail_file *file,
     return tail_file_flush_encoder(file, file->sl_log_event_encoder, sl_records);
 }
 
-static void tail_file_complete_pending_chunk(struct flb_tail_file *file)
+static int tail_file_complete_pending_chunk(struct flb_tail_file *file)
 {
     size_t processed_bytes;
 
     if (file->pending_processed_bytes == 0) {
-        return;
+        return 0;
+    }
+
+    if (flb_tail_file_offset_marker_matches(file) != FLB_TRUE) {
+        return flb_tail_file_reset_on_truncate(file, 0,
+                                               "tail_file_complete_pending_chunk");
     }
 
     processed_bytes = file->pending_processed_bytes;
@@ -363,6 +373,7 @@ static void tail_file_complete_pending_chunk(struct flb_tail_file *file)
     file->buf_data[file->buf_len] = '\0';
 
     update_resumable_offset_state(file);
+    return 0;
 }
 
 int flb_tail_file_reset_on_truncate(struct flb_tail_file *file,
@@ -2056,7 +2067,9 @@ int flb_tail_file_chunk(struct flb_tail_file *file)
             return FLB_TAIL_RETRY;
         }
 
-        tail_file_complete_pending_chunk(file);
+        if (tail_file_complete_pending_chunk(file) == -1) {
+            return FLB_TAIL_ERROR;
+        }
         return adjust_counters(ctx, file);
     }
 

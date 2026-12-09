@@ -522,10 +522,12 @@ int flb_tail_mult_flush(struct flb_tail_file *file, struct flb_tail_config *ctx)
                                    file->ml_log_event_encoder->output_buffer,
                                    file->ml_log_event_encoder->output_length);
         if (ret != 0) {
-            flb_plg_warn(ctx->ins,
-                         "failed to append multiline records from %s, will retry",
-                         file->name);
-            return -1;
+            if (flb_input_is_threaded(ctx->ins)) {
+                flb_plg_warn(ctx->ins,
+                             "failed to append multiline records from %s, will retry",
+                             file->name);
+                return -1;
+            }
         }
         result = 0;
     }
