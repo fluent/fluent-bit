@@ -3310,6 +3310,162 @@ void test_opentelemetry_metrics_msgpack_otlp_proto_merges_contexts()
     destroy_metrics_context_list(&contexts);
 }
 
+/*
+ * Prometheus remote write is decoded into one metric family per time series,
+ * so a chunk can carry the same metric name with different label keys. Every
+ * data point must come out with its own labels.
+ */
+void test_opentelemetry_metrics_msgpack_otlp_proto_different_label_keys()
+{
+    int ret;
+    int result;
+    int found[4];
+    size_t index;
+    size_t resource_index;
+    size_t scope_index;
+    size_t metric_index;
+    size_t point_index;
+    size_t attribute_index;
+    size_t offset;
+    size_t size_a;
+    size_t size_b;
+    size_t combined_size;
+    char labels[128];
+    char *buffer_a;
+    char *buffer_b;
+    char *combined_buffer;
+    uint64_t timestamp;
+    flb_sds_t actual;
+    struct cmt *cmt_a;
+    struct cmt *cmt_b;
+    struct cmt_gauge *gauge;
+    Opentelemetry__Proto__Collector__Metrics__V1__ExportMetricsServiceRequest *decoded;
+    Opentelemetry__Proto__Metrics__V1__ScopeMetrics *scope;
+    Opentelemetry__Proto__Metrics__V1__Metric *metric;
+    Opentelemetry__Proto__Metrics__V1__NumberDataPoint *point;
+    Opentelemetry__Proto__Common__V1__KeyValue *attribute;
+    const char *expected_labels[] = {
+        "instance=a,job=node,",
+        "instance=b,job=kube,namespace=x,",
+        "job=c,",
+        "env=prod,job=d,"
+    };
+    double expected_values[] = { 1.0, 2.0, 3.0, 4.0 };
+
+    timestamp = cfl_time_now();
+
+    cmt_a = cmt_create();
+    TEST_CHECK(cmt_a != NULL);
+    gauge = cmt_gauge_create(cmt_a, "", "", "up", "-",
+                             2, (char *[]) { "instance", "job" });
+    cmt_gauge_set(gauge, timestamp, 1.0, 2, (char *[]) { "a", "node" });
+    gauge = cmt_gauge_create(cmt_a, "", "", "up", "-",
+                             3, (char *[]) { "instance", "job", "namespace" });
+    cmt_gauge_set(gauge, timestamp, 2.0, 3, (char *[]) { "b", "kube", "x" });
+
+    cmt_b = cmt_create();
+    TEST_CHECK(cmt_b != NULL);
+    gauge = cmt_gauge_create(cmt_b, "", "", "up", "-",
+                             1, (char *[]) { "job" });
+    cmt_gauge_set(gauge, timestamp, 3.0, 1, (char *[]) { "c" });
+    /* same number of labels as the first series, different names */
+    gauge = cmt_gauge_create(cmt_b, "", "", "up", "-",
+                             2, (char *[]) { "env", "job" });
+    cmt_gauge_set(gauge, timestamp, 4.0, 2, (char *[]) { "prod", "d" });
+
+    ret = cmt_encode_msgpack_create(cmt_a, &buffer_a, &size_a);
+    TEST_CHECK(ret == 0);
+    ret = cmt_encode_msgpack_create(cmt_b, &buffer_b, &size_b);
+    TEST_CHECK(ret == 0);
+
+    combined_size = size_a + size_b;
+    combined_buffer = flb_malloc(combined_size);
+    TEST_CHECK(combined_buffer != NULL);
+    memcpy(combined_buffer, buffer_a, size_a);
+    memcpy(combined_buffer + size_a, buffer_b, size_b);
+
+    actual = flb_opentelemetry_metrics_msgpack_to_otlp_proto(combined_buffer,
+                                                             combined_size,
+                                                             &result);
+    TEST_CHECK(actual != NULL);
+    TEST_CHECK(result == FLB_OPENTELEMETRY_OTLP_PROTO_SUCCESS);
+    TEST_MSG("result=%d", result);
+
+    memset(found, 0, sizeof(found));
+
+    if (actual != NULL) {
+        decoded =
+            opentelemetry__proto__collector__metrics__v1__export_metrics_service_request__unpack(
+                NULL, flb_sds_len(actual), (uint8_t *) actual);
+        TEST_CHECK(decoded != NULL);
+
+        for (resource_index = 0;
+             decoded != NULL && resource_index < decoded->n_resource_metrics;
+             resource_index++) {
+            for (scope_index = 0;
+                 scope_index < decoded->resource_metrics[resource_index]->n_scope_metrics;
+                 scope_index++) {
+                scope = decoded->resource_metrics[resource_index]->scope_metrics[scope_index];
+
+                for (metric_index = 0; metric_index < scope->n_metrics; metric_index++) {
+                    metric = scope->metrics[metric_index];
+                    TEST_CHECK(strcmp(metric->name, "up") == 0);
+                    TEST_CHECK(metric->data_case ==
+                               OPENTELEMETRY__PROTO__METRICS__V1__METRIC__DATA_GAUGE);
+                    if (metric->data_case !=
+                        OPENTELEMETRY__PROTO__METRICS__V1__METRIC__DATA_GAUGE) {
+                        continue;
+                    }
+
+                    for (point_index = 0;
+                         point_index < metric->gauge->n_data_points;
+                         point_index++) {
+                        point = metric->gauge->data_points[point_index];
+
+                        labels[0] = '\0';
+                        offset = 0;
+                        for (attribute_index = 0;
+                             attribute_index < point->n_attributes;
+                             attribute_index++) {
+                            attribute = point->attributes[attribute_index];
+                            offset += snprintf(labels + offset,
+                                               sizeof(labels) - offset,
+                                               "%s=%s,", attribute->key,
+                                               attribute->value->string_value);
+                        }
+
+                        for (index = 0; index < 4; index++) {
+                            if (strcmp(labels, expected_labels[index]) == 0) {
+                                TEST_CHECK(point->as_double ==
+                                           expected_values[index]);
+                                found[index]++;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (decoded != NULL) {
+            opentelemetry__proto__collector__metrics__v1__export_metrics_service_request__free_unpacked(decoded,
+                                                                                                         NULL);
+        }
+        cmt_encode_opentelemetry_destroy((cfl_sds_t) actual);
+    }
+
+    for (index = 0; index < 4; index++) {
+        TEST_CHECK(found[index] == 1);
+        TEST_MSG("series %s found %d times", expected_labels[index],
+                 found[index]);
+    }
+
+    flb_free(combined_buffer);
+    cmt_encode_msgpack_destroy(buffer_a);
+    cmt_encode_msgpack_destroy(buffer_b);
+    cmt_destroy(cmt_a);
+    cmt_destroy(cmt_b);
+}
+
 void test_opentelemetry_metrics_otlp_proto_data_point_batches()
 {
     int index;
@@ -4610,6 +4766,8 @@ TEST_LIST = {
       test_opentelemetry_metrics_otlp_proto_roundtrip },
     { "opentelemetry_metrics_msgpack_otlp_proto_merges_contexts",
       test_opentelemetry_metrics_msgpack_otlp_proto_merges_contexts },
+    { "opentelemetry_metrics_msgpack_otlp_proto_different_label_keys",
+      test_opentelemetry_metrics_msgpack_otlp_proto_different_label_keys },
     { "opentelemetry_metrics_otlp_proto_data_point_batches",
       test_opentelemetry_metrics_otlp_proto_data_point_batches },
     { "opentelemetry_metrics_otlp_proto_batches_all_metric_types",
