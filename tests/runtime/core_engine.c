@@ -32,10 +32,12 @@
 
 /* Test functions*/
 void flb_test_engine_wildcard(void);
+void flb_test_engine_input_threaded_after_start(void);
 
 /* Test list */
 TEST_LIST = {
     {"wildcard",    flb_test_engine_wildcard },
+    {"input_threaded_after_start", flb_test_engine_input_threaded_after_start },
     {NULL, NULL}
 };
 
@@ -169,4 +171,56 @@ void flb_test_engine_wildcard(void)
                       checklist[i].expect);
         i++;
     }
+}
+
+/*
+ * The threading model of an input is resolved on initialization, changing
+ * the 'threaded' property of a running instance must be rejected.
+ */
+void flb_test_engine_input_threaded_after_start(void)
+{
+    int ret;
+    int in_ffd;
+    int out_ffd;
+    int64_t start;
+    flb_ctx_t *ctx;
+    char *str = (char *) "[1, {\"key\":\"value\"}]";
+    struct flb_lib_out_cb cb;
+
+    cb.cb   = callback_test;
+    cb.data = NULL;
+
+    ctx = flb_create();
+    flb_service_set(ctx, "Flush", "1", "Grace", "1", NULL);
+
+    in_ffd = flb_input(ctx, (char *) "lib", NULL);
+    TEST_CHECK(in_ffd >= 0);
+    flb_input_set(ctx, in_ffd, "tag", "test", NULL);
+
+    out_ffd = flb_output(ctx, (char *) "lib", &cb);
+    TEST_CHECK(out_ffd >= 0);
+    flb_output_set(ctx, out_ffd, "match", "test", NULL);
+
+    ret = flb_start(ctx);
+    TEST_CHECK(ret == 0);
+
+    /* a different threading model is rejected */
+    ret = flb_input_set(ctx, in_ffd, "threaded", "on", NULL);
+    TEST_CHECK(ret == -1);
+
+    /* the current value is accepted */
+    ret = flb_input_set(ctx, in_ffd, "threaded", "off", NULL);
+    TEST_CHECK(ret == 0);
+
+    /* the instance keeps working */
+    set_result(0);
+    flb_lib_push(ctx, in_ffd, str, strlen(str));
+    start = time_in_ms();
+    while (get_result() == 0 && (time_in_ms() - start < MAX_WAIT_TIME)) {
+        usleep(10);
+    }
+    TEST_CHECK(get_result() > 0);
+
+    flb_stop(ctx);
+    flb_destroy(ctx);
 }
