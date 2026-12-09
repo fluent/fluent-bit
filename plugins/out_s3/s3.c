@@ -5313,6 +5313,50 @@ static int s3_uploader_timer_create(struct flb_s3 *ctx)
     return ret;
 }
 
+/* Initial size to render a log_key value as JSON, it grows when needed */
+#define S3_LOG_KEY_JSON_SIZE 256
+
+/*
+ * Append the log_key value and a line break to the buffer, growing it when
+ * needed. Strings are copied as they are because converting them to JSON
+ * would double escape nested JSON; any other type is rendered as JSON.
+ *
+ * Returns 0 on success, -1 on a memory allocation failure and -2 if the value
+ * could not be rendered (the buffer is left untouched).
+ */
+static int s3_log_key_value_append(flb_sds_t *buf, const msgpack_object *val,
+                                   int escape_unicode)
+{
+    int ret;
+    char *json;
+
+    if (val->type == MSGPACK_OBJECT_BIN) {
+        ret = flb_sds_cat_safe(buf, val->via.bin.ptr, val->via.bin.size);
+    }
+    else if (val->type == MSGPACK_OBJECT_STR) {
+        ret = flb_sds_cat_safe(buf, val->via.str.ptr, val->via.str.size);
+    }
+    else {
+        errno = 0;
+        json = flb_msgpack_to_json_str(S3_LOG_KEY_JSON_SIZE, val, escape_unicode);
+        if (json == NULL) {
+            /* Only an invalid value can be skipped, the rest is out of memory */
+            if (errno == EINVAL) {
+                return -2;
+            }
+            return -1;
+        }
+        ret = flb_sds_cat_safe(buf, json, strlen(json));
+        flb_free(json);
+    }
+
+    if (ret != 0) {
+        return -1;
+    }
+
+    return flb_sds_cat_safe(buf, "\n", 1);
+}
+
 static flb_sds_t flb_pack_msgpack_extract_log_key(void *out_context, const char *data,
                                                   uint64_t bytes, struct flb_config *config)
 {
@@ -5322,14 +5366,12 @@ static flb_sds_t flb_pack_msgpack_extract_log_key(void *out_context, const char 
     int check = FLB_FALSE;
     int found = FLB_FALSE;
     int log_key_missing = 0;
+    int log_key_failed = 0;
     int ret;
     int alloc_error = 0;
     struct flb_s3 *ctx = out_context;
-    char *val_buf;
     char *key_str = NULL;
     size_t key_str_size = 0;
-    size_t msgpack_size = bytes + bytes / 4;
-    size_t val_offset = 0;
     flb_sds_t out_buf;
     msgpack_object map;
     msgpack_object key;
@@ -5343,9 +5385,13 @@ static flb_sds_t flb_pack_msgpack_extract_log_key(void *out_context, const char 
         return NULL;
     }
 
-    /* Allocate buffer to store log_key contents */
-    val_buf = flb_calloc(1, msgpack_size);
-    if (val_buf == NULL) {
+    /*
+     * Allocate buffer to store log_key contents. The size is only a starting
+     * point: values rendered as JSON can be larger than their MessagePack
+     * form, so the buffer grows as values are appended.
+     */
+    out_buf = flb_sds_create_size(bytes + bytes / 4);
+    if (out_buf == NULL) {
         flb_plg_error(ctx->ins, "Could not allocate enough "
                       "memory to read record");
         flb_errno();
@@ -5358,7 +5404,7 @@ static flb_sds_t flb_pack_msgpack_extract_log_key(void *out_context, const char 
         flb_plg_error(ctx->ins,
                       "Log event decoder initialization error : %d", ret);
 
-        flb_free(val_buf);
+        flb_sds_destroy(out_buf);
 
         return NULL;
     }
@@ -5403,33 +5449,13 @@ static flb_sds_t flb_pack_msgpack_extract_log_key(void *out_context, const char 
                     strncmp(ctx->log_key, key_str, key_str_size) == 0) {
                     found = FLB_TRUE;
 
-                    /*
-                     * Copy contents of value into buffer. Necessary to copy
-                     * strings because flb_msgpack_to_json does not handle nested
-                     * JSON gracefully and double escapes them.
-                     */
-                    if (val.type == MSGPACK_OBJECT_BIN) {
-                        memcpy(val_buf + val_offset, val.via.bin.ptr, val.via.bin.size);
-                        val_offset += val.via.bin.size;
-                        val_buf[val_offset] = '\n';
-                        val_offset++;
-                    }
-                    else if (val.type == MSGPACK_OBJECT_STR) {
-                        memcpy(val_buf + val_offset, val.via.str.ptr, val.via.str.size);
-                        val_offset += val.via.str.size;
-                        val_buf[val_offset] = '\n';
-                        val_offset++;
-                    }
-                    else {
-                        ret = flb_msgpack_to_json(val_buf + val_offset,
-                                                  msgpack_size - val_offset, &val,
+                    ret = s3_log_key_value_append(&out_buf, &val,
                                                   config->json_escape_unicode);
-                        if (ret < 0) {
-                            break;
-                        }
-                        val_offset += ret;
-                        val_buf[val_offset] = '\n';
-                        val_offset++;
+                    if (ret == -2) {
+                        log_key_failed++;
+                    }
+                    else if (ret != 0) {
+                        alloc_error = 1;
                     }
                     /* Exit early once log_key has been found for current record */
                     break;
@@ -5449,22 +5475,25 @@ static flb_sds_t flb_pack_msgpack_extract_log_key(void *out_context, const char 
                       ctx->log_key, log_key_missing);
     }
 
+    if (log_key_failed > 0) {
+        flb_plg_error(ctx->ins, "Could not convert log_key '%s' to JSON in %d records",
+                      ctx->log_key, log_key_failed);
+    }
+
     flb_log_event_decoder_destroy(&log_decoder);
 
-    /* If nothing was read, destroy buffer */
-    if (val_offset == 0) {
-        flb_free(val_buf);
+    /* Do not deliver a partial payload if the buffer could not grow */
+    if (alloc_error) {
+        flb_plg_error(ctx->ins, "Error growing buffer to store log_key contents.");
+        flb_sds_destroy(out_buf);
         return NULL;
     }
-    val_buf[val_offset] = '\0';
 
-    /* Create output buffer to store contents */
-    out_buf = flb_sds_create(val_buf);
-    if (out_buf == NULL) {
-        flb_plg_error(ctx->ins, "Error creating buffer to store log_key contents.");
-        flb_errno();
+    /* If nothing was read, destroy buffer */
+    if (flb_sds_len(out_buf) == 0) {
+        flb_sds_destroy(out_buf);
+        return NULL;
     }
-    flb_free(val_buf);
 
     return out_buf;
 }
