@@ -3275,7 +3275,7 @@ static struct flb_config_map config_map[] = {
     // set in flb_bigquery_oauth_credentials
     {
       FLB_CONFIG_MAP_STR, "service_account_secret", (char *)NULL,
-      0, FLB_TRUE, offsetof(struct flb_stackdriver, private_key),
+      FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_stackdriver, private_key),
       "Set the service account secret"
     },
     {
