@@ -111,9 +111,10 @@ struct flb_out_udp *flb_udp_conf_create(struct flb_output_instance *ins,
                                                    ins->net_setup.source_address);
 
     if (ctx->endpoint_descriptor < 0) {
-        flb_udp_conf_destroy(ctx);
+        /* report the problem before the context is released */
+        flb_plg_error(ins, "Error creating upstream socket");
 
-        flb_plg_error(ctx->ins, "Error creating upstream socket");
+        flb_udp_conf_destroy(ctx);
 
         ctx = NULL;
     }
