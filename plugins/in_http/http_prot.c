@@ -886,6 +886,23 @@ static int process_payload_ng(flb_sds_t tag,
     return ret;
 }
 
+static int request_has_body(struct flb_http_request *request)
+{
+    if (request->body != NULL && cfl_sds_len(request->body) > 0) {
+        return FLB_TRUE;
+    }
+
+    if (request->content_length > 0) {
+        return FLB_TRUE;
+    }
+
+    if (flb_http_request_get_header(request, "content-encoding") != NULL) {
+        return FLB_TRUE;
+    }
+
+    return FLB_FALSE;
+}
+
 int http_prot_authorize_ng(struct flb_http_request *request,
                             struct flb_http_response *response)
 {
@@ -897,6 +914,16 @@ int http_prot_authorize_ng(struct flb_http_request *request,
     ctx = (struct flb_http *) response->stream->user_data;
     if (ctx->enable_health_endpoint == FLB_TRUE && request->method == HTTP_METHOD_GET &&
         request->path != NULL && strcmp(request->path, "/health") == 0) {
+        /*
+         * The health endpoint takes no input: answer here, before the server
+         * decodes the request body, when the request carries one.
+         */
+        if (request_has_body(request)) {
+            send_response_ng(response, 400,
+                             "error: health endpoint does not accept a request body\n");
+            return -1;
+        }
+
         return 0;
     }
 
