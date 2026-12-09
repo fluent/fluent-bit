@@ -622,6 +622,49 @@ static void test_parsers_and_multiline_parsers()
     flb_cf_destroy(cf);
 }
 
+static void test_env_list()
+{
+    int count = 0;
+    struct mk_list *head;
+    struct flb_cf *cf;
+    struct flb_cf_env_var *ev;
+
+    /* an entry that fails in the middle of its mapping */
+    cf = flb_cf_yaml_create(NULL, FLB_TESTS_CONF_PATH "/env_list_nested_value.yaml",
+                            NULL, 0);
+    TEST_CHECK(cf == NULL);
+    if (cf != NULL) {
+        flb_cf_destroy(cf);
+    }
+
+    /* a repeated key replaces the previous value */
+    cf = flb_cf_yaml_create(NULL, FLB_TESTS_CONF_PATH "/env_list_repeated_keys.yaml",
+                            NULL, 0);
+    if (!TEST_CHECK(cf != NULL)) {
+        return;
+    }
+
+    mk_list_foreach(head, &cf->env) {
+        ev = mk_list_entry(head, struct flb_cf_env_var, _head);
+        if (!TEST_CHECK(ev->name != NULL && ev->value != NULL)) {
+            continue;
+        }
+
+        if (count == 0) {
+            TEST_CHECK(strcmp(ev->name, "second") == 0);
+            TEST_CHECK(strcmp(ev->value, "b") == 0);
+        }
+        else {
+            TEST_CHECK(strcmp(ev->name, "third") == 0);
+            TEST_CHECK(strcmp(ev->value, "c") == 0);
+        }
+        count++;
+    }
+    TEST_CHECK(count == 2);
+
+    flb_cf_destroy(cf);
+}
+
 static void test_stream_processor()
 {
     int idx = 0;
@@ -1362,6 +1405,7 @@ TEST_LIST = {
 #endif
     { "basic"    , test_basic},
     { "customs section", test_customs_section},
+    { "env_list", test_env_list},
     { "broken_plugin_variant_yaml", test_broken_plugin_variant_yaml},
     { "slist odd", test_slist_odd},
     { "slist even", test_slist_even},
