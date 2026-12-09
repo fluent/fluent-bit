@@ -3201,10 +3201,210 @@ static void flb_test_file_name_truncated(void)
 }
 #endif
 
+struct tail_retry_test_state {
+    pthread_mutex_t lock;
+    int stalled;
+    int count;
+    int duplicates;
+    int out_of_order;
+    int expected_total;
+    int seen[100];
+};
+
+static int cb_tail_retry_stall_once(void *record, size_t size, void *data)
+{
+    struct tail_retry_test_state *state = data;
+    msgpack_unpacked result;
+    msgpack_object map;
+    msgpack_object_kv *kv;
+    int do_stall = FLB_FALSE;
+    int line_no;
+    size_t off = 0;
+    int i;
+    char buf[32];
+    size_t copy_len;
+
+    pthread_mutex_lock(&state->lock);
+    if (!state->stalled) {
+        state->stalled = FLB_TRUE;
+        do_stall = FLB_TRUE;
+    }
+    pthread_mutex_unlock(&state->lock);
+
+    if (do_stall) {
+        /*
+         * Block the engine thread long enough for two stat/inotify reads
+         * and the ring-buffer retry budget (10 x 100ms) to exhaust.
+         */
+        flb_time_msleep(2200);
+    }
+
+    msgpack_unpacked_init(&result);
+    while (msgpack_unpack_next(&result, record, size, &off) == MSGPACK_UNPACK_SUCCESS) {
+        if (result.data.type != MSGPACK_OBJECT_ARRAY ||
+            result.data.via.array.size < 2 ||
+            result.data.via.array.ptr[1].type != MSGPACK_OBJECT_MAP) {
+            continue;
+        }
+        map = result.data.via.array.ptr[1];
+        for (i = 0; i < map.via.map.size; i++) {
+            kv = &map.via.map.ptr[i];
+            if (kv->key.type == MSGPACK_OBJECT_STR &&
+                kv->key.via.str.size == 3 &&
+                memcmp(kv->key.via.str.ptr, "log", 3) == 0 &&
+                kv->val.type == MSGPACK_OBJECT_STR) {
+                copy_len = kv->val.via.str.size < sizeof(buf) - 1 ?
+                           kv->val.via.str.size : sizeof(buf) - 1;
+                memcpy(buf, kv->val.via.str.ptr, copy_len);
+                buf[copy_len] = '\0';
+                line_no = -1;
+                if (sscanf(buf, "line-%d ", &line_no) == 1 &&
+                    line_no >= 0 && line_no < state->expected_total) {
+                    pthread_mutex_lock(&state->lock);
+                    if (state->seen[line_no]) {
+                        state->duplicates++;
+                    }
+                    else {
+                        state->seen[line_no] = 1;
+                    }
+                    if (line_no != state->count) {
+                        state->out_of_order++;
+                    }
+                    state->count++;
+                    pthread_mutex_unlock(&state->lock);
+                }
+            }
+        }
+    }
+    msgpack_unpacked_destroy(&result);
+
+    flb_free(record);
+    return 0;
+}
+
+void flb_test_in_tail_threaded_ring_buffer_retry(void)
+{
+    int ret;
+    int i;
+    int elapsed;
+    int count;
+    int duplicates;
+    int out_of_order;
+    double retry_failures = 0;
+    struct mk_list *head;
+    struct flb_input_instance *ins;
+    struct flb_lib_out_cb cb_data;
+    struct test_tail_ctx *ctx;
+    struct tail_retry_test_state state;
+    char *file[] = {"tail_threaded_ring_buffer_retry.log"};
+    char line[160];
+    size_t len;
+
+    memset(&state, 0, sizeof(state));
+    pthread_mutex_init(&state.lock, NULL);
+    state.expected_total = 100;
+
+    cb_data.cb = cb_tail_retry_stall_once;
+    cb_data.data = &state;
+
+    ctx = test_tail_ctx_create(&cb_data, &file[0], 1, FLB_TRUE);
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("test_tail_ctx_create failed");
+        pthread_mutex_destroy(&state.lock);
+        return;
+    }
+
+    /* Write a single trigger line so out_lib stalls the engine thread first. */
+    ret = write(ctx->fds[0], "trigger\n", 8);
+    TEST_CHECK(ret == 8);
+    fsync(ctx->fds[0]);
+
+    ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                        "path", file[0],
+                        "read_from_head", "true",
+                        "buffer_chunk_size", "1k",
+                        "buffer_max_size", "4k",
+                        "watcher_interval", "1",
+                        "progress_check_interval", "1",
+                        "threaded", "true",
+                        "thread.ring_buffer.capacity", "2",
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "match", "*",
+                         "workers", "0",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(ctx->flb);
+    TEST_CHECK(ret == 0);
+
+    for (elapsed = 0; elapsed < 5000; elapsed += 20) {
+        pthread_mutex_lock(&state.lock);
+        i = state.stalled;
+        pthread_mutex_unlock(&state.lock);
+        if (i) {
+            break;
+        }
+        flb_time_msleep(20);
+    }
+    TEST_CHECK(elapsed < 5000);
+
+    for (i = 0; i < state.expected_total; i++) {
+        len = (size_t) snprintf(line, sizeof(line),
+                                "line-%04d %0120d\n", i, i);
+        ret = write(ctx->fds[0], line, (unsigned int) len);
+        TEST_CHECK(ret == (int) len);
+        if (i == 19 || i == 39) {
+            /* Separate writes trigger stat's 250ms watcher while engine is stalled. */
+            fsync(ctx->fds[0]);
+            flb_time_msleep(300);
+        }
+    }
+    fsync(ctx->fds[0]);
+
+    for (elapsed = 0; elapsed < 15000; elapsed += 100) {
+        pthread_mutex_lock(&state.lock);
+        count = state.count;
+        pthread_mutex_unlock(&state.lock);
+        if (count >= state.expected_total) {
+            break;
+        }
+        flb_time_msleep(100);
+    }
+
+    /* Give a short window to catch any unexpected duplicate delivery. */
+    flb_time_msleep(500);
+
+    head = ctx->flb->config->inputs.next;
+    ins = mk_list_entry(head, struct flb_input_instance, _head);
+    cmt_counter_get_val(ins->cmt_ring_buffer_retry_failures,
+                        1, (char *[]) {(char *) flb_input_name(ins)},
+                        &retry_failures);
+
+    pthread_mutex_lock(&state.lock);
+    count = state.count;
+    duplicates = state.duplicates;
+    out_of_order = state.out_of_order;
+    pthread_mutex_unlock(&state.lock);
+
+    TEST_CHECK_(retry_failures >= 1.0,
+                "expected ring buffer retry failure, got %.0f", retry_failures);
+    TEST_CHECK_(count == state.expected_total,
+                "expected %d records, got %d", state.expected_total, count);
+    TEST_CHECK_(duplicates == 0, "unexpected duplicates: %d", duplicates);
+    TEST_CHECK_(out_of_order == 0, "unexpected out-of-order records: %d", out_of_order);
+
+    test_tail_ctx_destroy(ctx);
+    pthread_mutex_destroy(&state.lock);
+}
+
 TEST_LIST = {
 #ifdef __linux__
     {"file_name_truncated", flb_test_file_name_truncated},
 #endif
+    {"threaded_ring_buffer_retry", flb_test_in_tail_threaded_ring_buffer_retry},
     {"issue_3943", flb_test_in_tail_issue_3943},
     /* Properties */
     {"skip_long_lines", flb_test_in_tail_skip_long_lines},
