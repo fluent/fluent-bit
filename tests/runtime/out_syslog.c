@@ -1862,6 +1862,36 @@ void flb_test_sd_preset_rfc5424_fallback()
                              expected, sizeof(expected) - 1);
 }
 
+/*
+ * A float that needs more room than the formatter scratch buffer in fixed
+ * notation: 1e300 takes 308 characters with "%f".
+ */
+void flb_test_large_float_message_rfc5424()
+{
+    static const char input[] = "[1, {\"msg\": 1e300}]";
+    static const char expected[] =
+        "<14>1 1970-01-01T00:00:01.000000Z - - - - - "
+        UTF8_BOM "1.0000000000000001e+300";
+
+    run_exact_formatter_test(input, "udp", "rfc5424", NULL, NULL, NULL,
+                             NULL, NULL,
+                             expected, sizeof(expected) - 1);
+}
+
+void flb_test_large_float_sd_rfc5424()
+{
+    static const char input[] =
+        "[1, {\"msg\":\"hello\", \"sd_key\": {\"big\": 1e300, \"small\": 1.5}}]";
+    static const char expected[] =
+        "<14>1 1970-01-01T00:00:01.000000Z - - - - "
+        "[sd_key big=\"1.0000000000000001e+300\" small=\"1.500000\"] "
+        UTF8_BOM "hello";
+
+    run_exact_formatter_test(input, "udp", "rfc5424", NULL, NULL, "sd_key",
+                             NULL, NULL,
+                             expected, sizeof(expected) - 1);
+}
+
 void flb_test_sd_record_precedes_preset_rfc5424()
 {
     static const char input[] =
@@ -2086,6 +2116,8 @@ TEST_LIST = {
     {"octet_counting_datagram_modes_rejected",
      flb_test_octet_counting_datagram_modes_rejected},
     {"sd_preset_rfc5424_fallback", flb_test_sd_preset_rfc5424_fallback},
+    {"large_float_message_rfc5424", flb_test_large_float_message_rfc5424},
+    {"large_float_sd_rfc5424", flb_test_large_float_sd_rfc5424},
     {"sd_record_precedes_preset_rfc5424",
      flb_test_sd_record_precedes_preset_rfc5424},
     {"sd_preset_ignored_rfc3164", flb_test_sd_preset_ignored_rfc3164},
