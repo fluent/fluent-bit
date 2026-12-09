@@ -349,23 +349,42 @@ int flb_tail_file_flush_pending(struct flb_tail_file *file,
 static int tail_file_complete_pending_chunk(struct flb_tail_file *file)
 {
     size_t processed_bytes;
+    size_t window;
+    size_t marker_size;
+    uint64_t marker;
 
     if (file->pending_processed_bytes == 0) {
         return 0;
     }
 
-    if (file->decompression_context == NULL &&
-        flb_tail_file_offset_marker_matches(file) != FLB_TRUE) {
-        return flb_tail_file_reset_on_truncate(file, 0,
-                                               "tail_file_complete_pending_chunk");
-    }
-
     processed_bytes = file->pending_processed_bytes;
-    file->pending_processed_bytes = 0;
-
     if (processed_bytes > file->buf_len) {
         processed_bytes = file->buf_len;
     }
+
+    if (file->decompression_context == NULL) {
+        if (flb_tail_file_offset_marker_matches(file) != FLB_TRUE) {
+            return flb_tail_file_reset_on_truncate(file, 0,
+                                                   "tail_file_complete_pending_chunk");
+        }
+
+        if (file->db_offset_marker_size == 0 &&
+            flb_tail_file_db_offset(file) == 0 &&
+            processed_bytes > 0) {
+            window = processed_bytes > FLB_TAIL_DB_OFFSET_MARKER_SIZE ?
+                     FLB_TAIL_DB_OFFSET_MARKER_SIZE : processed_bytes;
+            if (compute_offset_marker(file, (int64_t) processed_bytes,
+                                      &marker, &marker_size) != 0 ||
+                marker_size != window ||
+                marker != cfl_hash_64bits(file->buf_data + processed_bytes - window,
+                                          window)) {
+                return flb_tail_file_reset_on_truncate(file, 0,
+                                                       "tail_file_complete_pending_chunk");
+            }
+        }
+    }
+
+    file->pending_processed_bytes = 0;
 
     file->stream_offset += processed_bytes;
     file->last_processed_bytes = 0;
