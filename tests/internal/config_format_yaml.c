@@ -40,6 +40,8 @@
 #define FLB_008 FLB_TESTS_CONF_PATH "/other_with_nested_map.yaml"
 #define FLB_009 FLB_TESTS_CONF_PATH "/extensions.yaml"
 
+#define INCLUDE_PATTERN_YAML "fluentbit_yaml_include_pattern.yaml"
+
 #define FLB_000_WIN FLB_TESTS_CONF_PATH "\\fluent-bit-windows.yaml"
 #define FLB_BROKEN_PLUGIN_VARIANT FLB_TESTS_CONF_PATH "/broken_plugin_variant.yaml"
 #define FLB_CLUSTERFUZZ_VARIANT_MISSING_KEY FLB_TESTS_CONF_PATH "/clusterfuzz_variant_missing_key.yaml"
@@ -953,6 +955,59 @@ static void test_extensions_section()
     flb_cf_destroy(cf);
 }
 
+static void test_include_glob()
+{
+    int i;
+    FILE *fp;
+    struct flb_cf *cf;
+
+    /* the pattern has repeated separators */
+    cf = flb_cf_yaml_create(NULL, FLB_TESTS_CONF_PATH "/include_glob.yaml", NULL, 0);
+    if (TEST_CHECK(cf != NULL)) {
+        TEST_CHECK(mk_list_size(&cf->inputs) == 1);
+        TEST_CHECK(mk_list_size(&cf->outputs) == 1);
+        flb_cf_destroy(cf);
+    }
+
+    /* a relative pattern within the limits that matches nothing is optional */
+    cf = flb_cf_yaml_create(NULL, FLB_TESTS_CONF_PATH "/include_glob_optional.yaml",
+                            NULL, 0);
+    TEST_CHECK(cf != NULL);
+    if (cf != NULL) {
+        flb_cf_destroy(cf);
+    }
+
+    /* too many path components with wildcards */
+    cf = flb_cf_yaml_create(NULL, FLB_TESTS_CONF_PATH "/include_glob_wildcards.yaml",
+                            NULL, 0);
+    TEST_CHECK(cf == NULL);
+    if (cf != NULL) {
+        flb_cf_destroy(cf);
+    }
+
+    /* a long run of separators must not reach the pattern expansion */
+    fp = fopen(INCLUDE_PATTERN_YAML, "w");
+    if (!TEST_CHECK(fp != NULL)) {
+        return;
+    }
+    fprintf(fp, "includes:\n  - '%s/include_glob/*.yaml", FLB_TESTS_CONF_PATH);
+    for (i = 0; i < 8192; i++) {
+        fputc('/', fp);
+    }
+    fprintf(fp, "'\n");
+    fclose(fp);
+
+    cf = flb_cf_yaml_create(NULL, INCLUDE_PATTERN_YAML, NULL, 0);
+#ifndef FLB_SYSTEM_WINDOWS
+    /* the collapsed pattern has a trailing separator and matches no file */
+    TEST_CHECK(cf == NULL);
+#endif
+    if (cf != NULL) {
+        flb_cf_destroy(cf);
+    }
+    remove(INCLUDE_PATTERN_YAML);
+}
+
 static void test_other_nested_map_rejected()
 {
     struct flb_cf *cf;
@@ -1280,6 +1335,7 @@ TEST_LIST = {
     { "composition_entry_stream", test_composition_entry_stream},
     { "composition_include_order", test_composition_include_order},
     { "composition_errors", test_composition_errors},
+    { "include_glob", test_include_glob},
 #ifdef FLB_SYSTEM_WINDOWS
     { "include_hardlink_cycle", test_include_hardlink_cycle},
 #endif
