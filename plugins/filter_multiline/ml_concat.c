@@ -373,6 +373,64 @@ int ml_split_message_packer_write(struct split_message_packer *packer,
     return 0;
 }
 
+/*
+ * Check if appending the content of this record would make the buffered
+ * content of the packer larger than 'limit'. A packer with no content
+ * always accepts the record, so a single fragment larger than the limit
+ * is still processed.
+ */
+int ml_split_message_packer_exceeds(struct split_message_packer *packer,
+                                    msgpack_object *map,
+                                    char *multiline_key_content,
+                                    size_t limit)
+{
+    size_t buf_size;
+    size_t val_str_size;
+    msgpack_object_kv *kv;
+
+    if (limit == 0) {
+        return FLB_FALSE;
+    }
+
+    buf_size = flb_sds_len(packer->buf);
+    if (buf_size == 0) {
+        return FLB_FALSE;
+    }
+
+    kv = ml_get_key(map, multiline_key_content);
+    if (kv == NULL) {
+        return FLB_FALSE;
+    }
+
+    if (kv->val.type == MSGPACK_OBJECT_BIN) {
+        val_str_size = kv->val.via.bin.size;
+    }
+    else if (kv->val.type == MSGPACK_OBJECT_STR) {
+        val_str_size = kv->val.via.str.size;
+    }
+    else {
+        return FLB_FALSE;
+    }
+
+    if (buf_size >= limit || val_str_size > limit - buf_size) {
+        return FLB_TRUE;
+    }
+
+    return FLB_FALSE;
+}
+
+/*
+ * Mark the record of the packer as truncated, using the same metadata key
+ * as the multiline core. It must be called before the record is completed.
+ */
+void ml_split_message_packer_truncated(struct split_message_packer *packer)
+{
+    flb_log_event_encoder_append_metadata_values(
+        &packer->log_encoder,
+        FLB_LOG_EVENT_CSTRING_VALUE("multiline_truncated"),
+        FLB_LOG_EVENT_BOOLEAN_VALUE(FLB_TRUE));
+}
+
 void ml_split_message_packer_complete(struct split_message_packer *packer)
 {
     flb_log_event_encoder_append_body_string(&packer->log_encoder,
