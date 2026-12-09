@@ -251,10 +251,17 @@ static int cb_serial_collect(struct flb_input_instance *in,
                 break;
             }
             else if (ret == FLB_ERR_JSON_INVAL) {
+                /*
+                 * The buffered data cannot be converted: discard it, otherwise
+                 * it stays at the beginning of the buffer and every later
+                 * conversion fails on the same bytes.
+                 */
                 flb_debug("[in_serial] invalid JSON message, skipping");
                 flb_pack_state_reset(&ctx->pack_state);
                 flb_pack_state_init(&ctx->pack_state);
                 ctx->pack_state.multiple = FLB_TRUE;
+                ctx->buf_len = 0;
+                ctx->buf_data[0] = '\0';
 
                 ret = -1;
 
