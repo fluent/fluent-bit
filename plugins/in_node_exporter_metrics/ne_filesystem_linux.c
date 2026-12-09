@@ -110,6 +110,11 @@ static cfl_sds_t greedy_read_file(char *path)
     }
     while (read_size > 0);
 
+    /* fread() returns 0 on a read error as well as at the end of file */
+    if (ferror(file_handle)) {
+        cfl_sds_set_len(contents, 0);
+    }
+
     fclose(file_handle);
 
     if (cfl_sds_len(contents) == 0) {
