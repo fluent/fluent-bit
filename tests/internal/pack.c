@@ -1494,6 +1494,165 @@ void test_json_pack_token_count_overflow()
     flb_pack_state_reset(&state);
 }
 
+/* Build a flat JSON array with 'entries' numeric elements: [1,1,...,1] */
+static char *json_flat_array_create(int entries, size_t *out_len)
+{
+    int i;
+    char *json;
+    size_t len;
+
+    len = ((size_t) entries * 2) + 1;
+    json = flb_malloc(len + 1);
+    if (!json) {
+        flb_errno();
+        return NULL;
+    }
+
+    json[0] = '[';
+    for (i = 0; i < entries; i++) {
+        json[(i * 2) + 1] = '1';
+        json[(i * 2) + 2] = ',';
+    }
+    json[len - 1] = ']';
+    json[len] = '\0';
+
+    *out_len = len;
+    return json;
+}
+
+/* The tokens array capacity doubles, it does not grow by a fixed step */
+void test_json_tokenise_growth()
+{
+    int ret;
+    int entries = 100000;
+    char *json;
+    size_t len;
+    struct flb_pack_state state;
+
+    json = json_flat_array_create(entries, &len);
+    if (!TEST_CHECK(json != NULL)) {
+        return;
+    }
+
+    ret = flb_pack_state_init(&state);
+    if (!TEST_CHECK(ret == 0)) {
+        flb_free(json);
+        return;
+    }
+    TEST_CHECK(state.tokens_size == 256);
+    TEST_CHECK(state.tokens_max == FLB_PACK_JSON_TOKENS_MAX);
+
+    ret = flb_json_tokenise(json, len, &state);
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(state.tokens_count == entries + 1);
+
+    /* 256 doubled nine times is the first capacity that fits 100001 tokens */
+    TEST_CHECK(state.tokens_size == 131072);
+    TEST_MSG("tokens_size=%d", state.tokens_size);
+
+    flb_pack_state_reset(&state);
+    flb_free(json);
+}
+
+/* The tokens array never grows above the limit set in the state */
+void test_json_tokenise_limit()
+{
+    int ret;
+    int size;
+    char *json;
+    char *out;
+    size_t len;
+    struct flb_pack_state state;
+
+    /* 1000 elements plus the array are 1001 tokens */
+    json = json_flat_array_create(1000, &len);
+    if (!TEST_CHECK(json != NULL)) {
+        return;
+    }
+
+    /* limit below the required tokens: the last step is clamped to it */
+    ret = flb_pack_state_init(&state);
+    if (!TEST_CHECK(ret == 0)) {
+        flb_free(json);
+        return;
+    }
+    state.tokens_max = 1000;
+
+    ret = flb_json_tokenise(json, len, &state);
+    TEST_CHECK(ret == FLB_ERR_JSON_INVAL);
+    TEST_CHECK(state.tokens_size == 1000);
+    TEST_MSG("ret=%d tokens_size=%d", ret, state.tokens_size);
+    flb_pack_state_reset(&state);
+
+    /* the same limit is reported by the stateful packer */
+    ret = flb_pack_state_init(&state);
+    if (!TEST_CHECK(ret == 0)) {
+        flb_free(json);
+        return;
+    }
+    state.tokens_max = 1000;
+
+    ret = flb_pack_json_state(json, len, &out, &size, &state);
+    TEST_CHECK(ret == FLB_ERR_JSON_INVAL);
+    if (ret == 0) {
+        flb_free(out);
+    }
+    flb_pack_state_reset(&state);
+
+    /* limit that matches the required tokens */
+    ret = flb_pack_state_init(&state);
+    if (!TEST_CHECK(ret == 0)) {
+        flb_free(json);
+        return;
+    }
+    state.tokens_max = 1001;
+
+    ret = flb_json_tokenise(json, len, &state);
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(state.tokens_count == 1001);
+    TEST_CHECK(state.tokens_size == 1001);
+    flb_pack_state_reset(&state);
+
+    /* limit below the initial capacity: [1,1] needs three tokens */
+    ret = flb_pack_state_init(&state);
+    if (!TEST_CHECK(ret == 0)) {
+        flb_free(json);
+        return;
+    }
+    state.tokens_max = 2;
+
+    ret = flb_json_tokenise("[1,1]", 5, &state);
+    TEST_CHECK(ret == FLB_ERR_JSON_INVAL);
+    flb_pack_state_reset(&state);
+
+    ret = flb_pack_state_init(&state);
+    if (!TEST_CHECK(ret == 0)) {
+        flb_free(json);
+        return;
+    }
+    state.tokens_max = 3;
+
+    ret = flb_json_tokenise("[1,1]", 5, &state);
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(state.tokens_count == 3);
+    flb_pack_state_reset(&state);
+
+    /* an unset limit falls back to the default */
+    ret = flb_pack_state_init(&state);
+    if (!TEST_CHECK(ret == 0)) {
+        flb_free(json);
+        return;
+    }
+    state.tokens_max = 0;
+
+    ret = flb_json_tokenise(json, len, &state);
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(state.tokens_count == 1001);
+    TEST_CHECK(state.tokens_size == 1024);
+    flb_pack_state_reset(&state);
+
+    flb_free(json);
+}
 
 void test_json_pack_buffer_capacity(void)
 {
@@ -1922,5 +2081,7 @@ TEST_LIST = {
     { "json_pack_surrogate_pairs", test_json_pack_surrogate_pairs},
     { "json_pack_surrogate_pairs_with_replacement", test_json_pack_surrogate_pairs_with_replacement},
     { "json_pack_token_count_overflow", test_json_pack_token_count_overflow},
+    { "json_tokenise_growth", test_json_tokenise_growth},
+    { "json_tokenise_limit", test_json_tokenise_limit},
     { 0 }
 };
