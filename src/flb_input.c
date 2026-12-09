@@ -425,6 +425,8 @@ struct flb_input_instance *flb_input_new(struct flb_config *config,
 
         instance->ch_events[0] = FLB_UNINITIALIZED_SOCKET;
         instance->ch_events[1] = FLB_UNINITIALIZED_SOCKET;
+        instance->channel[0] = FLB_UNINITIALIZED_SOCKET;
+        instance->channel[1] = FLB_UNINITIALIZED_SOCKET;
 
         instance->http_server_config = flb_calloc(1, sizeof(struct flb_http_server_config));
         if (!instance->http_server_config) {
@@ -1380,6 +1382,12 @@ void flb_input_instance_destroy(struct flb_input_instance *ins)
         flb_input_collector_destroy(collector);
     }
 
+    /*
+     * Data channel: released once its collector is out of the event loop.
+     * The instance is unlinked below, so no later lookup can reach it.
+     */
+    flb_input_channel_destroy(ins);
+
     pthread_mutex_destroy(&ins->ingress_queue_lock);
     pthread_cond_destroy(&ins->ingress_queue_space_available);
 
@@ -2299,9 +2307,42 @@ void flb_input_set_context(struct flb_input_instance *in, void *context)
     in->context = context;
 }
 
+/*
+ * Create the data channel of an instance. The channel belongs to the instance:
+ * it is released by flb_input_instance_destroy(), which covers both a normal
+ * exit and an instance that is discarded because its initialization failed.
+ */
 int flb_input_channel_init(struct flb_input_instance *in)
 {
-    return flb_pipe_create(in->channel);
+    int ret;
+
+    if (in->channel[0] != FLB_UNINITIALIZED_SOCKET ||
+        in->channel[1] != FLB_UNINITIALIZED_SOCKET) {
+        return -1;
+    }
+
+    ret = flb_pipe_create(in->channel);
+    if (ret == -1) {
+        in->channel[0] = FLB_UNINITIALIZED_SOCKET;
+        in->channel[1] = FLB_UNINITIALIZED_SOCKET;
+        return -1;
+    }
+
+    return 0;
+}
+
+/* Close both ends of the data channel, it is safe to call it more than once */
+void flb_input_channel_destroy(struct flb_input_instance *in)
+{
+    if (in->channel[0] != FLB_UNINITIALIZED_SOCKET) {
+        flb_pipe_close(in->channel[0]);
+        in->channel[0] = FLB_UNINITIALIZED_SOCKET;
+    }
+
+    if (in->channel[1] != FLB_UNINITIALIZED_SOCKET) {
+        flb_pipe_close(in->channel[1]);
+        in->channel[1] = FLB_UNINITIALIZED_SOCKET;
+    }
 }
 
 static struct flb_input_collector *collector_create(int type,
@@ -2450,7 +2491,14 @@ static int collector_start(struct flb_input_collector *coll,
                            MK_EVENT_READ, event);
         if (ret == -1) {
             flb_error("[input collector] COLLECT_EVENT registration failed");
-            mk_event_closesocket(coll->fd_event);
+
+            /*
+             * The read end of the instance data channel belongs to the
+             * instance, which closes it on destroy: do not close it here.
+             */
+            if (coll->fd_event != coll->instance->channel[0]) {
+                mk_event_closesocket(coll->fd_event);
+            }
             coll->running = FLB_FALSE;
             return -1;
         }
