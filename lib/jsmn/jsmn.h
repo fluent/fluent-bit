@@ -315,7 +315,17 @@ JSMN_API int jsmn_parse(jsmn_parser *parser, const char *js, const size_t len,
       if (parser->toknext < 1) {
         return JSMN_ERROR_INVAL;
       }
-      token = &tokens[parser->toknext - 1];
+      /*
+       * The innermost open container is the current superior token or one
+       * of its ancestors: every token below it is already closed. Start the
+       * walk there instead of at the last allocated token.
+       */
+      if (parser->toksuper != -1) {
+        token = &tokens[parser->toksuper];
+      }
+      else {
+        token = &tokens[parser->toknext - 1];
+      }
       for (;;) {
         if (token->start != -1 && token->end == -1) {
           if (token->type != type) {
