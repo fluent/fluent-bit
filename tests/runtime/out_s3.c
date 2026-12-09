@@ -2765,8 +2765,242 @@ static void flb_test_s3_uploader_restored_deadline(void)
     flb_free(dir);
 }
 
+#define S3_TEST_LOG_KEY_MAX_CHUNKS 8
+#define S3_TEST_LOG_KEY_BUF_SIZE   8192
+
+static size_t s3_test_append_repeated(char *buf, size_t size, size_t off,
+                                      const char *item, const char *separator,
+                                      int count)
+{
+    int i;
+
+    for (i = 0; i < count && off < size; i++) {
+        off += snprintf(buf + off, size - off, "%s%s",
+                        i > 0 ? separator : "", item);
+    }
+
+    return off;
+}
+
+/*
+ * Push every set of records as its own chunk, using one tag per set, and
+ * check the payload that log_key extraction placed in the upload buffer.
+ */
+static void s3_test_log_key_payloads(char **records, char **expected, int count)
+{
+    int i;
+    int ret;
+    int out_ffd;
+    int in_ffd[S3_TEST_LOG_KEY_MAX_CHUNKS];
+    char tag[32];
+    char *store_dir;
+    char *payload;
+    size_t payload_size;
+    size_t expected_size;
+    uint64_t waited_ms;
+    flb_ctx_t *ctx;
+    struct flb_s3 *s3_ctx;
+    struct s3_file *s3_file;
+
+    TEST_CHECK(count <= S3_TEST_LOG_KEY_MAX_CHUNKS);
+    if (count > S3_TEST_LOG_KEY_MAX_CHUNKS) {
+        return;
+    }
+
+    store_dir = create_test_store_directory("/flb-s3-test-log-key-XXXXXX");
+    TEST_CHECK(store_dir != NULL);
+    if (store_dir == NULL) {
+        return;
+    }
+
+    flb_s3_test_env_set("FLB_S3_PLUGIN_UNDER_TEST", "true", 1);
+
+    ctx = flb_create();
+    flb_service_set(ctx, "flush", "0.2", "grace", "1", NULL);
+
+    for (i = 0; i < count; i++) {
+        in_ffd[i] = flb_input(ctx, (char *) "lib", NULL);
+        TEST_CHECK(in_ffd[i] >= 0);
+        snprintf(tag, sizeof(tag), "log-key-%d", i);
+        flb_input_set(ctx, in_ffd[i], "tag", tag, NULL);
+    }
+
+    out_ffd = flb_output(ctx, (char *) "s3", NULL);
+    TEST_CHECK(out_ffd >= 0);
+    flb_output_set(ctx, out_ffd, "match", "*", NULL);
+    flb_output_set(ctx, out_ffd, "region", "us-west-2", NULL);
+    flb_output_set(ctx, out_ffd, "bucket", "fluent", NULL);
+    flb_output_set(ctx, out_ffd, "use_put_object", "true", NULL);
+    flb_output_set(ctx, out_ffd, "total_file_size", "5M", NULL);
+    flb_output_set(ctx, out_ffd, "upload_timeout", "10m", NULL);
+    flb_output_set(ctx, out_ffd, "store_dir", store_dir, NULL);
+    flb_output_set(ctx, out_ffd, "log_key", "log", NULL);
+
+    ret = flb_start(ctx);
+    TEST_CHECK(ret == 0);
+
+    for (i = 0; i < count; i++) {
+        ret = flb_lib_push(ctx, in_ffd[i], records[i], strlen(records[i]));
+        TEST_CHECK(ret == strlen(records[i]));
+    }
+
+    s3_ctx = get_s3_context(ctx);
+    TEST_CHECK(s3_ctx != NULL);
+
+    for (i = 0; i < count && s3_ctx != NULL; i++) {
+        snprintf(tag, sizeof(tag), "log-key-%d", i);
+        expected_size = strlen(expected[i]);
+
+        s3_file = wait_for_s3_file(s3_ctx, tag, strlen(tag));
+        TEST_CHECK_(s3_file != NULL, "Expected a buffered payload for %s", tag);
+        if (s3_file == NULL) {
+            continue;
+        }
+
+        waited_ms = 0;
+        while (s3_store_file_size_get(s3_file) < expected_size &&
+               waited_ms < S3_TEST_WAIT_TIMEOUT_MS) {
+            flb_time_msleep(S3_TEST_WAIT_STEP_MS);
+            waited_ms += S3_TEST_WAIT_STEP_MS;
+        }
+
+        payload = NULL;
+        payload_size = 0;
+        pthread_mutex_lock(&s3_ctx->files_mutex);
+        ret = s3_store_file_read(s3_ctx, s3_file, &payload, &payload_size);
+        pthread_mutex_unlock(&s3_ctx->files_mutex);
+
+        TEST_CHECK(ret == 0);
+        TEST_CHECK_(payload_size == expected_size,
+                    "Expected %zu buffered bytes for %s, got %zu",
+                    expected_size, tag, payload_size);
+        if (ret == 0 && payload != NULL && payload_size == expected_size) {
+            TEST_CHECK_(memcmp(payload, expected[i], expected_size) == 0,
+                        "Buffered payload for %s does not match the records", tag);
+        }
+        if (payload != NULL) {
+            flb_free(payload);
+        }
+    }
+
+    flb_stop(ctx);
+    flb_destroy(ctx);
+    flb_s3_test_env_unset("FLB_S3_PLUGIN_UNDER_TEST");
+    flb_s3_test_env_unset("TEST_PutObject_CALL_COUNT");
+    flb_free(store_dir);
+}
+
+/*
+ * Values that are not strings are rendered as JSON, which takes more space
+ * than their MessagePack form. Every value has to reach the payload complete,
+ * whatever its type and its position in the chunk.
+ */
+void flb_test_s3_log_key_rendered_values(void)
+{
+    int i;
+    size_t off;
+    size_t exp;
+    size_t size = S3_TEST_LOG_KEY_BUF_SIZE;
+    char *records[2] = {NULL, NULL};
+    char *expected[2] = {NULL, NULL};
+
+    for (i = 0; i < 2; i++) {
+        records[i] = flb_malloc(size);
+        expected[i] = flb_malloc(size);
+    }
+    TEST_CHECK(records[0] && records[1] && expected[0] && expected[1]);
+    if (!records[0] || !records[1] || !expected[0] || !expected[1]) {
+        goto cleanup;
+    }
+
+    /* Chunk 0: an array of nulls followed by a string value */
+    off = snprintf(records[0], size, "[1, {\"log\": [");
+    off = s3_test_append_repeated(records[0], size, off, "null", ",", 100);
+    off += snprintf(records[0] + off, size - off, "]}][2, {\"log\": \"");
+    off = s3_test_append_repeated(records[0], size, off, "a", "", 600);
+    off += snprintf(records[0] + off, size - off, "\"}]");
+
+    exp = snprintf(expected[0], size, "[");
+    exp = s3_test_append_repeated(expected[0], size, exp, "null", ",", 100);
+    exp += snprintf(expected[0] + exp, size - exp, "]\n");
+    exp = s3_test_append_repeated(expected[0], size, exp, "a", "", 600);
+    exp += snprintf(expected[0] + exp, size - exp, "\n");
+    TEST_CHECK(off < size && exp < size);
+
+    /* Chunk 1: a string, a nested map holding floats and nulls, a string */
+    off = snprintf(records[1], size,
+                   "[1, {\"log\": \"first record\"}][2, {\"log\": {\"f\": [");
+    off = s3_test_append_repeated(records[1], size, off,
+                                  "1.234567890123456e-05", ",", 100);
+    off += snprintf(records[1] + off, size - off, "], \"n\": {\"n\": [");
+    off = s3_test_append_repeated(records[1], size, off, "null", ",", 100);
+    off += snprintf(records[1] + off, size - off,
+                    "]}}}][3, {\"log\": \"last record\"}]");
+
+    exp = snprintf(expected[1], size, "first record\n{\"f\":[");
+    exp = s3_test_append_repeated(expected[1], size, exp,
+                                  "1.234567890123456e-05", ",", 100);
+    exp += snprintf(expected[1] + exp, size - exp, "],\"n\":{\"n\":[");
+    exp = s3_test_append_repeated(expected[1], size, exp, "null", ",", 100);
+    exp += snprintf(expected[1] + exp, size - exp, "]}}\nlast record\n");
+    TEST_CHECK(off < size && exp < size);
+
+    s3_test_log_key_payloads(records, expected, 2);
+
+cleanup:
+    for (i = 0; i < 2; i++) {
+        flb_free(records[i]);
+        flb_free(expected[i]);
+    }
+}
+
+/*
+ * Chunks holding a single small record. The arrays have five elements and
+ * differ by one character in their JSON form, so the rendered sizes cover
+ * the values next to the size of such a chunk.
+ */
+void flb_test_s3_log_key_small_record(void)
+{
+    int i;
+    size_t off;
+    size_t exp;
+    char records_buf[6][128];
+    char expected_buf[6][128];
+    char *records[6];
+    char *expected[6];
+
+    for (i = 0; i < 6; i++) {
+        off = snprintf(records_buf[i], sizeof(records_buf[i]), "[1, {\"log\": [");
+        exp = snprintf(expected_buf[i], sizeof(expected_buf[i]), "[");
+
+        /* i 'false' elements, then 'null' up to five elements */
+        off = s3_test_append_repeated(records_buf[i], sizeof(records_buf[i]), off,
+                                      "false", ",", i);
+        exp = s3_test_append_repeated(expected_buf[i], sizeof(expected_buf[i]), exp,
+                                      "false", ",", i);
+        if (i > 0 && i < 5) {
+            off += snprintf(records_buf[i] + off, sizeof(records_buf[i]) - off, ",");
+            exp += snprintf(expected_buf[i] + exp, sizeof(expected_buf[i]) - exp, ",");
+        }
+        off = s3_test_append_repeated(records_buf[i], sizeof(records_buf[i]), off,
+                                      "null", ",", 5 - i);
+        exp = s3_test_append_repeated(expected_buf[i], sizeof(expected_buf[i]), exp,
+                                      "null", ",", 5 - i);
+
+        snprintf(records_buf[i] + off, sizeof(records_buf[i]) - off, "]}]");
+        snprintf(expected_buf[i] + exp, sizeof(expected_buf[i]) - exp, "]\n");
+
+        records[i] = records_buf[i];
+        expected[i] = expected_buf[i];
+    }
+
+    s3_test_log_key_payloads(records, expected, 6);
+}
+
 /* Test list */
 TEST_LIST = {
+    {"log_key_rendered_values", flb_test_s3_log_key_rendered_values },
+    {"log_key_small_record", flb_test_s3_log_key_small_record },
     {"uploader_spool_format_limit", flb_test_s3_uploader_spool_format_limit},
     {"retry_accepted_part_checkpoint", flb_test_s3_retry_accepted_part_checkpoint},
     {"restore_last_multipart_part", flb_test_s3_restore_last_multipart_part},
