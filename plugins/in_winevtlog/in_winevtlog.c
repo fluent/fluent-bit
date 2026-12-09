@@ -577,12 +577,12 @@ static struct flb_config_map config_map[] = {
     },
     {
       FLB_CONFIG_MAP_STR, "remote.username", (char *)NULL,
-      0, FLB_TRUE, offsetof(struct winevtlog_config, remote_username),
+      FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct winevtlog_config, remote_username),
       "Specify username of remote access for Windows EventLog"
     },
     {
       FLB_CONFIG_MAP_STR, "remote.password", (char *)NULL,
-      0, FLB_TRUE, offsetof(struct winevtlog_config, remote_password),
+      FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct winevtlog_config, remote_password),
       "Specify password of remote access for Windows EventLog"
     },
     /* ---- reconnect backoff parameters ---- */
