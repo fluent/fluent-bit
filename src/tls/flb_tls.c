@@ -80,7 +80,7 @@ struct flb_config_map tls_configmap[] = {
     },
     {
      FLB_CONFIG_MAP_STR, "tls.key_passwd", NULL,
-     0, FLB_FALSE, 0,
+     FLB_CONFIG_MAP_SENSITIVE, FLB_FALSE, 0,
      "Optional password for tls.key_file file"
     },
 
