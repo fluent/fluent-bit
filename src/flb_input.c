@@ -1029,6 +1029,17 @@ int flb_input_set_property(struct flb_input_instance *ins,
             return -1;
         }
 
+        /*
+         * The threading model is resolved when the instance is initialized:
+         * the plugin context, the collectors and the exit path depend on
+         * it, so it cannot be changed afterwards.
+         */
+        if (ins->initialized == FLB_TRUE && enabled != ins->is_threaded) {
+            flb_error("[input] 'threaded' cannot be changed after %s has been "
+                      "initialized", flb_input_name(ins));
+            return -1;
+        }
+
         ins->is_threaded = enabled;
     }
     else if (prop_key_check("thread.ring_buffer.capacity", k, len) == 0 && tmp) {
