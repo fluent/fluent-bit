@@ -1784,13 +1784,18 @@ static void cb_forward_flush(struct flb_event_chunk *event_chunk,
     }
 
     /*
-     * Shared Key: if ka_count > 0 it means the handshake has already been done lately
+     * Shared Key: if ka_count > 0 it means the handshake has already been done
+     * lately. This holds because a connection only goes back to the keepalive
+     * pool after a successful handshake and flush: every failure path below
+     * disables recycling before releasing it.
      */
     if (fc->shared_key && u_conn->ka_count == 0) {
         ret = secure_forward_handshake(u_conn, fc, ctx);
         flb_plg_debug(ctx->ins, "handshake status = %i", ret);
         if (ret == -1) {
             if (u_conn) {
+                /* the handshake did not complete: close the connection */
+                flb_upstream_conn_recycle(u_conn, FLB_FALSE);
                 flb_upstream_conn_release(u_conn);
             }
 
@@ -1835,6 +1840,14 @@ static void cb_forward_flush(struct flb_event_chunk *event_chunk,
     }
 
     if (u_conn) {
+        if (ret != FLB_OK) {
+            /*
+             * A failed write or acknowledgement leaves the stream in an
+             * unknown state (partial frame, pending or mismatched ACK): close
+             * the connection instead of returning it to the keepalive pool.
+             */
+            flb_upstream_conn_recycle(u_conn, FLB_FALSE);
+        }
         flb_upstream_conn_release(u_conn);
     }
 
