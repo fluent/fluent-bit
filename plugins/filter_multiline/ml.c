@@ -352,6 +352,7 @@ static int cb_ml_init(struct flb_filter_instance *ins,
     flb_sds_t tmp;
     flb_sds_t emitter_name = NULL;
     int len;
+    int64_t limit;
     uint64_t stream_id;
     (void) config;
 
@@ -443,6 +444,12 @@ static int cb_ml_init(struct flb_filter_instance *ins,
         return -1;
     }
 
+    if (ctx->partial_max_pending < 0) {
+        flb_plg_error(ins, "'partial_message.max_pending' cannot be negative");
+        flb_free(ctx);
+        return -1;
+    }
+
     /* Set plugin context */
     flb_filter_set_context(ins, ctx);
 
@@ -517,6 +524,18 @@ static int cb_ml_init(struct flb_filter_instance *ins,
 
     mk_list_init(&ctx->ml_streams);
     mk_list_init(&ctx->split_message_packers);
+
+    /*
+     * The content buffered for a partial message follows the service level
+     * 'multiline_buffer_limit', as the multiline core does for its streams.
+     */
+    limit = flb_utils_size_to_binary_bytes(config->multiline_buffer_limit);
+    if (limit >= 0) {
+        ctx->partial_buffer_limit = (size_t) limit;
+    }
+    else {
+        ctx->partial_buffer_limit = FLB_ML_BUFFER_LIMIT_DEFAULT;
+    }
 
     if (ctx->partial_mode == FLB_FALSE) {
         /* Create multiline context */
@@ -686,6 +705,42 @@ static struct ml_stream *get_or_create_stream(struct ml_ctx *ctx,
     return stream;
 }
 
+static void partial_truncated_metric(struct ml_ctx *ctx)
+{
+#ifdef FLB_HAVE_METRICS
+    char *name;
+    uint64_t ts;
+
+    name = (char *) flb_filter_name(ctx->ins);
+    ts = cfl_time_now();
+    cmt_counter_inc(ctx->cmt_truncated, ts, 1, (char *[]) {name});
+
+    /* old api */
+    flb_metrics_sum(FLB_MULTILINE_METRIC_TRUNCATED, 1, ctx->ins->metrics);
+#else
+    (void) ctx;
+#endif
+}
+
+/*
+ * Check if one more partial message can be registered. When the configured
+ * maximum of pending messages is reached, the fragments of other messages
+ * are not buffered: they continue through the pipeline as they arrived, so
+ * the limit never depends on the emitter being able to take more records.
+ */
+static int partial_pending_has_room(struct ml_ctx *ctx)
+{
+    if (ctx->partial_max_pending <= 0) {
+        return FLB_TRUE;
+    }
+
+    if (mk_list_size(&ctx->split_message_packers) < ctx->partial_max_pending) {
+        return FLB_TRUE;
+    }
+
+    return FLB_FALSE;
+}
+
 static void partial_timer_cb(struct flb_config *config, void *data)
 {
     struct ml_ctx *ctx = data;
@@ -802,8 +857,39 @@ static int ml_filter_partial(const void *data, size_t bytes,
             }
             packer = ml_get_packer(&ctx->split_message_packers, tag,
                                    i_ins->name, partial_id_str, partial_id_size);
+            if (packer != NULL &&
+                ml_split_message_packer_exceeds(packer, log_event.body,
+                                                ctx->key_content,
+                                                ctx->partial_buffer_limit)) {
+                /*
+                 * The buffer limit was reached: emit the content buffered
+                 * so far as a truncated record in this invocation, and
+                 * keep this fragment and the next ones in a new packer.
+                 */
+                flb_plg_debug(ctx->ins,
+                              "buffer limit reached for partial message with "
+                              "tag %s, emitting %zu bytes",
+                              tag, flb_sds_len(packer->buf));
+                return_records++;
+                ml_split_message_packer_truncated(packer);
+                ml_split_message_packer_complete(packer);
+                ml_append_complete_record(packer, &log_encoder);
+                mk_list_del(&packer->_head);
+                ml_split_message_packer_destroy(packer);
+                packer = NULL;
+                partial_truncated_metric(ctx);
+            }
             if (packer == NULL) {
                 flb_plg_trace(ctx->ins, "Found new partial record with tag %s", tag);
+                if (partial_pending_has_room(ctx) == FLB_FALSE) {
+                    flb_plg_debug(ctx->ins,
+                                  "%d partial messages are pending, the "
+                                  "record with tag %s is not buffered",
+                                  ctx->partial_max_pending, tag);
+                    /* handle this record as non-partial */
+                    partial_records--;
+                    goto pack_non_partial;
+                }
                 packer = ml_create_packer(tag, i_ins->name, partial_id_str, partial_id_size,
                                           log_event.body, ctx->key_content, &log_event.timestamp);
                 if (packer == NULL) {
@@ -1133,6 +1219,16 @@ static struct flb_config_map config_map[] = {
      FLB_CONFIG_MAP_INT, "flush_ms", "2000",
      0, FLB_TRUE, offsetof(struct ml_ctx, flush_ms),
      "Flush time for pending multiline records"
+    },
+
+    {
+     FLB_CONFIG_MAP_INT, "partial_message.max_pending",
+     FLB_MULTILINE_PARTIAL_MAX_PENDING,
+     0, FLB_TRUE, offsetof(struct ml_ctx, partial_max_pending),
+     "In 'partial_message' mode, maximum number of messages that can be "
+     "waiting for more fragments at the same time. When the maximum is "
+     "reached, the fragments of other messages are not concatenated and "
+     "continue through the pipeline unmodified. Use 0 to disable the maximum."
     },
 
     /* Multiline Core Engine based API */
