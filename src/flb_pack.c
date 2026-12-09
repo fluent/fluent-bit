@@ -124,20 +124,54 @@ int flb_json_tokenise(const char *js, size_t len,
                       struct flb_pack_state *state)
 {
     int ret;
-    int new_tokens = 256;
-    size_t old_size;
+    int capacity;
+    int max_tokens;
+    int new_tokens;
     size_t new_size;
     void *tmp;
 
-    ret = jsmn_parse(&state->parser, js, len,
-                     state->tokens, state->tokens_size);
+    max_tokens = state->tokens_max;
+    if (max_tokens <= 0 || max_tokens > FLB_PACK_JSON_TOKENS_MAX) {
+        max_tokens = FLB_PACK_JSON_TOKENS_MAX;
+    }
+
+    /* The parser never gets more tokens than the limit allows */
+    capacity = state->tokens_size;
+    if (capacity > max_tokens) {
+        capacity = max_tokens;
+    }
+
+    ret = jsmn_parse(&state->parser, js, len, state->tokens, capacity);
 
     while (ret == JSMN_ERROR_NOMEM) {
-        /* Get current size of the array in bytes */
-        old_size = state->tokens_size * sizeof(jsmntok_t);
+        if (state->tokens_size >= max_tokens) {
+            /*
+             * More data can not make this document fit, report it as a
+             * document that can not be converted so the callers discard it.
+             */
+            flb_warn("[json tokenise] the limit of %i tokens was reached",
+                     max_tokens);
+            return FLB_ERR_JSON_INVAL;
+        }
 
-        /* New size: add capacity for new 256 entries */
-        new_size = old_size + (sizeof(jsmntok_t) * new_tokens);
+        /*
+         * Double the capacity so the number of reallocations stays
+         * logarithmic on the number of tokens, never above the limit.
+         */
+        if (state->tokens_size > max_tokens / 2) {
+            new_tokens = max_tokens;
+        }
+        else if (state->tokens_size > 0) {
+            new_tokens = state->tokens_size * 2;
+        }
+        else {
+            new_tokens = 256;
+        }
+
+        if ((size_t) new_tokens > SIZE_MAX / sizeof(jsmntok_t)) {
+            return -1;
+        }
+        new_size = (size_t) new_tokens * sizeof(jsmntok_t);
 
         tmp = flb_realloc(state->tokens, new_size);
         if (!tmp) {
@@ -145,7 +179,7 @@ int flb_json_tokenise(const char *js, size_t len,
             return -1;
         }
         state->tokens = tmp;
-        state->tokens_size += new_tokens;
+        state->tokens_size = new_tokens;
 
         ret = jsmn_parse(&state->parser, js, len,
                          state->tokens, state->tokens_size);
@@ -735,6 +769,7 @@ int flb_pack_state_init(struct flb_pack_state *s)
         return -1;
     }
     s->tokens_size   = tokens;
+    s->tokens_max    = FLB_PACK_JSON_TOKENS_MAX;
     s->tokens_count  = 0;
     s->last_byte     = 0;
     s->multiple      = FLB_FALSE;
