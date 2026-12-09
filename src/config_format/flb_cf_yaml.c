@@ -953,6 +953,38 @@ static enum status state_copy_into_properties(struct parser_state *state, struct
     return YAML_SUCCESS;
 }
 
+static void env_var_destroy(struct flb_cf_env_var *env_var)
+{
+    if (env_var->name) {
+        flb_sds_destroy(env_var->name);
+    }
+    if (env_var->value) {
+        flb_sds_destroy(env_var->value);
+    }
+    if (env_var->uri) {
+        flb_sds_destroy(env_var->uri);
+    }
+    flb_free(env_var);
+}
+
+/* Set a property of an env list entry, a repeated key replaces the value */
+static int env_var_set(flb_sds_t *property, const char *value)
+{
+    flb_sds_t tmp;
+
+    tmp = flb_sds_create(value);
+    if (tmp == NULL) {
+        return -1;
+    }
+
+    if (*property != NULL) {
+        flb_sds_destroy(*property);
+    }
+    *property = tmp;
+
+    return 0;
+}
+
 static int consume_event(struct flb_cf *conf, struct local_ctx *ctx,
                          yaml_event_t *event)
 {
@@ -1052,17 +1084,11 @@ static int consume_event(struct flb_cf *conf, struct local_ctx *ctx,
                 mk_list_add(&state->env_var->_head, &conf->env);
             }
             else if (state->env_var) {
-                if (state->env_var->name) {
-                    flb_sds_destroy(state->env_var->name);
-                }
-                if (state->env_var->value) {
-                    flb_sds_destroy(state->env_var->value);
-                }
-                if (state->env_var->uri) {
-                    flb_sds_destroy(state->env_var->uri);
-                }
-                flb_free(state->env_var);
+                env_var_destroy(state->env_var);
             }
+            /* The entry is owned by the configuration or released by now */
+            state->env_var = NULL;
+
             state = state_pop(ctx);
             if (state == NULL) {
                 flb_error("no state left");
@@ -1078,23 +1104,32 @@ static int consume_event(struct flb_cf *conf, struct local_ctx *ctx,
     case STATE_ENV_LIST_VAL:
         if (event->type == YAML_SCALAR_EVENT) {
             value = (char *) event->data.scalar.value;
+            ret = 0;
+
             if (strcasecmp(state->key, "name") == 0) {
-                state->env_var->name = flb_sds_create(value);
+                ret = env_var_set(&state->env_var->name, value);
             }
             else if (strcasecmp(state->key, "value") == 0) {
-                state->env_var->value = flb_sds_create(value);
+                ret = env_var_set(&state->env_var->value, value);
             }
             else if (strcasecmp(state->key, "uri") == 0) {
-                state->env_var->uri = flb_sds_create(value);
+                ret = env_var_set(&state->env_var->uri, value);
             }
             else if (strcasecmp(state->key, "refresh_interval") == 0) {
                 state->env_var->refresh_interval = flb_utils_time_to_seconds(value);
             }
             else {
                 if (!state->env_var->name) {
-                    state->env_var->name = flb_sds_create(state->key);
-                    state->env_var->value = flb_sds_create(value);
+                    ret = env_var_set(&state->env_var->name, state->key);
+                    if (ret == 0) {
+                        ret = env_var_set(&state->env_var->value, value);
+                    }
                 }
+            }
+
+            if (ret != 0) {
+                flb_error("unable to allocate env var property");
+                return YAML_FAILURE;
             }
 
             state = state_pop(ctx);
@@ -3134,6 +3169,14 @@ static struct parser_state *state_pop_with_cleanup(struct local_ctx *ctx, int de
         if (last->variant != NULL) {
             cfl_variant_destroy(last->variant);
         }
+    }
+
+    /*
+     * An env list entry belongs to the state of its mapping until the mapping
+     * ends. If that state still has it, parsing stopped inside the entry.
+     */
+    if (last->state == STATE_ENV_LIST_KEY && last->env_var != NULL) {
+        env_var_destroy(last->env_var);
     }
 
     state_destroy(last);
