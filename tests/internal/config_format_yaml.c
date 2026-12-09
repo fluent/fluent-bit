@@ -734,6 +734,27 @@ static void test_plugins()
     flb_cf_destroy(cf);
 }
 
+/* The value of the plugins section must be a list of paths */
+static void test_plugins_not_a_list()
+{
+    char *test_cases[] = {
+        FLB_TESTS_CONF_PATH "/plugins_empty.yaml",
+        FLB_TESTS_CONF_PATH "/plugins_scalar.yaml",
+        NULL,
+    };
+    struct flb_cf *cf;
+    int i;
+
+    for (i = 0; test_cases[i] != NULL; i++) {
+        cf = flb_cf_yaml_create(NULL, test_cases[i], NULL, 0);
+        TEST_CHECK_(cf == NULL, "config_format created from %s", test_cases[i]);
+
+        if (cf != NULL) {
+            flb_cf_destroy(cf);
+        }
+    }
+}
+
 static void test_upstream_servers()
 {
     int idx = 0;
@@ -1350,6 +1371,7 @@ TEST_LIST = {
     { "parsers_and_multiline_parsers", test_parsers_and_multiline_parsers},
     { "stream_processor", test_stream_processor},
     { "plugins", test_plugins},
+    { "plugins_not_a_list", test_plugins_not_a_list},
     { "upstream_servers", test_upstream_servers},
     { "extensions_section", test_extensions_section},
     { "other_nested_map_rejected", test_other_nested_map_rejected},
