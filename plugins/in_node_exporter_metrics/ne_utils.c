@@ -242,6 +242,16 @@ int ne_utils_file_read_lines(struct flb_ne *ctx, const char *mount, const char *
         }
     }
 
+    /* fgets() returns NULL on a read error as well as at the end of file */
+    if (ferror(f)) {
+        if (ctx) {
+            flb_plg_error(ctx->ins, "could not read '%s'", real_path);
+        }
+        fclose(f);
+        flb_slist_destroy(list);
+        return -1;
+    }
+
     fclose(f);
     return 0;
 }
