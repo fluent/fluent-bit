@@ -15,7 +15,11 @@ flb_sds_t custom_calyptia_pipeline_config_get(struct flb_config *ctx);
 
 void flb_custom_calyptia_pipeline_config_get_test()
 {
-    const char *cfg_str = "[INPUT]\n    name dummy.0\n[INPUT]\n    name fluentbit_metrics.1\n    tag _calyptia_cloud\n    scrape_on_start true\n    scrape_interval 30\n\n\n[OUTPUT]\n    name  stdout.0\n    match *\n    retry_limit 1\n\n";
+    const char *cfg_str =
+        "[INPUT]\n    name dummy.0\n[INPUT]\n    name fluentbit_metrics.1\n"
+        "    tag _calyptia_cloud\n    scrape_on_start true\n"
+        "    scrape_interval 30\n\n\n[OUTPUT]\n    name  stdout.0\n"
+        "    match *\n    retry_limit 1\n    format json_lines\n    undeclared --redacted--\n\n";
     flb_ctx_t *ctx;
     int in_ffd_dummy;
     int in_ffd_metrics;
@@ -41,7 +45,8 @@ void flb_custom_calyptia_pipeline_config_get_test()
 
     out_ffd = flb_output(ctx, (char *) "stdout", NULL);
     TEST_CHECK(out_ffd >= 0);
-    flb_output_set(ctx, out_ffd, "match", "*", NULL);
+    flb_output_set(ctx, out_ffd, "match", "*", "format", "json_lines",
+                   "undeclared", "opaque-value", NULL);
 
     calyptia = flb_custom_new(ctx->config, (char *)"calyptia", NULL);
     TEST_CHECK(calyptia != NULL);
