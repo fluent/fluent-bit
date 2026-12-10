@@ -425,6 +425,18 @@ static void test_cleanup_with_cio(struct flb_config *ctx, const char *root)
     rm_rf_best_effort(root);
 }
 
+/*
+ * qsort() must get a comparator. The MSVC debug runtime rejects NULL even
+ * when there is a single item, which aborts the test process.
+ */
+static int sort_chunk_by_name(const void *a_arg, const void *b_arg)
+{
+    struct cio_chunk *a = *(struct cio_chunk **) a_arg;
+    struct cio_chunk *b = *(struct cio_chunk **) b_arg;
+
+    return strcmp(a->name, b->name);
+}
+
 static struct flb_config *make_ctx_fs(const char *root, const char *rejected)
 {
     struct cio_options opts;
@@ -445,7 +457,7 @@ static struct flb_config *make_ctx_fs(const char *root, const char *rejected)
 
     /* mimic engine behavior: load + qsort */
     TEST_CHECK(cio_load(ctx->cio, NULL) == 0);
-    cio_qsort(ctx->cio, NULL);
+    cio_qsort(ctx->cio, sort_chunk_by_name);
 
     return ctx;
 }
