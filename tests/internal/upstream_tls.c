@@ -1764,7 +1764,11 @@ void test_tls_sync_write_stalled_peer_timeout(void)
             TEST_CHECK(ret == -1);
             TEST_CHECK(conn->net_error == ETIMEDOUT);
             TEST_CHECK(errno == ETIMEDOUT);
-            TEST_CHECK(written > 0 && written < payload_len);
+            /*
+             * Only complete write units are reported: with these socket
+             * buffers the first one may not fit before the peer stalls.
+             */
+            TEST_CHECK(written < payload_len);
 
             elapsed = flb_time_to_double(&end) - flb_time_to_double(&start);
             TEST_CHECK(elapsed >= 0.5 && elapsed < 5.0);
