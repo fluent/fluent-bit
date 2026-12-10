@@ -1301,6 +1301,46 @@ void flb_test_http_remote_addr_array(void)
     test_http_add_remote_addr("[{\"test\":\"msg\"}]", "1.2.3.4, 5.6.7.8", "1.2.3.4", "false");
 }
 
+/* HTTP server properties, and their aliases, are rejected when they are empty */
+void flb_test_http_server_empty_property(void)
+{
+    int i;
+    int ret;
+    int in_ffd;
+    flb_ctx_t *ctx;
+    char *keys[] = {"http_server.workers", "http_server.http2",
+                    "http_server.buffer_max_size", "http_server.max_connections",
+                    "http_server.idle_timeout", "buffer_max_size", "workers", "http2",
+                    NULL};
+
+    ctx = flb_create();
+    TEST_CHECK(ctx != NULL);
+
+    in_ffd = flb_input(ctx, (char *) "http", NULL);
+    TEST_CHECK(in_ffd >= 0);
+
+    for (i = 0; keys[i] != NULL; i++) {
+        ret = flb_input_set(ctx, in_ffd, keys[i], "", NULL);
+        if (!TEST_CHECK(ret == -1)) {
+            TEST_MSG("property '%s' accepted an empty value", keys[i]);
+        }
+
+        ret = flb_input_set(ctx, in_ffd, keys[i], "${FLB_RT_UNSET_VARIABLE}", NULL);
+        if (!TEST_CHECK(ret == -1)) {
+            TEST_MSG("property '%s' accepted an unset variable", keys[i]);
+        }
+    }
+
+    /* a property owned by the plugin keeps accepting an empty value */
+    ret = flb_input_set(ctx, in_ffd, "tag_key", "", NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_input_set(ctx, in_ffd, "http_server.workers", "2", NULL);
+    TEST_CHECK(ret == 0);
+
+    flb_destroy(ctx);
+}
+
 TEST_LIST = {
     {"http", flb_test_http},
     {"successful_response_code_200", flb_test_http_successful_response_code_200},
@@ -1316,5 +1356,6 @@ TEST_LIST = {
     {"add_remote_addr_array_ng", flb_test_http_remote_addr_array_ng},
     {"add_remote_addr_map", flb_test_http_remote_addr_map},
     {"add_remote_addr_array", flb_test_http_remote_addr_array},
+    {"http_server_empty_property", flb_test_http_server_empty_property},
     {NULL, NULL}
 };
