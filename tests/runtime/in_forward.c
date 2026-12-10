@@ -26,6 +26,8 @@
 #include <fluent-bit/flb_gzip.h>
 #include <fluent-bit/flb_zstd.h>
 #include <fluent-bit/flb_pack.h>
+#include <fluent-bit/flb_hash.h>
+#include <fluent-bit/flb_crypto.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #ifdef FLB_HAVE_UNIX_SOCKET
@@ -1503,6 +1505,289 @@ void flb_test_forward_sustained_stream()
     test_ctx_destroy(ctx);
 }
 
+#define FW_HANDSHAKE_PORT       "24124"
+#define FW_HANDSHAKE_SHARED_KEY "k"
+#define FW_HANDSHAKE_HOSTNAME   "client"
+#define FW_HANDSHAKE_SALT       "0123456789abcdef"
+
+/*
+ * Read one MessagePack object of the handshake. Returns 0 on success, -1 if
+ * the peer closed the connection first and -2 on timeout or any other error.
+ */
+static int fw_handshake_read(flb_sockfd_t fd, char *buf, size_t size, size_t *out_len)
+{
+    int ret;
+    size_t off;
+    size_t len = 0;
+    ssize_t bytes;
+    fd_set rfds;
+    struct timeval tv;
+    msgpack_unpacked result;
+
+    while (len < size) {
+        FD_ZERO(&rfds);
+        FD_SET(fd, &rfds);
+        tv.tv_sec = 5;
+        tv.tv_usec = 0;
+
+        ret = select(fd + 1, &rfds, NULL, NULL, &tv);
+        if (ret <= 0) {
+            return -2;
+        }
+
+        bytes = recv(fd, buf + len, size - len, 0);
+        if (bytes <= 0) {
+            return -1;
+        }
+        len += bytes;
+
+        off = 0;
+        msgpack_unpacked_init(&result);
+        ret = msgpack_unpack_next(&result, buf, len, &off);
+        msgpack_unpacked_destroy(&result);
+        if (ret == MSGPACK_UNPACK_SUCCESS) {
+            *out_len = len;
+            return 0;
+        }
+    }
+
+    return -2;
+}
+
+/* Check that a handshake message starts with the given command */
+static int fw_handshake_is_command(msgpack_object root, size_t fields, const char *cmd)
+{
+    msgpack_object type;
+
+    if (root.type != MSGPACK_OBJECT_ARRAY || root.via.array.size != fields) {
+        return FLB_FALSE;
+    }
+
+    type = root.via.array.ptr[0];
+    if (type.type != MSGPACK_OBJECT_STR || type.via.str.size != strlen(cmd) ||
+        memcmp(type.via.str.ptr, cmd, strlen(cmd)) != 0) {
+        return FLB_FALSE;
+    }
+
+    return FLB_TRUE;
+}
+
+/*
+ * Run a shared_key handshake where the PING digest is the expected one
+ * followed by 'extra' additional bytes. Returns 1 if the server replied
+ * with a successful PONG, 0 if it refused the handshake (the connection
+ * was closed or the PONG reports a failure) and -1 on a test error.
+ */
+static int fw_handshake_with_digest_suffix(int port, int extra)
+{
+    int i;
+    int ret;
+    int accepted = 0;
+    ssize_t bytes;
+    size_t off = 0;
+    size_t len = 0;
+    char buf[1024];
+    char digest[128 + 16];
+    uint8_t hash[64];
+    size_t length_entries[4];
+    unsigned char *data_entries[4];
+    static char map[] = "0123456789abcdef";
+    flb_sockfd_t fd;
+    msgpack_unpacked result;
+    msgpack_object root;
+    msgpack_object key;
+    msgpack_object val;
+    msgpack_object nonce;
+    msgpack_sbuffer sbuf;
+    msgpack_packer pck;
+
+    if (extra < 0 || extra > 16) {
+        return -1;
+    }
+
+    fd = connect_tcp(NULL, port);
+    if (fd < 0) {
+        return -1;
+    }
+
+    /* HELO: ["HELO", {"nonce": ..., "auth": ...}] */
+    ret = fw_handshake_read(fd, buf, sizeof(buf), &len);
+    if (!TEST_CHECK(ret == 0)) {
+        TEST_MSG("no HELO received");
+        flb_socket_close(fd);
+        return -1;
+    }
+
+    nonce.type = MSGPACK_OBJECT_NIL;
+    msgpack_unpacked_init(&result);
+    ret = msgpack_unpack_next(&result, buf, len, &off);
+    root = result.data;
+    if (ret == MSGPACK_UNPACK_SUCCESS &&
+        fw_handshake_is_command(root, 2, "HELO") == FLB_TRUE &&
+        root.via.array.ptr[1].type == MSGPACK_OBJECT_MAP) {
+        for (i = 0; i < root.via.array.ptr[1].via.map.size; i++) {
+            key = root.via.array.ptr[1].via.map.ptr[i].key;
+            val = root.via.array.ptr[1].via.map.ptr[i].val;
+            if (key.type == MSGPACK_OBJECT_STR && key.via.str.size == 5 &&
+                memcmp(key.via.str.ptr, "nonce", 5) == 0) {
+                nonce = val;
+            }
+        }
+    }
+
+    if (!TEST_CHECK(nonce.type == MSGPACK_OBJECT_STR && nonce.via.str.size > 0)) {
+        TEST_MSG("no nonce in HELO");
+        msgpack_unpacked_destroy(&result);
+        flb_socket_close(fd);
+        return -1;
+    }
+
+    /* sha512_hex(shared_key_salt + hostname + nonce + shared_key) */
+    data_entries[0]   = (unsigned char *) FW_HANDSHAKE_SALT;
+    length_entries[0] = strlen(FW_HANDSHAKE_SALT);
+    data_entries[1]   = (unsigned char *) FW_HANDSHAKE_HOSTNAME;
+    length_entries[1] = strlen(FW_HANDSHAKE_HOSTNAME);
+    data_entries[2]   = (unsigned char *) nonce.via.str.ptr;
+    length_entries[2] = nonce.via.str.size;
+    data_entries[3]   = (unsigned char *) FW_HANDSHAKE_SHARED_KEY;
+    length_entries[3] = strlen(FW_HANDSHAKE_SHARED_KEY);
+
+    ret = flb_hash_simple_batch(FLB_HASH_SHA512, 4, data_entries, length_entries,
+                                hash, sizeof(hash));
+    msgpack_unpacked_destroy(&result);
+    if (!TEST_CHECK(ret == FLB_CRYPTO_SUCCESS)) {
+        flb_socket_close(fd);
+        return -1;
+    }
+
+    for (i = 0; i < 64; i++) {
+        digest[i * 2]     = map[hash[i] >> 4];
+        digest[i * 2 + 1] = map[hash[i] & 0x0f];
+    }
+    memset(digest + 128, '0', extra);
+
+    /* PING: [type, hostname, shared_key_salt, shared_key_hexdigest, user, pass] */
+    msgpack_sbuffer_init(&sbuf);
+    msgpack_packer_init(&pck, &sbuf, msgpack_sbuffer_write);
+    ret = msgpack_pack_array(&pck, 6);
+    ret |= msgpack_pack_str_with_body(&pck, "PING", 4);
+    ret |= msgpack_pack_str_with_body(&pck, FW_HANDSHAKE_HOSTNAME,
+                                      strlen(FW_HANDSHAKE_HOSTNAME));
+    ret |= msgpack_pack_str_with_body(&pck, FW_HANDSHAKE_SALT, strlen(FW_HANDSHAKE_SALT));
+    ret |= msgpack_pack_str_with_body(&pck, digest, 128 + extra);
+    ret |= msgpack_pack_str_with_body(&pck, "", 0);
+    ret |= msgpack_pack_str_with_body(&pck, "", 0);
+    if (!TEST_CHECK(ret == 0)) {
+        TEST_MSG("could not pack the PING message");
+        msgpack_sbuffer_destroy(&sbuf);
+        flb_socket_close(fd);
+        return -1;
+    }
+
+    bytes = send(fd, sbuf.data, sbuf.size, 0);
+    ret = (bytes == (ssize_t) sbuf.size);
+    msgpack_sbuffer_destroy(&sbuf);
+    if (!TEST_CHECK(ret)) {
+        TEST_MSG("could not send the whole PING message");
+        flb_socket_close(fd);
+        return -1;
+    }
+
+    /* PONG: [type, auth_result, reason, hostname, shared_key_hexdigest] */
+    ret = fw_handshake_read(fd, buf, sizeof(buf), &len);
+    if (ret == -2) {
+        /* neither a PONG nor a closed connection: not a rejection */
+        TEST_CHECK(ret != -2);
+        TEST_MSG("no PONG and connection still open");
+        accepted = -1;
+    }
+    else if (ret == 0) {
+        off = 0;
+        msgpack_unpacked_init(&result);
+        ret = msgpack_unpack_next(&result, buf, len, &off);
+        root = result.data;
+        if (ret == MSGPACK_UNPACK_SUCCESS &&
+            fw_handshake_is_command(root, 5, "PONG") == FLB_TRUE &&
+            root.via.array.ptr[1].type == MSGPACK_OBJECT_BOOLEAN) {
+            accepted = root.via.array.ptr[1].via.boolean ? 1 : 0;
+        }
+        else {
+            TEST_CHECK(0);
+            TEST_MSG("the reply to PING is not a PONG message");
+            accepted = -1;
+        }
+        msgpack_unpacked_destroy(&result);
+    }
+
+    flb_socket_close(fd);
+
+    return accepted;
+}
+
+/* The PING shared_key digest must have the exact SHA-512 hex length */
+void flb_test_fw_auth_shared_key_digest_length()
+{
+    struct flb_lib_out_cb cb_data;
+    struct test_ctx *ctx;
+    char *port = FW_HANDSHAKE_PORT;
+    int ret;
+
+    clear_output_num();
+
+    cb_data.cb = cb_count_only;
+    cb_data.data = NULL;
+
+    ctx = test_ctx_create(&cb_data);
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("test_ctx_create failed");
+        exit(EXIT_FAILURE);
+    }
+
+    if (getenv("FLB_TEST_FORWARD_PORT")) {
+        port = getenv("FLB_TEST_FORWARD_PORT");
+    }
+
+    ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                        "port", port,
+                        "shared_key", FW_HANDSHAKE_SHARED_KEY,
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "match", "*",
+                         "format", "json",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(ctx->flb);
+    if (!TEST_CHECK(ret == 0)) {
+        /* nothing to stop: a failed start has already joined the worker */
+        TEST_MSG("could not start, is port %s in use?", port);
+        flb_destroy(ctx->flb);
+        flb_free(ctx);
+        return;
+    }
+
+    /* digest followed by extra bytes: no successful PONG */
+    ret = fw_handshake_with_digest_suffix(atoi(port), 1);
+    if (!TEST_CHECK(ret == 0)) {
+        TEST_MSG("PING with a 129 bytes digest: ret=%d", ret);
+    }
+
+    ret = fw_handshake_with_digest_suffix(atoi(port), 16);
+    if (!TEST_CHECK(ret == 0)) {
+        TEST_MSG("PING with a 144 bytes digest: ret=%d", ret);
+    }
+
+    /* exact digest: the handshake completes */
+    ret = fw_handshake_with_digest_suffix(atoi(port), 0);
+    if (!TEST_CHECK(ret == 1)) {
+        TEST_MSG("PING with a valid digest: ret=%d", ret);
+    }
+
+    test_ctx_destroy(ctx);
+}
+
 TEST_LIST = {
     {"forward", flb_test_forward},
     {"forward_port", flb_test_forward_port},
@@ -1522,5 +1807,6 @@ TEST_LIST = {
     {"fw_auth_empty_shared_key_plus_users_start_ok", flb_test_fw_auth_empty_shared_key_plus_users_start_ok},
     {"fw_auth_shared_key_only_start_ok", flb_test_fw_auth_shared_key_only_start_ok},
     {"fw_auth_shared_key_plus_users_start_ok", flb_test_fw_auth_shared_key_plus_users_start_ok},
+    {"fw_auth_shared_key_digest_length", flb_test_fw_auth_shared_key_digest_length},
     {NULL, NULL}
 };
