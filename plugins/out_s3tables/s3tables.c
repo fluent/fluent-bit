@@ -772,7 +772,8 @@ static int cb_s3tables_init(struct flb_output_instance *ins,
     }
     if (ctx->max_payload_size == 0 ||
         ctx->max_payload_size > S3TABLES_MAX_PAYLOAD_SIZE) {
-        flb_plg_error(ins, "max_payload_size must be from 1 byte to 50M");
+        flb_plg_error(ins, "max_payload_size must be from 1 to %d bytes (50 MiB)",
+                      S3TABLES_MAX_PAYLOAD_SIZE);
         goto error;
     }
     if (ctx->max_records_per_request < 1 ||
@@ -895,7 +896,8 @@ static struct flb_config_map config_map[] = {
     {
      FLB_CONFIG_MAP_SIZE, "max_payload_size", S3TABLES_DEFAULT_MAX_PAYLOAD_SIZE,
      0, FLB_TRUE, offsetof(struct flb_s3tables, max_payload_size),
-     "Maximum uncompressed payload size per PutRows request; maximum is 50M"
+     "Maximum uncompressed payload size per PutRows request; maximum is "
+     "52428800 bytes (50 MiB)"
     },
     {
      FLB_CONFIG_MAP_INT, "max_records_per_request", S3TABLES_DEFAULT_MAX_RECORDS,
