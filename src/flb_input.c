@@ -824,6 +824,27 @@ struct mk_event_loop *flb_input_event_loop_get(struct flb_input_instance *ins)
     return ins->config->evl;
 }
 
+/*
+ * A property with an empty value is only stored when it belongs to the plugin:
+ * the plugin decides what an unset value means. Core properties and the ones
+ * owned by shared components (net, oauth2, HTTP server, etc) need a value.
+ */
+static int property_allows_empty_value(struct flb_input_instance *ins,
+                                       const char *k)
+{
+    if ((ins->p->flags & FLB_INPUT_HTTP_SERVER) != 0 &&
+        flb_http_server_property_is_allowed(k) == FLB_TRUE) {
+        return FLB_FALSE;
+    }
+
+    /* plugins without a config map validate their own properties */
+    if (ins->p->config_map == NULL) {
+        return FLB_TRUE;
+    }
+
+    return flb_config_map_property_exists(ins->p->config_map, k);
+}
+
 /* Override a configuration property for the given input_instance plugin */
 int flb_input_set_property(struct flb_input_instance *ins,
                            const char *k, const char *v)
@@ -1142,6 +1163,12 @@ int flb_input_set_property(struct flb_input_instance *ins,
         ins->storage_pause_on_chunks_overlimit = ret;
     }
     else {
+        if (tmp == NULL && property_allows_empty_value(ins, k) == FLB_FALSE) {
+            flb_error("[config] %s: configuration property '%s' has an empty value",
+                      ins->p->name, k);
+            return -1;
+        }
+
         /*
          * Create the property, we don't pass the value since we will
          * map it directly to avoid an extra memory allocation.
@@ -1525,7 +1552,6 @@ int flb_input_plugin_property_check(struct flb_input_instance *ins,
 
             moved->val = kv->val;
             kv->val = NULL;
-            mk_list_del(&kv->_head);
             flb_kv_item_destroy(kv);
         }
     }
