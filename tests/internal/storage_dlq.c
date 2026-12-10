@@ -731,7 +731,7 @@ static void test_dlq_limit_counts_recovered_down_chunks(void)
     struct cio_chunk *dlq_chunk = NULL;
     int rc;
     const char *payload = "{\"msg\":\"recovered rejected chunk\"}\n";
-    const char *small = "{}\n";
+    const char *small_payload = "{}\n";
 
     tmpdir_for(root, sizeof(root), "recovered-limit");
     snprintf(rejdir, sizeof(rejdir), "%s/%s", root, "rejected");
@@ -749,7 +749,7 @@ static void test_dlq_limit_counts_recovered_down_chunks(void)
     src = make_src_chunk(ctx, FLB_STORAGE_FS,
                          "in_tail",
                          "next-0-0000000000.000000000.flb",
-                         small);
+                         small_payload);
     TEST_CHECK(src != NULL);
 
     rc = flb_storage_quarantine_chunk(ctx, src, "tag.next", 500, "out_http");
@@ -774,7 +774,7 @@ static void test_dlq_limit_uses_content_size_of_down_chunks(void)
     struct cio_chunk *dlq_chunk = NULL;
     int rc;
     const char *payload = "{\"msg\":\"recovered rejected chunk\"}\n";
-    const char *small = "{}\n";
+    const char *small_payload = "{}\n";
 
     tmpdir_for(root, sizeof(root), "recovered-room");
     snprintf(rejdir, sizeof(rejdir), "%s/%s", root, "rejected");
@@ -787,14 +787,14 @@ static void test_dlq_limit_uses_content_size_of_down_chunks(void)
      * Leave exactly enough room for the next copy. Counting the on-disk file
      * size (header plus preallocated space) instead of content would reject it.
      */
-    snprintf(limit, sizeof(limit), "%zu", strlen(payload) + strlen(small));
+    snprintf(limit, sizeof(limit), "%zu", strlen(payload) + strlen(small_payload));
     ctx->storage_rejected_limit = flb_strdup(limit);
     TEST_CHECK(ctx->storage_rejected_limit != NULL);
 
     src = make_src_chunk(ctx, FLB_STORAGE_FS,
                          "in_tail",
                          "room-0-0000000000.000000000.flb",
-                         small);
+                         small_payload);
     TEST_CHECK(src != NULL);
 
     rc = flb_storage_quarantine_chunk(ctx, src, "tag.room", 500, "out_http");
