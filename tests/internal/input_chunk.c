@@ -1313,11 +1313,18 @@ cleanup:
  * as the emitter of an output multiline processor, deliver only to it. The
  * chunk routes must not reserve or account bytes for other outputs matching
  * the tag, and a filesystem backlog must replay the direct route only.
+ *
+ * When owner_alias_is_other_name is set, the owner alias equals the name of
+ * the other output, so resolving the stored label must honor its kind.
  */
-void flb_test_input_chunk_direct_route_owner_only(void)
+static void direct_route_owner_only(int owner_alias_is_other_name)
 {
     int ret;
+    int err;
     int route_count;
+    int task_routes;
+    int other_routes;
+    char *task_buf;
     char *root_path;
     char *chunk_name;
     char temp_path[128];
@@ -1328,6 +1335,8 @@ void flb_test_input_chunk_direct_route_owner_only(void)
     struct flb_input_chunk *ic;
     struct flb_input_chunk *replayed;
     struct flb_chunk_direct_route *routes;
+    struct flb_task *task;
+    struct flb_task_route *task_route;
     struct flb_config *cfg;
     struct cio_ctx *cio;
     struct cio_stream *stream;
@@ -1430,6 +1439,9 @@ void flb_test_input_chunk_direct_route_owner_only(void)
     flb_output_set_property(o_owner, "storage.total_limit_size", "10M");
     flb_output_set_property(o_other, "match", "direct.*");
     flb_output_set_property(o_other, "storage.total_limit_size", "10M");
+    if (owner_alias_is_other_name == FLB_TRUE) {
+        flb_output_set_property(o_owner, "alias", o_other->name);
+    }
 
     TEST_CHECK(flb_routes_mask_set_size(mk_list_size(&cfg->outputs),
                                         cfg->router) == 0);
@@ -1493,7 +1505,7 @@ void flb_test_input_chunk_direct_route_owner_only(void)
     replayed = flb_input_chunk_map(i_backlog, FLB_INPUT_LOGS, chunk);
     TEST_CHECK(replayed != NULL);
     if (!replayed) {
-        cio_chunk_close(chunk, CIO_TRUE);
+        /* cio_destroy() closes the chunk if mapping did not already free it */
         goto cleanup;
     }
     TEST_CHECK(flb_routes_mask_get_bit(replayed->routes_mask,
@@ -1501,6 +1513,35 @@ void flb_test_input_chunk_direct_route_owner_only(void)
     TEST_CHECK(flb_routes_mask_get_bit(replayed->routes_mask,
                                        o_other->id, cfg->router) == 0);
     TEST_CHECK(o_other->fs_chunks_size == 0);
+
+    /* The task of the replayed chunk delivers to the direct output only. */
+    task_buf = flb_malloc(encoder->output_length);
+    TEST_CHECK(task_buf != NULL);
+    if (!task_buf) {
+        goto cleanup;
+    }
+    memcpy(task_buf, encoder->output_buffer, encoder->output_length);
+    err = FLB_FALSE;
+    task = flb_task_create(1, task_buf, encoder->output_length, i_backlog,
+                           replayed, "direct.one", 10, cfg, &err);
+    TEST_CHECK(task != NULL);
+    if (!task) {
+        flb_free(task_buf);
+        goto cleanup;
+    }
+    task_routes = 0;
+    other_routes = 0;
+    mk_list_foreach(head, &task->routes) {
+        task_route = mk_list_entry(head, struct flb_task_route, _head);
+        task_routes++;
+        if (task_route->out != o_owner) {
+            other_routes++;
+        }
+    }
+    TEST_CHECK(task_routes == 1);
+    TEST_CHECK(other_routes == 0);
+    TEST_MSG("task routes: %d, routes to other outputs: %d", task_routes, other_routes);
+    flb_task_destroy(task, FLB_TRUE);
 
 cleanup:
     mk_list_foreach_safe(head, tmp, &i_backlog->chunks) {
@@ -1521,6 +1562,16 @@ cleanup:
     flb_free(root_path);
 }
 
+void flb_test_input_chunk_direct_route_owner_only(void)
+{
+    direct_route_owner_only(FLB_FALSE);
+}
+
+void flb_test_input_chunk_direct_route_alias_name_collision(void)
+{
+    direct_route_owner_only(FLB_TRUE);
+}
+
 
 /* Test list */
 TEST_LIST = {
@@ -1538,5 +1589,7 @@ TEST_LIST = {
      flb_test_input_chunk_limit_with_many_outputs},
     {"input_chunk_direct_route_owner_only",
      flb_test_input_chunk_direct_route_owner_only},
+    {"input_chunk_direct_route_alias_name_collision",
+     flb_test_input_chunk_direct_route_alias_name_collision},
     {NULL, NULL}
 };
