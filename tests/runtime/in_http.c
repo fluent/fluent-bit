@@ -1191,20 +1191,20 @@ void test_http_add_remote_addr(char *input, char *xff_content, char *expected_ip
     int ret;
     int num;
     size_t b_sent;
-    char expected_buffer[64];
+    char expected_buffer[192];
+    int expected_status = expected_ip ? 201 : 400;
 
     char *buf = input;
 
     clear_output_num();
 
     cb_data.cb = cb_check_result_json;
-    ret = snprintf(expected_buffer, sizeof(expected_buffer),"\"test\":\"msg\",\"REMOTE_ADDR\":\"%s\"", expected_ip);
-
-    if(!TEST_CHECK(ret > 0)) {
-        TEST_MSG("snprintf failed");
-        exit(EXIT_FAILURE);
+    if (expected_ip) {
+        ret = snprintf(expected_buffer, sizeof(expected_buffer),
+                       "\"test\":\"msg\",\"REMOTE_ADDR\":\"%s\"", expected_ip);
+        TEST_CHECK(ret > 0 && (size_t) ret < sizeof(expected_buffer));
     }
-    cb_data.data = expected_buffer;
+    cb_data.data = expected_ip ? expected_buffer : "";
 
     ctx = test_ctx_create(&cb_data);
     if (!TEST_CHECK(ctx != NULL)) {
@@ -1257,17 +1257,15 @@ void test_http_add_remote_addr(char *input, char *xff_content, char *expected_ip
     else if (!TEST_CHECK(b_sent > 0)){
         TEST_MSG("b_sent size error. b_sent = %lu\n", b_sent);
     }
-    else if (!TEST_CHECK(c->resp.status == 201)) {
-        TEST_MSG("http response code error. expect: 201, got: %d\n", c->resp.status);
+    else if (!TEST_CHECK(c->resp.status == expected_status)) {
+        TEST_MSG("expected HTTP %d, got %d", expected_status, c->resp.status);
     }
 
     /* waiting to flush */
     flb_time_msleep(1500);
 
     num = get_output_num();
-    if (!TEST_CHECK(num > 0))  {
-        TEST_MSG("no outputs");
-    }
+    TEST_CHECK(num == (expected_ip ? 1 : 0));
     flb_http_client_destroy(c);
     flb_upstream_conn_release(ctx->httpc->u_conn);
     test_ctx_destroy(ctx);
@@ -1299,6 +1297,28 @@ void flb_test_http_remote_addr_map(void)
 void flb_test_http_remote_addr_array(void)
 {
     test_http_add_remote_addr("[{\"test\":\"msg\"}]", "1.2.3.4, 5.6.7.8", "1.2.3.4", "false");
+}
+
+void flb_test_http_remote_addr_length(void)
+{
+    char scoped[130];
+    char *mixed = "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255";
+    char *endpoint = "[ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255]:65535";
+    char *prefix = "fe80::1%";
+
+    test_http_add_remote_addr("{\"test\":\"msg\"}",
+                              "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255  , 127.0.0.1",
+                              mixed, "true");
+    test_http_add_remote_addr("{\"test\":\"msg\"}", endpoint, endpoint, "true");
+
+    /* A textual zone ID can vary in length. Preserve the full value at the limit. */
+    memcpy(scoped, prefix, strlen(prefix));
+    memset(scoped + strlen(prefix), 'a', 128 - strlen(prefix));
+    scoped[128] = '\0';
+    test_http_add_remote_addr("{\"test\":\"msg\"}", scoped, scoped, "true");
+    scoped[128] = 'a';
+    scoped[129] = '\0';
+    test_http_add_remote_addr("{\"test\":\"msg\"}", scoped, NULL, "true");
 }
 
 /* HTTP server properties, and their aliases, are rejected when they are empty */
@@ -1354,6 +1374,7 @@ TEST_LIST = {
     {"add_remote_addr_skip_colliding_ng", flb_test_http_remote_addr_skip_colliding_ng},
     {"add_remote_addr_map_ng", flb_test_http_remote_addr_map_ng},
     {"add_remote_addr_array_ng", flb_test_http_remote_addr_array_ng},
+    {"add_remote_addr_length", flb_test_http_remote_addr_length},
     {"add_remote_addr_map", flb_test_http_remote_addr_map},
     {"add_remote_addr_array", flb_test_http_remote_addr_array},
     {"http_server_empty_property", flb_test_http_server_empty_property},
