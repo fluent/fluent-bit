@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import signal
 import shutil
+import struct
 import subprocess
 import time
 
@@ -21,6 +22,8 @@ RELOAD_WITH_EVICTION = CONFIG_DIR / "reload_with_storage_limit_eviction.yaml"
 KEEP_ON_DISK_MESSAGE = "no matching route for dummy.0/"
 REGISTER_MESSAGE = "register dummy.0/"
 QUEUE_MESSAGE = "queueing dummy.0:"
+DLQ_LIMIT_MESSAGE = "DLQ size limit reached"
+DLQ_COPY_MESSAGE = "quarantined rejected chunk into DLQ stream"
 EVICTION_MESSAGE = (
     "evicted from output queue to make room under "
     "storage.total_limit_size: input=dummy.0 > output=http.0"
@@ -98,6 +101,49 @@ def seed_persisted_chunk(storage_path, seed_log_path):
         seed_process.wait(timeout=10)
 
 
+def wait_for_storage_chunks(manager, fs_chunks_up, fs_chunks_down, timeout=10):
+    url = f"http://127.0.0.1:{manager.http_monitoring_port}/api/v1/storage"
+    deadline = time.monotonic() + timeout
+    chunks = None
+
+    # The storage endpoint can answer before in_storage_backlog has segregated
+    # the recovered chunks, so poll until the expected counts are reported.
+    while time.monotonic() < deadline:
+        try:
+            response = requests.get(url, timeout=5)
+        except requests.ConnectionError:
+            response = None
+
+        if response is not None and response.status_code == 200:
+            chunks = response.json()["storage_layer"]["chunks"]
+            if (chunks["fs_chunks_up"] == fs_chunks_up and
+                    chunks["fs_chunks_down"] == fs_chunks_down):
+                break
+
+        time.sleep(0.1)
+
+    assert chunks is not None
+    assert chunks["fs_chunks_up"] == fs_chunks_up
+    assert chunks["fs_chunks_down"] == fs_chunks_down
+
+
+def chunk_content_length(contents):
+    # ChunkIO stores the content length big-endian at header offset 10.
+    return struct.unpack(">I", contents[10:14])[0]
+
+
+def seed_rejected_chunks(seeded_chunk, rejected_path, count=2):
+    storage_path = seeded_chunk.parent.parent
+    rejected = storage_path / (rejected_path or "rejected")
+    rejected.mkdir()
+    contents = seeded_chunk.read_bytes()
+    for index in range(count):
+        (rejected / f"rejected-{index}.flb").write_bytes(contents)
+    seeded_chunk.unlink()
+
+    return storage_path, rejected, contents
+
+
 @pytest.fixture
 def seeded_chunk(tmp_path, monkeypatch):
     storage_path = tmp_path / "storage"
@@ -122,13 +168,8 @@ def seeded_chunk(tmp_path, monkeypatch):
 @pytest.mark.parametrize("rejected_path", [None, "dead-letter"])
 def test_rejected_chunks_release_up_slots_on_startup(tmp_path, seeded_chunk,
                                                      rejected_path):
-    storage_path = seeded_chunk.parent.parent
-    rejected = storage_path / (rejected_path or "rejected")
-    rejected.mkdir()
-    contents = seeded_chunk.read_bytes()
-    for index in range(2):
-        (rejected / f"rejected-{index}.flb").write_bytes(contents)
-    seeded_chunk.unlink()
+    storage_path, rejected, contents = seed_rejected_chunks(seeded_chunk,
+                                                            rejected_path)
 
     service = {
         "flush": 1, "grace": 1, "storage.path": str(storage_path),
@@ -150,19 +191,51 @@ def test_rejected_chunks_release_up_slots_on_startup(tmp_path, seeded_chunk,
     manager = FluentBitManager(str(config_path))
     try:
         manager.start()
-        url = f"http://127.0.0.1:{manager.http_monitoring_port}/api/v1/storage"
-        deadline = time.monotonic() + 10
-        response = requests.get(url, timeout=5)
-        while response.status_code == 404 and time.monotonic() < deadline:
-            time.sleep(0.1)
-            response = requests.get(url, timeout=5)
-        response.raise_for_status()
-        chunks = response.json()["storage_layer"]["chunks"]
-        assert chunks["fs_chunks_up"] == 0
-        assert chunks["fs_chunks_down"] == 2
+        wait_for_storage_chunks(manager, fs_chunks_up=0, fs_chunks_down=2)
     finally:
         manager.stop()
 
+    assert sorted(path.read_bytes() for path in rejected.glob("*.flb")) == [contents] * 2
+
+
+def test_recovered_rejected_chunks_enforce_limit_on_startup(tmp_path,
+                                                            seeded_chunk):
+    storage_path, rejected, contents = seed_rejected_chunks(seeded_chunk, None)
+    content_length = chunk_content_length(contents)
+    assert content_length > 0
+
+    # The recovered chunks fill the DLQ. A new rejected chunk of about the
+    # same size would still fit if their content were not counted.
+    config_path = tmp_path / "rejected-limit.yaml"
+    config_path.write_text(yaml.safe_dump({
+        "service": {
+            "flush": 1, "grace": 1, "storage.path": str(storage_path),
+            "storage.max_chunks_up": 1, "storage.keep.rejected": True,
+            "storage.rejected.limit": str(content_length * 2),
+            "storage.metrics": True, "http_server": True,
+            "http_port": "${FLUENT_BIT_HTTP_MONITORING_PORT}",
+        },
+        "pipeline": {
+            "inputs": [{"name": "dummy", "samples": 1}],
+            "outputs": [{
+                "name": "http", "match": "*", "host": "127.0.0.1",
+                "port": 9, "retry_limit": "no_retries",
+            }],
+        },
+    }), encoding="utf-8")
+    manager = FluentBitManager(str(config_path))
+    try:
+        manager.start()
+        wait_for_storage_chunks(manager, fs_chunks_up=0, fs_chunks_down=2)
+        wait_for_log_occurrences(
+            Path(manager.log_file), DLQ_LIMIT_MESSAGE, expected=1
+        )
+        wait_for_storage_chunks(manager, fs_chunks_up=0, fs_chunks_down=2)
+        log = Path(manager.log_file).read_text(encoding="utf-8", errors="replace")
+    finally:
+        manager.stop()
+
+    assert DLQ_COPY_MESSAGE not in log
     assert sorted(path.read_bytes() for path in rejected.glob("*.flb")) == [contents] * 2
 
 
