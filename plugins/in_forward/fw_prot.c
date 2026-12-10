@@ -617,6 +617,16 @@ static int check_ping(struct flb_input_instance *ins,
         return -1;
     }
 
+    /* The digest is a SHA-512 hex string, any other length cannot match */
+    if (o.via.str.size != 128) {
+        flb_plg_error(ins, "Invalid shared_key_digest length");
+        flb_free(serverside);
+        flb_sds_destroy(hostname);
+        flb_sds_destroy(shared_key_salt);
+        msgpack_unpacked_destroy(&result);
+        return -1;
+    }
+
     shared_key_digest = flb_sds_create_len(o.via.str.ptr, o.via.str.size);
 
     /* username */
