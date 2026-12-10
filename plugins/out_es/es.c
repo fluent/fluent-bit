@@ -1889,17 +1889,17 @@ static struct flb_config_map config_map[] = {
     /* HTTP Authentication */
     {
      FLB_CONFIG_MAP_STR, "http_user", NULL,
-     0, FLB_TRUE, offsetof(struct flb_elasticsearch, http_user),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_elasticsearch, http_user),
      "Optional username credential for Elastic X-Pack access"
     },
     {
      FLB_CONFIG_MAP_STR, "http_passwd", "",
-     0, FLB_TRUE, offsetof(struct flb_elasticsearch, http_passwd),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_elasticsearch, http_passwd),
      "Password for user defined in HTTP_User"
     },
     {
     FLB_CONFIG_MAP_STR, "http_api_key", NULL,
-    0, FLB_TRUE, offsetof(struct flb_elasticsearch, http_api_key),
+    FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_elasticsearch, http_api_key),
     "Base-64 encoded API key credential for Elasticsearch"
     },
 
@@ -1918,7 +1918,7 @@ static struct flb_config_map config_map[] = {
     },
     {
      FLB_CONFIG_MAP_STR, "cloud_auth", NULL,
-     0, FLB_FALSE, 0,
+     FLB_CONFIG_MAP_SENSITIVE, FLB_FALSE, 0,
      "Elastic cloud authentication credentials"
     },
     {

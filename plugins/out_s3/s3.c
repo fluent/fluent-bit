@@ -6131,7 +6131,7 @@ static struct flb_config_map config_map[] = {
     },
     {
      FLB_CONFIG_MAP_STR, "endpoint", NULL,
-     0, FLB_TRUE, offsetof(struct flb_s3, endpoint),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_s3, endpoint),
     "Custom endpoint for the S3 API."
     },
     {
@@ -6328,19 +6328,19 @@ static struct flb_config_map config_map[] = {
 
     {
      FLB_CONFIG_MAP_STR, "authorization_endpoint_username", NULL,
-     0, FLB_TRUE, offsetof(struct flb_s3, authorization_endpoint_username),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_s3, authorization_endpoint_username),
      "Authorization endpoint basic authentication username"
     },
 
     {
      FLB_CONFIG_MAP_STR, "authorization_endpoint_password", NULL,
-     0, FLB_TRUE, offsetof(struct flb_s3, authorization_endpoint_password),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_s3, authorization_endpoint_password),
      "Authorization endpoint basic authentication password"
     },
 
     {
      FLB_CONFIG_MAP_STR, "authorization_endpoint_bearer_token", NULL,
-     0, FLB_TRUE, offsetof(struct flb_s3, authorization_endpoint_bearer_token),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_s3, authorization_endpoint_bearer_token),
      "Authorization endpoint bearer token"
     },
 
