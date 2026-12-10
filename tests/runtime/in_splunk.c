@@ -1210,6 +1210,290 @@ void flb_test_splunk_collector_headers_before_decoding()
     test_ctx_destroy(ctx);
 }
 
+/* Callback to verify that no record of a rejected request is delivered */
+static int cb_check_parser_limits(void *record, size_t size, void *data)
+{
+    char *result;
+    int num = get_output_num();
+
+    set_output_num(num + 1);
+
+    result = (char *) record;
+
+    if (!TEST_CHECK(strstr(result, "rejected") == NULL)) {
+        TEST_MSG("unexpected record in result '%s'", result);
+    }
+
+    flb_free(record);
+    return 0;
+}
+
+static void splunk_post_expect(struct test_ctx *ctx, int port, const char *uri,
+                               const char *content_type, const char *body,
+                               int expected_status, const char *expected_payload)
+{
+    int ret;
+    size_t b_sent;
+    struct flb_connection *u_conn;
+    struct flb_http_client *c;
+
+    u_conn = flb_upstream_conn_get(ctx->httpc->u);
+    if (!TEST_CHECK(u_conn != NULL)) {
+        TEST_MSG("could not connect to the input");
+        return;
+    }
+    u_conn->upstream = ctx->httpc->u;
+
+    c = flb_http_client(u_conn, FLB_HTTP_POST, uri, body, strlen(body),
+                        "127.0.0.1", port, NULL, 0);
+    if (!TEST_CHECK(c != NULL)) {
+        TEST_MSG("splunk_client failed");
+        flb_upstream_conn_release(u_conn);
+        return;
+    }
+
+    if (content_type != NULL) {
+        ret = flb_http_add_header(c, FLB_HTTP_HEADER_CONTENT_TYPE,
+                                  strlen(FLB_HTTP_HEADER_CONTENT_TYPE),
+                                  content_type, strlen(content_type));
+        TEST_CHECK(ret == 0);
+    }
+
+    ret = flb_http_do(c, &b_sent);
+    if (!TEST_CHECK(ret == 0)) {
+        TEST_MSG("ret error. ret=%d uri=%s\n", ret, uri);
+    }
+    else if (!TEST_CHECK(c->resp.status == expected_status)) {
+        TEST_MSG("http response code error. uri=%s body=%s expect: %d, got: %d\n",
+                 uri, body, expected_status, c->resp.status);
+    }
+    else if (expected_payload != NULL) {
+        if (!TEST_CHECK(c->resp.payload != NULL &&
+                        strstr(c->resp.payload, expected_payload) != NULL)) {
+            TEST_MSG("http response payload error. uri=%s expect: %s\n",
+                     uri, expected_payload);
+        }
+    }
+
+    flb_http_client_destroy(c);
+    flb_upstream_conn_release(u_conn);
+}
+
+void flb_test_splunk_parser_limits()
+{
+    struct flb_lib_out_cb cb_data;
+    struct test_ctx *ctx;
+    int ret;
+    int num;
+    int port = 8823;
+    char sport[16];
+    char *limit_message = "Request exceeds parser limits";
+    /* two records, three tokens each */
+    char *at_record_limit = "{\"event\": \"accepted 1\"}{\"event\": \"accepted 2\"}";
+    char *over_record_limit = "{\"event\": \"rejected 1\"}{\"event\": \"rejected 2\"}"
+                              "{\"event\": \"rejected 3\"}";
+    char *array_over_record_limit = "[{\"event\": \"rejected 4\"},{\"event\": \"rejected 5\"},"
+                                    "{\"event\": \"rejected 6\"}]";
+    /* one record, an object with five keys: eleven tokens */
+    char *at_token_limit = "{\"event\": \"accepted 3\", \"a\": 1, \"b\": 2, \"c\": 3, \"d\": 4}";
+    /* one record, an object with six keys: thirteen tokens */
+    char *over_token_limit = "{\"event\": \"rejected 7\", \"a\": 1, \"b\": 2, \"c\": 3,"
+                             " \"d\": 4, \"e\": 5}";
+    char *nested_over_token_limit = "{\"event\": \"rejected 8\", \"a\": [[[[[[[[[[1]]]]]]]]]]}";
+
+    snprintf(sport, 16, "%d", port);
+
+    clear_output_num();
+
+    cb_data.cb = cb_check_parser_limits;
+    cb_data.data = NULL;
+
+    ctx = test_ctx_create(&cb_data);
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("test_ctx_create failed");
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                        "port", sport,
+                        "parser.max_json_tokens", "11",
+                        "parser.max_records", "2",
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "match", "*",
+                         "format", "json",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    /* Start the engine */
+    ret = flb_start(ctx->flb);
+    if (!TEST_CHECK(ret == 0)) {
+        TEST_MSG("flb_start failed");
+        flb_destroy(ctx->flb);
+        flb_free(ctx);
+        return;
+    }
+
+    ctx->httpc = splunk_client_ctx_create(port);
+    if (!TEST_CHECK(ctx->httpc != NULL)) {
+        test_ctx_destroy(ctx);
+        return;
+    }
+    flb_upstream_conn_release(ctx->httpc->u_conn);
+
+    /* requests at the limits are accepted */
+    splunk_post_expect(ctx, port, "/services/collector", JSON_CONTENT_TYPE,
+                       at_record_limit, 200, NULL);
+    splunk_post_expect(ctx, port, "/services/collector/event", JSON_CONTENT_TYPE,
+                       at_token_limit, 200, NULL);
+
+    /* record limit: concatenated objects and top level array elements */
+    splunk_post_expect(ctx, port, "/services/collector", JSON_CONTENT_TYPE,
+                       over_record_limit, 413, limit_message);
+    splunk_post_expect(ctx, port, "/services/collector/event", JSON_CONTENT_TYPE,
+                       array_over_record_limit, 413, limit_message);
+    splunk_post_expect(ctx, port, "/services/collector/event/1.0", JSON_CONTENT_TYPE,
+                       over_record_limit, 413, limit_message);
+
+    /* a JSON payload sent without a content type takes the same path */
+    splunk_post_expect(ctx, port, "/services/collector", NULL,
+                       over_record_limit, 413, limit_message);
+
+    /* token limit */
+    splunk_post_expect(ctx, port, "/services/collector", JSON_CONTENT_TYPE,
+                       over_token_limit, 413, limit_message);
+    splunk_post_expect(ctx, port, "/services/collector/event", JSON_CONTENT_TYPE,
+                       nested_over_token_limit, 413, limit_message);
+
+    /* the raw endpoint does not parse JSON, the payload is one record */
+    splunk_post_expect(ctx, port, "/services/collector/raw", "text/plain",
+                       "accepted raw 1\naccepted raw 2\naccepted raw 3", 200, NULL);
+
+    /* the input keeps accepting valid requests */
+    splunk_post_expect(ctx, port, "/services/collector", JSON_CONTENT_TYPE,
+                       at_record_limit, 200, NULL);
+
+    /* waiting to flush */
+    flb_time_msleep(1500);
+
+    num = get_output_num();
+    if (!TEST_CHECK(num > 0))  {
+        TEST_MSG("no outputs");
+    }
+
+    test_ctx_destroy(ctx);
+}
+
+void flb_test_splunk_parser_limits_default()
+{
+    struct flb_lib_out_cb cb_data;
+    struct test_ctx *ctx;
+    int i;
+    int ret;
+    int num;
+    int port = 8824;
+    char sport[16];
+    flb_sds_t body;
+
+    snprintf(sport, 16, "%d", port);
+
+    clear_output_num();
+
+    cb_data.cb = cb_check_result_json;
+    cb_data.data = "\"event\":";
+
+    ctx = test_ctx_create(&cb_data);
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("test_ctx_create failed");
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                        "port", sport,
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "match", "*",
+                         "format", "json",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    /* Start the engine */
+    ret = flb_start(ctx->flb);
+    if (!TEST_CHECK(ret == 0)) {
+        TEST_MSG("flb_start failed");
+        flb_destroy(ctx->flb);
+        flb_free(ctx);
+        return;
+    }
+
+    ctx->httpc = splunk_client_ctx_create(port);
+    if (!TEST_CHECK(ctx->httpc != NULL)) {
+        test_ctx_destroy(ctx);
+        return;
+    }
+    flb_upstream_conn_release(ctx->httpc->u_conn);
+
+    /* a regular batch is far below the default limits */
+    body = flb_sds_create_size(8192);
+    TEST_CHECK(body != NULL);
+    for (i = 0; i < 100; i++) {
+        flb_sds_cat_safe(&body, "{\"event\": \"Pony has left the barn\", \"n\": 1}", 43);
+    }
+
+    splunk_post_expect(ctx, port, "/services/collector", JSON_CONTENT_TYPE,
+                       body, 200, NULL);
+    flb_sds_destroy(body);
+
+    /* waiting to flush */
+    flb_time_msleep(1500);
+
+    num = get_output_num();
+    if (!TEST_CHECK(num > 0))  {
+        TEST_MSG("no outputs");
+    }
+
+    test_ctx_destroy(ctx);
+}
+
+void flb_test_splunk_parser_limits_invalid()
+{
+    struct flb_lib_out_cb cb_data;
+    struct test_ctx *ctx;
+    int ret;
+
+    cb_data.cb = cb_check_result_json;
+    cb_data.data = "\"event\":";
+
+    ctx = test_ctx_create(&cb_data);
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("test_ctx_create failed");
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                        "port", "8823",
+                        "parser.max_records", "0",
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "match", "*",
+                         "format", "json",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    /* The engine does not start with an invalid limit */
+    ret = flb_start(ctx->flb);
+    TEST_CHECK(ret != 0);
+
+    flb_destroy(ctx->flb);
+    flb_free(ctx);
+}
+
 TEST_LIST = {
     {"health", flb_test_splunk_health},
     {"collector", flb_test_splunk_collector},
@@ -1227,5 +1511,8 @@ TEST_LIST = {
     {"collector_xff_extract", flb_test_splunk_xff_extract},
     {"collector_token_before_decoding", flb_test_splunk_collector_token_before_decoding},
     {"collector_headers_before_decoding", flb_test_splunk_collector_headers_before_decoding},
+    {"parser_limits", flb_test_splunk_parser_limits},
+    {"parser_limits_default", flb_test_splunk_parser_limits_default},
+    {"parser_limits_invalid", flb_test_splunk_parser_limits_invalid},
     {NULL, NULL}
 };
