@@ -521,7 +521,7 @@ def test_in_http_timeout_log_error_can_be_disabled():
     ), timeout_log
 
 
-def test_in_http_accepts_empty_connection_and_transfer_encoding():
+def test_in_http_accepts_empty_connection():
     service = Service("in_http_config")
     body = b'{"message":"empty-semantic-headers"}'
     request = (
@@ -530,7 +530,6 @@ def test_in_http_accepts_empty_connection_and_transfer_encoding():
         b"Content-Type: application/json\r\n"
         + f"Content-Length: {len(body)}\r\n".encode()
         + b"Connection:\r\n"
-        b"Transfer-Encoding: \t\r\n"
         b"Connection: close\r\n"
         b"\r\n"
         + body
@@ -546,6 +545,33 @@ def test_in_http_accepts_empty_connection_and_transfer_encoding():
     assert b"HTTP/1.1 201" in response
     assert len(forwarded_payloads) == 1
     assert forwarded_payloads[0][0]["message"] == "empty-semantic-headers"
+
+
+@pytest.mark.parametrize("header_value", [b"", b" \t"], ids=["empty", "whitespace"])
+def test_in_http_rejects_empty_transfer_encoding_with_content_length(header_value):
+    service = Service("in_http_config")
+    body = b'{"message":"empty-transfer-encoding"}'
+    request = (
+        b"POST / HTTP/1.1\r\n"
+        b"Host: localhost\r\n"
+        b"Content-Type: application/json\r\n"
+        + f"Content-Length: {len(body)}\r\n".encode()
+        + b"Transfer-Encoding:" + header_value + b"\r\n"
+        b"Connection: close\r\n"
+        b"\r\n"
+        + body
+    )
+
+    try:
+        service.start()
+        response = send_raw_http1_request(service.flb_listener_port, request)
+        service.assert_no_forwarded_payloads_for()
+    finally:
+        service.stop()
+
+    forwarded_payloads = list(data_storage["payloads"])
+    assert response == b"" or b"HTTP/1.1 400" in response
+    assert forwarded_payloads == []
 
 
 @pytest.mark.parametrize("header_value", [b"", b" \t"], ids=["empty", "whitespace"])
