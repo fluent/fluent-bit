@@ -2434,9 +2434,12 @@ void flb_input_chunk_destroy_direct_routes(struct flb_chunk_direct_route *routes
  * metadata so a filesystem backlog replays them instead of the tag routes.
  * Conditional routes (path->route != NULL) are handled by flb_input_log.c.
  *
- * Returns the number of routes left in the mask, or -1 when the input does
- * not use static direct routes.
+ * Returns the number of routes left in the mask, -1 when the input does not
+ * use static direct routes, or INPUT_CHUNK_DIRECT_ROUTES_ERROR when the routes
+ * cannot be restricted and persisted, so the chunk must not be created.
  */
+#define INPUT_CHUNK_DIRECT_ROUTES_ERROR -2
+
 static int input_chunk_restrict_direct_routes(struct flb_input_chunk *ic,
                                               struct flb_input_instance *in,
                                               struct flb_chunk_direct_route **out_routes)
@@ -2472,7 +2475,7 @@ static int input_chunk_restrict_direct_routes(struct flb_input_chunk *ic,
     direct_mask = flb_calloc(mask_size, sizeof(flb_route_mask_element));
     if (direct_mask == NULL) {
         flb_errno();
-        return -1;
+        return INPUT_CHUNK_DIRECT_ROUTES_ERROR;
     }
 
     /* Keep tag routing semantics: a direct output must also match the tag. */
@@ -2498,7 +2501,7 @@ static int input_chunk_restrict_direct_routes(struct flb_input_chunk *ic,
     routes = flb_calloc(count, sizeof(struct flb_chunk_direct_route));
     if (routes == NULL) {
         flb_errno();
-        return count;
+        return INPUT_CHUNK_DIRECT_ROUTES_ERROR;
     }
 
     index = 0;
@@ -2638,6 +2641,14 @@ static struct flb_input_chunk *input_chunk_create(struct flb_input_instance *in,
     /* Calculate the routes_mask for the input chunk */
     has_routes = flb_routes_mask_set_by_tag(ic->routes_mask, tag, tag_len, in);
     direct_count = input_chunk_restrict_direct_routes(ic, in, &direct_routes);
+    if (direct_count == INPUT_CHUNK_DIRECT_ROUTES_ERROR) {
+        flb_error("[input chunk] could not persist direct routes for chunk '%s'",
+                  flb_input_chunk_get_name(ic));
+        flb_free(ic->routes_mask);
+        flb_free(ic);
+        cio_chunk_close(chunk, CIO_TRUE);
+        return NULL;
+    }
     if (direct_count >= 0) {
         has_routes = direct_count > 0;
     }
