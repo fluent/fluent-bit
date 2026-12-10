@@ -289,6 +289,8 @@ void flb_test_s3tables_invalid_endpoint(void)
     check_start_result("https://[::1]8443", -1);
     check_start_result("https://[::1]:", -1);
     check_start_result("https://[]:8443", -1);
+    check_start_result("http://localhost", -1);
+    check_start_result("https://localhost/path", -1);
     check_start_result("localhost:8443:443", -1);
     check_start_result("https://[localhost]:8443", -1);
     check_start_result(":::", -1);
