@@ -279,6 +279,7 @@ static int publish_record(struct flb_emitter *ctx, const char *tag, size_t tag_l
 
 static int spill_record_replay(struct flb_emitter *ctx)
 {
+    int ret;
     char *data;
     fpos_t next;
     struct spill_record record;
@@ -301,8 +302,13 @@ static int spill_record_replay(struct flb_emitter *ctx)
         goto error;
     }
 
-    publish_record(ctx, data, record.tag_len, data + record.tag_len, record.size);
+    ret = publish_record(ctx, data, record.tag_len, data + record.tag_len, record.size);
     flb_free(data);
+
+    /* Keep the record and its cursor so the next collector run retries it. */
+    if (ret != 0) {
+        return -1;
+    }
 
     ctx->spill_read_pos = next;
     if (--ctx->spill_records == 0) {
