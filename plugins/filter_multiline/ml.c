@@ -42,6 +42,9 @@
 #define ML_OUTPUT_PUBLISH_INTERVAL_MS 25
 #define ML_MIN_FLUSH_MS 500
 
+/* in_emitter_add_record() did not take the record (FLB_EMITTER_BUSY) */
+#define ML_EMITTER_BUSY -2
+
 struct ml_output_record {
     struct ml_stream *stream;
     size_t size;
@@ -332,43 +335,53 @@ static void flush_pending_partial_messages(struct ml_ctx *ctx)
 }
 
 /*
+ * Bytes the private output queue may hold before new input stops entering
+ * the parser. The emitter applies the same floor to an owner's pending
+ * records, so every record up to this size is eventually accepted by it.
+ */
+static size_t output_queue_limit(struct ml_ctx *ctx)
+{
+    size_t limit;
+
+    limit = ctx->emitter_mem_buf_limit;
+    if (limit > 0 && limit < FLB_INPUT_CHUNK_SIZE) {
+        limit = FLB_INPUT_CHUNK_SIZE;
+    }
+
+    return limit;
+}
+
+/*
  * Appends and expiry flushes call the parser callback synchronously under
  * output_unit->lock. Copy the encoded bytes while the parser owns them.
  * Only the engine thread may hand these copies to the emitter.
+ *
+ * The parser ignores the callback result and releases the flushed content,
+ * so a completed record is always kept here. The queue is bounded where
+ * input enters the parser instead, see cb_ml_filter().
  */
 static int queue_output_record(struct ml_ctx *ctx, struct ml_stream *stream,
                                const char *buf, size_t size)
 {
-    size_t limit;
-    size_t allocation;
     struct ml_output_record *record;
 
     if (size > SIZE_MAX - sizeof(*record)) {
+        flb_plg_error(ctx->ins, "multiline output record too large for %s", stream->tag);
         return -1;
     }
 
-    allocation = sizeof(*record) + size;
-    limit = ctx->emitter_mem_buf_limit;
-    if (limit > 0 && cfl_atomic_load(&ctx->shutdown_flush_requested) == FLB_FALSE) {
-        if (limit < FLB_INPUT_CHUNK_SIZE) {
-            limit = FLB_INPUT_CHUNK_SIZE;
-        }
-        if (allocation > limit || ctx->output_bytes > limit - allocation) {
-            flb_plg_warn(ctx->ins, "multiline output queue limit reached for %s", stream->tag);
-            return -1;
-        }
-    }
-
-    record = flb_malloc(allocation);
+    record = flb_malloc(sizeof(*record) + size);
     if (record == NULL) {
         flb_errno();
+        flb_plg_error(ctx->ins, "could not queue multiline output record for %s",
+                      stream->tag);
         return -1;
     }
     record->stream = stream;
     record->size = size;
     memcpy(record->data, buf, size);
     mk_list_add(&record->_head, &ctx->output_records);
-    ctx->output_bytes += allocation;
+    ctx->output_bytes += size;
 
     return 0;
 }
@@ -377,6 +390,8 @@ static void flush_output_records(struct ml_ctx *ctx, int shutdown)
 {
     int ret;
     uint64_t now;
+    size_t limit;
+    size_t published;
     struct mk_list *head;
     struct mk_list *tmp;
     struct mk_list records;
@@ -384,6 +399,8 @@ static void flush_output_records(struct ml_ctx *ctx, int shutdown)
     struct ml_stream *stream;
 
     mk_list_init(&records);
+    limit = output_queue_limit(ctx);
+    published = 0;
 
     pthread_mutex_lock(&ctx->output_unit->lock);
 
@@ -402,7 +419,6 @@ static void flush_output_records(struct ml_ctx *ctx, int shutdown)
         mk_list_del(head);
         mk_list_add(head, &records);
     }
-    ctx->output_bytes = 0;
     pthread_mutex_unlock(&ctx->output_unit->lock);
 
     /* Emitter backpressure and input callbacks may enter the pipeline. */
@@ -412,12 +428,30 @@ static void flush_output_records(struct ml_ctx *ctx, int shutdown)
         ret = in_emitter_add_record(stream->tag, flb_sds_len(stream->tag),
                                     record->data, record->size, ctx->ins_emitter,
                                     stream->input);
+        if (ret == ML_EMITTER_BUSY && (limit == 0 || record->size <= limit)) {
+            /* Keep this record and the ones after it, in order, for a retry. */
+            break;
+        }
         if (ret < 0) {
             flb_plg_warn(ctx->ins, "could not emit multiline output record for %s", stream->tag);
         }
         mk_list_del(head);
+        published += record->size;
         flb_free(record);
     }
+
+    pthread_mutex_lock(&ctx->output_unit->lock);
+    ctx->output_bytes -= published;
+    /* Records queued while publishing follow the retained ones. */
+    mk_list_foreach_safe(head, tmp, &ctx->output_records) {
+        mk_list_del(head);
+        mk_list_add(head, &records);
+    }
+    mk_list_foreach_safe(head, tmp, &records) {
+        mk_list_del(head);
+        mk_list_add(head, &ctx->output_records);
+    }
+    pthread_mutex_unlock(&ctx->output_unit->lock);
 }
 
 static void cb_ml_output_timer(struct flb_config *config, void *data)
@@ -1121,6 +1155,7 @@ static int cb_ml_filter(const void *data, size_t bytes,
                         struct flb_config *config)
 {
     size_t                       tmp_size;
+    size_t                       limit;
     char                        *tmp_buf;
     struct flb_log_event_decoder decoder;
     struct ml_stream            *stream;
@@ -1147,6 +1182,18 @@ static int cb_ml_filter(const void *data, size_t bytes,
     if (ctx->output_unit != NULL) {
         /* flb_processor_run holds output_unit->lock across this callback. */
         if (cfl_atomic_load(&ctx->shutdown_flush_requested) == FLB_TRUE) {
+            return FLB_FILTER_NOTOUCH;
+        }
+
+        /*
+         * Records already completed by the parser stay queued until the
+         * emitter takes them. While that queue is full, new records skip
+         * concatenation and continue through the pipeline unmodified.
+         */
+        limit = output_queue_limit(ctx);
+        if (limit > 0 && ctx->output_bytes >= limit) {
+            flb_plg_debug(ctx->ins, "multiline output queue limit reached, "
+                          "records with tag %.*s are not concatenated", tag_len, tag);
             return FLB_FILTER_NOTOUCH;
         }
     }
@@ -1325,6 +1372,10 @@ static int cb_ml_exit(void *data, struct flb_config *config)
     /* The output pool has joined, and the scheduler runs on this thread. */
     if (ctx->output_timer != NULL) {
         flb_sched_timer_cb_destroy(ctx->output_timer);
+    }
+    if (mk_list_is_empty(&ctx->output_records) != 0) {
+        flb_plg_warn(ctx->ins, "discarding %d multiline output records not accepted "
+                     "by the emitter", mk_list_size(&ctx->output_records));
     }
     mk_list_foreach_safe(head, tmp, &ctx->output_records) {
         record = mk_list_entry(head, struct ml_output_record, _head);
