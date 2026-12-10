@@ -30,6 +30,7 @@
 #include <cmetrics/cmt_compat.h>
 
 #include <ctype.h>
+#include <math.h>
 
 /*
  * Influx wire protocol
@@ -58,6 +59,7 @@ static void append_histogram_metric_value(struct cmt_map *map,
     struct cmt_histogram         *histogram;
     struct cmt_histogram_buckets *buckets;
     size_t                        index;
+    double                        sum_value;
 
     histogram = (struct cmt_histogram *) map->parent;
     buckets = histogram->buckets;
@@ -87,12 +89,21 @@ static void append_histogram_metric_value(struct cmt_map *map,
         cfl_sds_cat_safe(buf, entry_buffer, entry_buffer_length);
     }
 
-    entry_buffer_length = snprintf(entry_buffer,
-                                   sizeof(entry_buffer) - 1 ,
-                                   "sum=%.17g,",
-                                   cmt_metric_hist_get_sum_value(metric));
+    /*
+     * Line protocol cannot express a non-finite float, so the field is left
+     * out instead of being written as "nan"/"inf": influxd refuses the whole
+     * write request when a number does not parse, which would drop every other
+     * point carried by the same batch. The bucket counts stay valid.
+     */
+    sum_value = cmt_metric_hist_get_sum_value(metric);
+    if (isfinite(sum_value)) {
+        entry_buffer_length = snprintf(entry_buffer,
+                                       sizeof(entry_buffer) - 1 ,
+                                       "sum=%.17g,",
+                                       sum_value);
 
-    cfl_sds_cat_safe(buf, entry_buffer, entry_buffer_length);
+        cfl_sds_cat_safe(buf, entry_buffer, entry_buffer_length);
+    }
 
     entry_buffer_length = snprintf(entry_buffer,
                                    sizeof(entry_buffer) - 1 ,
@@ -117,26 +128,36 @@ static void append_summary_metric_value(struct cmt_map *map,
     char                entry_buffer[256];
     struct cmt_summary *summary;
     size_t              index;
+    double              quantile_value;
+    double              sum_value;
 
     summary = (struct cmt_summary *) map->parent;
 
     for (index = 0 ; index < summary->quantiles_count ; index++) {
+        /* Same rule as the histogram sum: a non-finite value has no field */
+        quantile_value = cmt_summary_quantile_get_value(metric, index);
+        if (!isfinite(quantile_value)) {
+            continue;
+        }
+
         entry_buffer_length = snprintf(entry_buffer,
                                        sizeof(entry_buffer) - 1,
                                        "%g=%.17g,",
                                        summary->quantiles[index],
-                                       cmt_summary_quantile_get_value(metric,
-                                                                      index));
+                                       quantile_value);
 
         cfl_sds_cat_safe(buf, entry_buffer, entry_buffer_length);
     }
 
-    entry_buffer_length = snprintf(entry_buffer,
-                                   sizeof(entry_buffer) - 1 ,
-                                   "sum=%.17g,",
-                                   cmt_summary_get_sum_value(metric));
+    sum_value = cmt_summary_get_sum_value(metric);
+    if (isfinite(sum_value)) {
+        entry_buffer_length = snprintf(entry_buffer,
+                                       sizeof(entry_buffer) - 1 ,
+                                       "sum=%.17g,",
+                                       sum_value);
 
-    cfl_sds_cat_safe(buf, entry_buffer, entry_buffer_length);
+        cfl_sds_cat_safe(buf, entry_buffer, entry_buffer_length);
+    }
 
     entry_buffer_length = snprintf(entry_buffer,
                                    sizeof(entry_buffer) - 1 ,
@@ -280,6 +301,17 @@ static void format_metric(struct cmt *cmt, cfl_sds_t *buf, struct cmt_map *map,
     struct cmt_label *slabel;
 
     if (map->type == CMT_SUMMARY && !cmt_atomic_load(&metric->sum_quantiles_set)) {
+        return;
+    }
+
+    /*
+     * A scalar sample that is not finite has no representation in line
+     * protocol, and a point without fields is refused too, so the sample is
+     * dropped before anything is written for it. Emitting "value=nan" instead
+     * would make influxd reject every other point of the batch.
+     */
+    if (map->type != CMT_HISTOGRAM && map->type != CMT_EXP_HISTOGRAM &&
+        map->type != CMT_SUMMARY && !isfinite(cmt_metric_get_value(metric))) {
         return;
     }
 

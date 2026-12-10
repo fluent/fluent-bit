@@ -30,6 +30,8 @@
 #include <cmetrics/cmt_untyped.h>
 #include <cmetrics/cmt_encode_prometheus_remote_write.h>
 
+#include "cmt_encode_value.h"
+
 #define SYNTHETIC_METRIC_SUMMARY_COUNT_SEQUENCE_DELTA   10000000
 #define SYNTHETIC_METRIC_SUMMARY_SUM_SEQUENCE_DELTA     100000000
 
@@ -974,9 +976,11 @@ int pack_complex_metric_sample(struct cmt_prometheus_remote_write_context *conte
                         index < summary->quantiles_count ;
                         index++) {
                         cfl_sds_len_set(additional_label_caption,
-                                        snprintf(additional_label_caption,
-                                        cfl_sds_alloc(additional_label_caption) - 1,
-                                        "%.17g", summary->quantiles[index]));
+                                        cmt_double_snprintf(additional_label_caption,
+                                                            cfl_sds_alloc(additional_label_caption) - 1,
+                                                            summary->quantiles[index],
+                                                            CMT_DOUBLE_NAME_PROMETHEUS,
+                                                            "%.17g"));
 
                         dummy_metric.val = cmt_math_d64_to_uint64(cmt_summary_quantile_get_value(metric, index));
 
@@ -1118,17 +1122,19 @@ int pack_complex_metric_sample(struct cmt_prometheus_remote_write_context *conte
                     if (index < bucket_count) {
                         if (map->type == CMT_HISTOGRAM) {
                             cfl_sds_len_set(additional_label_caption,
-                                            snprintf(additional_label_caption,
-                                                     cfl_sds_alloc(additional_label_caption) - 1,
-                                                     "%.17g",
-                                                     histogram->buckets->upper_bounds[index]));
+                                            cmt_double_snprintf(additional_label_caption,
+                                                                cfl_sds_alloc(additional_label_caption) - 1,
+                                                                histogram->buckets->upper_bounds[index],
+                                                                CMT_DOUBLE_NAME_PROMETHEUS,
+                                                                "%.17g"));
                         }
                         else {
                             cfl_sds_len_set(additional_label_caption,
-                                            snprintf(additional_label_caption,
-                                                     cfl_sds_alloc(additional_label_caption) - 1,
-                                                     "%.17g",
-                                                     exp_upper_bounds[index]));
+                                            cmt_double_snprintf(additional_label_caption,
+                                                                cfl_sds_alloc(additional_label_caption) - 1,
+                                                                exp_upper_bounds[index],
+                                                                CMT_DOUBLE_NAME_PROMETHEUS,
+                                                                "%.17g"));
                         }
                     }
                     else {

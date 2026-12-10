@@ -1341,6 +1341,14 @@ static int decode_histogram_entry(struct cmt *cmt,
 
     histogram = (struct cmt_histogram *) instance;
 
+    /* The histogram is created with the default buckets, which it owns. The
+     * layout is defined by the first data point, so release them here and let
+     * decode_histogram_data_point() attach the ones from the payload.
+     */
+    if (histogram->buckets != NULL) {
+        cmt_histogram_buckets_destroy(histogram->buckets);
+    }
+
     histogram->buckets = NULL;
     histogram->map->metric_static_set = 0;
 
@@ -1764,7 +1772,7 @@ static int decode_metrics_entry(struct cmt *cmt,
                                         metric_subsystem,
                                         metric_name,
                                         metric_description,
-                                        (struct cmt_histogram_buckets *) cmt,
+                                        NULL,
                                         0, NULL);
 
         if (instance == NULL) {

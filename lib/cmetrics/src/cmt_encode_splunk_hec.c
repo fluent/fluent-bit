@@ -31,9 +31,14 @@
 #include <cmetrics/cmt_compat.h>
 #include <cmetrics/cmt_encode_splunk_hec.h>
 
+#include "cmt_encode_value.h"
+
 static cfl_sds_t double_to_string(double val)
 {
     int len;
+    double parsed;
+    size_t name_length;
+    const char *name;
     cfl_sds_t str;
 
     str = cfl_sds_create_size(64);
@@ -41,19 +46,79 @@ static cfl_sds_t double_to_string(double val)
         return NULL;
     }
 
-    len = snprintf(str, 64, "%g", val);
-    if (strstr(str, "e+")) {
-        len = snprintf(str, 64, "%e", val);
-        cfl_sds_len_set(str, len);
-    } else {
-        cfl_sds_len_set(str, len);
+    /*
+     * JSON has no number token for a non-finite double: a bare nan/inf makes
+     * the whole event unparseable, so the HTTP Event Collector rejects the
+     * request, and null would be read back as an unset field (0.0). ProtoJSON
+     * encodes these values with quoted names, which is what we emit here so
+     * the sample survives instead of poisoning every other metric in the
+     * same payload.
+     */
+    name = cmt_double_non_finite_name(val, CMT_DOUBLE_NAME_JSON, &name_length);
+    if (name != NULL) {
+        cfl_sds_cat_safe(&str, "\"", 1);
+        cfl_sds_cat_safe(&str, name, name_length);
+        cfl_sds_cat_safe(&str, "\"", 1);
+
+        return str;
     }
 
-    if (!strchr(str, '.')) {
+    /*
+     * A JSON number has to read back as the value that was recorded. "%g" only
+     * keeps six significant digits, so it silently rewrote anything larger
+     * (1234567890 went out as 1.234568e+09); escalate to the shortest form that
+     * round-trips, which is what the Prometheus encoder already does.
+     */
+    len = snprintf(str, 64, "%g", val);
+
+    parsed = strtod(str, NULL);
+    if (parsed != val || strchr(str, 'e') || strchr(str, 'E')) {
+        len = snprintf(str, 64, "%.17g", val);
+    }
+
+    cfl_sds_len_set(str, len);
+
+    /*
+     * Append .0 only when there is no decimal point and the number is finite
+     * and not in scientific notation: "%g" renders small values as "1e-07",
+     * and appending ".0" to that produced "1e-07.0", which is not a JSON
+     * number at all.
+     */
+    if (isfinite(val) &&
+        !strchr(str, '.') && !strchr(str, 'e') && !strchr(str, 'E')) {
         cfl_sds_cat_safe(&str, ".0", 2);
     }
 
     return str;
+}
+
+/*
+ * Append a double to the inside of an already quoted JSON string, such as the
+ * 'le' bound of a bucket or the 'qt' label of a quantile. Those cannot take
+ * the quoted form double_to_string() uses for a JSON value, and the
+ * infinities are spelled like the "+Inf" written for the implicit top bucket
+ * so both forms agree. The non-finite names are appended as they are, there
+ * is no intermediate buffer that could fail and leave the quoted form behind.
+ */
+static void append_inner_double(cfl_sds_t *buf, double val)
+{
+    size_t name_length;
+    const char *name;
+    cfl_sds_t str;
+
+    name = cmt_double_non_finite_name(val, CMT_DOUBLE_NAME_PROMETHEUS,
+                                      &name_length);
+    if (name != NULL) {
+        cfl_sds_cat_safe(buf, name, name_length);
+
+        return;
+    }
+
+    str = double_to_string(val);
+    if (str != NULL) {
+        cfl_sds_cat_safe(buf, str, cfl_sds_len(str));
+        cfl_sds_destroy(str);
+    }
 }
 
 static void destroy_temporary_metric_labels(struct cmt_metric *metric)
@@ -365,7 +430,6 @@ static void format_histogram_bucket(struct cmt_splunk_hec_context *context, cfl_
     int index;
     int len = 0;
     char tmp[128];
-    cfl_sds_t val;
     double metric_val;
     struct cmt_histogram *histogram;
     struct cmt_histogram_buckets *buckets;
@@ -389,9 +453,7 @@ static void format_histogram_bucket(struct cmt_splunk_hec_context *context, cfl_
 
         if (index < buckets->count) {
             cfl_sds_cat_safe(buf, "\"", 1);
-            val = double_to_string(buckets->upper_bounds[index]);
-            cfl_sds_cat_safe(buf, val, cfl_sds_len(val));
-            cfl_sds_destroy(val);
+            append_inner_double(buf, buckets->upper_bounds[index]);
             cfl_sds_cat_safe(buf, "\"", 1);
         }
         else {
@@ -502,8 +564,7 @@ static void format_summary_metric(struct cmt_splunk_hec_context *context, cfl_sd
     int index;
     int len = 0;
     char tmp[128];
-    cfl_sds_t val;
-    uint64_t metric_val;
+    double metric_val;
     struct cmt_summary *summary;
     cfl_sds_t metric_str;
 
@@ -522,9 +583,7 @@ static void format_summary_metric(struct cmt_splunk_hec_context *context, cfl_sd
 
             /* quantiles */
             cfl_sds_cat_safe(buf, ",\"qt\":\"", 7);
-            val = double_to_string(summary->quantiles[index]);
-            cfl_sds_cat_safe(buf, val, cfl_sds_len(val));
-            cfl_sds_destroy(val);
+            append_inner_double(buf, summary->quantiles[index]);
             cfl_sds_cat_safe(buf, "\"", 1);
 
             /* Format labels */
