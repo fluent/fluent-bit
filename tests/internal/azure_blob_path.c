@@ -602,7 +602,7 @@ void test_resolve_blob_name_empty_is_error(void)
     }
 
     ret = azb_resolve_blob_name(&ctx, tag, (int) strlen(tag), NULL, &name);
-    TEST_CHECK(ret == -1);
+    TEST_CHECK(ret == AZB_BLOB_NAME_EMPTY);
     TEST_CHECK(name == NULL);
 
     flb_sds_destroy(ctx.blob_name);

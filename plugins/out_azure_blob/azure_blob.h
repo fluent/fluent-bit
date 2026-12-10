@@ -181,6 +181,8 @@ int azb_select_compression_strategy(struct flb_azure_blob *ctx,
 
 flb_sds_t azb_encode_blob_name(const char *name, size_t len);
 
+#define AZB_BLOB_NAME_EMPTY -2
+
 int azb_resolve_blob_name(struct flb_azure_blob *ctx,
                           const char *tag,
                           int tag_len,

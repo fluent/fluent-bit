@@ -722,7 +722,9 @@ int azb_resolve_path(struct flb_azure_blob *ctx,
 /**
  * Build the blob name from the 'blob_name' template. When the option is not
  * set, *out_name is left NULL and the caller keeps using the tag as the name.
- * An empty result is an error: a blob needs a name.
+ * An empty result returns AZB_BLOB_NAME_EMPTY: a blob needs a name and the
+ * result doesn't depend on time, so retrying can't succeed. Any other
+ * failure returns -1.
  */
 int azb_resolve_blob_name(struct flb_azure_blob *ctx,
                           const char *tag,
@@ -751,7 +753,7 @@ int azb_resolve_blob_name(struct flb_azure_blob *ctx,
     if (*out_name && flb_sds_len(*out_name) == 0) {
         flb_sds_destroy(*out_name);
         *out_name = NULL;
-        return -1;
+        return AZB_BLOB_NAME_EMPTY;
     }
 
     return 0;
@@ -1329,6 +1331,10 @@ static int send_blob(struct flb_config *config,
         if (ret != 0) {
             flb_plg_error(ctx->ins, "cannot resolve 'blob_name' for tag '%s'",
                           tag);
+            /* an empty name never resolves differently, don't retry it */
+            if (ret == AZB_BLOB_NAME_EMPTY) {
+                return FLB_ERROR;
+            }
             return FLB_RETRY;
         }
         if (blob_name) {
