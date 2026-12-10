@@ -1543,6 +1543,9 @@ static void direct_route_owner_only(int owner_alias_is_other_name)
     TEST_MSG("task routes: %d, routes to other outputs: %d", task_routes, other_routes);
     flb_task_destroy(task, FLB_TRUE);
 
+    /* The task event chunk only references the buffer */
+    flb_free(task_buf);
+
 cleanup:
     mk_list_foreach_safe(head, tmp, &i_backlog->chunks) {
         ic = mk_list_entry(head, struct flb_input_chunk, _head);
