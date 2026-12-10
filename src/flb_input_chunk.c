@@ -1228,6 +1228,7 @@ static int input_chunk_collect_output_references(struct flb_config *config,
 {
     size_t index;
     size_t count;
+    size_t alias_matches;
     int alias_length;
     int label_length;
     int name_length;
@@ -1243,6 +1244,7 @@ static int input_chunk_collect_output_references(struct flb_config *config,
 
     *out_matches = NULL;
     *out_count = 0;
+    alias_matches = 0;
 
     label = route->label;
     label_length = 0;
@@ -1256,9 +1258,15 @@ static int input_chunk_collect_output_references(struct flb_config *config,
 
     count = 0;
     if (label != NULL && label_length > 0) {
+        /*
+         * An alias label resolves to aliases and a name label to names, so an
+         * output alias equal to another output name does not fan out. Older
+         * metadata marks every label as an alias, so fall back to names when
+         * no alias matches.
+         */
         mk_list_foreach(head, &config->outputs) {
             o_ins = mk_list_entry(head, struct flb_output_instance, _head);
-            if (o_ins->alias != NULL) {
+            if (route->label_is_alias != 0 && o_ins->alias != NULL) {
                 alias_length = (int) strlen(o_ins->alias);
                 if (alias_length == label_length &&
                     strncmp(o_ins->alias, label, (size_t) label_length) == 0 &&
@@ -1267,9 +1275,13 @@ static int input_chunk_collect_output_references(struct flb_config *config,
                 }
             }
         }
+        alias_matches = count;
 
         mk_list_foreach(head, &config->outputs) {
             o_ins = mk_list_entry(head, struct flb_output_instance, _head);
+            if (route->label_is_alias != 0 && alias_matches > 0) {
+                break;
+            }
             name_length = (int) strlen(o_ins->name);
             if (name_length == label_length &&
                 strncmp(o_ins->name, label, (size_t) label_length) == 0 &&
@@ -1313,7 +1325,7 @@ static int input_chunk_collect_output_references(struct flb_config *config,
     if (label != NULL && label_length > 0) {
         mk_list_foreach(head, &config->outputs) {
             o_ins = mk_list_entry(head, struct flb_output_instance, _head);
-            if (o_ins->alias != NULL) {
+            if (route->label_is_alias != 0 && o_ins->alias != NULL) {
                 alias_length = (int) strlen(o_ins->alias);
                 if (alias_length == label_length &&
                     strncmp(o_ins->alias, label, (size_t) label_length) == 0 &&
@@ -1325,6 +1337,9 @@ static int input_chunk_collect_output_references(struct flb_config *config,
 
         mk_list_foreach(head, &config->outputs) {
             o_ins = mk_list_entry(head, struct flb_output_instance, _head);
+            if (route->label_is_alias != 0 && alias_matches > 0) {
+                break;
+            }
             name_length = (int) strlen(o_ins->name);
             if (name_length == label_length &&
                 strncmp(o_ins->name, label, (size_t) label_length) == 0 &&
