@@ -130,6 +130,13 @@ static int syslog_configure_tls_options(struct flb_output_instance *ins)
         }
     }
 
+    if (ins->tls_groups != NULL) {
+        ret = flb_tls_set_groups(ins->tls, ins->tls_groups);
+        if (ret != 0) {
+            return -1;
+        }
+    }
+
 #if defined(FLB_SYSTEM_WINDOWS)
     if (ins->tls_win_use_enterprise_certstore) {
         ret = flb_tls_set_use_enterprise_store(ins->tls,
