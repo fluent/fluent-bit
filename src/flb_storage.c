@@ -18,6 +18,7 @@
  */
 
 #include <fluent-bit/flb_info.h>
+#include <fluent-bit/flb_compat.h>
 #include <fluent-bit/flb_input.h>
 #include <fluent-bit/flb_log.h>
 #include <fluent-bit/flb_storage.h>
@@ -25,6 +26,10 @@
 #include <fluent-bit/flb_utils.h>
 #include <fluent-bit/flb_http_server.h>
 #include <inttypes.h>
+#include <limits.h>
+#include <stdio.h>
+
+#include <chunkio/cio_file_st.h>
 
 static struct cmt *metrics_context_create(struct flb_storage_metrics *sm)
 {
@@ -844,6 +849,60 @@ static inline int flb_storage_chunk_restore_state(struct cio_chunk *src, int was
     return ret_val;
 }
 
+#ifdef CIO_HAVE_BACKEND_FILESYSTEM
+/*
+ * ChunkIO only tracks the content size of mapped chunks: a chunk that is down
+ * reports zero bytes. Rejected chunks recovered from disk are kept down, so
+ * read the content length persisted in the chunk file header instead.
+ */
+static ssize_t dlq_chunk_content_size(struct cio_chunk *ch)
+{
+    int ret;
+    FILE *fp;
+    size_t read_bytes;
+    ssize_t size;
+    char path[PATH_MAX];
+    char header[CIO_FILE_HEADER_MIN];
+
+    if (cio_chunk_is_up(ch) == CIO_TRUE) {
+        return cio_chunk_get_content_size(ch);
+    }
+
+#ifdef _WIN32
+    ret = snprintf(path, sizeof(path), "%s\\%s\\%s",
+                   ch->ctx->options.root_path, ch->st->name, ch->name);
+#else
+    ret = snprintf(path, sizeof(path), "%s/%s/%s",
+                   ch->ctx->options.root_path, ch->st->name, ch->name);
+#endif
+    if (ret < 0 || (size_t) ret >= sizeof(path)) {
+        return cio_chunk_get_real_size(ch);
+    }
+
+    fp = fopen(path, "rb");
+    if (!fp) {
+        return cio_chunk_get_real_size(ch);
+    }
+
+    read_bytes = fread(header, 1, sizeof(header), fp);
+    fclose(fp);
+
+    if (read_bytes != sizeof(header) ||
+        (unsigned char) header[0] != CIO_FILE_ID_00 ||
+        (unsigned char) header[1] != CIO_FILE_ID_01) {
+        /* Unknown layout: count the whole file so the limit stays enforced */
+        return cio_chunk_get_real_size(ch);
+    }
+
+    /*
+     * Only the header was read, so skip the inference ChunkIO applies to
+     * legacy files without a stored length: it inspects content bytes.
+     */
+    size = cio_file_st_get_content_len(header, sizeof(header), 0, CIO_TRUE);
+
+    return size;
+}
+
 static ssize_t dlq_stream_total_size(struct cio_stream *st)
 {
     ssize_t chunk_size;
@@ -855,7 +914,7 @@ static ssize_t dlq_stream_total_size(struct cio_stream *st)
         ch = mk_list_entry(head, struct cio_chunk, _head);
 
         /* Total content bytes, to match write-path size checks */
-        chunk_size = cio_chunk_get_content_size(ch);
+        chunk_size = dlq_chunk_content_size(ch);
         if (chunk_size > 0) {
             total += chunk_size;
         }
@@ -863,6 +922,7 @@ static ssize_t dlq_stream_total_size(struct cio_stream *st)
 
     return total;
 }
+#endif
 
 int flb_storage_quarantine_chunk(struct flb_config *ctx,
                                  struct cio_chunk *src,
