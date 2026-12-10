@@ -144,4 +144,26 @@ static inline int flb_config_map_property_has_dynamic_env(struct flb_config_map 
     return FLB_FALSE;
 }
 
+/* Check if a property name is registered in a plugin config map */
+static inline int flb_config_map_property_exists(struct flb_config_map *map,
+                                                 const char *name)
+{
+    size_t len;
+
+    while (map && map->name) {
+        if (map->type == FLB_CONFIG_MAP_STR_PREFIX) {
+            len = strlen(map->name);
+            if (strncasecmp(map->name, name, len) == 0 && strlen(name) > len) {
+                return FLB_TRUE;
+            }
+        }
+        else if (strcasecmp(map->name, name) == 0) {
+            return FLB_TRUE;
+        }
+        map++;
+    }
+
+    return FLB_FALSE;
+}
+
 #endif
