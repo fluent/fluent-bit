@@ -178,10 +178,13 @@ struct mk_list *mk_server_listen_init(struct mk_server *server)
     struct mk_config_listener *listen;
 
     if (!server) {
-        goto error;
+        return NULL;
     }
 
     listeners = mk_mem_alloc(sizeof(struct mk_list));
+    if (!listeners) {
+        return NULL;
+    }
     mk_list_init(listeners);
 
     if (server->scheduler_mode == MK_SCHEDULER_REUSEPORT) {
@@ -203,6 +206,10 @@ struct mk_list *mk_server_listen_init(struct mk_server *server)
             }
 
             listener = mk_mem_alloc_z(sizeof(struct mk_server_listen));
+            if (!listener) {
+                mk_event_closesocket(server_fd);
+                goto error;
+            }
 
             /* configure the internal event_state */
             event = &listener->event;
@@ -250,7 +257,7 @@ struct mk_list *mk_server_listen_init(struct mk_server *server)
             mk_err("[server] Failed to bind server socket to %s:%s.",
                    listen->address,
                    listen->port);
-            return NULL;
+            goto error;
         }
     }
 
@@ -261,6 +268,7 @@ struct mk_list *mk_server_listen_init(struct mk_server *server)
     return listeners;
 
 error:
+    mk_server_listen_exit(listeners);
     return NULL;
 }
 

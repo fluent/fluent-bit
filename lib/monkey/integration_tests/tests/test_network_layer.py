@@ -150,8 +150,11 @@ def test_binary_starts_with_no_arguments_from_build_tree(tmp_path: Path):
     site_conf = replace_config_value(
         site_conf, "ErrorLog", str((runtime_logs / "error.log").resolve())
     )
+    site_conf = site_conf.replace("[ERROR_PAGES]", "[ERROR_PAGES]\n    416  range.html")
     (runtime_sites / "default").write_text(site_conf, encoding="utf-8")
 
+    (runtime_htdocs / "404.html").write_bytes(b"Custom not found page\n")
+    (runtime_htdocs / "range.html").write_bytes(b"Custom range error page\n")
     (runtime_htdocs / "index.html").write_text(
         "Monkey direct startup regression\n",
         encoding="utf-8",
@@ -175,6 +178,10 @@ def test_binary_starts_with_no_arguments_from_build_tree(tmp_path: Path):
         response = manager.request("GET", "/")
         assert response.status == 200
         assert response.body == b"Monkey direct startup regression\n"
+        response = manager.request("GET", "/missing")
+        assert (response.status, response.body) == (404, b"Custom not found page\n")
+        response = manager.request("GET", "/", headers={"Range": "bytes=999-"})
+        assert (response.status, response.body) == (416, b"Custom range error page\n")
     finally:
         log_handle.flush()
         log_handle.close()

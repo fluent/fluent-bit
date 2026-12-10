@@ -43,7 +43,9 @@ static int str_to_regex(char *str, regex_t *reg)
     }
 
     result = re_compile(str);
-
+    if (!result) {
+        return -1;
+    }
     memcpy(reg, result, REGEXP_SIZE);
 
     return 0;
@@ -251,7 +253,7 @@ static inline int mk_vhost_fdt_close(struct mk_http_request *sr,
     struct vhost_fdt_hash_chain *hc;
 
     if (server->fdt == MK_FALSE || sr->vhost_fdt_enabled == MK_FALSE) {
-        if (sr->in_file.fd > 0) {
+        if (sr->in_file.fd >= 0) {
             return close(sr->in_file.fd);
         }
         return -1;
@@ -329,6 +331,7 @@ struct mk_vhost_handler *mk_vhost_handler_match(char *match,
 
     ret = str_to_regex(match, h->match);
     if (ret == -1) {
+        mk_mem_free(h->match);
         mk_mem_free(h);
         return NULL;
     }
@@ -370,11 +373,17 @@ struct mk_vhost *mk_vhost_read(char *path)
     section_host = mk_rconf_section_get(cnf, "HOST");
     if (!section_host) {
         mk_err("Invalid config file %s", path);
+        mk_rconf_free(cnf);
         return NULL;
     }
 
     /* Alloc configuration node */
     host = mk_mem_alloc_z(sizeof(struct mk_vhost));
+    if (!host) {
+        mk_rconf_free(cnf);
+        return NULL;
+    }
+    mk_list_init(&host->_head);
     host->config = cnf;
     host->file = mk_string_dup(path);
 
@@ -421,9 +430,7 @@ struct mk_vhost *mk_vhost_read(char *path)
                                                        MK_RCONF_STR);
     if (!host->documentroot.data) {
         mk_err("Missing DocumentRoot entry on %s file", path);
-        mk_rconf_free(cnf);
-        mk_mem_free(host->file);
-        mk_mem_free(host);
+        mk_vhost_destroy(host);
         return NULL;
     }
 
@@ -438,9 +445,7 @@ struct mk_vhost *mk_vhost_read(char *path)
     }
 
     if (mk_list_is_empty(&host->server_names) == 0) {
-        mk_rconf_free(cnf);
-        mk_mem_free(host->file);
-        mk_mem_free(host);
+        mk_vhost_destroy(host);
         return NULL;
     }
 
@@ -528,6 +533,10 @@ struct mk_vhost *mk_vhost_read(char *path)
                 case 0:
                     ret = str_to_regex(entry->val, h_handler->match);
                     if (ret == -1) {
+                        mk_mem_free(h_handler->match);
+                        mk_mem_free(h_handler);
+                        mk_string_split_free(line);
+                        mk_vhost_destroy(host);
                         return NULL;
                     }
                     break;
@@ -659,6 +668,7 @@ void mk_vhost_init(char *path, struct mk_server *server)
     p_host = mk_vhost_read(buf);
     if (!p_host) {
         mk_err("Error parsing main configuration file 'default'");
+        exit(EXIT_FAILURE);
     }
     mk_list_add(&p_host->_head, &server->hosts);
     server->nhosts++;
@@ -793,6 +803,7 @@ int mk_vhost_destroy(struct mk_vhost *vh)
             }
         }
         mk_ptr_free(&vh->documentroot);
+        mk_ptr_free(&vh->header_redirect);
 
         /* Free source configuration */
         if (vh->config) {
