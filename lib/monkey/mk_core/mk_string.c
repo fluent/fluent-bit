@@ -409,42 +409,46 @@ char *mk_string_build(char **buffer, unsigned long *len,
 {
     va_list ap;
     int length;
+    char *buf;
     char *ptr;
-    const size_t _mem_alloc = 64;
-    size_t alloc = 0;
+    size_t alloc = 64;
 
     /* *buffer *must* be an empty/NULL buffer */
     mk_bug(*buffer);
-    *buffer = (char *) mk_mem_alloc(_mem_alloc);
-
-    if (!*buffer) {
+    *buffer = NULL;
+    buf = mk_mem_alloc(alloc);
+    if (!buf) {
         return NULL;
     }
-    alloc = _mem_alloc;
 
     va_start(ap, format);
-    length = vsnprintf(*buffer, alloc, format, ap);
+    length = vsnprintf(buf, alloc, format, ap);
     va_end(ap);
 
     if (length < 0) {
+        mk_mem_free(buf);
         return NULL;
     }
 
-    if ((unsigned int) length >= alloc) {
-        ptr = mk_mem_realloc(*buffer, length + 1);
+    if ((size_t) length >= alloc) {
+        alloc = (size_t) length + 1;
+        ptr = mk_mem_realloc(buf, alloc);
         if (!ptr) {
+            mk_mem_free(buf);
             return NULL;
         }
-        *buffer = ptr;
-        alloc = length + 1;
+        buf = ptr;
 
         va_start(ap, format);
-        length = vsnprintf(*buffer, alloc, format, ap);
+        length = vsnprintf(buf, alloc, format, ap);
         va_end(ap);
+        if (length < 0 || (size_t) length >= alloc) {
+            mk_mem_free(buf);
+            return NULL;
+        }
     }
 
-    ptr = *buffer;
-    ptr[length] = '\0';
+    *buffer = buf;
     *len = length;
 
     return *buffer;
