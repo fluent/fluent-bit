@@ -22,8 +22,13 @@
 #include <onigmo.h>
 #include <fluent-bit/flb_regex.h>
 #include <fluent-bit/flb_config.h>
+#include <fluent-bit/flb_mem.h>
+#include <fluent-bit/flb_parser.h>
+#include <fluent-bit/flb_time.h>
 #include <fluent-bit/flb_thread_storage.h>
 #include "flb_tests_internal.h"
+
+#define DEFAULT_PARSERS FLB_TESTS_DATA_PATH "/../../conf/parsers.conf"
 
 struct kv_list {
     int index;
@@ -532,7 +537,197 @@ static void test_operation_limit_initialization(void)
     onig_set_match_operation_limit(saved_limit);
 }
 
+struct parser_sample {
+    const char *parser;         /* parser expected to match the whole line */
+    const char *line;
+};
+
+/*
+ * One complete line for each regex parser of conf/parsers.conf, followed by
+ * short lines that stop right after a quote, a bracket or a separator.
+ */
+static struct parser_sample parser_samples[] = {
+    { "apache",
+      "192.168.2.20 - - [09/Dec/2026:08:15:42 +0000] \"GET /cgi-bin/try/ HTTP/1.0\" 200 3395" },
+    { "apache2",
+      "10.1.2.3 - joe [09/Dec/2026:08:15:42 +0000] \"POST /api/v1/items HTTP/1.1\" 201 512 "
+      "\"http://example.test/start\" \"curl/8.5.0\"" },
+    { "apache_error",
+      "[Wed Dec 09 08:15:42.123456 2026] [core:error] [pid 4242] [client 10.1.2.3:51234] "
+      "File does not exist: /var/www/favicon.ico" },
+    { "nginx",
+      "10.1.2.3 example.test joe [09/Dec/2026:08:15:42 +0000] \"GET /index.html HTTP/1.1\" "
+      "200 1024 \"-\" \"Mozilla/5.0\"" },
+    { "k8s-nginx-ingress",
+      "10.1.2.3 - joe [09/Dec/2026:08:15:42 +0000] \"GET /healthz HTTP/1.1\" 200 2 \"-\" "
+      "\"kube-probe/1.30\" 120 0.003 [default-web-80] [] 10.2.0.7:8080 2 0.002 200 6f1c2d3e4a5b" },
+    { "docker-daemon",
+      "time=\"2026-12-09T08:15:42.123456789Z\" level=info msg=\"containerd successfully booted\"" },
+    { "syslog-rfc5424",
+      "<34>1 2026-12-09T08:15:42.003Z host1.example.test su 4242 ID47 - "
+      "'su root' failed on /dev/pts/8" },
+    { "syslog-rfc3164-local",
+      "<13>Dec  9 08:15:42 cron[4242]: job started" },
+    { "syslog-rfc3164",
+      "<13>Dec  9 08:15:42 host1 cron[4242]: job started" },
+    { "mongodb",
+      "2026-12-09T08:15:42.123 I NETWORK  [conn12] end connection 10.1.2.3:51234 "
+      "(3 connections now open) 12ms" },
+    { "envoy",
+      "[2026-12-09T08:15:42.123Z] \"GET /status HTTP/1.1\" 200 - 0 135 4 3 \"10.1.2.3\" "
+      "\"curl/8.5.0\" \"6f1c2d3e-0000-4a5b-8c7d-1234567890ab\" \"example.test\" "
+      "\"10.2.0.7:8080\"" },
+    { "istio-envoy-proxy",
+      "[2026-12-09T08:15:42.123Z] \"GET /status HTTP/1.1\" 200 - via_upstream - \"-\" 0 135 4 3 "
+      "\"10.1.2.3\" \"curl/8.5.0\" \"6f1c2d3e-0000-4a5b-8c7d-1234567890ab\" \"example.test\" "
+      "\"10.2.0.7:8080\" outbound|8080||web.default.svc.cluster.local 10.2.0.9:41234 "
+      "10.2.0.7:8080 10.1.2.3:0 - default" },
+    { "cri",
+      "2026-12-09T08:15:42.123456789+00:00 stdout F service is ready" },
+    { "kube-custom",
+      "kube.var.log.containers.web-5d4f8c7b6-x2k9q_default_web-"
+      "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.log" },
+    { "kmsg-netfilter-log",
+      "<4>1 2026-12-09T08:15:42.123456+00:00 host1 kernel - - - [12345.678901] FW-DROP: "
+      "IN=eth0 OUT= MAC=00:11:22:33:44:55:66:77:88:99:aa:bb:08:00 SRC=10.1.2.3 DST=10.2.0.7 "
+      "LEN=60 TOS=0x00 PREC=0x00 TTL=64 ID=54321 DF PROTO=TCP SPT=51234 DPT=22 WINDOW=64240 "
+      "RES=0x00 SYN URGP=0" },
+    { NULL, "\"" },
+    { NULL, "a \"" },
+    { NULL, "a b c [d] \"" },
+    { NULL, "a b c [d] \"GET /\"" },
+    { NULL, "a b c [d] \"GET / HTTP/1.1\" 200 2 \"" },
+    { NULL, "a b c [d] \"GET / HTTP/1.1\" 200 2 \"-\" \"" },
+    { NULL, "[d] \"" },
+    { NULL, "[d] \"GET / HTTP/1.1\" 200 - 0 0 0 0 \"" },
+    { NULL, "time=\"" },
+    { NULL, "time=\"t\" level=info msg=\"" },
+    { NULL, "time=\"t\" level=info msg=\"m\"" },
+    { NULL, "<1>" },
+    { NULL, "<1>1 t h a 1 m [" },
+    { NULL, "t stdout F " },
+    { NULL, "t I c [" },
+    { NULL, "a_b_c-" },
+    { NULL, "\xc3" },
+    { NULL, "a \"\xe2\x82" },
+    { 0 }
+};
+
+/*
+ * Run the expression of every regex parser on the first 'length' bytes of
+ * 'line'. The subject lives in a heap buffer of exactly that size, with no
+ * terminator, so the end of the subject is the end of the allocation.
+ *
+ * A complete line also goes through the parser it was written for, which has
+ * to accept it.
+ */
+static void run_parsers_on_subject(struct flb_config *config, const char *parser,
+                                   const char *line, size_t length, int complete)
+{
+    int ret;
+    ssize_t matches;
+    char *subject;
+    void *out_buf;
+    size_t out_size;
+    struct flb_time out_time;
+    struct flb_regex_search result;
+    struct mk_list *head;
+    struct flb_parser *p;
+
+    subject = flb_malloc(length);
+    TEST_ASSERT(subject != NULL);
+    memcpy(subject, line, length);
+
+    mk_list_foreach(head, &config->parsers) {
+        p = mk_list_entry(head, struct flb_parser, _head);
+        if (p->type != FLB_PARSER_REGEX) {
+            continue;
+        }
+
+        result.region = NULL;
+        matches = flb_regex_do(p->regex, subject, length, &result);
+        if (result.region != NULL) {
+            flb_regex_results_release(&result);
+        }
+
+        if (!complete || parser == NULL || strcmp(parser, p->name) != 0) {
+            continue;
+        }
+
+        if (!TEST_CHECK(matches >= 0)) {
+            TEST_MSG("expression of parser '%s' did not match its sample line", p->name);
+        }
+
+        out_buf = NULL;
+        out_size = 0;
+        flb_time_zero(&out_time);
+
+        ret = flb_parser_do(p, subject, length, &out_buf, &out_size, &out_time);
+        if (!TEST_CHECK(ret >= 0)) {
+            TEST_MSG("parser '%s' did not accept its sample line", p->name);
+        }
+        if (out_buf != NULL) {
+            flb_free(out_buf);
+        }
+    }
+
+    flb_free(subject);
+}
+
+static void test_default_parsers_unterminated_subject(void)
+{
+    int ret;
+    int regex_parsers = 0;
+    int matched;
+    size_t length;
+    size_t line_length;
+    struct flb_config *config;
+    struct mk_list *head;
+    struct flb_parser *p;
+    struct parser_sample *sample;
+
+    config = flb_config_init();
+    TEST_ASSERT(config != NULL);
+
+    ret = flb_parser_conf_file(DEFAULT_PARSERS, config);
+    TEST_ASSERT(ret == 0);
+
+    /* Every regex parser of the file needs a sample line */
+    mk_list_foreach(head, &config->parsers) {
+        p = mk_list_entry(head, struct flb_parser, _head);
+        if (p->type != FLB_PARSER_REGEX) {
+            continue;
+        }
+        regex_parsers++;
+
+        matched = FLB_FALSE;
+        for (sample = parser_samples; sample->line != NULL; sample++) {
+            if (sample->parser != NULL && strcmp(sample->parser, p->name) == 0) {
+                matched = FLB_TRUE;
+                break;
+            }
+        }
+        if (!TEST_CHECK(matched == FLB_TRUE)) {
+            TEST_MSG("no sample line for parser '%s'", p->name);
+        }
+    }
+    TEST_CHECK(regex_parsers > 0);
+
+    /* Each sample is cut at every length, so the subject ends at every byte */
+    for (sample = parser_samples; sample->line != NULL; sample++) {
+        line_length = strlen(sample->line);
+        for (length = 1; length <= line_length; length++) {
+            run_parsers_on_subject(config, sample->parser, sample->line, length,
+                                   length == line_length);
+        }
+    }
+
+    flb_parser_exit(config);
+    flb_config_exit(config);
+}
+
 TEST_LIST = {
+    { "default_parsers_unterminated_subject", test_default_parsers_unterminated_subject},
     { "operation_limit_initialization", test_operation_limit_initialization},
     { "cached_operation_limit", test_cached_operation_limit},
     { "operation_limit_linear", test_operation_limit_linear},
