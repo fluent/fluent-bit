@@ -27,6 +27,7 @@
 #include <fluent-bit/flb_compat.h>
 #else
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -1465,16 +1466,40 @@ static void *tls_write_test_server_thread(void *arg)
 {
     int fd;
     int n;
+    int ret;
     int buf_size;
     char ch;
     unsigned char buf[16384];
     size_t i;
     size_t batch;
+    size_t to_read;
+    struct pollfd pfds[2];
     SSL *ssl;
     struct tls_write_test_server *srv;
 
     srv = (struct tls_write_test_server *) arg;
     buf_size = 4096;
+
+    pfds[0].fd = srv->listen_fd;
+    pfds[0].events = POLLIN;
+    pfds[1].fd = srv->release_pipe[0];
+    pfds[1].events = POLLIN;
+
+    while (1) {
+        ret = poll(pfds, 2, -1);
+        if (ret < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return NULL;
+        }
+        if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+            return NULL;
+        }
+        if (pfds[0].revents & POLLIN) {
+            break;
+        }
+    }
 
     fd = accept(srv->listen_fd, NULL, NULL);
     if (fd < 0) {
@@ -1496,41 +1521,48 @@ static void *tls_write_test_server_thread(void *arg)
         return NULL;
     }
 
+    srv->payload_valid = FLB_TRUE;
+    batch = 0;
+
+    while (srv->received_bytes < srv->expected_bytes) {
+        to_read = srv->expected_bytes - srv->received_bytes;
+        if (to_read > sizeof(buf)) {
+            to_read = sizeof(buf);
+        }
+
+        n = SSL_read(ssl, buf, (int) to_read);
+        if (n <= 0) {
+            srv->payload_valid = FLB_FALSE;
+            break;
+        }
+
+        for (i = 0; i < (size_t) n; i++) {
+            if (buf[i] != (unsigned char) ((srv->received_bytes + i) & 0xff)) {
+                srv->payload_valid = FLB_FALSE;
+                break;
+            }
+        }
+
+        srv->received_bytes += (size_t) n;
+        batch += (size_t) n;
+
+        /* Pace reads so the transfer spans longer than io_timeout without stalling. */
+        if (srv->stall_mode == FLB_FALSE &&
+            batch >= 65536 && srv->received_bytes < srv->expected_bytes) {
+            flb_time_msleep(100);
+            batch = 0;
+        }
+    }
+
     if (srv->stall_mode == FLB_TRUE) {
         /* Hold the peer socket open without draining until the test signals exit. */
         while (read(srv->release_pipe[0], &ch, 1) < 0 && errno == EINTR) {
         }
     }
     else {
-        srv->payload_valid = FLB_TRUE;
-        batch = 0;
-
-        while (srv->received_bytes < srv->expected_bytes) {
-            n = SSL_read(ssl, buf, sizeof(buf));
-            if (n <= 0) {
-                srv->payload_valid = FLB_FALSE;
-                break;
-            }
-
-            for (i = 0; i < (size_t) n; i++) {
-                if (buf[i] != (unsigned char) ((srv->received_bytes + i) & 0xff)) {
-                    srv->payload_valid = FLB_FALSE;
-                    break;
-                }
-            }
-
-            srv->received_bytes += (size_t) n;
-            batch += (size_t) n;
-
-            /* Pace reads so the transfer spans longer than io_timeout without stalling. */
-            if (batch >= 262144 && srv->received_bytes < srv->expected_bytes) {
-                flb_time_msleep(300);
-                batch = 0;
-            }
-        }
+        SSL_shutdown(ssl);
     }
 
-    SSL_shutdown(ssl);
     SSL_free(ssl);
     close(fd);
 
@@ -1682,7 +1714,10 @@ void test_tls_sync_write_stalled_peer_timeout(void)
     int ret;
     int flags;
     int buf_size;
+    int saved_errno;
+    size_t i;
     size_t payload_len;
+    size_t stalled_read_bytes;
     size_t written;
     double elapsed;
     char crt_file[4096];
@@ -1697,6 +1732,12 @@ void test_tls_sync_write_stalled_peer_timeout(void)
     struct tls_write_test_server srv;
 
     payload_len = 2 * 1024 * 1024;
+    /*
+     * Let the peer consume one full TLS write chunk before stalling so partial
+     * plaintext progress is guaranteed even when SO_SNDBUF/SO_RCVBUF cannot
+     * buffer a complete 16 KiB TLS record on Linux.
+     */
+    stalled_read_bytes = 16384;
     buf_size = 4096;
     written = 0;
 
@@ -1705,14 +1746,18 @@ void test_tls_sync_write_stalled_peer_timeout(void)
     snprintf(key_file, sizeof(key_file), "%sdata/tls/proxy_stub_private_key.pem",
              FLB_TESTS_DATA_PATH);
 
-    payload = flb_calloc(1, payload_len);
+    payload = flb_malloc(payload_len);
     TEST_CHECK(payload != NULL);
     if (payload == NULL) {
         return;
     }
 
+    for (i = 0; i < payload_len; i++) {
+        payload[i] = (unsigned char) (i & 0xff);
+    }
+
     if (!TEST_CHECK(start_tls_write_test_server(&srv, crt_file, key_file,
-                                                FLB_TRUE, 0) == 0)) {
+                                                FLB_TRUE, stalled_read_bytes) == 0)) {
         flb_free(payload);
         return;
     }
@@ -1759,12 +1804,13 @@ void test_tls_sync_write_stalled_peer_timeout(void)
 
             flb_time_get(&start);
             ret = flb_io_net_write(conn, payload, payload_len, &written);
+            saved_errno = errno;
             flb_time_get(&end);
 
             TEST_CHECK(ret == -1);
             TEST_CHECK(conn->net_error == ETIMEDOUT);
-            TEST_CHECK(errno == ETIMEDOUT);
-            TEST_CHECK(written > 0 && written < payload_len);
+            TEST_CHECK(saved_errno == ETIMEDOUT);
+            TEST_CHECK(written >= stalled_read_bytes && written < payload_len);
 
             elapsed = flb_time_to_double(&end) - flb_time_to_double(&start);
             TEST_CHECK(elapsed >= 0.5 && elapsed < 5.0);
@@ -1775,10 +1821,22 @@ void test_tls_sync_write_stalled_peer_timeout(void)
             TEST_CHECK(flags != -1 && (flags & O_NONBLOCK) == 0);
         }
 
-        destroy_proxy_test_connection(conn);
+        if (conn->fd >= 0) {
+            shutdown(conn->fd, SHUT_WR);
+        }
     }
 
     stop_tls_write_test_server(&srv);
+    TEST_CHECK(srv.received_bytes == stalled_read_bytes);
+    TEST_CHECK(srv.payload_valid == FLB_TRUE);
+
+    if (conn != NULL) {
+        if (conn->tls_session != NULL) {
+            flb_tls_session_destroy(conn->tls_session);
+        }
+        destroy_proxy_test_connection(conn);
+    }
+
     flb_upstream_destroy(u);
     flb_tls_destroy(tls);
     flb_config_exit(config);
@@ -1860,7 +1918,7 @@ void test_tls_sync_write_slow_progress_succeeds(void)
     }
 
     flb_stream_disable_async_mode(&u->base);
-    u->base.net.io_timeout = 1;
+    u->base.net.io_timeout = 2;
 
     conn = build_proxy_test_connection(u);
     TEST_CHECK(conn != NULL);
@@ -1880,7 +1938,7 @@ void test_tls_sync_write_slow_progress_succeeds(void)
             TEST_CHECK(conn->net_error == -1);
 
             elapsed = flb_time_to_double(&end) - flb_time_to_double(&start);
-            TEST_CHECK(elapsed >= 1.0);
+            TEST_CHECK(elapsed >= (double) u->base.net.io_timeout);
             TEST_MSG("slow TLS write of %zu bytes completed in %.3f seconds",
                      written, elapsed);
 
@@ -1888,12 +1946,26 @@ void test_tls_sync_write_slow_progress_succeeds(void)
             TEST_CHECK(flags != -1 && (flags & O_NONBLOCK) == 0);
         }
 
-        destroy_proxy_test_connection(conn);
+        /*
+         * Keep the client read side open until the peer finishes draining the
+         * final TLS records: closing a socket with unread TLS 1.3 session
+         * tickets triggers a TCP RST on Linux and discards buffered records.
+         */
+        if (conn->fd >= 0) {
+            shutdown(conn->fd, SHUT_WR);
+        }
     }
 
     stop_tls_write_test_server(&srv);
     TEST_CHECK(srv.received_bytes == payload_len);
     TEST_CHECK(srv.payload_valid == FLB_TRUE);
+
+    if (conn != NULL) {
+        if (conn->tls_session != NULL) {
+            flb_tls_session_destroy(conn->tls_session);
+        }
+        destroy_proxy_test_connection(conn);
+    }
 
     flb_upstream_destroy(u);
     flb_tls_destroy(tls);
@@ -1917,6 +1989,7 @@ static void *tls_subrecord_peer_thread(void *arg)
     unsigned char raw_buf[1024];
     unsigned char plain_buf[4096];
     size_t i;
+    size_t to_read;
     BIO *rbio;
     BIO *wbio;
     SSL *ssl;
@@ -1968,7 +2041,12 @@ static void *tls_subrecord_peer_thread(void *arg)
         }
 
         while (peer->received_bytes < peer->expected_bytes) {
-            n = SSL_read(ssl, plain_buf, sizeof(plain_buf));
+            to_read = peer->expected_bytes - peer->received_bytes;
+            if (to_read > sizeof(plain_buf)) {
+                to_read = sizeof(plain_buf);
+            }
+
+            n = SSL_read(ssl, plain_buf, (int) to_read);
             if (n > 0) {
                 for (i = 0; i < (size_t) n; i++) {
                     if (plain_buf[i] != (unsigned char) ((peer->received_bytes + i) & 0xff)) {
@@ -2154,14 +2232,27 @@ void test_tls_sync_write_subrecord_progress_succeeds(void)
             TEST_CHECK(flags != -1 && (flags & O_NONBLOCK) == 0);
         }
 
+        if (conn->fd >= 0) {
+            shutdown(conn->fd, SHUT_WR);
+        }
+    }
+    else {
+        shutdown(pair[0], SHUT_WR);
+    }
+
+    pthread_join(peer_thread, NULL);
+    close(pair[1]);
+
+    if (conn != NULL) {
+        if (conn->tls_session != NULL) {
+            flb_tls_session_destroy(conn->tls_session);
+        }
         destroy_proxy_test_connection(conn);
     }
     else {
         close(pair[0]);
     }
 
-    pthread_join(peer_thread, NULL);
-    close(pair[1]);
     TEST_CHECK(peer.received_bytes == payload_len);
     TEST_CHECK(peer.payload_valid == FLB_TRUE);
 
