@@ -454,8 +454,8 @@ enum { propagated_pause_records = 64 };
 struct propagated_pause_ctx {
     struct flb_input_instance *sender;
     struct flb_log_event_encoder *encoder;
-    int sender_paused_during_emit;
-    int records_accepted;
+    int collector_id;
+    int resume;
 };
 
 static int propagated_sender_paused = 0;
@@ -472,13 +472,13 @@ static int cb_trigger_propagated_pause(struct flb_input_instance *input,
                                        struct flb_config *config, void *context)
 {
     int ret;
-    int i;
     struct mk_list *head;
     struct flb_input_instance *ins;
     struct flb_input_instance *emitter = NULL;
     struct propagated_pause_ctx *pctx = input->data;
 
     (void) context;
+    flb_input_collector_pause(pctx->collector_id, input);
 
     mk_list_foreach(head, &config->inputs) {
         ins = mk_list_entry(head, struct flb_input_instance, _head);
@@ -497,22 +497,35 @@ static int cb_trigger_propagated_pause(struct flb_input_instance *input,
     TEST_CHECK(flb_input_buf_paused(emitter) == FLB_FALSE);
     TEST_CHECK(propagated_sender_paused == 0);
 
-    for (i = 0; i < propagated_pause_records; i++) {
-        ret = in_emitter_add_record("updated", 7, pctx->encoder->output_buffer,
-                                    pctx->encoder->output_length, emitter, pctx->sender);
-        if (ret == 0) {
-            pctx->records_accepted++;
-        }
-    }
-    pctx->sender_paused_during_emit = propagated_sender_paused;
-
-    ret = flb_input_resume(emitter);
+    /* Deliver the sender's first batch through the actual rewrite_tag filter. */
+    ret = flb_input_log_append(pctx->sender, NULL, 0, pctx->encoder->output_buffer,
+                               pctx->encoder->output_length);
     TEST_CHECK(ret == 0);
+    TEST_CHECK(propagated_sender_paused == 1);
+    TEST_CHECK(emitter->mem_chunks_size == 0);
+
+    if (pctx->resume == FLB_TRUE) {
+        ret = flb_input_resume(emitter);
+        TEST_CHECK(ret == 0);
+    }
 
     return 0;
 }
 
-static void flb_test_filesystem_emitter_propagated_pause(void)
+static int cb_setup_propagated_pause(struct flb_input_instance *input,
+                                     struct flb_config *config, void *context)
+{
+    struct propagated_pause_ctx *pctx = input->data;
+
+    (void) context;
+
+    pctx->collector_id = flb_input_set_collector_time(input, cb_trigger_propagated_pause,
+                                                     0, 1000000, config);
+    TEST_CHECK(pctx->collector_id >= 0);
+    return 0;
+}
+
+static void test_filesystem_emitter_propagated_pause(int resume)
 {
     char *storage_path;
     struct flb_lib_out_cb cb_data;
@@ -528,6 +541,7 @@ static void flb_test_filesystem_emitter_propagated_pause(void)
     int not_used = 0;
     int ret;
     int got;
+    int i;
 
     storage_path = flb_test_tmpdir_cat("/flb-rewrite-tag-pause-XXXXXX");
     TEST_ASSERT(storage_path != NULL);
@@ -559,25 +573,28 @@ static void flb_test_filesystem_emitter_propagated_pause(void)
     ret = flb_log_event_encoder_init(&encoder, FLB_LOG_EVENT_FORMAT_DEFAULT);
     TEST_ASSERT(ret == FLB_EVENT_ENCODER_SUCCESS);
     flb_time_set(&timestamp, 1700000000, 0);
-    ret = flb_log_event_encoder_begin_record(&encoder);
-    TEST_ASSERT(ret == FLB_EVENT_ENCODER_SUCCESS);
-    ret = flb_log_event_encoder_set_timestamp(&encoder, &timestamp);
-    TEST_ASSERT(ret == FLB_EVENT_ENCODER_SUCCESS);
-    ret = flb_log_event_encoder_append_body_values(
-            &encoder,
-            FLB_LOG_EVENT_CSTRING_VALUE("key"),
-            FLB_LOG_EVENT_CSTRING_VALUE("rewrite"));
-    TEST_ASSERT(ret == FLB_EVENT_ENCODER_SUCCESS);
-    ret = flb_log_event_encoder_commit_record(&encoder);
-    TEST_ASSERT(ret == FLB_EVENT_ENCODER_SUCCESS);
+    for (i = 0; i < propagated_pause_records; i++) {
+        ret = flb_log_event_encoder_begin_record(&encoder);
+        TEST_ASSERT(ret == FLB_EVENT_ENCODER_SUCCESS);
+        ret = flb_log_event_encoder_set_timestamp(&encoder, &timestamp);
+        TEST_ASSERT(ret == FLB_EVENT_ENCODER_SUCCESS);
+        ret = flb_log_event_encoder_append_body_values(
+                &encoder,
+                FLB_LOG_EVENT_CSTRING_VALUE("key"),
+                FLB_LOG_EVENT_CSTRING_VALUE("rewrite"));
+        TEST_ASSERT(ret == FLB_EVENT_ENCODER_SUCCESS);
+        ret = flb_log_event_encoder_commit_record(&encoder);
+        TEST_ASSERT(ret == FLB_EVENT_ENCODER_SUCCESS);
+    }
+    TEST_ASSERT(encoder.output_length > 128);
 
     input = flb_input_get_instance(ctx->flb->config, ctx->i_ffd);
     sender = flb_input_get_instance(ctx->flb->config, sender_ffd);
     TEST_ASSERT(input != NULL && sender != NULL);
 
-    memset(&pctx, 0, sizeof(pctx));
     pctx.sender = sender;
     pctx.encoder = &encoder;
+    pctx.resume = resume;
     propagated_sender_paused = 0;
 
     sender_plugin = *sender->p;
@@ -585,22 +602,21 @@ static void flb_test_filesystem_emitter_propagated_pause(void)
     sender->p = &sender_plugin;
 
     input_plugin = *input->p;
-    input_plugin.cb_pre_run = cb_trigger_propagated_pause;
+    input_plugin.cb_pre_run = cb_setup_propagated_pause;
     input->p = &input_plugin;
     input->data = &pctx;
 
     ret = flb_start(ctx->flb);
     if (TEST_CHECK(ret == 0)) {
-        wait_for_output_num(5000, pctx.records_accepted, &got);
+        if (resume == FLB_TRUE) {
+            wait_for_output_num(5000, propagated_pause_records, &got);
+            TEST_CHECK_(got == propagated_pause_records,
+                        "expected %d rewrites after resume, got %d", propagated_pause_records, got);
+        }
         filter_test_destroy(ctx);
-        TEST_CHECK_(pctx.sender_paused_during_emit > 0,
-                    "expected new sender to be paused after propagated emitter pause");
-        TEST_CHECK_(pctx.records_accepted > 0 &&
-                    pctx.records_accepted < propagated_pause_records,
-                    "expected bounded records while paused, accepted %d of %d",
-                    pctx.records_accepted, propagated_pause_records);
-        TEST_CHECK_(got == pctx.records_accepted,
-                    "expected %d records after resume, got %d", pctx.records_accepted, got);
+        got = get_output_num();
+        TEST_CHECK_(got == propagated_pause_records,
+                    "expected %d rewrites after shutdown, got %d", propagated_pause_records, got);
     }
     else {
         flb_destroy(ctx->flb);
@@ -610,6 +626,16 @@ static void flb_test_filesystem_emitter_propagated_pause(void)
     flb_log_event_encoder_destroy(&encoder);
     cio_utils_recursive_delete(storage_path);
     flb_free(storage_path);
+}
+
+static void flb_test_filesystem_emitter_propagated_pause(void)
+{
+    test_filesystem_emitter_propagated_pause(FLB_TRUE);
+}
+
+static void flb_test_filesystem_emitter_spill_shutdown(void)
+{
+    test_filesystem_emitter_propagated_pause(FLB_FALSE);
 }
 
 static void flb_test_busy_emitter_keeps_original()
@@ -1181,6 +1207,7 @@ TEST_LIST = {
     {"heavy_input_pause_emitter", flb_test_heavy_input_pause_emitter},
     {"filesystem_emitter_mem_buf_limit", flb_test_filesystem_emitter_mem_buf_limit},
     {"filesystem_emitter_propagated_pause", flb_test_filesystem_emitter_propagated_pause},
+    {"filesystem_emitter_spill_shutdown", flb_test_filesystem_emitter_spill_shutdown},
     {"busy_emitter_keeps_original", flb_test_busy_emitter_keeps_original},
     {"issue_4518", flb_test_issue_4518},
     {"issue_4793", flb_test_issue_4793},
