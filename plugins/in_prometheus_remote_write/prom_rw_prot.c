@@ -18,6 +18,7 @@
  */
 
 #include <fluent-bit/flb_input_plugin.h>
+#include <fluent-bit/flb_input_ingest.h>
 #include <fluent-bit/http_server/flb_http_server.h>
 
 #include <cmetrics/cmt_decode_prometheus_remote_write.h>
@@ -42,6 +43,9 @@ static int send_response_ng(struct flb_http_response *response,
     else if (http_status == 400) {
         flb_http_response_set_message(response, "Bad Request");
     }
+    else if (http_status == 413) {
+        flb_http_response_set_message(response, "Payload Too Large");
+    }
     else if (http_status == 500) {
         flb_http_response_set_message(response, "Internal Server Error");
     }
@@ -60,25 +64,68 @@ static int send_response_ng(struct flb_http_response *response,
     return 0;
 }
 
+struct staged_request {
+    struct flb_input_metric_spool spool;
+    struct cmt *single_batch;
+    size_t spool_limit;
+    size_t batch_count;
+    int size_limit_status;
+    int status;
+};
+
+static int stage_batch(struct cmt *batch, int final, void *user_data)
+{
+    struct staged_request *request = user_data;
+    int result;
+
+    request->batch_count++;
+    if (final && request->spool.file == NULL) {
+        request->single_batch = batch;
+        return 0;
+    }
+    result = flb_input_metric_spool_write(&request->spool, request->spool_limit, batch);
+    if (result != 0) {
+        request->status = result == FLB_INPUT_INGRESS_BUSY ? request->size_limit_status : 500;
+    }
+    return result;
+}
+
 static int process_payload_metrics_ng(struct flb_prom_remote_write *ctx,
                                       struct flb_http_request *request)
 {
-    struct cmt *context;
-    int         result;
+    struct staged_request staged = {0};
+    size_t length = cfl_sds_len(request->body);
+    int result;
 
-    result = cmt_decode_prometheus_remote_write_create(&context,
-                                                       request->body,
-                                                       cfl_sds_len(request->body));
-
+    staged.spool.needs_processing = flb_processor_is_active(ctx->ins->processor);
+    staged.spool_limit = ctx->max_request_decode_allocation_size;
+    staged.size_limit_status = 413;
+    if (ctx->ins->ingress_queue_byte_limit > 0 &&
+        ctx->ins->ingress_queue_byte_limit < staged.spool_limit) {
+        staged.size_limit_status = 503;
+        staged.spool_limit = ctx->ins->ingress_queue_byte_limit;
+    }
+    result = cmt_decode_prometheus_remote_write_batches(
+                 (const uint8_t *) request->body, length, ctx->max_decode_allocation_size,
+                 ctx->max_request_decode_allocation_size, stage_batch, &staged);
     if (result != CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS) {
-        return 400;
+        if (staged.spool.file != NULL) {
+            fclose(staged.spool.file);
+        }
+        if (result == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_BUDGET_EXCEEDED) {
+            return 413;
+        }
+        if (result == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_ALLOCATION_ERROR) {
+            return 503;
+        }
+        return staged.status ? staged.status : 400;
     }
 
-    result = prom_rw_ingest_metrics(ctx, NULL, 0, context,
-                                    cfl_sds_len(request->body));
-
-    if (!prom_rw_uses_worker_ingress_queue(ctx)) {
-        cmt_decode_prometheus_remote_write_destroy(context);
+    if (staged.single_batch != NULL) {
+        result = flb_input_ingress_queue_metrics(ctx->ins, NULL, 0, staged.single_batch, length);
+    }
+    else {
+        result = flb_input_ingress_queue_metric_spool(ctx->ins, &staged.spool, length);
     }
 
     if (result != 0) {
@@ -90,6 +137,7 @@ static int process_payload_metrics_ng(struct flb_prom_remote_write *ctx,
         return 500;
     }
 
+    flb_plg_debug(ctx->ins, "admitted %zu bytes in %zu metrics batches", length, staged.batch_count);
     return 0;
 }
 
@@ -127,10 +175,18 @@ int prom_rw_prot_handle_ng(struct flb_http_request *request,
         return -1;
     }
 
+    if (cfl_sds_len(request->body) > ctx->http_server.max_decoded_body_size) {
+        send_response_ng(response, 413, "error: decoded body exceeds size limit\n");
+        return -1;
+    }
+
     result = process_payload_metrics_ng(ctx, request);
     if (result != 0) {
         if (result >= 500) {
             send_response_ng(response, result, "error: could not ingest metrics\n");
+        }
+        else if (result == 413) {
+            send_response_ng(response, result, "error: decode allocation budget exceeded\n");
         }
         else {
             send_response_ng(response, result, "error: invalid request\n");

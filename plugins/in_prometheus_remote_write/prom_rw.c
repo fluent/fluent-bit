@@ -40,14 +40,6 @@ static int prom_rw_init(struct flb_input_instance *ins,
         return -1;
     }
 
-    /* Populate context with config map defaults and incoming properties */
-    ret = flb_input_config_map_set(ins, (void *) ctx);
-    if (ret == -1) {
-        flb_plg_error(ctx->ins, "configuration error");
-        prom_rw_config_destroy(ctx);
-        return -1;
-    }
-
     /* Set the context before starting worker listeners so worker threads
      * always see the final plugin context through the HTTP server user_data.
      */
@@ -60,9 +52,11 @@ static int prom_rw_init(struct flb_input_instance *ins,
                                              prom_rw_prot_handle_ng,
                                              ctx);
     if (ret == 0) {
-        if (http_server_options.workers > 1) {
-            ret = flb_input_ingress_enable(ins);
-        }
+        /* Keep decompression and model construction off the engine loop,
+         * including for an input with a single listener.
+         */
+        http_server_options.use_caller_event_loop = FLB_FALSE;
+        ret = flb_input_ingress_enable(ins);
     }
     if (ret == 0) {
         ret = flb_http_server_init_with_options(&ctx->http_server,
@@ -70,10 +64,6 @@ static int prom_rw_init(struct flb_input_instance *ins,
 
         if (ret == 0) {
             ret = flb_http_server_start(&ctx->http_server);
-        }
-
-        if (ret == 0 && ctx->http_server.downstream != NULL) {
-            ret = flb_input_downstream_set(ctx->http_server.downstream, ins);
         }
     }
 
@@ -166,6 +156,18 @@ static struct flb_config_map config_map[] = {
      FLB_CONFIG_MAP_INT, "successful_response_code", "201",
      0, FLB_TRUE, offsetof(struct flb_prom_remote_write, successful_response_code),
      "Set successful response code. 200, 201 and 204 are supported."
+    },
+
+    {
+     FLB_CONFIG_MAP_STR, "max_decode_allocation_size", "64M",
+     0, FLB_TRUE, offsetof(struct flb_prom_remote_write, decode_budget_setting),
+     "Maximum decoder allocation budget per metrics batch, including shared request metadata."
+    },
+    {
+     FLB_CONFIG_MAP_STR, "max_request_decode_allocation_size", NULL,
+     0, FLB_TRUE, offsetof(struct flb_prom_remote_write, request_budget_setting),
+     "Cumulative decoder allocation budget per request, including batch retries. "
+     "Defaults to the larger of 256M and max_decode_allocation_size."
     },
 
     /* EOF */

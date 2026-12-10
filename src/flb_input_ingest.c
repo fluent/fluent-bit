@@ -24,6 +24,7 @@
 
 #include <fluent-bit/flb_info.h>
 #include <fluent-bit/flb_input.h>
+#include <fluent-bit/flb_input_ingest.h>
 #include <fluent-bit/flb_input_log.h>
 #include <fluent-bit/flb_input_metric.h>
 #include <fluent-bit/flb_input_profiles.h>
@@ -34,13 +35,15 @@
 #include <fluent-bit/flb_sds.h>
 #include <fluent-bit/http_server/flb_http_server_config.h>
 
+#include <cmetrics/cmt_decode_msgpack.h>
 #include <cprofiles/cprof_encode_msgpack.h>
 
 enum flb_input_ingress_event_type {
     FLB_INPUT_INGRESS_LOG = 0,
     FLB_INPUT_INGRESS_METRICS,
     FLB_INPUT_INGRESS_TRACES,
-    FLB_INPUT_INGRESS_PROFILES
+    FLB_INPUT_INGRESS_PROFILES,
+    FLB_INPUT_INGRESS_METRIC_SPOOL
 };
 
 struct flb_input_ingress_event {
@@ -59,6 +62,7 @@ struct flb_input_ingress_event {
             int     resume;
             size_t  starting_stage;
         } log;
+        struct flb_input_metric_spool spool;
         struct ctrace *traces;
         struct cprof  *profiles;
     } data;
@@ -96,6 +100,9 @@ static void flb_input_ingress_event_destroy(struct flb_input_ingress_event *even
             cfl_list_del(&context->_head);
             cmt_destroy(context);
         }
+    }
+    else if (event->type == FLB_INPUT_INGRESS_METRIC_SPOOL && event->data.spool.file != NULL) {
+        fclose(event->data.spool.file);
     }
     else if (event->type == FLB_INPUT_INGRESS_TRACES) {
         if (event->data.traces != NULL) {
@@ -446,6 +453,114 @@ static void flb_input_ingress_drain_signal(struct flb_input_instance *ins)
     while (result > 0);
 }
 
+int flb_input_metric_spool_write(struct flb_input_metric_spool *spool, size_t limit,
+                                 struct cmt *context)
+{
+    char *buffer = NULL;
+    size_t length = 0;
+    size_t offset = 0;
+    size_t available;
+    struct cmt *check;
+    int result = 0;
+
+    if (spool->needs_processing || !flb_metrics_is_empty(context)) {
+        result = cmt_encode_msgpack_create(context, &buffer, &length);
+    }
+    cmt_destroy(context);
+    if (result != 0) {
+        return -1;
+    }
+    /* Processor replay requires a decodable context. Reject staging errors
+     * before queue admission, even when earlier frames are already on disk.
+     */
+    if (spool->needs_processing) {
+        result = cmt_decode_msgpack_create(&check, buffer, length, &offset);
+        if (result == 0) {
+            cmt_destroy(check);
+        }
+        if (result != 0 || offset != length) {
+            cmt_encode_msgpack_destroy(buffer);
+            return -1;
+        }
+    }
+    available = limit - spool->bytes;
+    if (available < sizeof(length) || length > available - sizeof(length)) {
+        result = FLB_INPUT_INGRESS_BUSY;
+    }
+    else {
+        if (spool->file == NULL) {
+            spool->file = tmpfile();
+        }
+        result = -1;
+        if (spool->file != NULL && fwrite(&length, sizeof(length), 1, spool->file) == 1 &&
+            (length == 0 || fwrite(buffer, 1, length, spool->file) == length)) {
+            spool->bytes += sizeof(length) + length;
+            result = 0;
+        }
+    }
+    cmt_encode_msgpack_destroy(buffer);
+    return result;
+}
+
+int flb_input_ingress_queue_metric_spool(struct flb_input_instance *ins,
+                                         struct flb_input_metric_spool *spool,
+                                         size_t payload_size)
+{
+    struct flb_input_ingress_event *event;
+
+    if (fflush(spool->file) != 0 || fseek(spool->file, 0, SEEK_SET) != 0) {
+        fclose(spool->file);
+        spool->file = NULL;
+        return -1;
+    }
+    event = flb_input_ingress_event_create(FLB_INPUT_INGRESS_METRIC_SPOOL, NULL, 0);
+    if (event == NULL) {
+        fclose(spool->file);
+        spool->file = NULL;
+        return -1;
+    }
+    event->data.spool = *spool;
+    spool->file = NULL;
+    event->size = payload_size > spool->bytes ? payload_size : spool->bytes;
+    return flb_input_ingress_enqueue(ins, event);
+}
+
+static int append_spooled_batch(struct flb_input_instance *ins, struct flb_input_metric_spool *spool)
+{
+    size_t length;
+    size_t offset = 0;
+    char *buffer;
+    struct cmt *context;
+    int result = -1;
+
+    if (spool->bytes < sizeof(length) || fread(&length, sizeof(length), 1, spool->file) != 1 ||
+        length > spool->bytes - sizeof(length)) {
+        return -1;
+    }
+    if (length == 0) {
+        spool->bytes -= sizeof(length);
+        return 0;
+    }
+    buffer = flb_malloc(length);
+    if (buffer == NULL) {
+        return -1;
+    }
+    if (fread(buffer, 1, length, spool->file) == length) {
+        if (!spool->needs_processing) {
+            result = flb_input_metrics_append_packed(ins, buffer, length);
+        }
+        else if (cmt_decode_msgpack_create(&context, buffer, length, &offset) == 0) {
+            if (offset == length) {
+                result = flb_input_metrics_append(ins, NULL, 0, context);
+            }
+            cmt_destroy(context);
+        }
+    }
+    flb_free(buffer);
+    spool->bytes -= sizeof(length) + length;
+    return result;
+}
+
 static int flb_input_ingress_collector(struct flb_input_instance *ins,
                                        struct flb_config *config,
                                        void *context)
@@ -533,6 +648,17 @@ static int flb_input_ingress_collector(struct flb_input_instance *ins,
                              event->tag,
                              event->tag != NULL ? flb_sds_len(event->tag) : 0,
                              &event->metrics);
+            }
+        }
+        else if (event->type == FLB_INPUT_INGRESS_METRIC_SPOOL) {
+            result = append_spooled_batch(ins, &event->data.spool);
+            if (result == 0 && event->data.spool.bytes > 0) {
+                /* Retain the whole admission charge and honor pause between batches. */
+                pthread_mutex_lock(&ins->ingress_queue_lock);
+                __mk_list_add(&event->_head, &ins->ingress_queue, ins->ingress_queue.next);
+                pthread_mutex_unlock(&ins->ingress_queue_lock);
+                flb_input_ingress_signal(ins);
+                return 0;
             }
         }
         else if (event->type == FLB_INPUT_INGRESS_TRACES) {
