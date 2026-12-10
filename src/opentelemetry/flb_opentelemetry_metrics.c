@@ -21,6 +21,7 @@
 #include <fluent-bit/flb_opentelemetry.h>
 #include <fluent-bit/flb_pack.h>
 #include <fluent-bit/flb_sds.h>
+#include <fluent-bit/flb_str.h>
 #include <fluent-bit/flb_base64.h>
 #include <fluent-bit/flb_hash_table.h>
 
@@ -484,6 +485,8 @@ static struct cmt_metric *get_otlp_sample(struct cmt_map *map, int count, char *
 static int object_to_sds(msgpack_object *obj, flb_sds_t *out)
 {
     flb_sds_t value;
+    const char *non_finite;
+    size_t      non_finite_length;
 
     value = NULL;
 
@@ -512,9 +515,23 @@ static int object_to_sds(msgpack_object *obj, flb_sds_t *out)
     }
     else if (obj->type == MSGPACK_OBJECT_FLOAT32 ||
              obj->type == MSGPACK_OBJECT_FLOAT64) {
+        /*
+         * %.17g keeps the exact value for finite doubles but spells non-finite
+         * ones as "nan"/"inf", which an attribute string cannot carry: no OTLP
+         * consumer reads those back. Use the canonical names there and leave
+         * the precision of real values untouched.
+         */
+        non_finite = flb_double_non_finite_name(obj->via.f64, &non_finite_length);
+
         value = flb_sds_create_size(64);
         if (value != NULL) {
-            flb_sds_printf(&value, "%.17g", obj->via.f64);
+            if (non_finite != NULL) {
+                flb_sds_printf(&value, "%.*s", (int) non_finite_length,
+                               non_finite);
+            }
+            else {
+                flb_sds_printf(&value, "%.17g", obj->via.f64);
+            }
         }
     }
     else if (obj->type == MSGPACK_OBJECT_NIL) {

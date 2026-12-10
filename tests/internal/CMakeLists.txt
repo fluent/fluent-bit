@@ -64,6 +64,7 @@ set(UNIT_TESTS_FILES
   conditionals.c
   endianness.c
   task_map.c
+  str.c
   strptime.c
   plugin_alias.c
   storage_inherit.c

@@ -20,6 +20,8 @@
 #include <fluent-bit/flb_mem.h>
 #include <fluent-bit/flb_utils.h>
 #include <fluent-bit/flb_typecast.h>
+#include <fluent-bit/flb_str.h>
+#include <math.h>
 #include <string.h>
 #include <inttypes.h>
 #include <msgpack.h>
@@ -307,12 +309,14 @@ static int flb_typecast_conv_float(double input,
 
     switch(rule->to_type) {
     case FLB_TYPECAST_TYPE_STR:
-      if (input == (double)(long long int)input) {
-        i = snprintf(temp, sizeof(temp)-1, "%.1f", input);
-      }
-      else {
-        i = snprintf(temp, sizeof(temp)-1, "%.16g", input);
-      }
+      /*
+       * The integral test used to cast straight to long long, which is
+       * undefined for non-finite values and beyond |LLONG_MAX|. The shared
+       * formatter checks the range first and keeps enough digits to read the
+       * value back exactly.
+       */
+      i = flb_str_print_double(temp, sizeof(temp)-1, input,
+                               FLB_DOUBLE_FMT_DECIMAL);
       output->val.str = flb_sds_create_len(temp, i);
       if(pck != NULL) {
           msgpack_pack_str(pck, i);
@@ -320,12 +324,30 @@ static int flb_typecast_conv_float(double input,
       }
       break;
     case FLB_TYPECAST_TYPE_INT:
+      /*
+       * Narrowing a double that does not fit int64_t is undefined behaviour,
+       * and NaN or +/-Inf never fit. Reporting the failure keeps the original
+       * value (callers fall back to it) instead of storing an arbitrary one.
+       */
+      if (!flb_double_in_llong_range(input)) {
+          flb_error("%s: %g does not fit in a signed integer", __FUNCTION__,
+                    input);
+          return -1;
+      }
+
       output->val.i_num = (int64_t)input;
       if (pck != NULL) {
           msgpack_pack_int64(pck, output->val.ui_num);
       }
       break;
     case FLB_TYPECAST_TYPE_UINT:
+      /* Same rule for uint64_t, which additionally rejects negative values */
+      if (!flb_double_in_uint64_range(input)) {
+          flb_error("%s: %g does not fit in an unsigned integer", __FUNCTION__,
+                    input);
+          return -1;
+      }
+
       output->val.ui_num = (uint64_t)input;
       if (pck != NULL) {
           msgpack_pack_uint64(pck, output->val.ui_num);
