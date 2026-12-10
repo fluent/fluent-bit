@@ -153,6 +153,7 @@ static int task_collect_output_references(struct flb_config *config,
 {
     size_t index;
     size_t count;
+    size_t alias_matches;
     int alias_length;
     int label_length;
     int name_length;
@@ -168,6 +169,7 @@ static int task_collect_output_references(struct flb_config *config,
 
     *out_matches = NULL;
     *out_count = 0;
+    alias_matches = 0;
 
     label = route->label;
     label_length = 0;
@@ -181,9 +183,15 @@ static int task_collect_output_references(struct flb_config *config,
 
     count = 0;
     if (label != NULL && label_length > 0) {
+        /*
+         * An alias label resolves to aliases and a name label to names, so an
+         * output alias equal to another output name does not fan out. Older
+         * metadata marks every label as an alias, so fall back to names when
+         * no alias matches.
+         */
         mk_list_foreach(head, &config->outputs) {
             o_ins = mk_list_entry(head, struct flb_output_instance, _head);
-            if (o_ins->alias != NULL) {
+            if (route->label_is_alias != 0 && o_ins->alias != NULL) {
                 alias_length = (int) strlen(o_ins->alias);
                 if (alias_length == label_length &&
                     strncmp(o_ins->alias, label, (size_t) label_length) == 0 &&
@@ -192,9 +200,13 @@ static int task_collect_output_references(struct flb_config *config,
                 }
             }
         }
+        alias_matches = count;
 
         mk_list_foreach(head, &config->outputs) {
             o_ins = mk_list_entry(head, struct flb_output_instance, _head);
+            if (route->label_is_alias != 0 && alias_matches > 0) {
+                break;
+            }
             name_length = (int) strlen(o_ins->name);
             if (name_length == label_length &&
                 strncmp(o_ins->name, label, (size_t) label_length) == 0 &&
@@ -238,7 +250,7 @@ static int task_collect_output_references(struct flb_config *config,
     if (label != NULL && label_length > 0) {
         mk_list_foreach(head, &config->outputs) {
             o_ins = mk_list_entry(head, struct flb_output_instance, _head);
-            if (o_ins->alias != NULL) {
+            if (route->label_is_alias != 0 && o_ins->alias != NULL) {
                 alias_length = (int) strlen(o_ins->alias);
                 if (alias_length == label_length &&
                     strncmp(o_ins->alias, label, (size_t) label_length) == 0 &&
@@ -250,6 +262,9 @@ static int task_collect_output_references(struct flb_config *config,
 
         mk_list_foreach(head, &config->outputs) {
             o_ins = mk_list_entry(head, struct flb_output_instance, _head);
+            if (route->label_is_alias != 0 && alias_matches > 0) {
+                break;
+            }
             name_length = (int) strlen(o_ins->name);
             if (name_length == label_length &&
                 strncmp(o_ins->name, label, (size_t) label_length) == 0 &&
@@ -737,6 +752,14 @@ struct flb_task *flb_task_create(uint64_t ref_id,
                     for (stored_match_index = 0;
                          stored_match_index < stored_match_count;
                          stored_match_index++) {
+                        /* Stored routes never widen the chunk routes. */
+                        o_ins = stored_matches[stored_match_index];
+                        if (task_ic->routes_mask != NULL &&
+                            flb_routes_mask_get_bit(task_ic->routes_mask, o_ins->id,
+                                                    config->router) == 0) {
+                            continue;
+                        }
+
                         route = flb_calloc(1, sizeof(struct flb_task_route));
                         if (!route) {
                             flb_errno();
