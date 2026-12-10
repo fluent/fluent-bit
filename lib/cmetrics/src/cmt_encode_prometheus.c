@@ -34,6 +34,8 @@
 #include <cmetrics/cmt_untyped.h>
 #include <cmetrics/cmt_compat.h>
 
+#include "cmt_encode_value.h"
+
 #define PROM_FMT_VAL_FROM_VAL          0
 #define PROM_FMT_VAL_FROM_BUCKET_ID    1
 #define PROM_FMT_VAL_FROM_QUANTILE     2
@@ -225,6 +227,7 @@ static void append_metric_value(cfl_sds_t *buf,
     double val = 0.0;
     uint64_t ts;
     char tmp[128];
+    char val_str[64];
 
     /*
      * Retrieve metric value
@@ -273,16 +276,26 @@ static void append_metric_value(cfl_sds_t *buf,
         }
     }
 
+    /*
+     * A sample value must be a float or one of the tokens the exposition
+     * format defines for NaN and the infinities. These are legitimate samples
+     * (a 0/0 division yields NaN, an overflowed sum yields Inf), so we keep
+     * them and spell them as the specification does instead of letting
+     * snprintf() emit "nan"/"inf", which a strict parser rejects.
+     */
+    len = cmt_double_snprintf(val_str, sizeof(val_str) - 1, val,
+                              CMT_DOUBLE_NAME_PROMETHEUS, "%.17g");
+
     if (add_timestamp) {
         ts = cmt_metric_get_timestamp(metric);
 
         /* convert from nanoseconds to milliseconds */
         ts /= 1000000;
 
-        len = snprintf(tmp, sizeof(tmp) - 1, " %.17g %" PRIu64 "\n", val, ts);
+        len = snprintf(tmp, sizeof(tmp) - 1, " %s %" PRIu64 "\n", val_str, ts);
     }
     else {
-        len = snprintf(tmp, sizeof(tmp) - 1, " %.17g\n", val);
+        len = snprintf(tmp, sizeof(tmp) - 1, " %s\n", val_str);
     }
     cfl_sds_cat_safe(buf, tmp, len);
 }
@@ -602,11 +615,25 @@ static cfl_sds_t bucket_value_to_string(double val)
 {
     int len;
     double parsed;
+    size_t name_length;
+    const char *name;
     cfl_sds_t str;
 
     str = cfl_sds_create_size(64);
     if (!str) {
         return NULL;
+    }
+
+    /*
+     * This renders a label value (le= or quantile=), where the exposition
+     * format spells an infinite bound as +Inf rather than the "inf" that
+     * snprintf() would produce.
+     */
+    name = cmt_double_non_finite_name(val, CMT_DOUBLE_NAME_PROMETHEUS,
+                                      &name_length);
+    if (name != NULL) {
+        cfl_sds_cat_safe(&str, name, name_length);
+        return str;
     }
 
     len = snprintf(str, 64, "%g", val);

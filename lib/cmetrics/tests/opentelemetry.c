@@ -1112,6 +1112,107 @@ void test_opentelemetry_encode_scope_attributes_cleanup()
     cmt_destroy(cmt);
 }
 
+/*
+ * Scope and resource entries that only carry metadata, with no attributes
+ * list, are encoded with an empty attribute set.
+ */
+void test_opentelemetry_encode_metadata_without_attributes()
+{
+    struct cmt *cmt;
+    struct cmt_gauge *gauge;
+    struct cfl_kvlist *scope_root;
+    struct cfl_kvlist *scope_metadata;
+    struct cfl_kvlist *resource_root;
+    struct cfl_kvlist *resource_metadata;
+    cfl_sds_t payload;
+    Opentelemetry__Proto__Collector__Metrics__V1__ExportMetricsServiceRequest *request;
+    Opentelemetry__Proto__Metrics__V1__ResourceMetrics *resource_metrics;
+
+    cmt = cmt_create();
+    TEST_CHECK(cmt != NULL);
+    if (cmt == NULL) {
+        return;
+    }
+
+    gauge = cmt_gauge_create(cmt, "ns", "sub", "metadata_only", "g", 0, NULL);
+    TEST_CHECK(gauge != NULL);
+    if (gauge == NULL) {
+        cmt_destroy(cmt);
+        return;
+    }
+    cmt_gauge_set(gauge, 123, 1.5, 0, NULL);
+
+    scope_root = cfl_kvlist_create();
+    scope_metadata = cfl_kvlist_create();
+    resource_root = cfl_kvlist_create();
+    resource_metadata = cfl_kvlist_create();
+    TEST_CHECK(scope_root != NULL && scope_metadata != NULL &&
+               resource_root != NULL && resource_metadata != NULL);
+    if (scope_root == NULL || scope_metadata == NULL ||
+        resource_root == NULL || resource_metadata == NULL) {
+        if (scope_root != NULL) {
+            cfl_kvlist_destroy(scope_root);
+        }
+        if (scope_metadata != NULL) {
+            cfl_kvlist_destroy(scope_metadata);
+        }
+        if (resource_root != NULL) {
+            cfl_kvlist_destroy(resource_root);
+        }
+        if (resource_metadata != NULL) {
+            cfl_kvlist_destroy(resource_metadata);
+        }
+        cmt_destroy(cmt);
+        return;
+    }
+
+    cfl_kvlist_insert_string(scope_metadata, "name", "metadata-only");
+    cfl_kvlist_insert_string(scope_metadata, "version", "1.0");
+    cfl_kvlist_insert_kvlist(scope_root, "metadata", scope_metadata);
+    cfl_kvlist_insert_kvlist(cmt->external_metadata, "scope", scope_root);
+
+    cfl_kvlist_insert_int64(resource_metadata, "dropped_attributes_count", 3);
+    cfl_kvlist_insert_kvlist(resource_root, "metadata", resource_metadata);
+    cfl_kvlist_insert_kvlist(cmt->external_metadata, "resource", resource_root);
+
+    payload = cmt_encode_opentelemetry_create(cmt);
+    TEST_CHECK(payload != NULL);
+    if (payload != NULL) {
+        request = opentelemetry__proto__collector__metrics__v1__export_metrics_service_request__unpack(
+                      NULL, cfl_sds_len(payload), (uint8_t *) payload);
+        TEST_CHECK(request != NULL);
+        if (request != NULL) {
+            TEST_CHECK(request->n_resource_metrics == 1);
+            if (request->n_resource_metrics == 1) {
+                resource_metrics = request->resource_metrics[0];
+
+                TEST_CHECK(resource_metrics->resource != NULL);
+                if (resource_metrics->resource != NULL) {
+                    TEST_CHECK(resource_metrics->resource->n_attributes == 0);
+                    TEST_CHECK(resource_metrics->resource->dropped_attributes_count == 3);
+                }
+
+                TEST_CHECK(resource_metrics->n_scope_metrics == 1);
+                if (resource_metrics->n_scope_metrics == 1) {
+                    TEST_CHECK(resource_metrics->scope_metrics[0]->scope != NULL);
+                    if (resource_metrics->scope_metrics[0]->scope != NULL) {
+                        TEST_CHECK(resource_metrics->scope_metrics[0]->scope->n_attributes == 0);
+                        TEST_CHECK(strcmp(resource_metrics->scope_metrics[0]->scope->name,
+                                          "metadata-only") == 0);
+                        TEST_CHECK(strcmp(resource_metrics->scope_metrics[0]->scope->version,
+                                          "1.0") == 0);
+                    }
+                }
+            }
+            opentelemetry__proto__collector__metrics__v1__export_metrics_service_request__free_unpacked(
+                request, NULL);
+        }
+        cmt_encode_opentelemetry_destroy(payload);
+    }
+
+    cmt_destroy(cmt);
+}
+
 void test_opentelemetry_api_full_roundtrip_with_msgpack()
 {
     int ret;
@@ -4026,6 +4127,7 @@ TEST_LIST = {
     {"opentelemetry_api_full_roundtrip_with_msgpack", test_opentelemetry_api_full_roundtrip_with_msgpack},
     {"opentelemetry_encode_multi_resource_scope_containers", test_opentelemetry_encode_multi_resource_scope_containers},
     {"opentelemetry_encode_scope_attributes_cleanup", test_opentelemetry_encode_scope_attributes_cleanup},
+    {"opentelemetry_encode_metadata_without_attributes", test_opentelemetry_encode_metadata_without_attributes},
     {"opentelemetry_exponential_histogram",           test_opentelemetry_exponential_histogram},
     {"opentelemetry_gauge_int_and_unit_decode",       test_opentelemetry_gauge_int_and_unit_decode},
     {"opentelemetry_sum_non_monotonic_int_roundtrip", test_opentelemetry_sum_non_monotonic_int_roundtrip},

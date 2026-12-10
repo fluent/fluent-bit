@@ -417,7 +417,7 @@ void test_prometheus_spec_example()
         "metric_without_timestamp_and_labels 12.470000000000001 0\n"
         "# HELP something_weird\n"
         "# TYPE something_weird untyped\n"
-        "something_weird{problem=\"division by zero\"} inf 0\n"
+        "something_weird{problem=\"division by zero\"} +Inf 0\n"
         "# HELP http_request_duration_seconds_sum\n"
         "# TYPE http_request_duration_seconds_sum untyped\n"
         "http_request_duration_seconds_sum 53423 0\n"
@@ -612,9 +612,9 @@ void test_values()
             "metric_name{key=\"simple float\"} 12.470000000000001 0\n"
             "metric_name{key=\"scientific notation 1\"} 17560473 0\n"
             "metric_name{key=\"scientific notation 2\"} 1.7560473000000001 0\n"
-            "metric_name{key=\"Positive \\\"not a number\\\"\"} nan 0\n"
-            "metric_name{key=\"Positive infinity\"} inf 0\n"
-            "metric_name{key=\"Negative infinity\"} -inf 0\n";
+            "metric_name{key=\"Positive \\\"not a number\\\"\"} NaN 0\n"
+            "metric_name{key=\"Positive infinity\"} +Inf 0\n"
+            "metric_name{key=\"Negative infinity\"} -Inf 0\n";
 
     status = cmt_decode_prometheus_create(&cmt,
             "# HELP metric_name some docstring\n"
@@ -934,10 +934,10 @@ void test_issue_fluent_bit_5894()
         "process_files_open_files 290 0\n"
         "# HELP kafka_consumer_sync_time_max_seconds The max time taken for a group sync.\n"
         "# TYPE kafka_consumer_sync_time_max_seconds gauge\n"
-        "kafka_consumer_sync_time_max_seconds{client_id=\"consumer-1\"} nan 0\n"
+        "kafka_consumer_sync_time_max_seconds{client_id=\"consumer-1\"} NaN 0\n"
         "# HELP kafka_consumer_fetch_latency_avg_seconds The average time taken for a fetch request.\n"
         "# TYPE kafka_consumer_fetch_latency_avg_seconds gauge\n"
-        "kafka_consumer_fetch_latency_avg_seconds{client_id=\"consumer-1\"} nan 0\n"
+        "kafka_consumer_fetch_latency_avg_seconds{client_id=\"consumer-1\"} NaN 0\n"
         "# HELP rabbitmq_channels\n"
         "# TYPE rabbitmq_channels gauge\n"
         "rabbitmq_channels{name=\"rabbit\"} 0 0\n"
@@ -952,7 +952,7 @@ void test_issue_fluent_bit_5894()
         "jdbc_connections_min{name=\"dataSource\"} 10 0\n"
         "# HELP kafka_consumer_fetch_throttle_time_avg_seconds The average throttle time. When quotas are enabled, the broker may delay fetch requests in order to throttle a consumer which has exceeded its limit. This metric indicates how throttling time has been added to fetch requests on average.\n"
         "# TYPE kafka_consumer_fetch_throttle_time_avg_seconds gauge\n"
-        "kafka_consumer_fetch_throttle_time_avg_seconds{client_id=\"consumer-1\"} nan 0\n"
+        "kafka_consumer_fetch_throttle_time_avg_seconds{client_id=\"consumer-1\"} NaN 0\n"
         "# HELP tomcat_sessions_active_max_sessions\n"
         "# TYPE tomcat_sessions_active_max_sessions gauge\n"
         "tomcat_sessions_active_max_sessions 0 0\n"
@@ -965,13 +965,13 @@ void test_issue_fluent_bit_5894()
         "jvm_buffer_total_capacity_bytes{id=\"direct\"} 81920 0\n"
         "# HELP kafka_consumer_fetch_throttle_time_max_seconds The maximum throttle time.\n"
         "# TYPE kafka_consumer_fetch_throttle_time_max_seconds gauge\n"
-        "kafka_consumer_fetch_throttle_time_max_seconds{client_id=\"consumer-1\"} nan 0\n"
+        "kafka_consumer_fetch_throttle_time_max_seconds{client_id=\"consumer-1\"} NaN 0\n"
         "# HELP system_load_average_1m The sum of the number of runnable entities queued to available processors and the number of runnable entities running on the available processors averaged over a period of time\n"
         "# TYPE system_load_average_1m gauge\n"
         "system_load_average_1m 0.52000000000000002 0\n"
         "# HELP kafka_consumer_join_time_avg_seconds The average time taken for a group rejoin. This value can get as high as the configured session timeout for the consumer, but should usually be lower.\n"
         "# TYPE kafka_consumer_join_time_avg_seconds gauge\n"
-        "kafka_consumer_join_time_avg_seconds{client_id=\"consumer-1\"} nan 0\n"
+        "kafka_consumer_join_time_avg_seconds{client_id=\"consumer-1\"} NaN 0\n"
         "# HELP jdbc_connections_max\n"
         "# TYPE jdbc_connections_max gauge\n"
         "jdbc_connections_max{name=\"dataSource\"} 10 0\n"
@@ -980,7 +980,7 @@ void test_issue_fluent_bit_5894()
         "kafka_consumer_assigned_partitions{client_id=\"consumer-1\"} 0 0\n"
         "# HELP kafka_consumer_heartbeat_response_time_max_seconds The max time taken to receive a response to a heartbeat request.\n"
         "# TYPE kafka_consumer_heartbeat_response_time_max_seconds gauge\n"
-        "kafka_consumer_heartbeat_response_time_max_seconds{client_id=\"consumer-1\"} nan 0\n"
+        "kafka_consumer_heartbeat_response_time_max_seconds{client_id=\"consumer-1\"} NaN 0\n"
         "# HELP jvm_threads_daemon_threads The current number of live daemon threads\n"
         "# TYPE jvm_threads_daemon_threads gauge\n"
         "jvm_threads_daemon_threads 20 0\n"
@@ -1455,24 +1455,24 @@ void test_pr_168()
     const char expected[] =
         "# HELP prometheus_engine_query_duration_seconds Query timings\n"
         "# TYPE prometheus_engine_query_duration_seconds summary\n"
-        "prometheus_engine_query_duration_seconds{quantile=\"0.5\",slice=\"inner_eval\"} nan 0\n"
-        "prometheus_engine_query_duration_seconds{quantile=\"0.9\",slice=\"inner_eval\"} nan 0\n"
-        "prometheus_engine_query_duration_seconds{quantile=\"0.99\",slice=\"inner_eval\"} nan 0\n"
+        "prometheus_engine_query_duration_seconds{quantile=\"0.5\",slice=\"inner_eval\"} NaN 0\n"
+        "prometheus_engine_query_duration_seconds{quantile=\"0.9\",slice=\"inner_eval\"} NaN 0\n"
+        "prometheus_engine_query_duration_seconds{quantile=\"0.99\",slice=\"inner_eval\"} NaN 0\n"
         "prometheus_engine_query_duration_seconds_sum{slice=\"inner_eval\"} 0 0\n"
         "prometheus_engine_query_duration_seconds_count{slice=\"inner_eval\"} 0 0\n"
-        "prometheus_engine_query_duration_seconds{quantile=\"0.5\",slice=\"prepare_time\"} nan 0\n"
-        "prometheus_engine_query_duration_seconds{quantile=\"0.9\",slice=\"prepare_time\"} nan 0\n"
-        "prometheus_engine_query_duration_seconds{quantile=\"0.99\",slice=\"prepare_time\"} nan 0\n"
+        "prometheus_engine_query_duration_seconds{quantile=\"0.5\",slice=\"prepare_time\"} NaN 0\n"
+        "prometheus_engine_query_duration_seconds{quantile=\"0.9\",slice=\"prepare_time\"} NaN 0\n"
+        "prometheus_engine_query_duration_seconds{quantile=\"0.99\",slice=\"prepare_time\"} NaN 0\n"
         "prometheus_engine_query_duration_seconds_sum{slice=\"prepare_time\"} 0 0\n"
         "prometheus_engine_query_duration_seconds_count{slice=\"prepare_time\"} 0 0\n"
-        "prometheus_engine_query_duration_seconds{quantile=\"0.5\",slice=\"queue_time\"} nan 0\n"
-        "prometheus_engine_query_duration_seconds{quantile=\"0.9\",slice=\"queue_time\"} nan 0\n"
-        "prometheus_engine_query_duration_seconds{quantile=\"0.99\",slice=\"queue_time\"} nan 0\n"
+        "prometheus_engine_query_duration_seconds{quantile=\"0.5\",slice=\"queue_time\"} NaN 0\n"
+        "prometheus_engine_query_duration_seconds{quantile=\"0.9\",slice=\"queue_time\"} NaN 0\n"
+        "prometheus_engine_query_duration_seconds{quantile=\"0.99\",slice=\"queue_time\"} NaN 0\n"
         "prometheus_engine_query_duration_seconds_sum{slice=\"queue_time\"} 0 0\n"
         "prometheus_engine_query_duration_seconds_count{slice=\"queue_time\"} 0 0\n"
-        "prometheus_engine_query_duration_seconds{quantile=\"0.5\",slice=\"result_sort\"} nan 0\n"
-        "prometheus_engine_query_duration_seconds{quantile=\"0.9\",slice=\"result_sort\"} nan 0\n"
-        "prometheus_engine_query_duration_seconds{quantile=\"0.99\",slice=\"result_sort\"} nan 0\n"
+        "prometheus_engine_query_duration_seconds{quantile=\"0.5\",slice=\"result_sort\"} NaN 0\n"
+        "prometheus_engine_query_duration_seconds{quantile=\"0.9\",slice=\"result_sort\"} NaN 0\n"
+        "prometheus_engine_query_duration_seconds{quantile=\"0.99\",slice=\"result_sort\"} NaN 0\n"
         "prometheus_engine_query_duration_seconds_sum{slice=\"result_sort\"} 0 0\n"
         "prometheus_engine_query_duration_seconds_count{slice=\"result_sort\"} 0 0\n";
 
@@ -2000,6 +2000,111 @@ void test_duplicate_label_and_help()
     }
 }
 
+static void check_embedded_nul(const char *prefix, const char *suffix,
+                               size_t nul_count)
+{
+    int status;
+    char *in_buf;
+    char errbuf[256];
+    size_t prefix_size;
+    size_t suffix_size;
+    struct cmt *cmt;
+    struct cmt_decode_prometheus_parse_opts opts;
+
+    prefix_size = strlen(prefix);
+    suffix_size = strlen(suffix);
+
+    in_buf = calloc(1, prefix_size + nul_count + suffix_size);
+    TEST_ASSERT(in_buf != NULL);
+
+    memcpy(in_buf, prefix, prefix_size);
+    memcpy(&in_buf[prefix_size + nul_count], suffix, suffix_size);
+
+    memset(&opts, 0, sizeof(opts));
+    memset(errbuf, 0, sizeof(errbuf));
+    opts.errbuf = errbuf;
+    opts.errbuf_size = sizeof(errbuf);
+
+    cmt = NULL;
+    status = cmt_decode_prometheus_create(&cmt, in_buf,
+                                          prefix_size + nul_count + suffix_size,
+                                          &opts);
+    TEST_CHECK(status == CMT_DECODE_PROMETHEUS_SYNTAX_ERROR);
+    TEST_MSG("prefix '%s', %zu NUL bytes, status %d", prefix, nul_count, status);
+    TEST_CHECK(strstr(errbuf, "NUL") != NULL);
+    TEST_MSG("errbuf: %s", errbuf);
+
+    if (status == 0) {
+        cmt_decode_prometheus_destroy(cmt);
+    }
+
+    free(in_buf);
+}
+
+void test_embedded_nul()
+{
+    int i;
+    int status;
+    cfl_sds_t result;
+    struct cmt *cmt;
+    size_t counts[] = {1, 100000};
+    const char terminated[] = "metric_name {key=\"1\"} 1\n";
+    const char padded[] = "metric_name {key=\"1\"} 1\n\0\0\0";
+    const char empty[] = "\0\0\0";
+
+    /*
+     * NUL bytes in the middle of the input are reported as a syntax error,
+     * no matter which part of the text they show up in or how many they are.
+     */
+    for (i = 0; i < 2; i++) {
+        /* comment */
+        check_embedded_nul("# ", "\nmetric_name 1\n", counts[i]);
+        /* label value */
+        check_embedded_nul("metric_name{key=\"", "\"} 1\n", counts[i]);
+        /* docstring */
+        check_embedded_nul("# HELP metric_name ", "\nmetric_name 1\n", counts[i]);
+        /* metric name of HELP and TYPE lines */
+        check_embedded_nul("# HELP ", " doc\nmetric_name 1\n", counts[i]);
+        check_embedded_nul("# TYPE ", " gauge\nmetric_name 1\n", counts[i]);
+        /* between samples */
+        check_embedded_nul("metric_name 1\n", "metric_name 2\n", counts[i]);
+    }
+
+    /* a length that covers the string terminator keeps decoding */
+    status = cmt_decode_prometheus_create(&cmt, terminated, sizeof(terminated), NULL);
+    TEST_CHECK(status == 0);
+    if (status == 0) {
+        result = cmt_encode_prometheus_create(cmt, CMT_FALSE);
+        TEST_CHECK(strcmp(result,
+                    "# HELP metric_name\n"
+                    "# TYPE metric_name untyped\n"
+                    "metric_name{key=\"1\"} 1\n") == 0);
+        TEST_MSG("%s", result);
+        cfl_sds_destroy(result);
+        cmt_decode_prometheus_destroy(cmt);
+    }
+
+    /* the same applies to a buffer padded with NUL bytes */
+    status = cmt_decode_prometheus_create(&cmt, padded, sizeof(padded), NULL);
+    TEST_CHECK(status == 0);
+    if (status == 0) {
+        result = cmt_encode_prometheus_create(cmt, CMT_FALSE);
+        TEST_CHECK(strcmp(result,
+                    "# HELP metric_name\n"
+                    "# TYPE metric_name untyped\n"
+                    "metric_name{key=\"1\"} 1\n") == 0);
+        TEST_MSG("%s", result);
+        cfl_sds_destroy(result);
+        cmt_decode_prometheus_destroy(cmt);
+    }
+
+    /* a buffer that only holds NUL bytes is handled as an empty input */
+    status = cmt_decode_prometheus_create(&cmt, "", 0, NULL);
+    TEST_CHECK(status == CMT_DECODE_PROMETHEUS_SYNTAX_ERROR);
+    status = cmt_decode_prometheus_create(&cmt, empty, sizeof(empty), NULL);
+    TEST_CHECK(status == CMT_DECODE_PROMETHEUS_SYNTAX_ERROR);
+}
+
 TEST_LIST = {
     {"header_help", test_header_help},
     {"header_type", test_header_type},
@@ -2043,5 +2148,6 @@ TEST_LIST = {
     {"lexer_unmatched_input", test_lexer_unmatched_input},
     {"histogram_summary_shorter_instance", test_histogram_summary_shorter_instance},
     {"duplicate_label_and_help", test_duplicate_label_and_help},
+    {"embedded_nul", test_embedded_nul},
     { 0 }
 };
