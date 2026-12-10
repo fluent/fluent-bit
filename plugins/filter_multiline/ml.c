@@ -1189,9 +1189,15 @@ static int cb_ml_filter(const void *data, size_t bytes,
          * Records already completed by the parser stay queued until the
          * emitter takes them. While that queue is full, new records skip
          * concatenation and continue through the pipeline unmodified.
+         *
+         * Complete the pending messages first, so a continuation that reaches
+         * the parser after the queue drains is not joined to a message that
+         * started before the skipped records. Only the first skipped dispatch
+         * flushes anything, since no record enters the parser afterwards.
          */
         limit = output_queue_limit(ctx);
         if (limit > 0 && ctx->output_bytes >= limit) {
+            flb_ml_flush_pending_now(ctx->m);
             flb_plg_debug(ctx->ins, "multiline output queue limit reached, "
                           "records with tag %.*s are not concatenated", tag_len, tag);
             return FLB_FILTER_NOTOUCH;
