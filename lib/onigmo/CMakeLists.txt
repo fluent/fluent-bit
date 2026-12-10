@@ -274,6 +274,19 @@ if(ONIGMO_CTESTS)
   target_link_libraries(test_match_operation_limit onigmo-static)
   add_test(NAME test_match_operation_limit COMMAND test_match_operation_limit)
   set_tests_properties(test_match_operation_limit PROPERTIES TIMEOUT 10)
+  add_executable(test_quantifier_expand_size test_quantifier_expand_size.c)
+  target_link_libraries(test_quantifier_expand_size onigmo-static)
+  add_test(NAME test_quantifier_expand_size COMMAND test_quantifier_expand_size)
+  set_tests_properties(test_quantifier_expand_size PROPERTIES TIMEOUT 60)
+  # The allocation functions are replaced at link time, which needs the
+  # --wrap option of the GNU and LLVM linkers.
+  if(ONIGMO_SYSTEM_LINUX)
+    add_executable(test_compile_alloc_failure test_compile_alloc_failure.c)
+    target_link_options(test_compile_alloc_failure PRIVATE
+      "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=onig_parse_make_tree")
+    target_link_libraries(test_compile_alloc_failure onigmo-static)
+    add_test(NAME test_compile_alloc_failure COMMAND test_compile_alloc_failure)
+  endif()
   enable_testing()
   if(ONIGMO_SYSTEM_WINDOWS)
     add_executable(testc win32/testc.c)
@@ -284,6 +297,10 @@ if(ONIGMO_CTESTS)
   add_test(NAME testc COMMAND testc)
   target_link_libraries(testc onigmo-static)
 
+  add_executable(test_parse_depth test_parse_depth.c)
+  add_test(NAME test_parse_depth COMMAND test_parse_depth)
+  target_link_libraries(test_parse_depth onigmo-static)
+
   if(ONIGMO_SYSTEM_WINDOWS)
     add_executable(testp win32/testc.c)
   else()
@@ -293,17 +310,51 @@ if(ONIGMO_CTESTS)
   add_test(NAME testp COMMAND testp)
   target_link_libraries(testp onigmo-static)
 
+  add_executable(test_subexp_error test_subexp_error.c)
+  add_test(NAME test_subexp_error COMMAND test_subexp_error)
+  target_link_libraries(test_subexp_error onigmo-static)
+
+  # The allocation functions are replaced at link time, which needs the
+  # --wrap option of the GNU and LLVM linkers.
+  if(ONIGMO_SYSTEM_LINUX)
+    add_executable(test_alloc_failure test_alloc_failure.c)
+    target_link_options(test_alloc_failure PRIVATE
+      "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc")
+    add_test(NAME test_alloc_failure COMMAND test_alloc_failure)
+    target_link_libraries(test_alloc_failure onigmo-static)
+  endif()
+
   add_executable(testu testu.c)
   add_test(NAME testu COMMAND testu)
   target_link_libraries(testu onigmo-static)
+
+  add_executable(test_subject_end test_subject_end.c)
+  add_test(NAME test_subject_end COMMAND test_subject_end)
+  target_link_libraries(test_subject_end onigmo-static)
+
+  add_executable(test_cclass_error test_cclass_error.c)
+  add_test(NAME test_cclass_error COMMAND test_cclass_error)
+  target_link_libraries(test_cclass_error onigmo-static)
 
   add_executable(test_enc_utf8 test_enc_utf8.c)
   add_test(NAME test_enc_utf8 COMMAND test_enc_utf8)
   target_link_libraries(test_enc_utf8 onigmo-static)
 
+  add_executable(test_group_bit_status test_group_bit_status.c)
+  add_test(NAME test_group_bit_status COMMAND test_group_bit_status)
+  target_link_libraries(test_group_bit_status onigmo-static)
+
+  add_executable(test_group_renumber test_group_renumber.c)
+  add_test(NAME test_group_renumber COMMAND test_group_renumber)
+  target_link_libraries(test_group_renumber onigmo-static)
+
   add_executable(test_repeat_id_overflow test_repeat_id_overflow.c)
   add_test(NAME test_repeat_id_overflow COMMAND test_repeat_id_overflow)
   target_link_libraries(test_repeat_id_overflow onigmo-static)
+
+  add_executable(test_optimize_exact_len test_optimize_exact_len.c)
+  add_test(NAME test_optimize_exact_len COMMAND test_optimize_exact_len)
+  target_link_libraries(test_optimize_exact_len onigmo-static)
 endif()
 
 if(ONIGMO_CTESTS_SAMPLE)

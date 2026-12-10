@@ -183,6 +183,8 @@ onig_error_code_to_format(OnigPosition code)
     p = "too many range repeat"; break;
   case ONIGERR_TOO_MANY_NULL_CHECK:
     p = "too many null check"; break;
+  case ONIGERR_TOO_BIG_COMPILED_PROGRAM:
+    p = "too big compiled program"; break;
   case ONIGERR_INVALID_CHAR_PROPERTY_NAME:
     p = "invalid character property name {%n}"; break;
   case ONIGERR_TOO_MANY_CAPTURE_GROUPS:
