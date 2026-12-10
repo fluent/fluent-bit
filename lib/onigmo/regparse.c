@@ -434,6 +434,7 @@ onig_st_insert_strend(hash_table_type* table, const UChar* str_key,
   int result;
 
   key = (st_str_end_key* )xmalloc(sizeof(st_str_end_key));
+  CHECK_NULL_RETURN_MEMERR(key);
   key->s   = (UChar* )str_key;
   key->end = (UChar* )end_key;
   result = onig_st_insert(table, (st_data_t )key, value);
@@ -791,6 +792,7 @@ name_add(regex_t* reg, UChar* name, UChar* name_end, int backref, ScanEnv* env)
 # ifdef USE_ST_LIBRARY
     if (IS_NULL(t)) {
       t = onig_st_init_strend_table_with_size(5);
+      CHECK_NULL_RETURN_MEMERR(t);
       reg->name_table = (void* )t;
     }
     e = (NameEntry* )xmalloc(sizeof(NameEntry));
@@ -801,8 +803,12 @@ name_add(regex_t* reg, UChar* name, UChar* name_end, int backref, ScanEnv* env)
       xfree(e);
       return ONIGERR_MEMORY;
     }
-    onig_st_insert_strend(t, e->name, (e->name + (name_end - name)),
-                          (HashDataType )e);
+    if (onig_st_insert_strend(t, e->name, (e->name + (name_end - name)),
+                              (HashDataType )e) < 0) {
+      xfree(e->name);
+      xfree(e);
+      return ONIGERR_MEMORY;
+    }
 
     e->name_len   = name_end - name;
     e->back_num   = 0;
@@ -1016,6 +1022,7 @@ scan_env_clear(ScanEnv* env)
   env->has_recursion       = 0;
 #endif
   env->parse_depth         = 0;
+  env->max_parse_depth     = 0;
   env->warnings_flag       = 0;
 }
 
@@ -1515,22 +1522,27 @@ node_new_str_raw_char(UChar c)
   return node_new_str_raw(p, p + 1);
 }
 
-static Node*
-str_node_split_last_char(StrNode* sn, OnigEncoding enc)
+/* Moves the last character of sn into a new node that is stored in *np.
+ * *np is NULL and sn is left as it is when the string can not be split. */
+static int
+str_node_split_last_char(StrNode* sn, OnigEncoding enc, Node** np)
 {
   const UChar *p;
-  Node* n = NULL_NODE;
+  Node* n;
 
+  *np = NULL_NODE;
   if (sn->end > sn->s) {
     p = onigenc_get_prev_char_head(enc, sn->s, sn->end, sn->end);
     if (p && p > sn->s) { /* can be split. */
       n = node_new_str(p, sn->end);
-      if (IS_NOT_NULL(n) && (sn->flag & NSTR_RAW) != 0)
+      CHECK_NULL_RETURN_MEMERR(n);
+      if ((sn->flag & NSTR_RAW) != 0)
 	NSTRING_SET_RAW(n);
       sn->end = (UChar* )p;
+      *np = n;
     }
   }
-  return n;
+  return 0;
 }
 
 static int
@@ -4179,8 +4191,9 @@ add_ctype_to_cc(CClassNode* cc, int ctype, int not, int ascii_range, ScanEnv* en
 	if (r == 0) {
 	  r = or_cclass(cc, &ccwork, env);
 	}
-	if (IS_NOT_NULL(ccwork.mbuf)) bbuf_free(ccwork.mbuf);
       }
+      /* ccwork can hold ranges even when adding them stopped half way */
+      if (IS_NOT_NULL(ccwork.mbuf)) bbuf_free(ccwork.mbuf);
     }
     else {
       r = add_ctype_to_cc_by_range(cc, ctype, not, env, sb_out, ranges);
@@ -4739,12 +4752,12 @@ parse_char_class(Node** np, Node** asc_np, OnigToken* tok, UChar** src, UChar* e
     case TK_CHAR_TYPE:
       r = add_ctype_to_cc(cc, tok->u.prop.ctype, tok->u.prop.not,
 			  IS_ASCII_RANGE(env->option), env);
-      if (r != 0) return r;
+      if (r != 0) goto err;
       if (IS_NOT_NULL(asc_cc)) {
 	if (tok->u.prop.ctype != ONIGENC_CTYPE_WORD)
 	  r = add_ctype_to_cc(asc_cc, tok->u.prop.ctype, tok->u.prop.not,
 			      IS_ASCII_RANGE(env->option), env);
-	if (r != 0) return r;
+	if (r != 0) goto err;
       }
 
     next_class:
@@ -4757,13 +4770,16 @@ parse_char_class(Node** np, Node** asc_np, OnigToken* tok, UChar** src, UChar* e
 	int ctype;
 
 	ctype = fetch_char_property_to_ctype(&p, end, env);
-	if (ctype < 0) return ctype;
+	if (ctype < 0) {
+	  r = ctype;
+	  goto err;
+	}
 	r = add_ctype_to_cc(cc, ctype, tok->u.prop.not, 0, env);
-	if (r != 0) return r;
+	if (r != 0) goto err;
 	if (IS_NOT_NULL(asc_cc)) {
 	  if (ctype != ONIGENC_CTYPE_ASCII)
 	    r = add_ctype_to_cc(asc_cc, ctype, tok->u.prop.not, 0, env);
-	  if (r != 0) return r;
+	  if (r != 0) goto err;
 	}
 	goto next_class;
       }
@@ -4864,6 +4880,7 @@ parse_char_class(Node** np, Node** asc_np, OnigToken* tok, UChar** src, UChar* e
 	  r = and_cclass(prev_cc, cc, env);
 	  if (r != 0) goto err;
 	  bbuf_free(cc->mbuf);
+	  cc->mbuf = NULL;
 	  if (IS_NOT_NULL(asc_cc)) {
 	    r = and_cclass(asc_prev_cc, asc_cc, env);
 	    if (r != 0) goto err;
@@ -5326,9 +5343,15 @@ parse_enclose(Node** np, OnigToken* tok, int term, UChar** src, UChar* end,
 	    }
 	    r = parse_subexp(&target, tok, term, &p, end, env);
 	    env->option = prev;
-	    if (r < 0) return r;
+	    if (r < 0) {
+	      onig_node_free(target);
+	      return r;
+	    }
 	    *np = node_new_option(option);
-	    CHECK_NULL_RETURN_MEMERR(*np);
+	    if (IS_NULL(*np)) {
+	      onig_node_free(target);
+	      return ONIGERR_MEMORY;
+	    }
 	    NENCLOSE(*np)->target = target;
 	    *src = p;
 	    return 0;
@@ -5406,6 +5429,15 @@ static const char* const ReduceQStr[] = {
   "", "", "*", "*?", "??", "+ and ??", "+? and ?"
 };
 
+/* Returns:
+ *   0: qnode took the target over. The target is either below qnode or it
+ *      was released while reducing nested quantifiers, so the caller has to
+ *      replace its reference to the target with qnode.
+ *   1: qnode is not needed, the target is not changed.
+ *   2: the target is a string that keeps all but its last character, and
+ *      qnode owns a new node holding that last character.
+ *   negative: error, neither qnode nor the target is changed.
+ */
 static int
 set_quantifier(Node* qnode, Node* target, int group, ScanEnv* env)
 {
@@ -5421,7 +5453,9 @@ set_quantifier(Node* qnode, Node* target, int group, ScanEnv* env)
     if (! group) {
       StrNode* sn = NSTR(target);
       if (str_node_can_be_split(sn, env->enc)) {
-	Node* n = str_node_split_last_char(sn, env->enc);
+	Node* n;
+	int r = str_node_split_last_char(sn, env->enc, &n);
+	if (r != 0) return r;
 	if (IS_NOT_NULL(n)) {
 	  qn->target = n;
 	  return 2;
@@ -5617,7 +5651,10 @@ i_apply_case_fold(OnigCodePoint from, OnigCodePoint to[],
       }
 
       *(iarg->ptail) = onig_node_new_alt(snode, NULL_NODE);
-      CHECK_NULL_RETURN_MEMERR(*(iarg->ptail));
+      if (IS_NULL(*(iarg->ptail))) {
+	onig_node_free(snode);
+	return ONIGERR_MEMORY;
+      }
       iarg->ptail = &(NCDR((*(iarg->ptail))));
     }
   }
@@ -5752,8 +5789,12 @@ create_property_node(Node **np, ScanEnv* env, const char* propname)
   if (IS_NULL(*np)) return ONIGERR_MEMORY;
   cc = NCCLASS(*np);
   r = add_property_to_cc(cc, propname, 0, env);
-  if (r != 0)
+  if (r != 0) {
+    /* *np is a slot of the caller's node array, which is released again
+     * on error */
     onig_node_free(*np);
+    *np = NULL_NODE;
+  }
   return r;
 }
 
@@ -5991,8 +6032,13 @@ node_extended_grapheme_cluster(Node** np, ScanEnv* env)
           R_ERR(add_property_to_cc(cc, "Grapheme_Cluster_Break=Control", 0, env));
           R_ERR(add_code_range(&(cc->mbuf), env, 0x000A, 0x000A)); /* CR */
           R_ERR(add_code_range(&(cc->mbuf), env, 0x000D, 0x000D)); /* LF */
-          R_ERR(not_code_range_buf(env->enc, cc->mbuf, &inverted_buf, env));
-          cc->mbuf = inverted_buf; /* TODO: check what to do with buffer before inversion */
+          r = not_code_range_buf(env->enc, cc->mbuf, &inverted_buf, env);
+          if (r != 0) {
+            bbuf_free(inverted_buf);
+            goto err;
+          }
+          bbuf_free(cc->mbuf);
+          cc->mbuf = inverted_buf;
 
           env->warnings_flag &= dup_not_warned; /* TODO: fix false warning */
         }
@@ -6045,6 +6091,7 @@ node_extended_grapheme_cluster(Node** np, ScanEnv* env)
   tmp = node_new_enclose(ENCLOSE_STOP_BACKTRACK);
   if (IS_NULL(tmp)) goto err;
   NENCLOSE(tmp)->target = top_alt;
+  top_alt = NULL; /* owned by tmp now */
   np1 = tmp;
 
 #ifdef USE_UNICODE_PROPERTIES
@@ -6065,9 +6112,12 @@ node_extended_grapheme_cluster(Node** np, ScanEnv* env)
 
  err:
   onig_node_free(np1);
+  onig_node_free(top_alt);
   for (i=0; i<NODE_COMMON_SIZE; i++)
     onig_node_free(node_common[i]);
-  return (r == 0) ? ONIGERR_MEMORY : r;
+  /* r can still hold a byte count from ONIGENC_CODE_TO_MBC() when an
+   * allocation failed after it */
+  return (r < 0) ? r : ONIGERR_MEMORY;
 }
 #undef R_ERR
 
@@ -6139,24 +6189,33 @@ parse_exp(Node** np, OnigToken* tok, int term,
   Node* qn;
   Node** targetp;
   unsigned int parse_depth;
+  unsigned int max_parse_depth;
 
   *np = NULL;
   if (tok->type == (enum TokenSyms )term)
     goto end_of_token;
 
+  /* env->max_parse_depth is the deepest level reached below the node that
+   * is being parsed. A quantifier is put above the node it repeats after
+   * that node has been parsed, so it has to be counted from there and not
+   * from the level of this expression. */
   parse_depth = env->parse_depth;
+  max_parse_depth = env->max_parse_depth;
+  env->max_parse_depth = parse_depth;
 
   switch (tok->type) {
   case TK_ALT:
   case TK_EOT:
   end_of_token:
     *np = node_new_empty();
+    CHECK_NULL_RETURN_MEMERR(*np);
     return tok->type;
     break;
 
   case TK_SUBEXP_OPEN:
     r = parse_enclose(np, tok, TK_SUBEXP_CLOSE, src, end, env);
     if (r < 0) return r;
+    parse_depth = env->max_parse_depth;
     if (r == 1) group = 1;
     else if (r == 2) { /* option only */
       Node* target;
@@ -6175,6 +6234,8 @@ parse_exp(Node** np, OnigToken* tok, int term,
 	return r;
       }
       NENCLOSE(*np)->target = target;
+      if (env->max_parse_depth < max_parse_depth)
+	env->max_parse_depth = max_parse_depth;
       return tok->type;
     }
     break;
@@ -6431,8 +6492,10 @@ parse_exp(Node** np, OnigToken* tok, int term,
     if (IS_SYNTAX_BV(env->syntax, ONIG_SYN_CONTEXT_INDEP_REPEAT_OPS)) {
       if (IS_SYNTAX_BV(env->syntax, ONIG_SYN_CONTEXT_INVALID_REPEAT_OPS))
 	return ONIGERR_TARGET_OF_REPEAT_OPERATOR_NOT_SPECIFIED;
-      else
+      else {
 	*np = node_new_empty();
+	CHECK_NULL_RETURN_MEMERR(*np);
+      }
     }
     else {
       goto tk_byte;
@@ -6457,6 +6520,9 @@ parse_exp(Node** np, OnigToken* tok, int term,
 	return ONIGERR_TARGET_OF_REPEAT_OPERATOR_INVALID;
 
       parse_depth++;
+      /* a possessive quantifier is a quantifier inside an enclosure */
+      if (tok->u.repeat.possessive != 0)
+	parse_depth++;
       if (parse_depth > ParseDepthLimit)
 	return ONIGERR_PARSE_DEPTH_LIMIT_OVER;
 
@@ -6474,7 +6540,13 @@ parse_exp(Node** np, OnigToken* tok, int term,
 	Node* en;
 	en = node_new_enclose(ENCLOSE_STOP_BACKTRACK);
 	if (IS_NULL(en)) {
-	  onig_node_free(qn);
+	  /* When r == 0, qn took over the target (or released it in
+	   * onig_reduce_nested_quantifier()), so the caller gets qn in
+	   * place of the target and releases it from there. */
+	  if (r == 0)
+	    *targetp = qn;
+	  else
+	    onig_node_free(qn);
 	  return ONIGERR_MEMORY;
 	}
 	NENCLOSE(en)->target = qn;
@@ -6488,13 +6560,15 @@ parse_exp(Node** np, OnigToken* tok, int term,
 	onig_node_free(qn);
       }
       else if (r == 2) { /* split case: /abc+/ */
-	Node *tmp;
+	Node *tmp, *list;
 
-	*targetp = node_new_list(*targetp, NULL);
-	if (IS_NULL(*targetp)) {
+	/* *targetp keeps the string until the list that holds it exists */
+	list = node_new_list(*targetp, NULL);
+	if (IS_NULL(list)) {
 	  onig_node_free(qn);
 	  return ONIGERR_MEMORY;
 	}
+	*targetp = list;
 	tmp = NCDR(*targetp) = node_new_list(qn, NULL);
 	if (IS_NULL(tmp)) {
 	  onig_node_free(qn);
@@ -6506,6 +6580,9 @@ parse_exp(Node** np, OnigToken* tok, int term,
     }
   }
 
+  if (parse_depth < max_parse_depth)
+    parse_depth = max_parse_depth;
+  env->max_parse_depth = parse_depth;
   return r;
 }
 
@@ -6528,6 +6605,10 @@ parse_branch(Node** top, OnigToken* tok, int term,
   }
   else {
     *top  = node_new_list(node, NULL);
+    if (IS_NULL(*top)) {
+      onig_node_free(node);
+      return ONIGERR_MEMORY;
+    }
     headp = &(NCDR(*top));
     while (r != TK_EOT && r != term && r != TK_ALT) {
       r = parse_exp(&node, tok, term, src, end, env);
@@ -6543,6 +6624,11 @@ parse_branch(Node** top, OnigToken* tok, int term,
       }
       else {
 	*headp = node_new_list(node, NULL);
+	if (IS_NULL(*headp)) {
+	  /* *top is freed by the caller; node is not linked into it yet */
+	  onig_node_free(node);
+	  return ONIGERR_MEMORY;
+	}
 	headp = &(NCDR(*headp));
       }
     }
@@ -6557,8 +6643,10 @@ parse_subexp(Node** top, OnigToken* tok, int term,
 	     UChar** src, UChar* end, ScanEnv* env)
 {
   int r;
-  Node *node, **headp;
+  Node *node, *topnode, **headp;
 
+  /* On failure everything that was parsed is released here and *top stays
+   * NULL, so that no caller has to know how far the parsing went. */
   *top = NULL;
   env->parse_depth++;
   if (env->parse_depth > ParseDepthLimit)
@@ -6573,23 +6661,40 @@ parse_subexp(Node** top, OnigToken* tok, int term,
     *top = node;
   }
   else if (r == TK_ALT) {
-    *top  = onig_node_new_alt(node, NULL);
-    headp = &(NCDR(*top));
+    topnode = onig_node_new_alt(node, NULL);
+    if (IS_NULL(topnode)) {
+      onig_node_free(node);
+      return ONIGERR_MEMORY;
+    }
+    headp = &(NCDR(topnode));
     while (r == TK_ALT) {
       r = fetch_token(tok, src, end, env);
-      if (r < 0) return r;
+      if (r < 0) {
+	onig_node_free(topnode);
+	return r;
+      }
       r = parse_branch(&node, tok, term, src, end, env);
       if (r < 0) {
+	/* the failed branch is not linked into topnode yet */
 	onig_node_free(node);
+	onig_node_free(topnode);
 	return r;
       }
 
       *headp = onig_node_new_alt(node, NULL);
+      if (IS_NULL(*headp)) {
+	onig_node_free(node);
+	onig_node_free(topnode);
+	return ONIGERR_MEMORY;
+      }
       headp = &(NCDR(*headp));
     }
 
-    if (tok->type != (enum TokenSyms )term)
+    if (tok->type != (enum TokenSyms )term) {
+      onig_node_free(topnode);
       goto err;
+    }
+    *top = topnode;
   }
   else {
     onig_node_free(node);

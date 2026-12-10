@@ -682,7 +682,7 @@ Onigmo インターフェース Version 6.1.2   2017/05/10
 # unsigned int onig_get_parse_depth_limit(void)
 
   再帰パース処理の最大深さを返す。
-  (デフォルト: regint.h で定義されている DEFAULT_PARSE_DEPTH_LIMIT。現在は 4096)
+  (デフォルト: regint.h で定義されている DEFAULT_PARSE_DEPTH_LIMIT。現在は 256)
 
 
 # int onig_set_parse_depth_limit(unsigned int depth)
