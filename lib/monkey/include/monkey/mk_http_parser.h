@@ -56,6 +56,8 @@
 #define MK_HTTP_PARSER_TRANSFER_ENCODING_DEFLATE   (1 << 3)
 #define MK_HTTP_PARSER_TRANSFER_ENCODING_IDENTITY  (1 << 4)
 
+#define MK_HTTP_PARSER_TRANSFER_ENCODING_UNSUPPORTED (1 << 5)
+
 #define MK_HEADER_EXTRA_SIZE        50
 
 /* Request levels
@@ -390,14 +392,42 @@ static inline int mk_http_parser_more(struct mk_http_parser *p, int len)
 }
 
 /* Returns the full size of the HTTP request in bytes "If" mk_http_parser() has returned MK_HTTP_PARSER_OK */
+/*
+ * The chunked body state is kept as positions inside the request buffer. When
+ * the caller moves the request to another buffer it has to report it here,
+ * before the old buffer is released, so those positions follow the data.
+ */
+static inline void mk_http_parser_buffer_moved(struct mk_http_parser *p,
+                                               char *old_buf, size_t old_len,
+                                               char *new_buf)
+{
+    if (old_buf == new_buf) {
+        return;
+    }
+
+    if (p->chunk_expected_start >= old_buf &&
+        p->chunk_expected_start <= old_buf + old_len) {
+        p->chunk_expected_start = new_buf + (p->chunk_expected_start - old_buf);
+    }
+
+    if (p->chunk_processed_start >= old_buf &&
+        p->chunk_processed_start <= old_buf + old_len) {
+        p->chunk_processed_start = new_buf + (p->chunk_processed_start - old_buf);
+    }
+
+    if (p->chunk_processed_end >= old_buf &&
+        p->chunk_processed_end <= old_buf + old_len) {
+        p->chunk_processed_end = new_buf + (p->chunk_processed_end - old_buf);
+    }
+}
+
 static inline size_t mk_http_parser_request_size(struct mk_http_parser *p, char *buf_request, size_t buf_request_len)
 {
     size_t bytes;
 
     /*
-     * if the request is chunked encoded, p->i points to the beginning of the last chunk
-     * found, so we need to check if the last chunk is complete, if so we can return the
-     * size of the request
+     * For chunked requests, derive the size from the terminating chunk and
+     * verify that it fits in the supplied buffer.
      */
     if (mk_http_parser_is_content_chunked(p)) {
         if (p->chunk_processed_start < buf_request) {
@@ -412,8 +442,8 @@ static inline size_t mk_http_parser_request_size(struct mk_http_parser *p, char 
         return bytes;
     }
     else if (p->header_content_length > 0) {
-        /* p->i points to the last byte after the content body */
-        return p->i;
+        /* p->i points to the last byte of the content body. */
+        return p->i + 1;
     }
 
     return -1;
