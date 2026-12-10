@@ -20,6 +20,7 @@
 #include <fluent-bit.h>
 #include <fluent-bit/flb_time.h>
 #include <fluent-bit/flb_chunk_trace.h>
+#include <fluent-bit/flb_kv.h>
 #include <fluent-bit/flb_router.h>
 #include <fluent-bit/flb_compat.h>
 #include <stdlib.h>
@@ -147,6 +148,32 @@ void flb_test_trace()
     do_test_records_trace(flb_test_dummy_records_trace_simple);
 }
 
+/* The trace pipeline is not started when an output property cannot be set */
+void flb_test_trace_output_empty_property(void)
+{
+    flb_ctx_t *ctx;
+    struct flb_input_instance *input;
+    struct flb_kv *kv;
+    struct mk_list props;
+
+    ctx = flb_create();
+    TEST_CHECK(ctx != NULL);
+
+    input = flb_input_new(ctx->config, "dummy", NULL, FLB_TRUE);
+    TEST_CHECK(input != NULL);
+
+    TEST_CHECK(flb_service_set(ctx, "Enable_Chunk_Trace", "On", NULL) == 0);
+
+    flb_kv_init(&props);
+    kv = flb_kv_item_create(&props, "workers", "${FLB_RT_UNSET_VARIABLE}");
+    TEST_CHECK(kv != NULL);
+
+    TEST_CHECK(flb_chunk_trace_context_new(input, "stdout", "test.", NULL, &props) == NULL);
+
+    flb_kv_release(&props);
+    flb_destroy(ctx);
+}
+
 void flb_test_trace_time_limit_unlocks(void)
 {
     struct flb_input_instance input = {0};
@@ -180,6 +207,7 @@ void flb_test_trace_time_limit_unlocks(void)
 TEST_LIST = {
 #ifdef FLB_HAVE_CHUNK_TRACE
     {"trace",    flb_test_trace},
+    {"trace_output_empty_property", flb_test_trace_output_empty_property},
     {"trace_time_limit_unlocks", flb_test_trace_time_limit_unlocks},
 #endif
     {NULL, NULL}
