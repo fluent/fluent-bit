@@ -1749,7 +1749,8 @@ static int cb_check_worker_multiline(void *record, size_t size, void *data)
 
 static flb_ctx_t *create_worker_multiline_pipeline(struct flb_lib_out_cb *cb,
                                                   const char *workers,
-                                                  const char *flush_ms)
+                                                  const char *flush_ms,
+                                                  const char *emitter_limit)
 {
     int output;
     flb_ctx_t *flb;
@@ -1776,6 +1777,10 @@ static flb_ctx_t *create_worker_multiline_pipeline(struct flb_lib_out_cb *cb,
     TEST_ASSERT(flb_processor_unit_set_property_str(unit, "multiline.key_content", "log") == 0);
     TEST_ASSERT(flb_processor_unit_set_property_str(unit, "buffer", "on") == 0);
     TEST_ASSERT(flb_processor_unit_set_property_str(unit, "flush_ms", flush_ms) == 0);
+    if (emitter_limit != NULL) {
+        TEST_ASSERT(flb_processor_unit_set_property_str(unit, "emitter_mem_buf_limit",
+                                                        emitter_limit) == 0);
+    }
 
     return flb;
 }
@@ -1795,7 +1800,7 @@ static void flb_test_multiline_output_workers_timer(void)
     struct flb_lib_out_cb callback = {cb_check_worker_multiline, &expected};
 
     clear_output_num();
-    flb = create_worker_multiline_pipeline(&callback, "3", "500");
+    flb = create_worker_multiline_pipeline(&callback, "3", "500", NULL);
     for (i = 0; i < ML_WORKER_STREAMS; i++) {
         inputs[i] = flb_input(flb, "lib", NULL);
         TEST_ASSERT(inputs[i] >= 0);
@@ -1847,7 +1852,7 @@ static void flb_test_multiline_output_workers_shutdown(void)
     struct flb_lib_out_cb callback = {cb_check_shutdown_flush, &expected};
 
     clear_output_num();
-    flb = create_worker_multiline_pipeline(&callback, "3", "60000");
+    flb = create_worker_multiline_pipeline(&callback, "3", "60000", NULL);
     input = flb_input(flb, "lib", NULL);
     TEST_ASSERT(input >= 0);
     TEST_ASSERT(flb_input_set(flb, input, "tag", "worker.shutdown", NULL) == 0);
@@ -1868,9 +1873,117 @@ static void flb_test_multiline_output_workers_shutdown(void)
     flb_destroy(flb);
 }
 
+#define ML_QUEUE_GROUPS 600
+#define ML_QUEUE_PAD 900
+#define ML_QUEUE_START "Exception in thread main java.lang.IllegalStateException: queued-"
+
+struct queue_limit_result {
+    int seen[ML_QUEUE_GROUPS];
+    int invalid;
+};
+
+static int cb_check_queue_limit(void *record, size_t size, void *data)
+{
+    int id;
+    char *marker;
+    struct queue_limit_result *result = data;
+
+    id = -1;
+    marker = strstr(record, ML_QUEUE_START);
+    if (marker != NULL &&
+        sscanf(marker + strlen(ML_QUEUE_START), "%d", &id) == 1 &&
+        id >= 0 && id < ML_QUEUE_GROUPS &&
+        strstr(record, "\\n" ML_WORKER_FRAME "\"") == NULL) {
+        id = -1;
+    }
+
+    pthread_mutex_lock(&result_mutex);
+    if (id >= 0 && id < ML_QUEUE_GROUPS) {
+        result->seen[id]++;
+    }
+    else {
+        result->invalid++;
+    }
+    num_output++;
+    pthread_mutex_unlock(&result_mutex);
+
+    flb_free(record);
+    return 0;
+}
+
+/*
+ * One dispatch completes more records than the private output queue and the
+ * emitter can hold. The parser does not keep records refused by its flush
+ * callback, so every completed record must stay queued until the emitter
+ * accepts it, without being lost or emitted twice.
+ */
+static void flb_test_multiline_output_queue_limit_retains_records(void)
+{
+    int i;
+    int input;
+    int records;
+    int len;
+    size_t off;
+    size_t payload_size;
+    char pad[ML_QUEUE_PAD + 1];
+    char *payload;
+    flb_ctx_t *flb;
+    struct queue_limit_result *expected;
+    struct flb_lib_out_cb callback;
+
+    expected = flb_calloc(1, sizeof(struct queue_limit_result));
+    TEST_ASSERT(expected != NULL);
+    callback.cb = cb_check_queue_limit;
+    callback.data = expected;
+
+    memset(pad, 'x', ML_QUEUE_PAD);
+    pad[ML_QUEUE_PAD] = '\0';
+    payload_size = (size_t) ML_QUEUE_GROUPS * (ML_QUEUE_PAD + 256);
+    payload = flb_malloc(payload_size);
+    TEST_ASSERT(payload != NULL);
+
+    off = 0;
+    for (i = 0; i < ML_QUEUE_GROUPS; i++) {
+        len = snprintf(payload + off, payload_size - off,
+                       "[1,{\"log\":\"%s%d %s\"}][2,{\"log\":\"%s\"}]",
+                       ML_QUEUE_START, i, pad, ML_WORKER_FRAME);
+        TEST_ASSERT(len > 0 && (size_t) len < payload_size - off);
+        off += len;
+    }
+
+    clear_output_num();
+    /* 1k is raised to the input chunk size, well below the ~600KB emitted. */
+    flb = create_worker_multiline_pipeline(&callback, "1", "500", "1k");
+    input = flb_input(flb, "lib", NULL);
+    TEST_ASSERT(input >= 0);
+    TEST_ASSERT(flb_input_set(flb, input, "tag", "worker.queue", NULL) == 0);
+    TEST_ASSERT(flb_start(flb) == 0);
+    TEST_CHECK(flb_lib_push(flb, input, payload, off) == off);
+
+    wait_with_timeout(20000, &records, ML_QUEUE_GROUPS);
+    TEST_CHECK(records == ML_QUEUE_GROUPS);
+    TEST_CHECK(flb_stop(flb) == 0);
+
+    TEST_CHECK(get_output_num() == ML_QUEUE_GROUPS);
+    TEST_CHECK(expected->invalid == 0);
+    TEST_MSG("invalid records: %d", expected->invalid);
+    for (i = 0; i < ML_QUEUE_GROUPS; i++) {
+        if (!TEST_CHECK(expected->seen[i] == 1)) {
+            TEST_MSG("record %d seen %d times", i, expected->seen[i]);
+            break;
+        }
+    }
+
+    flb_destroy(flb);
+    flb_free(payload);
+    flb_free(expected);
+}
+
 TEST_LIST = {
     {"multiline_output_workers_timer", flb_test_multiline_output_workers_timer},
     {"multiline_output_workers_shutdown", flb_test_multiline_output_workers_shutdown},
+    {"multiline_output_queue_limit_retains_records",
+     flb_test_multiline_output_queue_limit_retains_records},
     {"ml_buffered_two_streams" , flb_test_ml_buffered_two_streams},
     {"ml_buffered_16_streams" , flb_test_ml_buffered_16_streams},
 
