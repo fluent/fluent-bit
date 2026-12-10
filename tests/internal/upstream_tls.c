@@ -1892,6 +1892,14 @@ void test_tls_sync_write_slow_progress_succeeds(void)
             TEST_CHECK(flags != -1 && (flags & O_NONBLOCK) == 0);
         }
 
+        /*
+         * A completed write only means the kernel took the payload: let the
+         * peer read the tail before closing, a close could discard it.
+         */
+        if (written == payload_len) {
+            stop_tls_write_test_server(&srv);
+        }
+
         destroy_proxy_test_connection(conn);
     }
 
