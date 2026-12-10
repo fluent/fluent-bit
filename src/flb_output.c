@@ -1507,6 +1507,27 @@ static inline int prop_key_check(const char *key, const char *kv, int k_len)
     return -1;
 }
 
+/*
+ * A property with an empty value is only stored when it belongs to the plugin:
+ * the plugin decides what an unset value means. Core properties and the ones
+ * owned by shared components (net, oauth2, HTTP server, etc) need a value.
+ */
+static int property_allows_empty_value(struct flb_output_instance *ins,
+                                       const char *k)
+{
+    if ((ins->p->flags & FLB_OUTPUT_HTTP_SERVER) != 0 &&
+        flb_http_server_property_is_allowed(k) == FLB_TRUE) {
+        return FLB_FALSE;
+    }
+
+    /* plugins without a config map validate their own properties */
+    if (ins->p->config_map == NULL) {
+        return FLB_TRUE;
+    }
+
+    return flb_config_map_property_exists(ins->p->config_map, k);
+}
+
 /* Override a configuration property for the given input_instance plugin */
 int flb_output_set_property(struct flb_output_instance *ins,
                             const char *k, const char *v)
@@ -1797,6 +1818,12 @@ int flb_output_set_property(struct flb_output_instance *ins,
         flb_sds_destroy(tmp);
     }
     else {
+        if (tmp == NULL && property_allows_empty_value(ins, k) == FLB_FALSE) {
+            flb_error("[config] %s: configuration property '%s' has an empty value",
+                      ins->p->name, k);
+            return -1;
+        }
+
         /*
          * Create the property, we don't pass the value since we will
          * map it directly to avoid an extra memory allocation.
@@ -2006,7 +2033,6 @@ int flb_output_plugin_property_check(struct flb_output_instance *ins,
 
             moved->val = kv->val;
             kv->val = NULL;
-            mk_list_del(&kv->_head);
             flb_kv_item_destroy(kv);
         }
     }
