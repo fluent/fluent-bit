@@ -454,8 +454,11 @@ enum { propagated_pause_records = 64 };
 struct propagated_pause_ctx {
     struct flb_input_instance *sender;
     struct flb_log_event_encoder *encoder;
+    struct flb_input_instance *emitter;
     int collector_id;
     int resume;
+    int fail_replay;
+    volatile int triggered;
 };
 
 static int propagated_sender_paused = 0;
@@ -504,11 +507,20 @@ static int cb_trigger_propagated_pause(struct flb_input_instance *input,
     TEST_CHECK(propagated_sender_paused == 1);
     TEST_CHECK(emitter->mem_chunks_size == 0);
 
+#ifdef FLB_HAVE_METRICS
+    /* Reject spill replay appends without pausing the emitter collector. */
+    if (pctx->fail_replay == FLB_TRUE) {
+        emitter->rate_gate_status = FLB_INPUT_PAUSED;
+    }
+#endif
+
     if (pctx->resume == FLB_TRUE) {
         ret = flb_input_resume(emitter);
         TEST_CHECK(ret == 0);
     }
 
+    pctx->emitter = emitter;
+    pctx->triggered = FLB_TRUE;
     return 0;
 }
 
@@ -525,7 +537,7 @@ static int cb_setup_propagated_pause(struct flb_input_instance *input,
     return 0;
 }
 
-static void test_filesystem_emitter_propagated_pause(int resume)
+static void test_filesystem_emitter_propagated_pause(int resume, int fail_replay)
 {
     char *storage_path;
     struct flb_lib_out_cb cb_data;
@@ -564,7 +576,7 @@ static void test_filesystem_emitter_propagated_pause(int resume)
                          "Rule", "$key ^rewrite$ updated false",
                          "emitter_name", "re_em_pause",
                          "emitter_storage.type", "filesystem",
-                         "emitter_mem_buf_limit", "128",
+                         "emitter_mem_buf_limit", fail_replay == FLB_TRUE ? "1" : "128",
                          NULL);
     TEST_CHECK(ret == 0);
     ret = flb_output_set(ctx->flb, ctx->o_ffd, "Match", "updated", NULL);
@@ -595,6 +607,9 @@ static void test_filesystem_emitter_propagated_pause(int resume)
     pctx.sender = sender;
     pctx.encoder = &encoder;
     pctx.resume = resume;
+    pctx.fail_replay = fail_replay;
+    pctx.emitter = NULL;
+    pctx.triggered = FLB_FALSE;
     propagated_sender_paused = 0;
 
     sender_plugin = *sender->p;
@@ -608,6 +623,20 @@ static void test_filesystem_emitter_propagated_pause(int resume)
 
     ret = flb_start(ctx->flb);
     if (TEST_CHECK(ret == 0)) {
+        if (fail_replay == FLB_TRUE) {
+            for (i = 0; i < 50 && pctx.triggered == FLB_FALSE; i++) {
+                flb_time_msleep(100);
+            }
+            TEST_ASSERT(pctx.triggered == FLB_TRUE);
+
+            /* Let several replay attempts fail, then allow publication again. */
+            flb_time_msleep(500);
+            got = get_output_num();
+            TEST_CHECK_(got == 0, "expected no rewrites while replay fails, got %d", got);
+#ifdef FLB_HAVE_METRICS
+            pctx.emitter->rate_gate_status = FLB_INPUT_RUNNING;
+#endif
+        }
         if (resume == FLB_TRUE) {
             wait_for_output_num(5000, propagated_pause_records, &got);
             TEST_CHECK_(got == propagated_pause_records,
@@ -630,13 +659,20 @@ static void test_filesystem_emitter_propagated_pause(int resume)
 
 static void flb_test_filesystem_emitter_propagated_pause(void)
 {
-    test_filesystem_emitter_propagated_pause(FLB_TRUE);
+    test_filesystem_emitter_propagated_pause(FLB_TRUE, FLB_FALSE);
 }
 
 static void flb_test_filesystem_emitter_spill_shutdown(void)
 {
-    test_filesystem_emitter_propagated_pause(FLB_FALSE);
+    test_filesystem_emitter_propagated_pause(FLB_FALSE, FLB_FALSE);
 }
+
+#ifdef FLB_HAVE_METRICS
+static void flb_test_filesystem_emitter_spill_replay_failure(void)
+{
+    test_filesystem_emitter_propagated_pause(FLB_TRUE, FLB_TRUE);
+}
+#endif
 
 static void flb_test_busy_emitter_keeps_original()
 {
@@ -1208,6 +1244,9 @@ TEST_LIST = {
     {"filesystem_emitter_mem_buf_limit", flb_test_filesystem_emitter_mem_buf_limit},
     {"filesystem_emitter_propagated_pause", flb_test_filesystem_emitter_propagated_pause},
     {"filesystem_emitter_spill_shutdown", flb_test_filesystem_emitter_spill_shutdown},
+#ifdef FLB_HAVE_METRICS
+    {"filesystem_emitter_spill_replay_failure", flb_test_filesystem_emitter_spill_replay_failure},
+#endif
     {"busy_emitter_keeps_original", flb_test_busy_emitter_keeps_original},
     {"issue_4518", flb_test_issue_4518},
     {"issue_4793", flb_test_issue_4793},
