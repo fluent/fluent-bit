@@ -49,6 +49,20 @@ static void cb_thread_sched_timer(struct flb_config *ctx, void *data)
 
     flb_upstream_conn_timeouts(&ins->upstreams);
     flb_downstream_conn_timeouts(&ins->downstreams);
+
+    if (ins->thi != NULL &&
+        ins->thi->resume_pending == FLB_TRUE &&
+        ins->config != NULL &&
+        ins->config->is_running == FLB_TRUE &&
+        ins->config->is_ingestion_active == FLB_TRUE) {
+        if ((ins->p->cb_resume || ins->p->cb_resume_checked) && ins->context) {
+            if (flb_input_plugin_resume(ins) == 0) {
+                ins->thi->paused = FLB_FALSE;
+                ins->thi->resume_pending = FLB_FALSE;
+                flb_plg_info(ins, "resumed input instance after retry");
+            }
+        }
+    }
 }
 
 static inline int handle_input_event(flb_pipefd_t fd, struct flb_input_instance *ins)
@@ -76,16 +90,33 @@ static inline int handle_input_event(flb_pipefd_t fd, struct flb_input_instance 
     }
     else if (type == FLB_INPUT_THREAD_TO_THREAD) {
         if (operation == FLB_INPUT_THREAD_PAUSE) {
+            if (ins->thi != NULL) {
+                ins->thi->resume_pending = FLB_FALSE;
+            }
             if ((ins->p->cb_pause || ins->p->cb_pause_checked) && ins->context) {
-                if (flb_input_plugin_pause(ins) != 0) {
+                if (flb_input_plugin_pause(ins) == 0) {
+                    if (ins->thi != NULL) {
+                        ins->thi->paused = FLB_TRUE;
+                    }
+                }
+                else {
                     flb_plg_error(ins, "could not pause input instance");
                 }
             }
         }
         else if (operation == FLB_INPUT_THREAD_RESUME) {
             if ((ins->p->cb_resume || ins->p->cb_resume_checked) && ins->context) {
-                if (flb_input_plugin_resume(ins) != 0) {
+                if (flb_input_plugin_resume(ins) == 0) {
+                    if (ins->thi != NULL) {
+                        ins->thi->paused = FLB_FALSE;
+                        ins->thi->resume_pending = FLB_FALSE;
+                    }
+                }
+                else {
                     flb_plg_error(ins, "could not resume input instance");
+                    if (ins->thi != NULL && ins->thi->paused == FLB_TRUE) {
+                        ins->thi->resume_pending = FLB_TRUE;
+                    }
                 }
             }
         }

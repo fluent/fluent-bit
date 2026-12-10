@@ -23,6 +23,7 @@
 #include <fluent-bit/flb_pack.h>
 #include <fluent-bit/flb_utils.h>
 #include <fluent-bit/flb_sqldb.h>
+#include <fluent-bit/flb_time.h>
 #include "winevtlog.h"
 
 #define DEFAULT_INTERVAL_SEC  1
@@ -149,10 +150,31 @@ static void in_winevtlog_session_destroy(struct winevtlog_session *session)
     flb_free(session);
 }
 
+static void in_winevtlog_release_all_claims(struct winevtlog_config *ctx)
+{
+    struct mk_list *head;
+    struct winevtlog_channel *ch;
+
+    if (ctx == NULL || ctx->db == NULL || ctx->active_channel == NULL) {
+        return;
+    }
+
+    mk_list_foreach(head, ctx->active_channel) {
+        ch = mk_list_entry(head, struct winevtlog_channel, _head);
+        if (winevtlog_sqlite_release_channel(ch, ctx, ctx->db) != 0) {
+            flb_plg_warn(ctx->ins,
+                         "failed to release active-channel claim for '%s'",
+                         ch->name);
+        }
+    }
+}
+
 static int in_winevtlog_init(struct flb_input_instance *in,
                              struct flb_config *config, void *data)
 {
     int ret;
+    int load_ret;
+    int load_attempt;
     const char *tmp;
     char human_readable_size[32];
     int read_existing_events = FLB_FALSE;
@@ -234,16 +256,16 @@ static int in_winevtlog_init(struct flb_input_instance *in,
     ctx->backoff.multiplier_x1000 = (DWORD)(mult * 1000.0);
 
     /* normalize base/max/jitter/retries to sane ranges */
-    if (ctx->backoff.base_ms <= 0) {
+    if ((int) ctx->backoff.base_ms <= 0) {
         ctx->backoff.base_ms = 500;
     }
-    if (ctx->backoff.max_ms  <= 0) {
-        ctx->backoff.max_ms  = 30000;
+    if ((int) ctx->backoff.max_ms <= 0) {
+        ctx->backoff.max_ms = 30000;
     }
-    if (ctx->backoff.jitter_pct < 0) {
+    if ((int) ctx->backoff.jitter_pct < 0) {
         ctx->backoff.jitter_pct = 0;
     }
-    if (ctx->backoff.max_retries < 0) {
+    if ((int) ctx->backoff.max_retries < 0) {
         ctx->backoff.max_retries = 0;
     }
 
@@ -256,9 +278,6 @@ static int in_winevtlog_init(struct flb_input_instance *in,
     }
     if (ctx->backoff.jitter_pct > 100U) {  /* jitter as percentage */
         ctx->backoff.jitter_pct = 100U;
-    }
-    if ((unsigned) ctx->backoff.max_retries > 100U) { /* cap retries */
-        ctx->backoff.max_retries = 100;
     }
     /* ensure ordering */
     if (ctx->backoff.max_ms < ctx->backoff.base_ms) {
@@ -340,30 +359,100 @@ static int in_winevtlog_init(struct flb_input_instance *in,
     /* Initialize SQLite DB (optional) */
     tmp = flb_input_get_property("db", in);
     if (tmp) {
-        ctx->db = flb_sqldb_open(tmp, in->name, config);
+        ctx->db = winevtlog_open_sqldb(tmp, in->name, config);
         if (!ctx->db) {
             flb_plg_error(ctx->ins, "could not open/create database");
             winevtlog_close_all(ctx->active_channel);
+            if (ctx->session) {
+                in_winevtlog_session_destroy(ctx->session);
+            }
+            flb_log_event_encoder_destroy(ctx->log_encoder);
+            flb_free(ctx);
+            return -1;
+        }
+
+        if (flb_sqldb_lock(ctx->db) != 0) {
+            flb_plg_error(ctx->ins, "could not lock database");
+            flb_sqldb_close(ctx->db);
+            winevtlog_close_all(ctx->active_channel);
+            if (ctx->session) {
+                in_winevtlog_session_destroy(ctx->session);
+            }
             flb_log_event_encoder_destroy(ctx->log_encoder);
             flb_free(ctx);
             return -1;
         }
 
         ret = flb_sqldb_query(ctx->db, SQL_CREATE_CHANNELS, NULL, NULL);
+        if (ret == FLB_OK) {
+            ret = flb_sqldb_query(ctx->db, SQL_CREATE_ACTIVE_CHANNELS,
+                                  NULL, NULL);
+        }
+        flb_sqldb_unlock(ctx->db);
         if (ret != FLB_OK) {
             flb_plg_error(ctx->ins, "could not create 'channels' table");
             flb_sqldb_close(ctx->db);
             winevtlog_close_all(ctx->active_channel);
+            if (ctx->session) {
+                in_winevtlog_session_destroy(ctx->session);
+            }
             flb_log_event_encoder_destroy(ctx->log_encoder);
+            winevtlog_event_template_cache_destroy(ctx);
             flb_free(ctx);
             return -1;
         }
 
-        mk_list_foreach(head, ctx->active_channel) {
-            ch = mk_list_entry(head, struct winevtlog_channel, _head);
-            winevtlog_sqlite_load(ch, ctx, ctx->db);
-            flb_plg_debug(ctx->ins, "load channel<%s time=%u>",
-                          ch->name, ch->time_created);
+        if (ctx->active_channel) {
+            mk_list_foreach(head, ctx->active_channel) {
+                ch = mk_list_entry(head, struct winevtlog_channel, _head);
+                if (winevtlog_sqlite_claim_channel(ch, ctx, ctx->db) != 0) {
+                    in_winevtlog_release_all_claims(ctx);
+                    flb_sqldb_close(ctx->db);
+                    winevtlog_close_all(ctx->active_channel);
+                    if (ctx->session) {
+                        in_winevtlog_session_destroy(ctx->session);
+                    }
+                    flb_log_event_encoder_destroy(ctx->log_encoder);
+                    winevtlog_event_template_cache_destroy(ctx);
+                    flb_free(ctx);
+                    return -1;
+                }
+                /*
+                 * A checkpoint read error is not the same as an absent
+                 * checkpoint: continuing would replay or skip records and
+                 * then overwrite the saved position. Retry transient
+                 * failures a few times (SQLite already waits on lock
+                 * contention through its busy timeout), then fail startup.
+                 */
+                load_attempt = 0;
+                while ((load_ret = winevtlog_sqlite_load(ch, ctx, ctx->db)) != 0 &&
+                       ++load_attempt < WINEVTLOG_LOAD_ATTEMPTS) {
+                    flb_plg_warn(ctx->ins,
+                                 "could not read checkpoint for '%s', "
+                                 "retrying (%d/%d)",
+                                 ch->name, load_attempt,
+                                 WINEVTLOG_LOAD_ATTEMPTS);
+                    flb_time_msleep(WINEVTLOG_LOAD_RETRY_MS);
+                }
+                if (load_ret != 0) {
+                    flb_plg_error(ctx->ins,
+                                  "could not read checkpoint for '%s', "
+                                  "refusing to start without it",
+                                  ch->name);
+                    in_winevtlog_release_all_claims(ctx);
+                    flb_sqldb_close(ctx->db);
+                    winevtlog_close_all(ctx->active_channel);
+                    if (ctx->session) {
+                        in_winevtlog_session_destroy(ctx->session);
+                    }
+                    flb_log_event_encoder_destroy(ctx->log_encoder);
+                    winevtlog_event_template_cache_destroy(ctx);
+                    flb_free(ctx);
+                    return -1;
+                }
+                flb_plg_debug(ctx->ins, "load channel<%s time=%u>",
+                              ch->name, ch->time_created);
+            }
         }
     }
 
@@ -375,6 +464,7 @@ static int in_winevtlog_init(struct flb_input_instance *in,
         if (ctx->event_template_cache == NULL) {
             flb_plg_error(ctx->ins, "could not create the event template cache");
             if (ctx->db) {
+                in_winevtlog_release_all_claims(ctx);
                 flb_sqldb_close(ctx->db);
             }
             winevtlog_close_all(ctx->active_channel);
@@ -404,75 +494,215 @@ static int in_winevtlog_init(struct flb_input_instance *in,
     return 0;
 }
 
+static void in_winevtlog_retry_save(struct winevtlog_config *ctx,
+                                    struct winevtlog_channel *ch,
+                                    int force)
+{
+    ULONGLONG now;
+
+    if (ctx->db == NULL || ch->save_pending != FLB_TRUE ||
+        ch->saved_bookmark_xml == NULL) {
+        return;
+    }
+
+    now = GetTickCount64();
+    if (force == FLB_FALSE && ch->next_save_retry_tick != 0 &&
+        now < ch->next_save_retry_tick) {
+        return;
+    }
+
+    if (winevtlog_sqlite_save(ch, ctx, ctx->db) == 0) {
+        ch->save_pending = FLB_FALSE;
+        ch->next_save_retry_tick = 0;
+    }
+    else {
+        ch->next_save_retry_tick = GetTickCount64() + WINEVTLOG_SAVE_RETRY_MS;
+    }
+}
+
+static void in_winevtlog_commit_checkpoint(struct winevtlog_config *ctx,
+                                           struct winevtlog_channel *ch)
+{
+    int was_pending;
+
+    if (ch->has_bookmark != FLB_TRUE || ch->bookmark == NULL) {
+        return;
+    }
+
+    /*
+     * Without a database there is nothing to persist: the accepted batch is
+     * already tracked by the live bookmark, so skip XML serialization.
+     */
+    if (ctx->db == NULL) {
+        ch->bookmark_dirty = FLB_FALSE;
+        return;
+    }
+
+    if (winevtlog_snapshot_checkpoint(ch, ctx) != 0) {
+        return;
+    }
+
+    was_pending = ch->save_pending;
+    ch->save_pending = FLB_TRUE;
+    flb_plg_debug(ctx->ins, "save channel<%s time=%u>",
+                  ch->name, ch->saved_time_updated);
+
+    in_winevtlog_retry_save(ctx, ch,
+                            (was_pending == FLB_TRUE) ? FLB_FALSE : FLB_TRUE);
+}
+
 static int in_winevtlog_read_channel(struct flb_input_instance *ins,
                                      struct winevtlog_config *ctx,
                                      struct winevtlog_channel *ch)
 {
-    unsigned int read;
+    int append_ret = 0;
+    unsigned int read = 0;
+
+    if (ch->pending_buf == NULL && ch->bookmark_dirty == FLB_TRUE &&
+        ch->has_bookmark == FLB_TRUE) {
+        in_winevtlog_commit_checkpoint(ctx, ch);
+        if (ch->bookmark_dirty == FLB_TRUE) {
+            return -1;
+        }
+    }
+
+    in_winevtlog_retry_save(ctx, ch, FLB_FALSE);
+
+    if (ch->pending_buf != NULL && ch->pending_len > 0) {
+        append_ret = flb_input_log_append(ins, NULL, 0,
+                                          ch->pending_buf,
+                                          ch->pending_len);
+        if (append_ret != 0) {
+            return -1;
+        }
+
+        flb_free(ch->pending_buf);
+        ch->pending_buf = NULL;
+        ch->pending_len = 0;
+
+        in_winevtlog_commit_checkpoint(ctx, ch);
+        if (ch->bookmark_dirty == FLB_TRUE) {
+            return -1;
+        }
+
+        if (flb_input_buf_paused(ins) == FLB_TRUE) {
+            return 0;
+        }
+    }
 
     if (winevtlog_read(ch, ctx, &read)) {
         flb_plg_error(ctx->ins, "failed to read '%s'", ch->name);
         return -1;
     }
-    if (read == 0) {
+    if (read == 0 || ctx->log_encoder->output_length == 0) {
+        flb_log_event_encoder_reset(ctx->log_encoder);
+        if (ch->bookmark_dirty == FLB_TRUE && ch->pending_buf == NULL) {
+            in_winevtlog_commit_checkpoint(ctx, ch);
+        }
         return 0;
     }
     flb_plg_debug(ctx->ins, "read %u bytes from '%s'", read, ch->name);
 
-    if (ctx->db) {
-        ch->time_updated = time(NULL);
-        flb_plg_debug(ctx->ins, "save channel<%s time=%u>",
-                      ch->name, ch->time_updated);
-        winevtlog_sqlite_save(ch, ctx, ctx->db);
-    }
-
-    if (ctx->log_encoder->output_length > 0) {
-        flb_input_log_append(ctx->ins, NULL, 0,
-                             ctx->log_encoder->output_buffer,
-                             ctx->log_encoder->output_length);
+    append_ret = flb_input_log_append(ins, NULL, 0,
+                                      ctx->log_encoder->output_buffer,
+                                      ctx->log_encoder->output_length);
+    if (append_ret != 0) {
+        ch->pending_buf = ctx->log_encoder->output_buffer;
+        ch->pending_len = ctx->log_encoder->output_length;
+        flb_log_event_encoder_claim_internal_buffer_ownership(ctx->log_encoder);
+        flb_log_event_encoder_reset(ctx->log_encoder);
+        return -1;
     }
 
     flb_log_event_encoder_reset(ctx->log_encoder);
+    in_winevtlog_commit_checkpoint(ctx, ch);
 
     return 0;
 }
 
 static int in_winevtlog_collect(struct flb_input_instance *ins,
-                             struct flb_config *config, void *in_context)
+                                struct flb_config *config, void *in_context)
 {
     struct winevtlog_config *ctx = in_context;
     struct mk_list *head;
     struct winevtlog_channel *ch;
+
+    (void) config;
 
     if (!ctx->active_channel) {
         return 0;
     }
 
     mk_list_foreach(head, ctx->active_channel) {
+        if (flb_input_buf_paused(ins) == FLB_TRUE) {
+            break;
+        }
         ch = mk_list_entry(head, struct winevtlog_channel, _head);
         in_winevtlog_read_channel(ins, ctx, ch);
     }
     return 0;
 }
 
-static void in_winevtlog_pause(void *data, struct flb_config *config)
+static int in_winevtlog_pause(void *data, struct flb_config *config)
 {
     struct winevtlog_config *ctx = data;
-    flb_input_collector_pause(ctx->coll_fd, ctx->ins);
+
+    (void) config;
+
+    return flb_input_collector_pause(ctx->coll_fd, ctx->ins);
 }
 
-static void in_winevtlog_resume(void *data, struct flb_config *config)
+static int in_winevtlog_resume(void *data, struct flb_config *config)
 {
+    int ret;
+    struct mk_list *head;
+    struct winevtlog_channel *ch;
     struct winevtlog_config *ctx = data;
-    flb_input_collector_resume(ctx->coll_fd, ctx->ins);
+
+    (void) config;
+
+    ret = flb_input_collector_resume(ctx->coll_fd, ctx->ins);
+    if (ret != 0) {
+        return ret;
+    }
+
+    if (ctx->active_channel != NULL) {
+        mk_list_foreach(head, ctx->active_channel) {
+            ch = mk_list_entry(head, struct winevtlog_channel, _head);
+            ch->last_pull_tick = 0;
+            if (ch->signal_event != NULL) {
+                SetEvent(ch->signal_event);
+            }
+        }
+    }
+
+    return 0;
 }
 
 static int in_winevtlog_exit(void *data, struct flb_config *config)
 {
     struct winevtlog_config *ctx = data;
+    struct mk_list *head;
+    struct winevtlog_channel *ch;
+
+    (void) config;
 
     if (!ctx) {
         return 0;
+    }
+
+    if (ctx->db && ctx->active_channel) {
+        mk_list_foreach(head, ctx->active_channel) {
+            ch = mk_list_entry(head, struct winevtlog_channel, _head);
+            if (ch->pending_buf == NULL && ch->bookmark_dirty == FLB_TRUE &&
+                ch->has_bookmark == FLB_TRUE) {
+                if (winevtlog_snapshot_checkpoint(ch, ctx) == 0) {
+                    ch->save_pending = FLB_TRUE;
+                }
+            }
+            in_winevtlog_retry_save(ctx, ch, FLB_TRUE);
+        }
+        in_winevtlog_release_all_claims(ctx);
     }
 
     winevtlog_close_all(ctx->active_channel);
@@ -482,6 +712,9 @@ static int in_winevtlog_exit(void *data, struct flb_config *config)
     }
     if (ctx->session) {
         in_winevtlog_session_destroy(ctx->session);
+    }
+    if (ctx->log_encoder) {
+        flb_log_event_encoder_destroy(ctx->log_encoder);
     }
     winevtlog_event_template_cache_destroy(ctx);
     flb_free(ctx);
@@ -607,23 +840,23 @@ static struct flb_config_map config_map[] = {
       "Jitter percentage applied to backoff (e.g. 20 means ±20%)"
     },
     {
-      FLB_CONFIG_MAP_INT, "reconnect.max_retries", "8",
+      FLB_CONFIG_MAP_INT, "reconnect.max_retries", "0",
       0, FLB_TRUE, offsetof(struct winevtlog_config, backoff.max_retries),
-      "Max reconnect attempts before giving up"
+      "Max reconnect attempts before giving up (0 for unlimited)"
     },
     /* EOF */
     {0}
 };
 
 struct flb_input_plugin in_winevtlog_plugin = {
-    .name         = "winevtlog",
-    .description  = "Windows EventLog using winevt.h API",
-    .cb_init      = in_winevtlog_init,
-    .cb_pre_run   = NULL,
-    .cb_collect   = in_winevtlog_collect,
-    .cb_flush_buf = NULL,
-    .cb_pause     = in_winevtlog_pause,
-    .cb_resume    = in_winevtlog_resume,
-    .cb_exit      = in_winevtlog_exit,
-    .config_map   = config_map
+    .name              = "winevtlog",
+    .description       = "Windows EventLog using winevt.h API",
+    .cb_init           = in_winevtlog_init,
+    .cb_pre_run        = NULL,
+    .cb_collect        = in_winevtlog_collect,
+    .cb_flush_buf      = NULL,
+    .cb_pause_checked  = in_winevtlog_pause,
+    .cb_resume_checked = in_winevtlog_resume,
+    .cb_exit           = in_winevtlog_exit,
+    .config_map        = config_map
 };
