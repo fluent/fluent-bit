@@ -674,7 +674,7 @@ Onigmo (Oniguruma-mod) API  Version 6.1.2  2017/05/10
 # unsigned int onig_get_parse_depth_limit(void)
 
   Return the maximum depth of parser recursion.
-  (default: DEFAULT_PARSE_DEPTH_LIMIT defined in regint.h. Currently 4096.)
+  (default: DEFAULT_PARSE_DEPTH_LIMIT defined in regint.h. Currently 256.)
 
 
 # int onig_set_parse_depth_limit(unsigned int depth)

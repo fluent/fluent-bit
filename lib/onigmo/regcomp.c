@@ -158,7 +158,7 @@ onig_bbuf_init(BBuf* buf, OnigDistance size)
 
 #ifdef USE_SUBEXP_CALL
 
-static int
+ONIG_NODISCARD static int
 unset_addr_list_init(UnsetAddrList* uslist, int size)
 {
   UnsetAddr* p;
@@ -178,7 +178,7 @@ unset_addr_list_end(UnsetAddrList* uslist)
     xfree(uslist->us);
 }
 
-static int
+ONIG_NODISCARD static int
 unset_addr_list_add(UnsetAddrList* uslist, int offset, struct _Node* node)
 {
   UnsetAddr* p;
@@ -200,15 +200,32 @@ unset_addr_list_add(UnsetAddrList* uslist, int offset, struct _Node* node)
 #endif /* USE_SUBEXP_CALL */
 
 
+/* Reject a write that would push the compiled program past the size its
+   offset type (int) can address.  This must run before every write to the
+   program buffer, not only in add_opcode(): the bulk writers below emit
+   class bodies and exact strings in a single BBUF_ADD, which never revisits
+   the per-instruction guard.  The arithmetic stays unsigned so a multi-GiB
+   payload cannot wrap the accounting and copy past the allocation. */
 static int
+check_compiled_program_size(regex_t* reg, OnigDistance add_len)
+{
+  if (reg->used > MAX_COMPILED_PROGRAM_SIZE ||
+      add_len > (OnigDistance )(MAX_COMPILED_PROGRAM_SIZE - reg->used))
+    return ONIGERR_TOO_BIG_COMPILED_PROGRAM;
+  return 0;
+}
+
+ONIG_NODISCARD static int
 add_opcode(regex_t* reg, int opcode)
 {
+  int r = check_compiled_program_size(reg, 1);
+  if (r) return r;
   BBUF_ADD1(reg, opcode);
   return 0;
 }
 
 #ifdef USE_COMBINATION_EXPLOSION_CHECK
-static int
+ONIG_NODISCARD static int
 add_state_check_num(regex_t* reg, int num)
 {
   StateCheckNumType n = (StateCheckNumType )num;
@@ -218,7 +235,7 @@ add_state_check_num(regex_t* reg, int num)
 }
 #endif
 
-static int
+ONIG_NODISCARD static int
 add_rel_addr(regex_t* reg, int addr)
 {
   RelAddrType ra = (RelAddrType )addr;
@@ -227,7 +244,7 @@ add_rel_addr(regex_t* reg, int addr)
   return 0;
 }
 
-static int
+ONIG_NODISCARD static int
 add_abs_addr(regex_t* reg, int addr)
 {
   AbsAddrType ra = (AbsAddrType )addr;
@@ -236,7 +253,7 @@ add_abs_addr(regex_t* reg, int addr)
   return 0;
 }
 
-static int
+ONIG_NODISCARD static int
 add_length(regex_t* reg, OnigDistance len)
 {
   LengthType l = (LengthType )len;
@@ -245,7 +262,7 @@ add_length(regex_t* reg, OnigDistance len)
   return 0;
 }
 
-static int
+ONIG_NODISCARD static int
 add_mem_num(regex_t* reg, int num)
 {
   MemNumType n = (MemNumType )num;
@@ -255,7 +272,7 @@ add_mem_num(regex_t* reg, int num)
 }
 
 #if 0
-static int
+ONIG_NODISCARD static int
 add_pointer(regex_t* reg, void* addr)
 {
   PointerType ptr = (PointerType )addr;
@@ -265,14 +282,14 @@ add_pointer(regex_t* reg, void* addr)
 }
 #endif
 
-static int
+ONIG_NODISCARD static int
 add_option(regex_t* reg, OnigOptionType option)
 {
   BBUF_ADD(reg, &option, SIZE_OPTION);
   return 0;
 }
 
-static int
+ONIG_NODISCARD static int
 add_opcode_rel_addr(regex_t* reg, int opcode, int addr)
 {
   int r;
@@ -283,21 +300,25 @@ add_opcode_rel_addr(regex_t* reg, int opcode, int addr)
   return r;
 }
 
-static int
+ONIG_NODISCARD static int
 add_bytes(regex_t* reg, UChar* bytes, OnigDistance len)
 {
+  int r = check_compiled_program_size(reg, len);
+  if (r) return r;
   BBUF_ADD(reg, bytes, len);
   return 0;
 }
 
-static int
+ONIG_NODISCARD static int
 add_bitset(regex_t* reg, BitSetRef bs)
 {
+  int r = check_compiled_program_size(reg, SIZE_BITSET);
+  if (r) return r;
   BBUF_ADD(reg, bs, SIZE_BITSET);
   return 0;
 }
 
-static int
+ONIG_NODISCARD static int
 add_opcode_option(regex_t* reg, int opcode, OnigOptionType option)
 {
   int r;
@@ -309,7 +330,7 @@ add_opcode_option(regex_t* reg, int opcode, OnigOptionType option)
 }
 
 static int compile_length_tree(Node* node, regex_t* reg);
-static int compile_tree(Node* node, regex_t* reg);
+ONIG_NODISCARD static int compile_tree(Node* node, regex_t* reg);
 
 
 #define IS_NEED_STR_LEN_OP_EXACT(op) \
@@ -362,7 +383,7 @@ select_str_opcode(int mb_len, OnigDistance byte_len, int ignore_case)
   return op;
 }
 
-static int
+ONIG_NODISCARD static int
 compile_tree_empty_check(Node* node, regex_t* reg, int empty_info)
 {
   int r;
@@ -395,7 +416,7 @@ compile_tree_empty_check(Node* node, regex_t* reg, int empty_info)
 }
 
 #ifdef USE_SUBEXP_CALL
-static int
+ONIG_NODISCARD static int
 compile_call(CallNode* node, regex_t* reg)
 {
   int r;
@@ -410,7 +431,7 @@ compile_call(CallNode* node, regex_t* reg)
 }
 #endif
 
-static int
+ONIG_NODISCARD static int
 compile_tree_n_times(Node* node, int n, regex_t* reg)
 {
   int i, r;
@@ -427,8 +448,12 @@ add_compile_string_length(UChar* s ARG_UNUSED, int mb_len, OnigDistance byte_len
                           regex_t* reg ARG_UNUSED, int ignore_case)
 {
   int len;
-  int op = select_str_opcode(mb_len, byte_len, ignore_case);
+  int op;
 
+  if (byte_len > MAX_COMPILED_PROGRAM_SIZE)
+    return ONIGERR_TOO_BIG_COMPILED_PROGRAM;
+
+  op = select_str_opcode(mb_len, byte_len, ignore_case);
   len = SIZE_OPCODE;
 
   if (op == OP_EXACTMBN)  len += SIZE_LENGTH;
@@ -439,25 +464,29 @@ add_compile_string_length(UChar* s ARG_UNUSED, int mb_len, OnigDistance byte_len
   return len;
 }
 
-static int
+ONIG_NODISCARD static int
 add_compile_string(UChar* s, int mb_len, OnigDistance byte_len,
                    regex_t* reg, int ignore_case)
 {
+  int r;
   int op = select_str_opcode(mb_len, byte_len, ignore_case);
-  add_opcode(reg, op);
+  r = add_opcode(reg, op);
+  if (r) return r;
 
-  if (op == OP_EXACTMBN)
-    add_length(reg, mb_len);
+  if (op == OP_EXACTMBN) {
+    r = add_length(reg, (OnigDistance )mb_len);
+    if (r) return r;
+  }
 
   if (IS_NEED_STR_LEN_OP_EXACT(op)) {
     if (op == OP_EXACTN_IC)
-      add_length(reg, byte_len);
+      r = add_length(reg, byte_len);
     else
-      add_length(reg, byte_len / mb_len);
+      r = add_length(reg, byte_len / (OnigDistance )mb_len);
+    if (r) return r;
   }
 
-  add_bytes(reg, s, byte_len);
-  return 0;
+  return add_bytes(reg, s, byte_len);
 }
 
 
@@ -485,10 +514,15 @@ compile_length_string_node(Node* node, regex_t* reg)
     len = enclen(enc, p, sn->end);
     if (len == prev_len || ambig) {
       blen += len;
+      if (blen > (int )MAX_COMPILED_PROGRAM_SIZE)
+	return ONIGERR_TOO_BIG_COMPILED_PROGRAM;
     }
     else {
       r = add_compile_string_length(prev, prev_len, blen, reg, ambig);
+      if (r < 0) return r;
       rlen += r;
+      if (rlen > (int )MAX_COMPILED_PROGRAM_SIZE)
+	return ONIGERR_TOO_BIG_COMPILED_PROGRAM;
       prev = p;
       blen = len;
       prev_len = len;
@@ -496,6 +530,7 @@ compile_length_string_node(Node* node, regex_t* reg)
     p += len;
   }
   r = add_compile_string_length(prev, prev_len, blen, reg, ambig);
+  if (r < 0) return r;
   rlen += r;
   return rlen;
 }
@@ -509,7 +544,7 @@ compile_length_string_raw_node(StrNode* sn, regex_t* reg)
   return add_compile_string_length(sn->s, 1 /* sb */, sn->end - sn->s, reg, 0);
 }
 
-static int
+ONIG_NODISCARD static int
 compile_string_node(Node* node, regex_t* reg)
 {
   int r, len, prev_len, blen, ambig;
@@ -533,13 +568,15 @@ compile_string_node(Node* node, regex_t* reg)
     len = enclen(enc, p, end);
     if (len == prev_len || ambig) {
       blen += len;
+      if (blen > (int )MAX_COMPILED_PROGRAM_SIZE)
+	return ONIGERR_TOO_BIG_COMPILED_PROGRAM;
     }
     else {
       r = add_compile_string(prev, prev_len, blen, reg, ambig);
+      if (r) return r;
       if (p + len > end) {
         return 0;
       }
-      if (r) return r;
 
       prev  = p;
       blen  = len;
@@ -551,7 +588,7 @@ compile_string_node(Node* node, regex_t* reg)
   return add_compile_string(prev, prev_len, blen, reg, ambig);
 }
 
-static int
+ONIG_NODISCARD static int
 compile_string_raw_node(StrNode* sn, regex_t* reg)
 {
   if (sn->end <= sn->s)
@@ -560,25 +597,31 @@ compile_string_raw_node(StrNode* sn, regex_t* reg)
   return add_compile_string(sn->s, 1 /* sb */, sn->end - sn->s, reg, 0);
 }
 
-static int
+ONIG_NODISCARD static int
 add_multi_byte_cclass(BBuf* mbuf, regex_t* reg)
 {
 #ifdef PLATFORM_UNALIGNED_WORD_ACCESS
-  add_length(reg, mbuf->used);
+  int r = add_length(reg, mbuf->used);
+  if (r) return r;
   return add_bytes(reg, mbuf->p, mbuf->used);
 #else
   int r, pad_size;
   UChar* p = BBUF_GET_ADD_ADDRESS(reg) + SIZE_LENGTH;
 
   GET_ALIGNMENT_PAD_SIZE(p, pad_size);
-  add_length(reg, mbuf->used + (WORD_ALIGNMENT_SIZE - 1));
-  if (pad_size != 0) add_bytes(reg, PadBuf, pad_size);
+  r = add_length(reg, mbuf->used + (WORD_ALIGNMENT_SIZE - 1));
+  if (r) return r;
+  if (pad_size != 0) {
+    r = add_bytes(reg, PadBuf, pad_size);
+    if (r) return r;
+  }
 
   r = add_bytes(reg, mbuf->p, mbuf->used);
+  if (r) return r;
 
   /* padding for return value from compile_length_cclass_node() to be fix. */
   pad_size = (WORD_ALIGNMENT_SIZE - 1) - pad_size;
-  if (pad_size != 0) add_bytes(reg, PadBuf, pad_size);
+  if (pad_size != 0) r = add_bytes(reg, PadBuf, pad_size);
   return r;
 #endif
 }
@@ -608,33 +651,36 @@ compile_length_cclass_node(CClassNode* cc, regex_t* reg)
   return len;
 }
 
-static int
+ONIG_NODISCARD static int
 compile_cclass_node(CClassNode* cc, regex_t* reg)
 {
   int r;
 
   if (IS_NULL(cc->mbuf)) {
     if (IS_NCCLASS_NOT(cc))
-      add_opcode(reg, OP_CCLASS_NOT);
+      r = add_opcode(reg, OP_CCLASS_NOT);
     else
-      add_opcode(reg, OP_CCLASS);
+      r = add_opcode(reg, OP_CCLASS);
+    if (r) return r;
 
     r = add_bitset(reg, cc->bs);
   }
   else {
     if (ONIGENC_MBC_MINLEN(reg->enc) > 1 || bitset_is_empty(cc->bs)) {
       if (IS_NCCLASS_NOT(cc))
-	add_opcode(reg, OP_CCLASS_MB_NOT);
+	r = add_opcode(reg, OP_CCLASS_MB_NOT);
       else
-	add_opcode(reg, OP_CCLASS_MB);
+	r = add_opcode(reg, OP_CCLASS_MB);
+      if (r) return r;
 
       r = add_multi_byte_cclass(cc->mbuf, reg);
     }
     else {
       if (IS_NCCLASS_NOT(cc))
-	add_opcode(reg, OP_CCLASS_MIX_NOT);
+	r = add_opcode(reg, OP_CCLASS_MIX_NOT);
       else
-	add_opcode(reg, OP_CCLASS_MIX);
+	r = add_opcode(reg, OP_CCLASS_MIX);
+      if (r) return r;
 
       r = add_bitset(reg, cc->bs);
       if (r) return r;
@@ -645,7 +691,7 @@ compile_cclass_node(CClassNode* cc, regex_t* reg)
   return r;
 }
 
-static int
+ONIG_NODISCARD static int
 entry_repeat_range(regex_t* reg, int id, int lower, int upper)
 {
 #define REPEAT_RANGE_ALLOC  4
@@ -676,7 +722,7 @@ entry_repeat_range(regex_t* reg, int id, int lower, int upper)
   return 0;
 }
 
-static int
+ONIG_NODISCARD static int
 compile_range_repeat_node(QtfrNode* qn, int target_len, int empty_info,
                           regex_t* reg)
 {
@@ -724,6 +770,10 @@ is_anychar_star_quantifier(QtfrNode* qn)
 }
 
 #define QUANTIFIER_EXPAND_LIMIT_SIZE   50
+/* (tlen * n <= QUANTIFIER_EXPAND_LIMIT_SIZE) without overflowing int: tlen
+   and n are each bounded by ONIG_MAX_REPEAT_NUM, but their product is not. */
+#define IS_EXPAND_LIMIT_OK(tlen, n) \
+  ((n) <= 0 || (tlen) <= QUANTIFIER_EXPAND_LIMIT_SIZE / (n))
 #define CKN_ON   (ckn > 0)
 
 #ifdef USE_COMBINATION_EXPLOSION_CHECK
@@ -808,7 +858,7 @@ compile_length_quantifier_node(QtfrNode* qn, regex_t* reg)
   return len;
 }
 
-static int
+ONIG_NODISCARD static int
 compile_quantifier_node(QtfrNode* qn, regex_t* reg)
 {
   int r, mod_tlen;
@@ -988,7 +1038,7 @@ compile_length_quantifier_node(QtfrNode* qn, regex_t* reg)
     mod_tlen = tlen;
 
   if (infinite &&
-      (qn->lower <= 1 || tlen * qn->lower <= QUANTIFIER_EXPAND_LIMIT_SIZE)) {
+      (qn->lower <= 1 || IS_EXPAND_LIMIT_OK(tlen, qn->lower))) {
     if (qn->lower == 1 && tlen > QUANTIFIER_EXPAND_LIMIT_SIZE) {
       len = SIZE_OP_JUMP;
     }
@@ -1014,8 +1064,8 @@ compile_length_quantifier_node(QtfrNode* qn, regex_t* reg)
     len = SIZE_OP_JUMP + tlen;
   }
   else if (!infinite && qn->greedy &&
-           (qn->upper == 1 || (tlen + SIZE_OP_PUSH) * qn->upper
-                                      <= QUANTIFIER_EXPAND_LIMIT_SIZE)) {
+	   (qn->upper == 1 ||
+	    IS_EXPAND_LIMIT_OK(tlen + SIZE_OP_PUSH, qn->upper))) {
     len = tlen * qn->lower;
     len += (SIZE_OP_PUSH + tlen) * (qn->upper - qn->lower);
   }
@@ -1030,7 +1080,7 @@ compile_length_quantifier_node(QtfrNode* qn, regex_t* reg)
   return len;
 }
 
-static int
+ONIG_NODISCARD static int
 compile_quantifier_node(QtfrNode* qn, regex_t* reg)
 {
   int i, r, mod_tlen;
@@ -1065,7 +1115,7 @@ compile_quantifier_node(QtfrNode* qn, regex_t* reg)
     mod_tlen = tlen;
 
   if (infinite &&
-      (qn->lower <= 1 || tlen * qn->lower <= QUANTIFIER_EXPAND_LIMIT_SIZE)) {
+      (qn->lower <= 1 || IS_EXPAND_LIMIT_OK(tlen, qn->lower))) {
     if (qn->lower == 1 && tlen > QUANTIFIER_EXPAND_LIMIT_SIZE) {
       if (qn->greedy) {
 #ifdef USE_OP_PUSH_OR_JUMP_EXACT
@@ -1094,7 +1144,8 @@ compile_quantifier_node(QtfrNode* qn, regex_t* reg)
 	r = add_opcode_rel_addr(reg, OP_PUSH_OR_JUMP_EXACT1,
 			     mod_tlen + SIZE_OP_JUMP);
 	if (r) return r;
-	add_bytes(reg, NSTR(qn->head_exact)->s, 1);
+	r = add_bytes(reg, NSTR(qn->head_exact)->s, 1);
+	if (r) return r;
 	r = compile_tree_empty_check(qn->target, reg, empty_info);
 	if (r) return r;
 	r = add_opcode_rel_addr(reg, OP_JUMP,
@@ -1106,7 +1157,8 @@ compile_quantifier_node(QtfrNode* qn, regex_t* reg)
 	r = add_opcode_rel_addr(reg, OP_PUSH_IF_PEEK_NEXT,
 				mod_tlen + SIZE_OP_JUMP);
 	if (r) return r;
-	add_bytes(reg, NSTR(qn->next_head_exact)->s, 1);
+	r = add_bytes(reg, NSTR(qn->next_head_exact)->s, 1);
+	if (r) return r;
 	r = compile_tree_empty_check(qn->target, reg, empty_info);
 	if (r) return r;
 	r = add_opcode_rel_addr(reg, OP_JUMP,
@@ -1135,8 +1187,8 @@ compile_quantifier_node(QtfrNode* qn, regex_t* reg)
     r = compile_tree(qn->target, reg);
   }
   else if (!infinite && qn->greedy &&
-           (qn->upper == 1 || (tlen + SIZE_OP_PUSH) * qn->upper
-                                  <= QUANTIFIER_EXPAND_LIMIT_SIZE)) {
+	   (qn->upper == 1 ||
+	    IS_EXPAND_LIMIT_OK(tlen + SIZE_OP_PUSH, qn->upper))) {
     int n = qn->upper - qn->lower;
 
     r = compile_tree_n_times(qn->target, qn->lower, reg);
@@ -1184,7 +1236,7 @@ compile_length_option_node(EncloseNode* node, regex_t* reg)
     return tlen;
 }
 
-static int
+ONIG_NODISCARD static int
 compile_option_node(EncloseNode* node, regex_t* reg)
 {
   int r;
@@ -1305,7 +1357,7 @@ compile_length_enclose_node(EncloseNode* node, regex_t* reg)
 
 static int get_char_length_tree(Node* node, regex_t* reg, int* len);
 
-static int
+ONIG_NODISCARD static int
 compile_enclose_node(EncloseNode* node, regex_t* reg)
 {
   int r, len;
@@ -1324,6 +1376,7 @@ compile_enclose_node(EncloseNode* node, regex_t* reg)
       r = add_abs_addr(reg, (int )node->call_addr);
       if (r) return r;
       len = compile_length_tree(node->target, reg);
+      if (len < 0) return len;
       len += (SIZE_OP_MEMORY_START_PUSH + SIZE_OP_RETURN);
       if (BIT_STATUS_AT(reg->bt_mem_end, node->regnum))
 	len += (IS_ENCLOSE_RECURSION(node)
@@ -1493,7 +1546,7 @@ compile_length_anchor_node(AnchorNode* node, regex_t* reg)
   return len;
 }
 
-static int
+ONIG_NODISCARD static int
 compile_anchor_node(AnchorNode* node, regex_t* reg)
 {
   int r, len;
@@ -1565,6 +1618,7 @@ compile_anchor_node(AnchorNode* node, regex_t* reg)
     {
       int n;
       len = compile_length_tree(node->target, reg);
+      if (len < 0) return ONIGERR_PARSER_BUG;
       r = add_opcode_rel_addr(reg, OP_PUSH_LOOK_BEHIND_NOT,
 			   len + SIZE_OP_FAIL_LOOK_BEHIND_NOT);
       if (r) return r;
@@ -1603,23 +1657,24 @@ compile_length_tree(Node* node, regex_t* reg)
       r = compile_length_tree(NCAR(node), reg);
       if (r < 0) return r;
       len += r;
+      if (len > (int )MAX_COMPILED_PROGRAM_SIZE)
+	return ONIGERR_TOO_BIG_COMPILED_PROGRAM;
     } while (IS_NOT_NULL(node = NCDR(node)));
     r = len;
     break;
 
   case NT_ALT:
-    {
-      int n = 0;
-      len = 0;
-      do {
-	r = compile_length_tree(NCAR(node), reg);
-	if (r < 0) return r;
-	len += r;
-	n++;
-      } while (IS_NOT_NULL(node = NCDR(node)));
-      r = len;
-      r += (SIZE_OP_PUSH + SIZE_OP_JUMP) * (n - 1);
-    }
+    len = 0;
+    do {
+      r = compile_length_tree(NCAR(node), reg);
+      if (r < 0) return r;
+      len += r;
+      if (IS_NOT_NULL(NCDR(node)))
+	len += SIZE_OP_PUSH + SIZE_OP_JUMP;
+      if (len > (int )MAX_COMPILED_PROGRAM_SIZE)
+	return ONIGERR_TOO_BIG_COMPILED_PROGRAM;
+    } while (IS_NOT_NULL(node = NCDR(node)));
+    r = len;
     break;
 
   case NT_STR:
@@ -1682,10 +1737,12 @@ compile_length_tree(Node* node, regex_t* reg)
     break;
   }
 
+  if (r > (int )MAX_COMPILED_PROGRAM_SIZE)
+    return ONIGERR_TOO_BIG_COMPILED_PROGRAM;
   return r;
 }
 
-static int
+ONIG_NODISCARD static int
 compile_tree(Node* node, regex_t* reg)
 {
   int n, type, len, pos, r = 0;
@@ -1703,15 +1760,20 @@ compile_tree(Node* node, regex_t* reg)
       Node* x = node;
       len = 0;
       do {
-	len += compile_length_tree(NCAR(x), reg);
+	r = compile_length_tree(NCAR(x), reg);
+	if (r < 0) return r;
+	len += r;
 	if (NCDR(x) != NULL) {
 	  len += SIZE_OP_PUSH + SIZE_OP_JUMP;
 	}
+	if (len > (int )MAX_COMPILED_PROGRAM_SIZE)
+	  return ONIGERR_TOO_BIG_COMPILED_PROGRAM;
       } while (IS_NOT_NULL(x = NCDR(x)));
       pos = reg->used + len;  /* goal position */
 
       do {
 	len = compile_length_tree(NCAR(node), reg);
+	if (len < 0) return ONIGERR_PARSER_BUG;
 	if (IS_NOT_NULL(NCDR(node))) {
 	  r = add_opcode_rel_addr(reg, OP_PUSH, len + SIZE_OP_JUMP);
 	  if (r) break;
@@ -1919,7 +1981,7 @@ noname_disable_map(Node** plink, GroupNumRemap* map, int* counter)
 }
 
 static int
-renumber_node_backref(Node* node, GroupNumRemap* map)
+renumber_node_backref(Node* node, GroupNumRemap* map, const int num_mem)
 {
   int i, pos, n, old_num;
   int *backs;
@@ -1935,6 +1997,7 @@ renumber_node_backref(Node* node, GroupNumRemap* map)
     backs = bn->back_dynamic;
 
   for (i = 0, pos = 0; i < old_num; i++) {
+    if (backs[i] > num_mem)  return ONIGERR_INVALID_BACKREF;
     n = map[backs[i]].new_val;
     if (n > 0) {
       backs[pos] = n;
@@ -1947,7 +2010,7 @@ renumber_node_backref(Node* node, GroupNumRemap* map)
 }
 
 static int
-renumber_by_map(Node* node, GroupNumRemap* map)
+renumber_by_map(Node* node, GroupNumRemap* map, const int num_mem)
 {
   int r = 0;
 
@@ -1955,28 +2018,30 @@ renumber_by_map(Node* node, GroupNumRemap* map)
   case NT_LIST:
   case NT_ALT:
     do {
-      r = renumber_by_map(NCAR(node), map);
+      r = renumber_by_map(NCAR(node), map, num_mem);
     } while (r == 0 && IS_NOT_NULL(node = NCDR(node)));
     break;
   case NT_QTFR:
-    r = renumber_by_map(NQTFR(node)->target, map);
+    r = renumber_by_map(NQTFR(node)->target, map, num_mem);
     break;
   case NT_ENCLOSE:
     {
       EncloseNode* en = NENCLOSE(node);
-      if (en->type == ENCLOSE_CONDITION)
+      if (en->type == ENCLOSE_CONDITION) {
+	if (en->regnum > num_mem)  return ONIGERR_INVALID_BACKREF;
 	en->regnum = map[en->regnum].new_val;
-      r = renumber_by_map(en->target, map);
+      }
+      r = renumber_by_map(en->target, map, num_mem);
     }
     break;
 
   case NT_BREF:
-    r = renumber_node_backref(node, map);
+    r = renumber_node_backref(node, map, num_mem);
     break;
 
   case NT_ANCHOR:
     if (NANCHOR(node)->target)
-      r = renumber_by_map(NANCHOR(node)->target, map);
+      r = renumber_by_map(NANCHOR(node)->target, map, num_mem);
     break;
 
   default:
@@ -2038,7 +2103,7 @@ disable_noname_group_capture(Node** root, regex_t* reg, ScanEnv* env)
   r = noname_disable_map(root, map, &counter);
   if (r != 0) return r;
 
-  r = renumber_by_map(*root, map);
+  r = renumber_by_map(*root, map, env->num_mem);
   if (r != 0) return r;
 
   for (i = 1, pos = 1; i <= env->num_mem; i++) {
@@ -2064,7 +2129,7 @@ disable_noname_group_capture(Node** root, regex_t* reg, ScanEnv* env)
 #endif /* USE_NAMED_GROUP */
 
 #ifdef USE_SUBEXP_CALL
-static int
+ONIG_NODISCARD static int
 unset_addr_list_fix(UnsetAddrList* uslist, regex_t* reg)
 {
   int i, offset;
@@ -2076,6 +2141,11 @@ unset_addr_list_fix(UnsetAddrList* uslist, regex_t* reg)
     if (! IS_ENCLOSE_ADDR_FIXED(en)) return ONIGERR_PARSER_BUG;
     addr = en->call_addr;
     offset = uslist->us[i].offset;
+
+    /* the address slot was reserved by compile_call() inside the program */
+    if (offset < 0 || (unsigned int )offset > reg->used ||
+	reg->used - (unsigned int )offset < (unsigned int )SIZE_ABSADDR)
+      return ONIGERR_PARSER_BUG;
 
     BBUF_WRITE(reg, offset, &addr, SIZE_ABSADDR);
   }
@@ -3567,6 +3637,7 @@ expand_case_fold_string_alt(int item_num, OnigCaseFoldCodeItem items[],
 
  mem_err:
   onig_node_free(*rnode);
+  *rnode = NULL_NODE;
 
   return ONIGERR_MEMORY;
 }
@@ -3614,10 +3685,7 @@ expand_case_fold_string(Node* node, regex_t* reg, int state)
 	if (IS_NULL(root) && IS_NOT_NULL(prev_node)) {
           onig_node_free(top_root);
 	  top_root = root = onig_node_list_add(NULL_NODE, prev_node);
-	  if (IS_NULL(root)) {
-	    onig_node_free(prev_node);
-	    goto mem_err;
-	  }
+	  if (IS_NULL(root)) goto mem_err;
 	}
 
 	prev_node = snode = onig_node_new_str(NULL, NULL);
@@ -3639,17 +3707,13 @@ expand_case_fold_string(Node* node, regex_t* reg, int state)
 
       if (IS_NOT_NULL(snode)) {
 	r = update_string_node_case_fold(reg, snode);
-	if (r == 0) {
-	  NSTRING_SET_AMBIG(snode);
-	}
+	if (r != 0) goto err;
+	NSTRING_SET_AMBIG(snode);
       }
       if (IS_NULL(root) && IS_NOT_NULL(prev_node)) {
         onig_node_free(top_root);
 	top_root = root = onig_node_list_add(NULL_NODE, prev_node);
-	if (IS_NULL(root)) {
-	  onig_node_free(prev_node);
-	  goto mem_err;
-	}
+	if (IS_NULL(root)) goto mem_err;
       }
 
       r = expand_case_fold_string_alt(n, items, p, len, end, reg, &prev_node);
@@ -3683,23 +3747,21 @@ expand_case_fold_string(Node* node, regex_t* reg, int state)
   }
   if (IS_NOT_NULL(snode)) {
     r = update_string_node_case_fold(reg, snode);
-    if (r == 0) {
-      NSTRING_SET_AMBIG(snode);
-    }
+    if (r != 0) goto err;
+    NSTRING_SET_AMBIG(snode);
   }
 
   if (p < end) {
     Node *srem;
 
     r = expand_case_fold_make_rem_string(&srem, p, end, reg);
-    if (r != 0) goto mem_err;
+    if (r != 0) goto err;
 
     if (IS_NOT_NULL(prev_node) && IS_NULL(root)) {
       onig_node_free(top_root);
       top_root = root = onig_node_list_add(NULL_NODE, prev_node);
       if (IS_NULL(root)) {
 	onig_node_free(srem);
-	onig_node_free(prev_node);
 	goto mem_err;
       }
     }
@@ -3725,6 +3787,9 @@ expand_case_fold_string(Node* node, regex_t* reg, int state)
   r = ONIGERR_MEMORY;
 
  err:
+  /* While there is no list, prev_node is the only node made so far and
+     nothing else refers to it. */
+  if (IS_NULL(top_root)) top_root = prev_node;
   onig_node_free(top_root);
   return r;
 }
@@ -4830,7 +4895,7 @@ concat_left_node_opt_info(OnigEncoding enc, NodeOptInfo* to, NodeOptInfo* add)
 
   if (to->expr.len > 0) {
     if (add->len.max > 0) {
-      if (to->expr.len > (int )add->len.max)
+      if ((OnigDistance )to->expr.len > add->len.max)
 	to->expr.len = (int )add->len.max;
 
       if (to->expr.mmd.max == 0)
@@ -5630,7 +5695,11 @@ onig_compile(regex_t* reg, const UChar* pattern, const UChar* pattern_end,
   UnsetAddrList  uslist;
 #endif
 
-  if (IS_NOT_NULL(einfo)) einfo->par = (UChar* )NULL;
+  if (IS_NOT_NULL(einfo)) {
+    einfo->enc     = reg->enc;
+    einfo->par     = (UChar* )NULL;
+    einfo->par_end = (UChar* )NULL;
+  }
 
 #ifdef RUBY
   scan_env.sourcefile = sourcefile;
@@ -5759,6 +5828,7 @@ onig_compile(regex_t* reg, const UChar* pattern, const UChar* pattern_end,
   r = compile_tree(root, reg);
   if (r == 0) {
     r = add_opcode(reg, OP_END);
+    if (r != 0) goto err_unset;
 #ifdef USE_SUBEXP_CALL
     if (scan_env.num_call > 0) {
       r = unset_addr_list_fix(&uslist, reg);
