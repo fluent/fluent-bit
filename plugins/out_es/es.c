@@ -1019,6 +1019,9 @@ static int elasticsearch_format(struct flb_config *config,
             }
             es_index = index_formatted;
         }
+        else if (generate_id == FLB_FALSE) {
+            es_index = index_formatted;
+        }
 
         /* Tag Key */
         if (ctx->include_tag_key == FLB_TRUE) {
@@ -1098,7 +1101,7 @@ static int elasticsearch_format(struct flb_config *config,
                 msgpack_sbuffer_destroy(&tmp_sbuf);
                 continue;
             }
-            else if (generate_id == FLB_FALSE && id_key_str) {
+            else if (generate_id == FLB_FALSE) {
                 if (suppress_type_name == FLB_TRUE) {
                     index_len = flb_sds_snprintf(&j_index,
                                                  flb_sds_alloc(j_index),

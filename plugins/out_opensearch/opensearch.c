@@ -744,6 +744,9 @@ static int opensearch_format(struct flb_config *config,
                                              index, ctx->type);
             }
         }
+        else if (ctx->generate_id == FLB_FALSE) {
+            index = index_formatted;
+        }
 
         /* Tag Key */
         if (ctx->include_tag_key == FLB_TRUE) {
@@ -827,7 +830,7 @@ static int opensearch_format(struct flb_config *config,
                 msgpack_sbuffer_destroy(&tmp_sbuf);
                 continue;
             }
-            else if (ctx->generate_id == FLB_FALSE && id_key_str) {
+            else if (ctx->generate_id == FLB_FALSE) {
                 if (ctx->suppress_type_name) {
                     index_len = flb_sds_snprintf(&j_index,
                                                  flb_sds_alloc(j_index),
