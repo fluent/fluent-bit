@@ -25,6 +25,7 @@
 #include <cmetrics/cmt_gauge.h>
 #include <cmetrics/cmt_untyped.h>
 #include <cmetrics/cmt_decode_prometheus_remote_write.h>
+#include "cmt_label_index.h"
 
 #include <stdint.h>
 #include <limits.h>
@@ -105,22 +106,6 @@ static struct cmt_map_label *create_map_label(char *caption, size_t length)
     return map_label;
 }
 
-static int append_new_map_label_key(struct cmt_map *map, char *name)
-{
-    struct cmt_map_label *label;
-
-    label = create_map_label(name, 0);
-
-    if (label == NULL) {
-        return CMT_DECODE_PROMETHEUS_REMOTE_WRITE_ALLOCATION_ERROR;
-    }
-
-    cfl_list_add(&label->_head, &map->label_keys);
-    map->label_count++;
-
-    return CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS;
-}
-
 static int append_new_metric_label_value(struct cmt_metric *metric, char *name, size_t length)
 {
     struct cmt_map_label *label;
@@ -136,48 +121,61 @@ static int append_new_metric_label_value(struct cmt_metric *metric, char *name, 
     return CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS;
 }
 
-static int decode_labels(struct cmt *cmt,
-                         struct cmt_map *map,
-                         struct cmt_metric *metric,
-                         size_t n_labels,
-                         Prometheus__Label **labels)
+/*
+ * Resolve the label names of a time series once, for all of its samples, and
+ * return the label values in map key order (a repeated name keeps its first
+ * position and its last value). Names are looked up through a hashed index,
+ * so a series costs O(labels) however many label names it carries.
+ */
+static int resolve_labels(struct cmt_map *map,
+                          size_t n_labels,
+                          Prometheus__Label **labels,
+                          char ***out_values,
+                          size_t *out_count)
 {
-    void                 **value_index_list;
-    size_t                 alloc_count;
+    char                 **values;
     size_t                 prom_label_index;
     size_t                 map_label_index;
-    size_t                 map_label_count;
-    struct cfl_list       *label_iterator;
-    struct cmt_map_label  *current_label;
     size_t                 label_index;
-    int                    label_found;
+    struct cmt_label_index index;
     Prometheus__Label     *label;
     int                    result;
 
-    result = CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS;
+    *out_values = NULL;
+    *out_count = 0;
 
     if (n_labels == 0) {
-        return result;
+        return CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS;
     }
 
     if (labels == NULL) {
         return CMT_DECODE_PROMETHEUS_REMOTE_WRITE_INVALID_ARGUMENT_ERROR;
     }
 
-    map_label_count = cfl_list_size(&map->label_keys);
-    if (n_labels > SIZE_MAX - map_label_count) {
-        return CMT_DECODE_PROMETHEUS_REMOTE_WRITE_INVALID_ARGUMENT_ERROR;
-    }
-
-    alloc_count = map_label_count + n_labels;
-    value_index_list = calloc(alloc_count, sizeof(void *));
-
-    if (value_index_list == NULL) {
+    if (cmt_label_index_init(&index, map) != 0) {
         return CMT_DECODE_PROMETHEUS_REMOTE_WRITE_ALLOCATION_ERROR;
     }
 
+    if (cmt_label_index_reserve(&index, n_labels) != 0) {
+        cmt_label_index_destroy(&index);
+        return CMT_DECODE_PROMETHEUS_REMOTE_WRITE_ALLOCATION_ERROR;
+    }
+
+    if (n_labels > SIZE_MAX / sizeof(char *) - index.key_count) {
+        cmt_label_index_destroy(&index);
+        return CMT_DECODE_PROMETHEUS_REMOTE_WRITE_INVALID_ARGUMENT_ERROR;
+    }
+
+    values = calloc(index.key_count + n_labels, sizeof(char *));
+
+    if (values == NULL) {
+        cmt_label_index_destroy(&index);
+        return CMT_DECODE_PROMETHEUS_REMOTE_WRITE_ALLOCATION_ERROR;
+    }
+
+    result = CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS;
+
     for (prom_label_index = 0;
-         result == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS &&
          prom_label_index < n_labels;
          prom_label_index++) {
 
@@ -187,60 +185,53 @@ static int decode_labels(struct cmt *cmt,
             break;
         }
 
-        label_found = CMT_FALSE;
-        label_index = 0;
-
-        cfl_list_foreach(label_iterator, &map->label_keys) {
-            current_label = cfl_list_entry(label_iterator, struct cmt_map_label, _head);
-
-            if (current_label->name != NULL &&
-                strcmp(current_label->name, label->name) == 0) {
-                label_found = CMT_TRUE;
-
-                break;
-            }
-
-            label_index++;
-        }
-
-        if (label_found == CMT_FALSE) {
-            result = append_new_map_label_key(map, label->name);
-        }
-
-        if (result == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS) {
-            if (label_index >= alloc_count) {
-                result = CMT_DECODE_PROMETHEUS_REMOTE_WRITE_INVALID_ARGUMENT_ERROR;
-                break;
-            }
-
-            value_index_list[label_index] = (void *) label;
-        }
-    }
-
-    map_label_count = cfl_list_size(&map->label_keys);
-
-    for (map_label_index = 0 ;
-         result == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS &&
-         map_label_index < map_label_count ;
-         map_label_index++) {
-
-        if (map_label_index >= alloc_count) {
-            result = CMT_DECODE_PROMETHEUS_REMOTE_WRITE_INVALID_ARGUMENT_ERROR;
+        if (!cmt_label_index_lookup(&index, label->name, &label_index) &&
+            cmt_label_index_append(&index, map, label->name, &label_index) != 0) {
+            result = CMT_DECODE_PROMETHEUS_REMOTE_WRITE_ALLOCATION_ERROR;
             break;
         }
 
-        if (value_index_list[map_label_index] != NULL) {
-            label = (Prometheus__Label *) value_index_list[map_label_index];
-            result = append_new_metric_label_value(metric,
-                                                   label->value != NULL ? label->value : "",
-                                                   0);
-        }
-        else {
-            result = append_new_metric_label_value(metric, "", 0);
+        values[label_index] = label->value != NULL ? label->value : "";
+    }
+
+    if (result != CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS) {
+        cmt_label_index_destroy(&index);
+        free(values);
+
+        return result;
+    }
+
+    for (map_label_index = 0 ;
+         map_label_index < index.key_count ;
+         map_label_index++) {
+        if (values[map_label_index] == NULL) {
+            values[map_label_index] = "";
         }
     }
 
-    free(value_index_list);
+    *out_values = values;
+    *out_count = index.key_count;
+
+    cmt_label_index_destroy(&index);
+
+    return CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS;
+}
+
+static int append_label_values(struct cmt_metric *metric,
+                               char **values,
+                               size_t value_count)
+{
+    size_t index;
+    int    result;
+
+    result = CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS;
+
+    for (index = 0 ;
+         result == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS &&
+         index < value_count ;
+         index++) {
+        result = append_new_metric_label_value(metric, values[index], 0);
+    }
 
     return result;
 }
@@ -249,8 +240,8 @@ static int decode_numerical_samples(struct cmt *cmt,
                                     struct cmt_map *map,
                                     size_t n_samples,
                                     Prometheus__Sample *sample,
-                                    size_t n_labels,
-                                    Prometheus__Label **labels)
+                                    char **label_values,
+                                    size_t label_value_count)
 {
     int                static_metric_detected;
     struct cmt_metric *metric;
@@ -275,11 +266,7 @@ static int decode_numerical_samples(struct cmt *cmt,
 
         cfl_list_init(&metric->labels);
 
-        result = decode_labels(cmt,
-                               map,
-                               metric,
-                               n_labels,
-                               labels);
+        result = append_label_values(metric, label_values, label_value_count);
 
         if (result) {
             destroy_label_list(&metric->labels);
@@ -310,16 +297,30 @@ static int decode_numerical_time_series(struct cmt *cmt,
 {
     size_t              index;
     int                 result;
+    char              **label_values;
+    size_t              label_value_count;
     Prometheus__Sample *sample = NULL;
 
     result = CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS;
+    label_values = NULL;
+    label_value_count = 0;
 
-    for (index = 0; index < ts->n_samples; index++) {
+    if (ts->n_samples > 0) {
+        result = resolve_labels(map, ts->n_labels, ts->labels,
+                                &label_values, &label_value_count);
+    }
+
+    for (index = 0;
+         result == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS &&
+         index < ts->n_samples;
+         index++) {
         sample = ts->samples[index];
         result = decode_numerical_samples(cmt, map,
                                           ts->n_samples, sample,
-                                          ts->n_labels, ts->labels);
+                                          label_values, label_value_count);
     }
+
+    free(label_values);
 
     return result;
 }
@@ -391,8 +392,8 @@ static int decode_histogram_points(struct cmt *cmt,
                                    struct cmt_map *map,
                                    size_t n_histograms,
                                    Prometheus__Histogram *hist,
-                                   size_t n_labels,
-                                   Prometheus__Label **labels)
+                                   char **label_values,
+                                   size_t label_value_count)
 {
     int                   i;
     int                   bucket_index;
@@ -518,11 +519,7 @@ static int decode_histogram_points(struct cmt *cmt,
 
         cfl_list_init(&metric->labels);
 
-        result = decode_labels(cmt,
-                               map,
-                               metric,
-                               n_labels,
-                               labels);
+        result = append_label_values(metric, label_values, label_value_count);
 
         if (result) {
             destroy_label_list(&metric->labels);
@@ -640,12 +637,21 @@ static int decode_histogram_time_series(struct cmt *cmt,
 {
     size_t index;
     int    result;
+    char **label_values;
+    size_t label_value_count;
     Prometheus__Histogram *histogram = NULL;
 
     result = CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS;
+    label_values = NULL;
+    label_value_count = 0;
 
     if (hist_count > 0 && ts->histograms == NULL) {
         return CMT_DECODE_PROMETHEUS_REMOTE_WRITE_INVALID_ARGUMENT_ERROR;
+    }
+
+    if (hist_count > 0) {
+        result = resolve_labels(map, ts->n_labels, ts->labels,
+                                &label_values, &label_value_count);
     }
 
     for (index = 0; result == 0 && index < hist_count; index++) {
@@ -653,9 +659,11 @@ static int decode_histogram_time_series(struct cmt *cmt,
         result = decode_histogram_points(cmt, map,
                                          ts->n_histograms,
                                          histogram,
-                                         ts->n_labels,
-                                         ts->labels);
+                                         label_values,
+                                         label_value_count);
     }
+
+    free(label_values);
 
     return result;
 }
