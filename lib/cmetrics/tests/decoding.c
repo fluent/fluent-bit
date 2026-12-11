@@ -28,6 +28,9 @@
 #include <cmetrics/cmt_decode_prometheus_remote_write.h>
 #include <cmetrics/cmt_decode_statsd.h>
 #include <cmetrics/cmt_cat.h>
+#include <cfl/cfl_time.h>
+
+#include <inttypes.h>
 
 #include "cmt_tests.h"
 
@@ -517,6 +520,312 @@ void test_prometheus_remote_write_histogram_metadata_samples()
     cfl_sds_destroy(payload);
 }
 
+/*
+ * One time series: __name__, label_count labels named l<i> with value v<i>
+ * and sample_count samples. When repeated_value is not NULL the label l0 is
+ * sent once more, at the end, with that value.
+ */
+static cfl_sds_t generate_remote_write_series_payload(size_t label_count,
+                                                      size_t sample_count,
+                                                      char *repeated_value)
+{
+    Prometheus__WriteRequest request;
+    Prometheus__TimeSeries time_series;
+    Prometheus__TimeSeries *time_series_list[1];
+    Prometheus__Label *labels;
+    Prometheus__Label **label_list;
+    Prometheus__Sample *samples;
+    Prometheus__Sample **sample_list;
+    char (*names)[24];
+    char (*values)[24];
+    size_t total_labels;
+    size_t payload_size;
+    size_t index;
+    unsigned char *packed_payload;
+    cfl_sds_t payload;
+
+    total_labels = label_count + 1;
+    if (repeated_value != NULL) {
+        total_labels++;
+    }
+
+    payload = NULL;
+    labels = calloc(total_labels, sizeof(Prometheus__Label));
+    label_list = calloc(total_labels, sizeof(Prometheus__Label *));
+    samples = calloc(sample_count, sizeof(Prometheus__Sample));
+    sample_list = calloc(sample_count, sizeof(Prometheus__Sample *));
+    names = calloc(label_count, sizeof(*names));
+    values = calloc(label_count, sizeof(*values));
+
+    if (labels != NULL && label_list != NULL && samples != NULL &&
+        sample_list != NULL && names != NULL && values != NULL) {
+        prometheus__write_request__init(&request);
+        prometheus__time_series__init(&time_series);
+
+        prometheus__label__init(&labels[0]);
+        labels[0].name = "__name__";
+        labels[0].value = "rw_series";
+        label_list[0] = &labels[0];
+
+        for (index = 0; index < label_count; index++) {
+            snprintf(names[index], sizeof(names[index]), "l%zu", index);
+            snprintf(values[index], sizeof(values[index]), "v%zu", index);
+
+            prometheus__label__init(&labels[index + 1]);
+            labels[index + 1].name = names[index];
+            labels[index + 1].value = values[index];
+            label_list[index + 1] = &labels[index + 1];
+        }
+
+        if (repeated_value != NULL) {
+            prometheus__label__init(&labels[label_count + 1]);
+            labels[label_count + 1].name = names[0];
+            labels[label_count + 1].value = repeated_value;
+            label_list[label_count + 1] = &labels[label_count + 1];
+        }
+
+        for (index = 0; index < sample_count; index++) {
+            prometheus__sample__init(&samples[index]);
+            samples[index].value = (double) (index + 1);
+            samples[index].timestamp = (int64_t) (index + 1);
+            sample_list[index] = &samples[index];
+        }
+
+        time_series.n_labels = total_labels;
+        time_series.labels = label_list;
+        time_series.n_samples = sample_count;
+        time_series.samples = sample_list;
+
+        time_series_list[0] = &time_series;
+        request.n_timeseries = 1;
+        request.timeseries = time_series_list;
+
+        payload_size = prometheus__write_request__get_packed_size(&request);
+        packed_payload = calloc(1, payload_size);
+        if (packed_payload != NULL) {
+            prometheus__write_request__pack(&request, packed_payload);
+            payload = cfl_sds_create_len((char *) packed_payload, payload_size);
+            free(packed_payload);
+        }
+    }
+
+    free(labels);
+    free(label_list);
+    free(samples);
+    free(sample_list);
+    free(names);
+    free(values);
+
+    return payload;
+}
+
+/*
+ * The decoded series is a gauge whose keys are __name__, l0, l1, ... in wire
+ * order. Check every sample of the map against that layout.
+ */
+static void check_remote_write_series(struct cmt *context,
+                                      size_t label_count,
+                                      size_t sample_count,
+                                      char *first_label_value)
+{
+    struct cmt_gauge *gauge;
+    struct cmt_map_label *label;
+    struct cmt_metric *metric;
+    struct cfl_list *metric_head;
+    struct cfl_list *head;
+    char expected[24];
+    size_t position;
+    size_t metric_count;
+    int mismatches;
+
+    if (!TEST_CHECK(cfl_list_size(&context->gauges) == 1)) {
+        return;
+    }
+
+    gauge = cfl_list_entry_first(&context->gauges, struct cmt_gauge, _head);
+
+    TEST_CHECK(gauge->map->label_count == label_count + 1);
+    TEST_CHECK(cfl_list_size(&gauge->map->label_keys) == label_count + 1);
+
+    position = 0;
+    mismatches = 0;
+    cfl_list_foreach(head, &gauge->map->label_keys) {
+        label = cfl_list_entry(head, struct cmt_map_label, _head);
+
+        if (position == 0) {
+            snprintf(expected, sizeof(expected), "__name__");
+        }
+        else {
+            snprintf(expected, sizeof(expected), "l%zu", position - 1);
+        }
+
+        if (label->name == NULL || strcmp(label->name, expected) != 0) {
+            mismatches++;
+        }
+        position++;
+    }
+    TEST_CHECK(mismatches == 0);
+
+    metric_count = 0;
+    cfl_list_foreach(metric_head, &gauge->map->metrics) {
+        metric = cfl_list_entry(metric_head, struct cmt_metric, _head);
+
+        TEST_CHECK(cfl_list_size(&metric->labels) == label_count + 1);
+        TEST_CHECK(cmt_metric_get_timestamp(metric) ==
+                   (metric_count + 1) * 1000000);
+        TEST_CHECK(cmt_metric_get_value(metric) == (double) (metric_count + 1));
+
+        position = 0;
+        mismatches = 0;
+        cfl_list_foreach(head, &metric->labels) {
+            label = cfl_list_entry(head, struct cmt_map_label, _head);
+
+            if (position == 0) {
+                snprintf(expected, sizeof(expected), "rw_series");
+            }
+            else if (position == 1 && first_label_value != NULL) {
+                snprintf(expected, sizeof(expected), "%s", first_label_value);
+            }
+            else {
+                snprintf(expected, sizeof(expected), "v%zu", position - 1);
+            }
+
+            if (label->name == NULL || strcmp(label->name, expected) != 0) {
+                mismatches++;
+            }
+            position++;
+        }
+        TEST_CHECK(mismatches == 0);
+
+        metric_count++;
+    }
+
+    TEST_CHECK(metric_count == sample_count);
+}
+
+static void decode_and_check_remote_write_series(size_t label_count,
+                                                 size_t sample_count,
+                                                 char *repeated_value)
+{
+    struct cmt *context;
+    cfl_sds_t payload;
+    int ret;
+
+    context = NULL;
+    payload = generate_remote_write_series_payload(label_count, sample_count,
+                                                   repeated_value);
+    if (!TEST_CHECK(payload != NULL)) {
+        return;
+    }
+
+    ret = cmt_decode_prometheus_remote_write_create(&context, payload,
+                                                    cfl_sds_len(payload));
+    TEST_CHECK(ret == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS);
+    if (ret == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS) {
+        check_remote_write_series(context, label_count, sample_count,
+                                  repeated_value);
+        cmt_decode_prometheus_remote_write_destroy(context);
+    }
+
+    cfl_sds_destroy(payload);
+}
+
+/* Elapsed nanoseconds of the fastest of three decodes of the payload. */
+static uint64_t time_remote_write_decode(cfl_sds_t payload)
+{
+    struct cmt *context;
+    uint64_t started;
+    uint64_t elapsed;
+    uint64_t best;
+    int round;
+    int ret;
+
+    best = UINT64_MAX;
+
+    for (round = 0; round < 3; round++) {
+        context = NULL;
+        started = cfl_time_now();
+        ret = cmt_decode_prometheus_remote_write_create(&context, payload,
+                                                        cfl_sds_len(payload));
+        elapsed = cfl_time_now() - started;
+
+        TEST_CHECK(ret == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS);
+        if (ret == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS) {
+            cmt_decode_prometheus_remote_write_destroy(context);
+        }
+
+        if (elapsed < best) {
+            best = elapsed;
+        }
+    }
+
+    return best;
+}
+
+void test_prometheus_remote_write_many_labels()
+{
+    cmt_initialize();
+
+    /* a series with far more labels than the old 127 limit */
+    decode_and_check_remote_write_series(3000, 1, NULL);
+
+    /* a repeated name keeps its first position and takes the last value */
+    decode_and_check_remote_write_series(3000, 1, "repeated");
+    decode_and_check_remote_write_series(1, 1, "repeated");
+}
+
+void test_prometheus_remote_write_samples_share_labels()
+{
+    cmt_initialize();
+
+    /* every sample of a series carries the same label values */
+    decode_and_check_remote_write_series(3, 1, NULL);
+    decode_and_check_remote_write_series(3, 5, NULL);
+    decode_and_check_remote_write_series(40, 200, NULL);
+    decode_and_check_remote_write_series(40, 200, "repeated");
+
+    /* a series without labels other than its name */
+    decode_and_check_remote_write_series(0, 4, NULL);
+}
+
+/*
+ * Decoding time must grow with the number of labels of a series, not with
+ * its square: four times the labels take about four times as long with a
+ * linear decoder and sixteen times with a quadratic one.
+ */
+void test_prometheus_remote_write_label_scaling()
+{
+    cfl_sds_t small_payload;
+    cfl_sds_t large_payload;
+    uint64_t small_time;
+    uint64_t large_time;
+
+    cmt_initialize();
+
+    small_payload = generate_remote_write_series_payload(10000, 1, NULL);
+    large_payload = generate_remote_write_series_payload(40000, 1, NULL);
+
+    if (TEST_CHECK(small_payload != NULL) && TEST_CHECK(large_payload != NULL)) {
+        small_time = time_remote_write_decode(small_payload);
+        large_time = time_remote_write_decode(large_payload);
+
+        if (small_time == 0) {
+            small_time = 1;
+        }
+
+        TEST_CHECK(large_time / small_time < 10);
+        TEST_MSG("10000 labels: %" PRIu64 " ns, 40000 labels: %" PRIu64 " ns",
+                 small_time, large_time);
+    }
+
+    if (small_payload != NULL) {
+        cfl_sds_destroy(small_payload);
+    }
+    if (large_payload != NULL) {
+        cfl_sds_destroy(large_payload);
+    }
+}
+
 void test_statsd()
 {
     int ret;
@@ -670,6 +979,9 @@ TEST_LIST = {
     {"prometheus_remote_write_metadata_matched_by_name", test_prometheus_remote_write_metadata_matched_by_name},
     {"prometheus_remote_write_histogram_metadata_samples",
      test_prometheus_remote_write_histogram_metadata_samples},
+    {"prometheus_remote_write_many_labels", test_prometheus_remote_write_many_labels},
+    {"prometheus_remote_write_samples_share_labels", test_prometheus_remote_write_samples_share_labels},
+    {"prometheus_remote_write_label_scaling", test_prometheus_remote_write_label_scaling},
     {"statsd", test_statsd},
     {"statsd_many_tags", test_statsd_many_tags},
     {"statsd_malformed_lines", test_statsd_malformed_lines},
