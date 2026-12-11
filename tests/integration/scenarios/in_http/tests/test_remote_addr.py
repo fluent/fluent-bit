@@ -45,6 +45,30 @@ def test_remote_addr_request_budget(tmp_path, workers, tag_key):
     address = "2001:db8::1"
     endpoint = "[fe80:0000:0000:0000:0000:0000:0000:0001%eth0]:65535"
     records = [{"n": "x"}] * 8
+    expected = [{"n": "x", "client": address}] * 8
+    original = {"n": "array", "client": "original"}
+    appended = {"n": "next", "client": address}
+    form = {"n": "form", "client": "original"}
+    endpoint_record = {"n": "endpoint", "client": endpoint}
+    missing = {"n": "missing"}
+
+    if tag_key:
+        by_tag = {
+            "2001_db8__1": expected + [appended],
+            "original": [original, form],
+            "_fe80_0000_0000_0000_0000_0000_0000_0001_eth0__65535": [endpoint_record],
+            "default": [missing],
+        }
+    else:
+        by_tag = {"default": expected + [original, appended, form, endpoint_record, missing]}
+
+    def output_complete():
+        for tag, records_for_tag in by_tag.items():
+            output = tmp_path / tag
+            if not output.exists() or output.read_bytes().count(b"\n") < len(records_for_tag):
+                return False
+        return True
+
     try:
         service.start()
         assert post(json.dumps(records[:-1] + [{"n": "xx"}]), address) == 413
@@ -55,26 +79,13 @@ def test_remote_addr_request_budget(tmp_path, workers, tag_key):
         assert post("n=endpoint", endpoint, "application/x-www-form-urlencoded") == 201
         assert post("n=rejected", "x" * 129, "application/x-www-form-urlencoded") == 400
         assert post('{"n":"missing"}') == 201
+        service.wait_for_condition(output_complete, description="all remote address records")
     finally:
         service.stop()
 
-    expected = [{"n": "x", "client": address}] * 8
-    original = {"n": "array", "client": "original"}
-    appended = {"n": "next", "client": address}
-    form = {"n": "form", "client": "original"}
-    endpoint_record = {"n": "endpoint", "client": endpoint}
-    missing = {"n": "missing"}
-
-    def read_records(tag):
-        return [json.loads(line) for line in (tmp_path / tag).read_text().splitlines()]
-
-    if tag_key:
-        assert read_records("2001_db8__1") == expected + [appended]
-        assert read_records("original") == [original, form]
-        assert read_records("_fe80_0000_0000_0000_0000_0000_0000_0001_eth0__65535") == [endpoint_record]
-        assert read_records("default") == [missing]
-    else:
-        assert read_records("default") == expected + [original, appended, form, endpoint_record, missing]
+    for tag, records_for_tag in by_tag.items():
+        lines = (tmp_path / tag).read_text().splitlines()
+        assert [json.loads(line) for line in lines] == records_for_tag
 
 
 def test_remote_addr_filesystem_quota(tmp_path):
