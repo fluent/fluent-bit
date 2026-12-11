@@ -580,6 +580,7 @@ struct flb_connection *flb_downstream_conn_get(struct flb_downstream *stream)
     int                    transport;
     struct flb_coro       *coroutine;
     int                    result;
+    int                    limit_reached;
 
     transport = stream->base.transport;
 
@@ -604,6 +605,26 @@ struct flb_connection *flb_downstream_conn_get(struct flb_downstream *stream)
         connection_fd = stream->server_fd;
     }
     else {
+        /*
+         * A stream listener that already holds its maximum number of
+         * connections takes the new client out of the backlog and closes it,
+         * the same way the event based accept path does.
+         */
+        flb_stream_acquire_lock(&stream->base, FLB_TRUE);
+        limit_reached = (stream->net_setup->max_connections > 0 &&
+                         mk_list_size(&stream->busy_queue) >=
+                         stream->net_setup->max_connections);
+        flb_stream_release_lock(&stream->base);
+
+        if (limit_reached) {
+            connection_fd = flb_net_accept(stream->server_fd);
+            if (connection_fd >= 0) {
+                flb_socket_close(connection_fd);
+            }
+
+            return NULL;
+        }
+
         connection_fd = FLB_INVALID_SOCKET;
     }
 
