@@ -726,8 +726,61 @@ static void test_default_parsers_unterminated_subject(void)
     flb_config_exit(config);
 }
 
+/*
+ * The parse depth limit also counts groups that hold an empty alternative:
+ * 100 nested groups with three quantifiers each go over the default limit,
+ * while the same shape with a few levels keeps working.
+ */
+static void test_parse_depth_empty_alternatives(void)
+{
+    int i;
+    ssize_t ret;
+    char *p;
+    char pattern[2048];
+    struct flb_regex *regex;
+    struct flb_regex_search result;
+
+    p = pattern;
+    *p++ = '/';
+    for (i = 0; i < 100; i++) {
+        memcpy(p, "(?:", 3);
+        p += 3;
+    }
+    *p++ = 'a';
+    for (i = 0; i < 100; i++) {
+        memcpy(p, "||){2}{3}{4}", 12);
+        p += 12;
+    }
+    *p++ = '/';
+    *p = '\0';
+
+    regex = flb_regex_create(pattern);
+    if (!TEST_CHECK(regex == NULL)) {
+        TEST_MSG("a pattern over the parse depth limit was accepted");
+        flb_regex_destroy(regex);
+    }
+
+    regex = flb_regex_create("/^(?:(?:a||b){2}||c)d$/");
+    if (!TEST_CHECK(regex != NULL)) {
+        TEST_MSG("flb_regex_create failed");
+        return;
+    }
+
+    ret = flb_regex_do(regex, "abd", 3, &result);
+    TEST_CHECK(ret >= 0);
+
+    ret = flb_regex_do(regex, "d", 1, &result);
+    TEST_CHECK(ret >= 0);
+
+    ret = flb_regex_do(regex, "abx", 3, &result);
+    TEST_CHECK(ret < 0);
+
+    flb_regex_destroy(regex);
+}
+
 TEST_LIST = {
     { "default_parsers_unterminated_subject", test_default_parsers_unterminated_subject},
+    { "parse_depth_empty_alternatives", test_parse_depth_empty_alternatives},
     { "operation_limit_initialization", test_operation_limit_initialization},
     { "cached_operation_limit", test_cached_operation_limit},
     { "operation_limit_linear", test_operation_limit_linear},
