@@ -1541,7 +1541,7 @@ int flb_oauth2_jwt_validate(struct flb_oauth2_jwt_ctx *ctx,
     }
 
     /* Check allowed clients */
-    if (ctx->cfg.allowed_clients && mk_list_size(ctx->cfg.allowed_clients) > 0) {
+    if (ctx->cfg.allowed_clients && mk_list_is_empty(ctx->cfg.allowed_clients) != 0) {
         allowed_client_authorized = FLB_FALSE;
 
         /* Iterate over flb_config_map_val entries (each contains a list of flb_slist_entry) */
