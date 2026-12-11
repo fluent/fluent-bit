@@ -1148,7 +1148,7 @@ static inline int instance_id(struct flb_config *config)
 {
     struct flb_output_instance *ins;
 
-    if (mk_list_size(&config->outputs) == 0) {
+    if (mk_list_is_empty(&config->outputs) == 0) {
         return 0;
     }
 
@@ -1927,7 +1927,7 @@ int flb_output_net_property_check(struct flb_output_instance *ins,
      * Validate 'net.*' properties: if the plugin use the Upstream interface,
      * it might receive some networking settings.
      */
-    if (mk_list_size(&ins->net_properties) > 0) {
+    if (mk_list_is_empty(&ins->net_properties) != 0) {
         ret = flb_config_map_properties_check(ins->p->name,
                                               &ins->net_properties,
                                               ins->net_config_map);
@@ -1959,7 +1959,7 @@ int flb_output_oauth2_property_check(struct flb_output_instance *ins,
      * Validate 'oauth2*' properties: if the plugin uses OAuth2,
      * it might receive OAuth2 settings.
      */
-    if (mk_list_size(&ins->oauth2_properties) > 0) {
+    if (mk_list_is_empty(&ins->oauth2_properties) != 0) {
         ret = flb_config_map_properties_check(ins->p->name,
                                               &ins->oauth2_properties,
                                               ins->oauth2_config_map);
@@ -1991,7 +1991,7 @@ static int flb_output_http_server_property_check(struct flb_output_instance *ins
         }
     }
 
-    if (mk_list_size(&ins->http_server_properties) > 0) {
+    if (mk_list_is_empty(&ins->http_server_properties) != 0) {
         ret = flb_config_map_properties_check(ins->p->name,
                                               &ins->http_server_properties,
                                               ins->http_server_config_map);
@@ -2495,7 +2495,7 @@ int flb_output_init_all(struct flb_config *config)
         }
 
         /* Check OAuth2 properties if any */
-        if (mk_list_size(&ins->oauth2_properties) > 0) {
+        if (mk_list_is_empty(&ins->oauth2_properties) != 0) {
             if (flb_output_oauth2_property_check(ins, config) == -1) {
                 flb_output_instance_destroy(ins);
                 return -1;
@@ -2503,7 +2503,7 @@ int flb_output_init_all(struct flb_config *config)
         }
 
         if ((p->flags & FLB_OUTPUT_HTTP_SERVER) != 0 ||
-            mk_list_size(&ins->http_server_properties) > 0) {
+            mk_list_is_empty(&ins->http_server_properties) != 0) {
             if (flb_output_http_server_property_check(ins, config) == -1) {
                 flb_output_instance_destroy(ins);
                 return -1;
@@ -2522,7 +2522,7 @@ int flb_output_init_all(struct flb_config *config)
             flb_output_instance_destroy(ins);
             return -1;
         }
-        if (ins->tp_workers != 0 || mk_list_size(&ins->oauth2_properties) > 0 ||
+        if (ins->tp_workers != 0 || mk_list_is_empty(&ins->oauth2_properties) != 0 ||
             flb_output_get_property("proxy", ins)) {
             flb_error("[output] browser transport requires workers=0; proxy and OAuth2 are unsupported");
             flb_output_instance_destroy(ins);
