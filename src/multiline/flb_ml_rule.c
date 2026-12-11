@@ -63,7 +63,7 @@ int flb_ml_rule_create(struct flb_ml_parser *ml_parser,
     flb_slist_create(&rule->from_states);
     mk_list_init(&rule->to_state_map);
 
-    if (mk_list_size(&ml_parser->regex_rules) == 0) {
+    if (mk_list_is_empty(&ml_parser->regex_rules) == 0) {
         first_rule = FLB_TRUE;
     }
     mk_list_add(&rule->_head, &ml_parser->regex_rules);
