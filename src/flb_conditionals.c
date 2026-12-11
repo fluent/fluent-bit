@@ -383,7 +383,7 @@ int flb_condition_evaluate_ex(struct flb_condition *cond,
 
     flb_trace("[condition] evaluating condition with %d rules", mk_list_size(&cond->rules));
 
-    if (mk_list_size(&cond->rules) == 0) {
+    if (mk_list_is_empty(&cond->rules) == 0) {
         flb_trace("[condition] empty rule set, returning default result");
         return (cond->op == FLB_COND_OP_AND);
     }
