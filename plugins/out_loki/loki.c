@@ -31,6 +31,7 @@
 #include <fluent-bit/flb_gzip.h>
 
 #include <ctype.h>
+#include <errno.h>
 #include <sys/stat.h>
 
 #include "loki.h"
@@ -1892,6 +1893,114 @@ static int collect_tenant_groups(struct flb_loki *ctx,
     return 0;
 }
 
+static size_t response_body_length(const char *start, const char *end, int base)
+{
+    unsigned long long length;
+    const char *digits = base == 10 ? "0123456789" : "0123456789abcdefABCDEF";
+
+    if (start == end || strspn(start, digits) != (size_t) (end - start)) {
+        return 0;
+    }
+
+    errno = 0;
+    length = strtoull(start, NULL, base);
+    if (errno == ERANGE || length > SIZE_MAX) {
+        return 0;
+    }
+
+    return (size_t) length;
+}
+
+static int oversized_http_400(const struct flb_http_client_response *resp)
+{
+    const char *line = resp->data;
+    const char *line_end;
+    const char *p;
+    const char *value;
+    const char *value_end;
+    size_t name_len;
+    size_t length = 0;
+    int chunked = FLB_FALSE;
+    int http_11;
+
+    if (!resp->buffer_limit_reached || resp->status != 400 || !resp->headers_end) {
+        return FLB_FALSE;
+    }
+
+    line_end = strstr(line, "\r\n");
+    if (!line_end || line_end - line < 13 || line_end > resp->headers_end - 4 ||
+        memcmp(line, "HTTP/1.", 7) != 0 || (line[7] != '0' && line[7] != '1') ||
+        memcmp(line + 8, " 400 ", 5) != 0) {
+        return FLB_FALSE;
+    }
+    http_11 = line[7] == '1';
+    for (p = line + 13; p < line_end; p++) {
+        if (((unsigned char) *p < 0x20 && *p != '\t') || *p == 0x7f) {
+            return FLB_FALSE;
+        }
+    }
+
+    /* Match complete field names and check for conflicting framing. */
+    for (line = line_end + 2; line < resp->headers_end - 2; line = line_end + 2) {
+        line_end = strstr(line, "\r\n");
+        if (!line_end || line_end > resp->headers_end - 4) {
+            return FLB_FALSE;
+        }
+        p = memchr(line, ':', line_end - line);
+        if (!p || flb_http_header_validate(line, p - line, p + 1, line_end - p - 1) != 0) {
+            return FLB_FALSE;
+        }
+        name_len = p - line;
+        value = p + 1;
+        value_end = line_end;
+        while (value < value_end && (*value == ' ' || *value == '\t')) {
+            value++;
+        }
+        while (value_end > value && (value_end[-1] == ' ' || value_end[-1] == '\t')) {
+            value_end--;
+        }
+
+        if (name_len == 14 && strncasecmp(line, "Content-Length", name_len) == 0) {
+            if (length || chunked) {
+                return FLB_FALSE;
+            }
+            length = response_body_length(value, value_end, 10);
+            if (length == 0) {
+                return FLB_FALSE;
+            }
+        }
+        else if (name_len == 17 && strncasecmp(line, "Transfer-Encoding", name_len) == 0) {
+            if (length || chunked || !http_11 || value_end - value != 7 ||
+                strncasecmp(value, "chunked", 7) != 0) {
+                return FLB_FALSE;
+            }
+            chunked = FLB_TRUE;
+        }
+    }
+
+    line = resp->headers_end;
+    if (chunked) {
+        /* In the full-response read, a consumed chunk advances this cursor. */
+        if (!resp->chunked_encoding || resp->content_length != -1 ||
+            resp->chunk_processed_end != line || resp->chunked_trailer_pending) {
+            return FLB_FALSE;
+        }
+        line_end = strstr(line, "\r\n");
+        if (!line_end) {
+            return FLB_FALSE;
+        }
+        length = response_body_length(line, line_end, 16);
+        line = line_end + 2;
+    }
+    else if (resp->chunked_encoding || resp->content_length <= 0 ||
+             length != (size_t) resp->content_length) {
+        return FLB_FALSE;
+    }
+
+    /* Exclude the reserved NUL and compare only body bytes. */
+    return length > resp->data_size - 1 - (size_t) (line - resp->data);
+}
+
 static int send_loki_payload(struct flb_loki *ctx,
                              flb_sds_t payload,
                              flb_sds_t tenant_id,
@@ -2075,6 +2184,11 @@ static int send_loki_payload(struct flb_loki *ctx,
                               c->resp.status);
             }
         }
+    }
+    else if (oversized_http_400(&c->resp)) {
+        flb_plg_error(ctx->ins, "%s:%i, HTTP status=400 Not retrying (response buffer limit reached)",
+                      ctx->tcp_host, ctx->tcp_port);
+        out_ret = FLB_ERROR;
     }
     else {
         flb_plg_error(ctx->ins, "could not flush records to %s:%i (http_do=%i)",
