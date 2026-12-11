@@ -1768,7 +1768,7 @@ struct flb_parser *flb_parser_get(const char *name, struct flb_config *config)
     struct mk_list *head;
     struct flb_parser *parser;
 
-    if (config == NULL || mk_list_size(&config->parsers) <= 0) {
+    if (config == NULL || mk_list_is_empty(&config->parsers) == 0) {
         return NULL;
     }
 
