@@ -92,13 +92,12 @@ static void flb_loki_kv_init(struct mk_list *list)
     mk_list_init(list);
 }
 
-static inline void safe_sds_cat(flb_sds_t *buf, const char *str, int len)
+/* A failed append invalidates the whole label or line being composed. */
+static inline void append_to_sds(flb_sds_t *buf, const char *str, int len)
 {
-    flb_sds_t tmp;
-
-    tmp = flb_sds_cat(*buf, str, len);
-    if (tmp) {
-        *buf = tmp;
+    if (*buf && flb_sds_cat_safe(buf, str, len) == -1) {
+        flb_sds_destroy(*buf);
+        *buf = NULL;
     }
 }
 
@@ -114,12 +113,12 @@ static inline void normalize_cat(struct flb_ra_parser *rp, flb_sds_t *name)
     /* Iterate record accessor keys */
     key = rp->key;
     if (rp->type == FLB_RA_PARSER_STRING) {
-        safe_sds_cat(name, key->name, flb_sds_len(key->name));
+        append_to_sds(name, key->name, flb_sds_len(key->name));
     }
     else if (rp->type == FLB_RA_PARSER_KEYMAP) {
-        safe_sds_cat(name, key->name, flb_sds_len(key->name));
+        append_to_sds(name, key->name, flb_sds_len(key->name));
         if (mk_list_size(key->subkeys) > 0) {
-            safe_sds_cat(name, "_", 1);
+            append_to_sds(name, "_", 1);
         }
 
         sub = 0;
@@ -127,15 +126,15 @@ static inline void normalize_cat(struct flb_ra_parser *rp, flb_sds_t *name)
             entry = mk_list_entry(s_head, struct flb_ra_subentry, _head);
 
             if (sub > 0) {
-                safe_sds_cat(name, "_", 1);
+                append_to_sds(name, "_", 1);
             }
             if (entry->type == FLB_RA_PARSER_STRING) {
-                safe_sds_cat(name, entry->str, flb_sds_len(entry->str));
+                append_to_sds(name, entry->str, flb_sds_len(entry->str));
             }
             else if (entry->type == FLB_RA_PARSER_ARRAY_ID) {
                 len = snprintf(tmp, sizeof(tmp) -1, "%d",
                                entry->array_id);
-                safe_sds_cat(name, tmp, len);
+                append_to_sds(name, tmp, len);
             }
             sub++;
         }
@@ -158,7 +157,7 @@ static flb_sds_t normalize_ra_key_name(struct flb_loki *ctx,
     mk_list_foreach(head, &ra->list) {
         rp = mk_list_entry(head, struct flb_ra_parser, _head);
         if (c > 0) {
-            flb_sds_cat_safe(&name, "_", 1);
+            append_to_sds(&name, "_", 1);
         }
         normalize_cat(rp, &name);
         c++;
@@ -174,7 +173,7 @@ void flb_loki_kv_destroy(struct flb_loki_kv *kv)
     if (kv->val_type == FLB_LOKI_KV_STR) {
         flb_sds_destroy(kv->str_val);
     }
-    else if (kv->val_type == FLB_LOKI_KV_RA) {
+    else if (kv->val_type == FLB_LOKI_KV_RA && kv->ra_val) {
         flb_ra_destroy(kv->ra_val);
     }
 
@@ -838,7 +837,6 @@ static int parse_kv(struct flb_loki *ctx, struct mk_list *kv, struct mk_list *li
     int ret;
     char *p;
     flb_sds_t key;
-    flb_sds_t val;
     struct mk_list *head;
     struct flb_slist_entry *entry;
 
@@ -868,25 +866,16 @@ static int parse_kv(struct flb_loki *ctx, struct mk_list *kv, struct mk_list *li
             return -1;
         }
 
-        key = flb_sds_create_size((p - entry->str) + 1);
-        flb_sds_cat_safe(&key, entry->str, p - entry->str);
-        val = flb_sds_create(p + 1);
+        if (p[1] == '\0') {
+            flb_plg_error(ctx->ins, "invalid key value pair on '%s'", entry->str);
+            return -1;
+        }
+        key = flb_sds_create_len(entry->str, p - entry->str);
         if (!key) {
-            flb_plg_error(ctx->ins,
-                          "invalid key value pair on '%s'",
-                          entry->str);
             return -1;
         }
-        if (!val || flb_sds_len(val) == 0) {
-            flb_plg_error(ctx->ins,
-                          "invalid key value pair on '%s'",
-                          entry->str);
-            flb_sds_destroy(key);
-            return -1;
-        }
-        ret = flb_loki_kv_append(ctx, list, key, val);
+        ret = flb_loki_kv_append(ctx, list, key, p + 1);
         flb_sds_destroy(key);
-        flb_sds_destroy(val);
 
         if (ret == -1) {
             return -1;
@@ -1115,8 +1104,7 @@ static struct flb_loki *loki_config_create(struct flb_output_instance *ins,
     flb_loki_kv_init(&ctx->structured_metadata_list);
     flb_loki_kv_init(&ctx->structured_metadata_map_keys_list);
 
-    /* Register context with plugin instance */
-    flb_output_set_context(ins, ctx);
+    flb_slist_create(&ctx->remove_keys_derived);
 
     /* Set networking defaults */
     flb_output_net_default(FLB_LOKI_HOST, FLB_LOKI_PORT, ins);
@@ -1124,22 +1112,19 @@ static struct flb_loki *loki_config_create(struct flb_output_instance *ins,
     /* Load config map */
     ret = flb_output_config_map_set(ins, (void *) ctx);
     if (ret == -1) {
-        return NULL;
+        goto error;
     }
-
-    /* Initialize final remove_keys list */
-    flb_slist_create(&ctx->remove_keys_derived);
 
     /* Parse labels */
     ret = parse_labels(ctx);
     if (ret == -1) {
-        return NULL;
+        goto error;
     }
 
     /* Load remove keys */
     ret = prepare_remove_keys(ctx);
     if (ret == -1) {
-        return NULL;
+        goto error;
     }
 
     /* tenant_id_key */
@@ -1178,7 +1163,7 @@ static struct flb_loki *loki_config_create(struct flb_output_instance *ins,
             else {
                 flb_plg_error(ctx->ins, "invalid 'drop_single_key' value: %s",
                               ctx->drop_single_key);
-                return NULL;
+                goto error;
             }
         }
     }
@@ -1193,7 +1178,7 @@ static struct flb_loki *loki_config_create(struct flb_output_instance *ins,
     else {
         flb_plg_error(ctx->ins, "invalid 'line_format' value: %s",
                       ctx->line_format);
-        return NULL;
+        goto error;
     }
 
     /* tenant_id_key split request error handling */
@@ -1209,7 +1194,7 @@ static struct flb_loki *loki_config_create(struct flb_output_instance *ins,
         flb_plg_error(ctx->ins,
                       "invalid 'tenant_id_key_error_handling' value: %s",
                       ctx->tenant_id_key_error_handling);
-        return NULL;
+        goto error;
     }
 
     /* use TLS ? */
@@ -1231,7 +1216,7 @@ static struct flb_loki *loki_config_create(struct flb_output_instance *ins,
                                    io_flags,
                                    ins->tls);
     if (!upstream) {
-        return NULL;
+        goto error;
     }
     ctx->u = upstream;
     flb_output_upstream_set(ctx->u, ins);
@@ -1239,6 +1224,10 @@ static struct flb_loki *loki_config_create(struct flb_output_instance *ins,
     ctx->tcp_host = ins->host.name;
 
     return ctx;
+
+error:
+    loki_config_destroy(ctx);
+    return NULL;
 }
 
 /*
@@ -1272,49 +1261,49 @@ static void pack_format_line_value(flb_sds_t *buf, msgpack_object *val)
     msgpack_object v;
 
     if (val->type == MSGPACK_OBJECT_STR) {
-        safe_sds_cat(buf, "\"", 1);
-        safe_sds_cat(buf, val->via.str.ptr, val->via.str.size);
-        safe_sds_cat(buf, "\"", 1);
+        append_to_sds(buf, "\"", 1);
+        append_to_sds(buf, val->via.str.ptr, val->via.str.size);
+        append_to_sds(buf, "\"", 1);
     }
     else if (val->type == MSGPACK_OBJECT_NIL) {
-        safe_sds_cat(buf, "null", 4);
+        append_to_sds(buf, "null", 4);
     }
     else if (val->type == MSGPACK_OBJECT_BOOLEAN) {
         if (val->via.boolean) {
-            safe_sds_cat(buf, "true", 4);
+            append_to_sds(buf, "true", 4);
         }
         else {
-            safe_sds_cat(buf, "false", 5);
+            append_to_sds(buf, "false", 5);
         }
     }
     else if (val->type == MSGPACK_OBJECT_POSITIVE_INTEGER) {
         len = snprintf(temp, sizeof(temp)-1, "%"PRIu64, val->via.u64);
-        safe_sds_cat(buf, temp, len);
+        append_to_sds(buf, temp, len);
     }
     else if (val->type == MSGPACK_OBJECT_NEGATIVE_INTEGER) {
         len = snprintf(temp, sizeof(temp)-1, "%"PRId64, val->via.i64);
-        safe_sds_cat(buf, temp, len);
+        append_to_sds(buf, temp, len);
     }
     else if (val->type == MSGPACK_OBJECT_FLOAT32 ||
              val->type == MSGPACK_OBJECT_FLOAT64) {
         len = flb_pack_double_to_str(val->via.f64, temp, sizeof(temp));
         if (len > 0) {
-            safe_sds_cat(buf, temp, len);
+            append_to_sds(buf, temp, len);
         }
     }
     else if (val->type == MSGPACK_OBJECT_ARRAY) {
-        safe_sds_cat(buf, "\"[", 2);
+        append_to_sds(buf, "\"[", 2);
         for (i = 0; i < val->via.array.size; i++) {
             v = val->via.array.ptr[i];
             if (i > 0) {
-                safe_sds_cat(buf, " ", 1);
+                append_to_sds(buf, " ", 1);
             }
             pack_format_line_value(buf, &v);
         }
-        safe_sds_cat(buf, "]\"", 2);
+        append_to_sds(buf, "]\"", 2);
     }
     else if (val->type == MSGPACK_OBJECT_MAP) {
-        safe_sds_cat(buf, "\"map[", 5);
+        append_to_sds(buf, "\"map[", 5);
 
         for (i = 0; i < val->via.map.size; i++) {
             k = val->via.map.ptr[i].key;
@@ -1325,14 +1314,14 @@ static void pack_format_line_value(flb_sds_t *buf, msgpack_object *val)
             }
 
             if (i > 0) {
-                safe_sds_cat(buf, " ", 1);
+                append_to_sds(buf, " ", 1);
             }
 
-            safe_sds_cat(buf, k.via.str.ptr, k.via.str.size);
-            safe_sds_cat(buf, ":", 1);
+            append_to_sds(buf, k.via.str.ptr, k.via.str.size);
+            append_to_sds(buf, ":", 1);
             pack_format_line_value(buf, &v);
         }
-        safe_sds_cat(buf, "]\"", 2);
+        append_to_sds(buf, "]\"", 2);
     }
     else {
 
@@ -1481,13 +1470,12 @@ static int pack_record(struct flb_loki *ctx,
             } else {
                 buf = flb_sds_create_size(size_hint);
                 if (!buf) {
-                    msgpack_unpacked_destroy(&mp_buffer);
-                    if (tmp_sbuf_data) {
-                        flb_free(tmp_sbuf_data);
-                    }
-                    return -1;
+                    goto error;
                 }
                 pack_format_line_value(&buf, &val);
+                if (!buf) {
+                    goto error;
+                }
                 msgpack_pack_str(mp_pck, flb_sds_len(buf));
                 msgpack_pack_str_body(mp_pck, buf, flb_sds_len(buf));
                 flb_sds_destroy(buf);
@@ -1518,20 +1506,12 @@ static int pack_record(struct flb_loki *ctx,
     }
     else if (ctx->out_line_format == FLB_LOKI_FMT_KV) {
         if (rec->type != MSGPACK_OBJECT_MAP) {
-            msgpack_unpacked_destroy(&mp_buffer);
-            if (tmp_sbuf_data) {
-                flb_free(tmp_sbuf_data);
-            }
-            return -1;
+            goto error;
         }
 
         buf = flb_sds_create_size(size_hint);
         if (!buf) {
-            msgpack_unpacked_destroy(&mp_buffer);
-            if (tmp_sbuf_data) {
-                flb_free(tmp_sbuf_data);
-            }
-            return -1;
+            goto error;
         }
 
         for (i = 0; i < rec->via.map.size; i++) {
@@ -1544,14 +1524,17 @@ static int pack_record(struct flb_loki *ctx,
             }
 
             if (i > skip) {
-                safe_sds_cat(&buf, " ", 1);
+                append_to_sds(&buf, " ", 1);
             }
 
-            safe_sds_cat(&buf, key.via.str.ptr, key.via.str.size);
-            safe_sds_cat(&buf, "=", 1);
+            append_to_sds(&buf, key.via.str.ptr, key.via.str.size);
+            append_to_sds(&buf, "=", 1);
             pack_format_line_value(&buf, &val);
         }
 
+        if (!buf) {
+            goto error;
+        }
         msgpack_pack_str(mp_pck, flb_sds_len(buf));
         msgpack_pack_str_body(mp_pck, buf, flb_sds_len(buf));
         flb_sds_destroy(buf);
@@ -1563,6 +1546,11 @@ static int pack_record(struct flb_loki *ctx,
     }
 
     return 0;
+
+error:
+    msgpack_unpacked_destroy(&mp_buffer);
+    flb_free(tmp_sbuf_data);
+    return -1;
 }
 
 /* Initialization callback */
@@ -1599,10 +1587,12 @@ static int cb_loki_init(struct flb_output_instance *ins,
     if (result != 0) {
         flb_errno();
         flb_plg_error(ins, "cannot create remove_mpa thread-local key");
+        pthread_mutex_destroy(&ctx->remove_mpa_list_lock);
         loki_config_destroy(ctx);
         return -1;
     }
     ctx->remove_mpa_key_initialized = FLB_TRUE;
+    flb_output_set_context(ins, ctx);
 
     /*
      * This plugin instance uses the HTTP client interface, let's register
@@ -1627,7 +1617,7 @@ static flb_sds_t loki_compose_payload(struct flb_loki *ctx,
 {
     // int mp_ok = MSGPACK_UNPACK_SUCCESS;
     // size_t off = 0;
-    flb_sds_t json;
+    flb_sds_t json = NULL;
     // struct flb_time tms;
     // msgpack_unpacked result;
     msgpack_packer mp_pck;
@@ -1729,7 +1719,9 @@ static flb_sds_t loki_compose_payload(struct flb_loki *ctx,
 
             /* Append the timestamp */
             pack_timestamp(&mp_pck, &log_event.timestamp);
-            pack_record(ctx, &mp_pck, log_event.body, remove_mpa, config);
+            if (pack_record(ctx, &mp_pck, log_event.body, remove_mpa, config) != 0) {
+                goto cleanup;
+            }
             if (ctx->structured_metadata || ctx->structured_metadata_map_keys) {
                 pack_structured_metadata(ctx, &mp_pck, tag, tag_len, NULL, config);
             }
@@ -1779,18 +1771,20 @@ static flb_sds_t loki_compose_payload(struct flb_loki *ctx,
 
             /* Append the timestamp */
             pack_timestamp(&mp_pck, &log_event.timestamp);
-            pack_record(ctx, &mp_pck, log_event.body, remove_mpa, config);
+            if (pack_record(ctx, &mp_pck, log_event.body, remove_mpa, config) != 0) {
+                goto cleanup;
+            }
             if (ctx->structured_metadata || ctx->structured_metadata_map_keys) {
                 pack_structured_metadata(ctx, &mp_pck, tag, tag_len, log_event.body, config);
             }
         }
     }
 
-    flb_log_event_decoder_destroy(&log_decoder);
-
     json = flb_msgpack_raw_to_json_sds(mp_sbuf.data, mp_sbuf.size,
                                        config->json_escape_unicode);
 
+cleanup:
+    flb_log_event_decoder_destroy(&log_decoder);
     msgpack_sbuffer_destroy(&mp_sbuf);
 
     return json;
@@ -2257,6 +2251,7 @@ static int cb_loki_exit(void *data, struct flb_config *config)
     release_remove_mpa_entries(&ctx->remove_mpa_list);
 
     pthread_mutex_unlock(&ctx->remove_mpa_list_lock);
+    pthread_mutex_destroy(&ctx->remove_mpa_list_lock);
 
     if (ctx->remove_mpa_key_initialized == FLB_TRUE) {
         pthread_key_delete(ctx->remove_mpa_key);
