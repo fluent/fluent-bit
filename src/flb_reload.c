@@ -291,7 +291,7 @@ static int recreate_cf_section(struct flb_cf_section *s, struct flb_cf *cf)
     struct cfl_variant *var = NULL;
 
     new_s = flb_cf_section_create(cf, s->name, flb_sds_len(s->name));
-    if (cfl_list_size(&s->properties->list) > 0) {
+    if (!cfl_list_is_empty(&s->properties->list)) {
         cfl_list_foreach(p_head, &s->properties->list) {
             var = NULL;
             kv = cfl_list_entry(p_head, struct cfl_kvpair, _head);
@@ -306,7 +306,7 @@ static int recreate_cf_section(struct flb_cf_section *s, struct flb_cf *cf)
         }
     }
 
-    if (mk_list_size(&s->groups) <= 0) {
+    if (mk_list_is_empty(&s->groups) == 0) {
         return 0;
     }
 
@@ -314,7 +314,7 @@ static int recreate_cf_section(struct flb_cf_section *s, struct flb_cf *cf)
         g = mk_list_entry(head, struct flb_cf_group, _head);
         new_g = flb_cf_group_create(cf, new_s, g->name, flb_sds_len(g->name));
 
-        if (cfl_list_size(&g->properties->list) > 0) {
+        if (!cfl_list_is_empty(&g->properties->list)) {
             cfl_list_foreach(p_head, &g->properties->list) {
                 var = NULL;
                 kv = cfl_list_entry(p_head, struct cfl_kvpair, _head);
@@ -613,7 +613,7 @@ int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
     }
 
     /* Load external plugins via command line */
-    if (mk_list_size(&old_config->external_plugins) > 0) {
+    if (mk_list_is_empty(&old_config->external_plugins) != 0) {
         ret = flb_reload_reinstantiate_external_plugins(old_config, new_config);
         if (ret == -1) {
             if (file != NULL) {
