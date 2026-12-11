@@ -794,20 +794,11 @@ struct flb_elasticsearch *flb_es_conf_create(struct flb_output_instance *ins,
             tmp = flb_output_get_property("aws_role_arn", ins);
             if (tmp) {
                 /* Use the STS Provider */
-                ctx->base_aws_provider = ctx->aws_provider;
                 aws_role_arn = (char *) tmp;
                 aws_external_id = NULL;
                 tmp = flb_output_get_property("aws_external_id", ins);
                 if (tmp) {
                     aws_external_id = (char *) tmp;
-                }
-
-                aws_session_name = flb_sts_session_name();
-                if (!aws_session_name) {
-                    flb_error("[out_es] Failed to create aws iam role "
-                              "session name");
-                    flb_es_conf_destroy(ctx);
-                    return NULL;
                 }
 
                 /* STS provider needs yet another separate TLS instance */
@@ -827,6 +818,15 @@ struct flb_elasticsearch *flb_es_conf_create(struct flb_output_instance *ins,
                 }
                 flb_tls_set_verify_hostname(ctx->aws_sts_tls, ins->tls_verify_hostname);
 
+                aws_session_name = flb_sts_session_name();
+                if (!aws_session_name) {
+                    flb_error("[out_es] Failed to create aws iam role "
+                              "session name");
+                    flb_es_conf_destroy(ctx);
+                    return NULL;
+                }
+
+                ctx->base_aws_provider = ctx->aws_provider;
                 ctx->aws_provider = flb_sts_provider_create(config,
                                                             ctx->aws_sts_tls,
                                                             ctx->
