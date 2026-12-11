@@ -739,7 +739,7 @@ int splunk_prot_authorize_ng(struct flb_http_request *request,
 
     context = response->stream->user_data;
 
-    if (request->path[0] != '/') {
+    if (request->path == NULL || request->path[0] != '/') {
         send_response_ng(response, 400, "error: invalid request\n");
         return -1;
     }
@@ -783,6 +783,29 @@ int splunk_prot_authorize_ng(struct flb_http_request *request,
             flb_plg_warn(context->ins, "wrong credentials in request headers");
         }
 
+        return -1;
+    }
+
+    /*
+     * The remaining checks only need the request line and headers. Answer
+     * here so a request the handler would reject is not decoded first.
+     */
+    if (request->method != HTTP_METHOD_POST) {
+        send_response_ng(response, 400, "error: invalid HTTP method\n");
+        return -1;
+    }
+
+    if (strcasecmp(request->path, "/services/collector/raw/1.0") == 0 ||
+        strcasecmp(request->path, "/services/collector/raw") == 0) {
+        if (request->content_type == NULL) {
+            send_response_ng(response, 400, "error: header 'Content-Type' is not set\n");
+            return -1;
+        }
+    }
+    else if (strcasecmp(request->path, "/services/collector/event/1.0") != 0 &&
+             strcasecmp(request->path, "/services/collector/event") != 0 &&
+             strcasecmp(request->path, "/services/collector") != 0) {
+        send_response_ng(response, 400, "error: invalid HTTP endpoint\n");
         return -1;
     }
 
