@@ -6192,8 +6192,6 @@ parse_exp(Node** np, OnigToken* tok, int term,
   unsigned int max_parse_depth;
 
   *np = NULL;
-  if (tok->type == (enum TokenSyms )term)
-    goto end_of_token;
 
   /* env->max_parse_depth is the deepest level reached below the node that
    * is being parsed. A quantifier is put above the node it repeats after
@@ -6203,12 +6201,18 @@ parse_exp(Node** np, OnigToken* tok, int term,
   max_parse_depth = env->max_parse_depth;
   env->max_parse_depth = parse_depth;
 
+  if (tok->type == (enum TokenSyms )term)
+    goto end_of_token;
+
   switch (tok->type) {
   case TK_ALT:
   case TK_EOT:
   end_of_token:
     *np = node_new_empty();
     CHECK_NULL_RETURN_MEMERR(*np);
+    /* an empty expression keeps the level of the expressions before it */
+    if (env->max_parse_depth < max_parse_depth)
+      env->max_parse_depth = max_parse_depth;
     return tok->type;
     break;
 
