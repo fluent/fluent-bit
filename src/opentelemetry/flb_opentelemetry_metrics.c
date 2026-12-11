@@ -368,7 +368,7 @@ static uint64_t compute_metric_hash(struct cmt_map *map, struct cmt_metric *samp
         return 0;
     }
 
-    if (cfl_list_size(&sample->labels) == 0) {
+    if (cfl_list_is_empty(&sample->labels)) {
         return 0;
     }
 
@@ -407,7 +407,7 @@ static struct cfl_kvlist *get_or_create_data_point_metadata_context(
     if (sample == NULL) {
         return NULL;
     }
-    if (sample->hash == 0 && cfl_list_size(&sample->labels) > 0) {
+    if (sample->hash == 0 && !cfl_list_is_empty(&sample->labels)) {
         sample->hash = compute_metric_hash(map, sample);
     }
     if (sample->otlp_metadata == NULL) {
