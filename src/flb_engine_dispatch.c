@@ -509,8 +509,8 @@ int flb_engine_dispatch(uint64_t id, struct flb_input_instance *in,
     mk_list_foreach_safe(head, tmp, &in->tasks) {
         task = mk_list_entry(head, struct flb_task, _head);
         if (task->users == 0 &&
-            mk_list_size(&task->retries) == 0 &&
-            mk_list_size(&task->routes) == 0) {
+            mk_list_is_empty(&task->retries) == 0 &&
+            mk_list_is_empty(&task->routes) == 0) {
             flb_info("[task] cleanup test task");
             flb_task_destroy(task, FLB_TRUE);
         }
