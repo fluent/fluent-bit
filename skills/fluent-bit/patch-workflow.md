@@ -94,4 +94,9 @@ GITHUB_EVENT_NAME=pull_request GITHUB_BASE_REF=<base-branch> \
 ```
 
 Do not open issues, pull requests, or remote branches unless explicitly asked.
-Do not rewrite history, amend commits, or force-push unless explicitly asked.
+Never rewrite history or force-push on `master`, a release branch, or someone
+else's branch. On the pull request branch created for the task, keep a clean
+history: fold review and CI fixes into the commit they correct and push with
+`--force-with-lease=<branch>:<commit>`, naming the remote head the work started
+from. See "Pull Request Lifecycle" in `AGENTS.md` for the authorship,
+description, backport and close-out rules.
