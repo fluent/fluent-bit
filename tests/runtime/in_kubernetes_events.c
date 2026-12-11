@@ -675,6 +675,12 @@ static int watch_server_start(struct watch_server *server)
 {
     socklen_t length;
     struct sockaddr_in address;
+#ifdef _WIN32
+    WSADATA wsa_data;
+
+    /* the mock starts before flb_create() initializes Winsock */
+    WSAStartup(0x0201, &wsa_data);
+#endif
 
     server->listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (server->listen_fd == -1) {
