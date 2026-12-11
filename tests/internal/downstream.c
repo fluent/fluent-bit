@@ -5,6 +5,9 @@
 #include <fluent-bit/flb_downstream.h>
 #include <fluent-bit/flb_connection.h>
 #include <fluent-bit/flb_network.h>
+#include <fluent-bit/flb_engine.h>
+#include <fluent-bit/flb_coro.h>
+#include <fluent-bit/flb_io.h>
 #ifdef FLB_SYSTEM_WINDOWS
 #include <fluent-bit/flb_compat.h>
 #else
@@ -128,8 +131,249 @@ void test_destroy_releases_busy_connection(void)
     downstream_test_network_cleanup();
 }
 
+#define EVENT_BUDGET_TEST_BYTES  (FLB_DOWNSTREAM_EVENT_BUDGET * 4)
+
+struct event_budget_test {
+    struct flb_connection *connection;
+    int calls;
+    int errors;
+    /* value reported by the event callback, zero reports the bytes read */
+    int result;
+};
+
+static int event_budget_accept(struct flb_connection *connection, void *data)
+{
+    struct event_budget_test *context;
+
+    context = (struct event_budget_test *) data;
+    context->connection = connection;
+    connection->user_data = context;
+
+    return 0;
+}
+
+/* consume one byte per invocation, as a plugin with a tiny read buffer */
+static int event_budget_read(void *data)
+{
+    char byte;
+    ssize_t bytes;
+    struct flb_connection *connection;
+    struct event_budget_test *context;
+
+    connection = (struct flb_connection *) data;
+    context = (struct event_budget_test *) connection->user_data;
+
+    bytes = flb_io_net_read(connection, &byte, 1);
+    if (bytes != 1) {
+        context->errors++;
+
+        return -1;
+    }
+
+    context->calls++;
+
+    if (context->result != 0) {
+        return context->result;
+    }
+
+    return (int) bytes;
+}
+
+/*
+ * Wait for the next event of the loop and, when it belongs to the connection
+ * of the test, resume its event coroutine the way the engine does. Returns
+ * the number of events reported.
+ */
+static int event_budget_dispatch(struct mk_event_loop *event_loop,
+                                 struct event_budget_test *context,
+                                 int timeout)
+{
+    int events;
+    struct mk_event *event;
+
+    events = 0;
+
+    mk_event_wait_2(event_loop, timeout);
+    mk_event_foreach(event, event_loop) {
+        events++;
+
+        if (event == &context->connection->event) {
+            flb_downstream_conn_event_resume(context->connection);
+        }
+    }
+
+    return events;
+}
+
+/*
+ * Serve a client that has EVENT_BUDGET_TEST_BYTES ready to be read with an
+ * event callback that reports 'result'. Every resume of the event coroutine
+ * must invoke the callback 'expected_calls' times and then return to the
+ * caller, and the event loop must keep reporting the connection while it has
+ * data.
+ */
+static void event_budget_run(int result, int expected_calls)
+{
+    int ret;
+    int resumes;
+    char payload[EVENT_BUDGET_TEST_BYTES];
+    unsigned short int port;
+    flb_sockfd_t client_fd;
+    struct sockaddr_in address;
+    struct flb_config *config;
+    struct mk_event_loop *event_loop;
+    struct flb_downstream *stream;
+    struct flb_net_setup net_setup;
+    struct event_budget_test context;
+
+    memset(&context, 0, sizeof(context));
+    context.result = result;
+    client_fd = FLB_INVALID_SOCKET;
+    stream = NULL;
+
+    if (!TEST_CHECK(downstream_test_network_init() == 0)) {
+        return;
+    }
+
+    config = flb_config_init();
+    if (!TEST_CHECK(config != NULL)) {
+        downstream_test_network_cleanup();
+        return;
+    }
+
+    event_loop = mk_event_loop_create(8);
+    if (!TEST_CHECK(event_loop != NULL)) {
+        flb_config_exit(config);
+        downstream_test_network_cleanup();
+        return;
+    }
+
+    flb_engine_evl_set(event_loop);
+    flb_coro_thread_init();
+
+    flb_net_setup_init(&net_setup);
+
+    stream = flb_downstream_create(FLB_TRANSPORT_TCP, FLB_IO_TCP,
+                                   "127.0.0.1", 0, NULL, config,
+                                   &net_setup);
+    if (!TEST_CHECK(stream != NULL)) {
+        goto cleanup;
+    }
+
+    flb_stream_enable_async_mode(&stream->base);
+
+    port = get_listener_port(stream->server_fd);
+    TEST_CHECK(port != 0);
+
+    client_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (!TEST_CHECK(client_fd != FLB_INVALID_SOCKET)) {
+        goto cleanup;
+    }
+
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    address.sin_addr.s_addr = inet_addr("127.0.0.1");
+
+    ret = connect(client_fd, (struct sockaddr *) &address, sizeof(address));
+    if (!TEST_CHECK(ret == 0)) {
+        goto cleanup;
+    }
+
+    memset(payload, 'a', sizeof(payload));
+    ret = send(client_fd, payload, sizeof(payload), 0);
+    if (!TEST_CHECK(ret == sizeof(payload))) {
+        goto cleanup;
+    }
+
+    /* the accept resumes the event coroutine for the first time */
+    ret = flb_downstream_conn_event_accept(stream, event_budget_accept,
+                                           &context, event_budget_read,
+                                           MK_EVENT_READ);
+    if (!TEST_CHECK(ret == 0) || !TEST_CHECK(context.connection != NULL)) {
+        goto cleanup;
+    }
+
+    TEST_CHECK(context.calls == expected_calls);
+    TEST_MSG("callback invocations in the first resume: %d, expected %d",
+             context.calls, expected_calls);
+
+    /* the data left in the socket keeps the connection reported */
+    resumes = 1;
+    while (context.calls < EVENT_BUDGET_TEST_BYTES && context.errors == 0) {
+        ret = event_budget_dispatch(event_loop, &context, 2000);
+        if (!TEST_CHECK(ret == 1)) {
+            TEST_MSG("no event reported after %d callback invocations",
+                     context.calls);
+            break;
+        }
+
+        resumes++;
+        TEST_CHECK(context.calls == resumes * expected_calls);
+        TEST_MSG("callback invocations after %d resumes: %d, expected %d",
+                 resumes, context.calls, resumes * expected_calls);
+    }
+
+    TEST_CHECK(context.errors == 0);
+    TEST_CHECK(context.calls == EVENT_BUDGET_TEST_BYTES);
+    TEST_CHECK(resumes == EVENT_BUDGET_TEST_BYTES / expected_calls);
+
+    /* everything was consumed, the connection is not reported anymore */
+    ret = event_budget_dispatch(event_loop, &context, 50);
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(context.calls == EVENT_BUDGET_TEST_BYTES);
+
+    /* new data resumes the connection */
+    ret = send(client_fd, payload, 1, 0);
+    TEST_CHECK(ret == 1);
+
+    ret = event_budget_dispatch(event_loop, &context, 2000);
+    TEST_CHECK(ret == 1);
+    TEST_CHECK(context.errors == 0);
+    TEST_CHECK(context.calls == EVENT_BUDGET_TEST_BYTES + 1);
+
+cleanup:
+    if (stream != NULL) {
+        flb_downstream_destroy(stream);
+    }
+
+    if (client_fd != FLB_INVALID_SOCKET) {
+        flb_socket_close(client_fd);
+    }
+
+    flb_engine_evl_set(NULL);
+    mk_event_loop_destroy(event_loop);
+    flb_config_exit(config);
+
+    downstream_test_network_cleanup();
+}
+
+/*
+ * An event callback that always finds data must not keep the event coroutine
+ * running: every resume grants FLB_DOWNSTREAM_EVENT_BUDGET invocations.
+ */
+void test_event_callbacks_are_bounded_per_resume(void)
+{
+    event_budget_run(0, FLB_DOWNSTREAM_EVENT_BUDGET);
+}
+
+/*
+ * A callback that reports a large amount of consumed data is accounted as
+ * one invocation per FLB_DOWNSTREAM_EVENT_BUDGET_SIZE bytes.
+ */
+void test_event_callback_cost_follows_consumed_bytes(void)
+{
+    event_budget_run(FLB_DOWNSTREAM_EVENT_BUDGET_SIZE *
+                     (FLB_DOWNSTREAM_EVENT_BUDGET / 2),
+                     2);
+}
+
 TEST_LIST = {
     { "destroy_releases_busy_connection",
       test_destroy_releases_busy_connection },
+    { "event_callbacks_are_bounded_per_resume",
+      test_event_callbacks_are_bounded_per_resume },
+    { "event_callback_cost_follows_consumed_bytes",
+      test_event_callback_cost_follows_consumed_bytes },
     { NULL, NULL }
 };
