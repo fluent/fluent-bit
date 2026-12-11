@@ -1888,6 +1888,7 @@ int flb_http_do_request(struct flb_http_client *c, size_t *bytes)
     size_t bytes_body = 0;
     char *tmp;
 
+    c->resp.buffer_limit_reached = FLB_FALSE;
     if (c->invalid_header) {
         return FLB_HTTP_ERROR;
     }
@@ -2015,6 +2016,7 @@ int flb_http_get_response_data(struct flb_http_client *c, size_t bytes_consumed)
     int timeout;
     int remaining;
 
+    c->resp.buffer_limit_reached = FLB_FALSE;
 #ifdef __EMSCRIPTEN__
     flb_error("[http_client] browser streaming responses are unsupported; use flb_http_do");
     return FLB_HTTP_ERROR;
@@ -2048,6 +2050,15 @@ int flb_http_get_response_data(struct flb_http_client *c, size_t bytes_consumed)
             ret = flb_http_buffer_increase(c, FLB_HTTP_DATA_CHUNK,
                                            &out_size);
             if (ret == -1) {
+                if (c->resp.data_size_max != 0 &&
+                    c->resp.data_size >= c->resp.data_size_max) {
+                    now = time(NULL);
+                    c->resp.buffer_limit_reached =
+                        (c->u_conn == NULL || c->u_conn->net_error != ETIMEDOUT) &&
+                        (c->response_timeout <= 0 || now - c->ts_start < c->response_timeout) &&
+                        (c->read_idle_timeout <= 0 || now - c->last_read_ts < c->read_idle_timeout);
+                }
+
                 /*
                  * We could not allocate more space, let the caller handle
                  * this.
@@ -2154,6 +2165,7 @@ int flb_http_do(struct flb_http_client *c, size_t *bytes)
 {
     int ret;
 
+    c->resp.buffer_limit_reached = FLB_FALSE;
     if (c->test_mode == FLB_TRUE) {
         return flb_http_stub_response(c);
     }
@@ -2220,6 +2232,7 @@ int flb_http_do_with_oauth2(struct flb_http_client *c, size_t *bytes,
 {
 #ifdef __EMSCRIPTEN__
     if (oauth2) {
+        c->resp.buffer_limit_reached = FLB_FALSE;
         flb_error("[http_client] OAuth2 is not supported by the browser transport");
         return -1;
     }
@@ -2230,6 +2243,7 @@ int flb_http_do_with_oauth2(struct flb_http_client *c, size_t *bytes,
     struct flb_connection *old_conn;
     struct flb_upstream *u;
 
+    c->resp.buffer_limit_reached = FLB_FALSE;
     if (!oauth2 || oauth2->cfg.enabled == FLB_FALSE) {
         return flb_http_do(c, bytes);
     }
