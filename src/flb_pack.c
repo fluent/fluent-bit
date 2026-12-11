@@ -1049,60 +1049,102 @@ static void msgpack2json_depth_warn(int *warned)
     }
 }
 
+/*
+ * Shortest "%g" representation that parses back to the same double, used when
+ * the yyjson number writer is not available. Integer-valued doubles keep a
+ * trailing ".0" so the float type survives, as the yyjson writer does.
+ */
+static int double_to_str_printf(double val, char *buf, size_t size)
+{
+    int len;
+    int precision;
+
+    if (val == floor(val) && fabs(val) < 1e15) {
+        return snprintf(buf, size, "%.1f", val);
+    }
+
+    len = -1;
+    for (precision = 15; precision <= 17; precision++) {
+        len = snprintf(buf, size, "%.*g", precision, val);
+        if (len < 0 || (size_t) len >= size) {
+            return -1;
+        }
+
+        if (strtod(buf, NULL) == val) {
+            break;
+        }
+    }
+
+    return len;
+}
+
 int flb_pack_double_to_str(double val, char *out_buf, size_t buf_size)
 {
     int len;
+    char tmp[64];
+#ifdef FLB_HAVE_YYJSON
+    char *end;
+    yyjson_val num;
+#endif
 
     if (out_buf == NULL || buf_size == 0) {
         return -1;
     }
 
-#ifdef FLB_HAVE_YYJSON
-    if (isfinite(val)) {
-        /* yyjson_write_number() requires at least 40 bytes for a double */
-        char tmp[64];
-        char *end;
-        /*
-         * Build a transient yyjson real value on the stack and let yyjson's
-         * dtoa produce the shortest representation that round-trips back to
-         * the same double (e.g. 0.072 -> "0.072"). The value is zero
-         * initialized because yyjson_set_real() inspects the existing tag
-         * before overwriting it.
-         */
-        yyjson_val num = { 0 };
+    len = -1;
 
+    if (isnan(val)) {
+        /* the sign of a NaN carries no meaning, never print "-nan" */
+        len = snprintf(tmp, sizeof(tmp), "nan");
+    }
+    else if (isinf(val)) {
+        len = snprintf(tmp, sizeof(tmp), "%s", val < 0 ? "-inf" : "inf");
+    }
+    else {
+#ifdef FLB_HAVE_YYJSON
+        /*
+         * Let the yyjson number writer produce the shortest representation
+         * that round-trips (e.g. 0.072 -> "0.072"), it needs up to 40 bytes.
+         * The value is zeroed first because yyjson_set_real() inspects the
+         * existing tag before overwriting it.
+         */
+        memset(&num, 0, sizeof(num));
         yyjson_set_real(&num, val);
+
         end = yyjson_write_number(&num, tmp);
         if (end != NULL) {
             len = (int) (end - tmp);
-            if (len >= 0 && (size_t) len < buf_size) {
-                memcpy(out_buf, tmp, len);
-                out_buf[len] = '\0';
-                return len;
-            }
         }
-    }
 #endif
 
-    /*
-     * Non-finite (nan/inf), unexpected yyjson failure, or a build without the
-     * yyjson backend. Integer-valued doubles keep a trailing ".0" (matching
-     * the yyjson output and the pre-existing behavior); other values use a
-     * round-trip-safe precision. floor()/fabs() avoid the undefined behavior
-     * of casting an out-of-range double to a long long.
-     */
-    if (isfinite(val) && val == floor(val) && fabs(val) < 1e15) {
-        len = snprintf(out_buf, buf_size, "%.1f", val);
+        if (len < 0) {
+            len = double_to_str_printf(val, tmp, sizeof(tmp));
+        }
     }
-    else {
-        len = snprintf(out_buf, buf_size, "%.17g", val);
-    }
-    if (len < 0) {
+
+    /* a cut number is a different number: fail instead of truncating */
+    if (len < 0 || (size_t) len >= buf_size) {
         return -1;
     }
-    if ((size_t) len >= buf_size) {
-        len = (int) (buf_size - 1);
+
+    memcpy(out_buf, tmp, len);
+    out_buf[len] = '\0';
+
+    return len;
+}
+
+int flb_pack_double_to_text(double val, char *out_buf, size_t buf_size)
+{
+    int len;
+
+    len = flb_pack_double_to_str(val, out_buf, buf_size);
+
+    /* only an integer-valued double ends with ".0" */
+    if (len > 2 && out_buf[len - 2] == '.' && out_buf[len - 1] == '0') {
+        len -= 2;
+        out_buf[len] = '\0';
     }
+
     return len;
 }
 
