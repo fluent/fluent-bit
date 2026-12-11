@@ -1223,7 +1223,7 @@ static int split_and_append_route_payloads(struct flb_input_instance *ins,
         return 0;
     }
 
-    if (cfl_list_size(&ins->routes_direct) == 0) {
+    if (cfl_list_is_empty(&ins->routes_direct)) {
         return 0;
     }
 
@@ -1262,7 +1262,7 @@ static int split_and_append_route_payloads(struct flb_input_instance *ins,
         }
     }
 
-    if (cfl_list_size(&payloads) == 0) {
+    if (cfl_list_is_empty(&payloads)) {
         return 0;
     }
 
