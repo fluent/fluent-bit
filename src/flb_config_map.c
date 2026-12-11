@@ -965,7 +965,7 @@ const char *flb_config_map_get_raw(struct flb_config_map *map)
     }
 
     if (map->flags & FLB_CONFIG_MAP_MULT) {
-        if (!map->value.mult || mk_list_is_empty(map->value.mult)) {
+        if (!map->value.mult || mk_list_is_empty(map->value.mult) == 0) {
             return NULL;
         }
         entry = mk_list_entry(map->value.mult->next, struct flb_config_map_val, _head);
