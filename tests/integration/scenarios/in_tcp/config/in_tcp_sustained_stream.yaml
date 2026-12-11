@@ -12,6 +12,20 @@ pipeline:
       listen: 127.0.0.1
       port: ${FLUENT_BIT_TEST_LISTENER_PORT}
       format: none
+      tls: ${STREAM_TLS}
+      tls.verify: off
+      tls.crt_file: ${CERTIFICATE_TEST}
+      tls.key_file: ${PRIVATE_KEY_TEST}
+
+    - name: tcp
+      tag: second
+      listen: 127.0.0.1
+      port: ${SECOND_LISTENER_PORT}
+      format: none
+      tls: on
+      tls.verify: off
+      tls.crt_file: ${CERTIFICATE_TEST}
+      tls.key_file: ${PRIVATE_KEY_TEST}
 
     - name: dummy
       tag: heartbeat
@@ -21,6 +35,13 @@ pipeline:
   outputs:
     - name: "null"
       match: stream
+
+    - name: http
+      match: second
+      host: 127.0.0.1
+      port: ${TEST_SUITE_HTTP_PORT}
+      uri: /data
+      format: json
 
     - name: http
       match: heartbeat
