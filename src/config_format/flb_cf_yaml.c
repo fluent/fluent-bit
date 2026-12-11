@@ -109,7 +109,7 @@ struct file_identity {
 
 struct file_state {
     flb_sds_t name;                /* borrowed file name */
-    flb_sds_t path;                /* owned include directory */
+    flb_sds_t path;                /* borrowed include directory */
 
     /* Relative includes make the containing directory part of the parse identity. */
     struct file_identity identity;
@@ -4089,6 +4089,7 @@ static int read_config(struct flb_cf *conf, struct local_ctx *ctx,
     struct stat st;
     flb_sds_t include_dir = NULL;
     flb_sds_t include_file = NULL;
+    flb_sds_t include_path = NULL;
     yaml_parser_t parser;
     struct yaml_composition_input input;
     FILE *fh;
@@ -4185,13 +4186,14 @@ static int read_config(struct flb_cf *conf, struct local_ctx *ctx,
     }
 
     fstate.name = include_file;
-    fstate.path = flb_sds_create(dirname(include_dir));
-    if (fstate.path == NULL) {
+    include_path = flb_sds_create(dirname(include_dir));
+    if (include_path == NULL) {
         flb_error("unable to create include directory name");
         flb_sds_destroy(include_dir);
         flb_sds_destroy(include_file);
         return -1;
     }
+    fstate.path = include_path;
 
     fstate.parent = parent;
     fstate.include_parent = parent;
@@ -4201,7 +4203,7 @@ static int read_config(struct flb_cf *conf, struct local_ctx *ctx,
 
     if (ret) {
         flb_error("[config] file '%s' is already included", cfg_file);
-        flb_sds_destroy(fstate.path);
+        flb_sds_destroy(include_path);
         flb_sds_destroy(include_dir);
         flb_sds_destroy(include_file);
         return -1;
@@ -4212,7 +4214,7 @@ static int read_config(struct flb_cf *conf, struct local_ctx *ctx,
 
     if (!fh) {
         flb_errno();
-        flb_sds_destroy(fstate.path);
+        flb_sds_destroy(include_path);
         flb_sds_destroy(include_dir);
         flb_sds_destroy(include_file);
         return -1;
@@ -4234,7 +4236,7 @@ static int read_config(struct flb_cf *conf, struct local_ctx *ctx,
             fclose(fh);
         }
         flb_free(fstate.directory_context);
-        flb_sds_destroy(fstate.path);
+        flb_sds_destroy(include_path);
         flb_sds_destroy(include_dir);
         flb_sds_destroy(include_file);
         return -1;
@@ -4248,7 +4250,7 @@ static int read_config(struct flb_cf *conf, struct local_ctx *ctx,
                 fclose(fh);
             }
             flb_free(fstate.directory_context);
-            flb_sds_destroy(fstate.path);
+            flb_sds_destroy(include_path);
             flb_sds_destroy(include_dir);
             flb_sds_destroy(include_file);
             return -1;
@@ -4264,7 +4266,7 @@ static int read_config(struct flb_cf *conf, struct local_ctx *ctx,
             fclose(fh);
         }
         flb_free(fstate.directory_context);
-        flb_sds_destroy(fstate.path);
+        flb_sds_destroy(include_path);
         flb_sds_destroy(include_dir);
         flb_sds_destroy(include_file);
         return -1;
@@ -4290,7 +4292,7 @@ static int read_config(struct flb_cf *conf, struct local_ctx *ctx,
 
     flb_sds_destroy(include_file);
     flb_free(fstate.directory_context);
-    flb_sds_destroy(fstate.path);
+    flb_sds_destroy(include_path);
     flb_sds_destroy(include_dir);
 
     return code;
