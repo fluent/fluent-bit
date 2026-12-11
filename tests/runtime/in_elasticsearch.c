@@ -926,6 +926,159 @@ void flb_test_in_elasticsearch_ingestion_failure()
     test_ctx_destroy(ctx);
 }
 
+/* Send one request on its own connection and check the response */
+static void in_elasticsearch_check_request(struct test_ctx *ctx, int port, int method,
+                                           char *uri, char *content_type, char *encoding,
+                                           void *body, size_t body_len,
+                                           int expected_status, char *expected_payload)
+{
+    struct flb_connection *u_conn;
+    struct flb_http_client *c;
+    size_t b_sent;
+    int ret;
+
+    u_conn = flb_upstream_conn_get(ctx->httpc->u);
+    if (!TEST_CHECK(u_conn != NULL)) {
+        TEST_MSG("could not connect to port %d", port);
+        return;
+    }
+
+    c = flb_http_client(u_conn, method, uri, body, body_len,
+                        "127.0.0.1", port, NULL, 0);
+    if (!TEST_CHECK(c != NULL)) {
+        TEST_MSG("in_elasticsearch_client failed");
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_http_add_header(c, FLB_HTTP_HEADER_CONTENT_TYPE,
+                              strlen(FLB_HTTP_HEADER_CONTENT_TYPE),
+                              content_type, strlen(content_type));
+    TEST_CHECK(ret == 0);
+    ret = flb_http_add_header(c, "Content-Encoding", 16, encoding, strlen(encoding));
+    TEST_CHECK(ret == 0);
+
+    ret = flb_http_do(c, &b_sent);
+    if (!TEST_CHECK(ret == 0)) {
+        TEST_MSG("ret error. ret=%d\n", ret);
+    }
+    else if (!TEST_CHECK(c->resp.status == expected_status)) {
+        TEST_MSG("%s (%s, %s): expect: %d, got: %d\n", uri, content_type, encoding,
+                 expected_status, c->resp.status);
+    }
+    else if (expected_payload != NULL) {
+        if (!TEST_CHECK(c->resp.payload != NULL &&
+                        strstr(c->resp.payload, expected_payload) != NULL)) {
+            TEST_MSG("%s (%s, %s): expected '%s' in the response body",
+                     uri, content_type, encoding, expected_payload);
+        }
+    }
+
+    flb_http_client_destroy(c);
+    flb_upstream_conn_release(u_conn);
+}
+
+/*
+ * Method, endpoint and Content-Type are answered from the request headers:
+ * the response must not depend on whether the encoded body can be decoded.
+ */
+void flb_test_in_elasticsearch_headers_before_decoding()
+{
+    struct flb_lib_out_cb cb_data;
+    struct test_ctx *ctx;
+    int ret;
+    int num;
+    int i;
+    int port = 9212;
+    char sport[16];
+    char *buf = NDJSON_BULK;
+    char *invalid = "this body is not encoded";
+    char *encodings[] = {"gzip", "zstd", "snappy"};
+    void *gz_data;
+    size_t gz_size;
+
+    snprintf(sport, 16, "%d", port);
+
+    clear_output_num();
+
+    cb_data.cb = cb_check_result_json;
+    cb_data.data = ":{\"_index\":\"test\",\"_id\":";
+
+    ctx = test_ctx_create(&cb_data);
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("test_ctx_create failed");
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                        "port", sport,
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "match", "*",
+                         "format", "json",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(ctx->flb);
+    TEST_CHECK(ret == 0);
+
+    ctx->httpc = in_elasticsearch_client_ctx_create(port);
+    TEST_CHECK(ctx->httpc != NULL);
+
+    ret = flb_gzip_compress((void *) buf, strlen(buf), &gz_data, &gz_size);
+    TEST_CHECK(ret != -1);
+
+    for (i = 0; i < 3; i++) {
+        in_elasticsearch_check_request(ctx, port, FLB_HTTP_POST, "/unknown",
+                                       NDJSON_CONTENT_TYPE, encodings[i],
+                                       invalid, strlen(invalid),
+                                       400, "error: invalid HTTP endpoint");
+        in_elasticsearch_check_request(ctx, port, FLB_HTTP_DELETE, "/_bulk",
+                                       NDJSON_CONTENT_TYPE, encodings[i],
+                                       invalid, strlen(invalid),
+                                       400, "error: invalid HTTP method");
+        in_elasticsearch_check_request(ctx, port, FLB_HTTP_POST, "/_bulk",
+                                       "text/plain", encodings[i],
+                                       invalid, strlen(invalid),
+                                       400, "error: invalid 'Content-Type'");
+    }
+
+    /* A body that decodes is rejected the same way and is not ingested */
+    in_elasticsearch_check_request(ctx, port, FLB_HTTP_POST, "/unknown",
+                                   NDJSON_CONTENT_TYPE, "gzip", gz_data, gz_size,
+                                   400, "error: invalid HTTP endpoint");
+    in_elasticsearch_check_request(ctx, port, FLB_HTTP_POST, "/_bulk",
+                                   "text/plain", "gzip", gz_data, gz_size,
+                                   400, "error: invalid 'Content-Type'");
+
+    flb_time_msleep(1500);
+
+    num = get_output_num();
+    if (!TEST_CHECK(num == 0)) {
+        TEST_MSG("rejected requests were ingested: %d", num);
+    }
+
+    /* A bulk request reaches the decoder */
+    in_elasticsearch_check_request(ctx, port, FLB_HTTP_POST, "/_bulk",
+                                   NDJSON_CONTENT_TYPE, "zstd",
+                                   invalid, strlen(invalid), 400, NULL);
+    in_elasticsearch_check_request(ctx, port, FLB_HTTP_POST, "/_bulk",
+                                   NDJSON_CONTENT_TYPE, "gzip", gz_data, gz_size,
+                                   200, "\"items\":[");
+
+    flb_time_msleep(1500);
+
+    num = get_output_num();
+    if (!TEST_CHECK(num > 0)) {
+        TEST_MSG("no outputs");
+    }
+
+    flb_free(gz_data);
+    flb_upstream_conn_release(ctx->httpc->u_conn);
+    test_ctx_destroy(ctx);
+}
+
 TEST_LIST = {
     {"ingestion_failure", flb_test_in_elasticsearch_ingestion_failure},
     {"version", flb_test_in_elasticsearch_version},
@@ -940,5 +1093,6 @@ TEST_LIST = {
     {"index_op_with_plugin_tag", flb_test_in_elasticsearch_index_op_with_plugin_tag},
     {"node_info", flb_test_in_elasticsearch_node_info},
     {"tag_key", flb_test_in_elasticsearch_tag_key},
+    {"headers_before_decoding", flb_test_in_elasticsearch_headers_before_decoding},
     {NULL, NULL}
 };
