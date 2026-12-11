@@ -1557,7 +1557,7 @@ int flb_ml_flush_metadata_buffer(struct flb_ml_stream *mst,
 
     if (group == NULL ||
         group->metadata_objects_initialized == FLB_FALSE ||
-        (group->metadata_objects.next == &group->metadata_objects)) {
+        mk_list_is_empty(&group->metadata_objects) == 0) {
         return ret;
     }
 
