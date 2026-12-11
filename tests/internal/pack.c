@@ -920,9 +920,9 @@ void test_json_pack_nan()
     ret = flb_msgpack_to_json(&json_str[0], sizeof(json_str), &obj, FLB_TRUE);
     TEST_CHECK(ret >= 0);
 
-    p = strstr(&json_str[0], "nan");
-    if (!TEST_CHECK(p != NULL)) {
-        TEST_MSG("json should be nan. json_str=%s", json_str);
+    /* "nan" is not JSON: null is written whatever the option says */
+    if (!TEST_CHECK(strcmp(&json_str[0], "null") == 0)) {
+        TEST_MSG("json should be null. json_str=%s", json_str);
     }
 
     // convert. nan -> null
@@ -1008,6 +1008,9 @@ void test_json_pack_float()
         { 1.005,  "1.005"   },
         { 5.0,    "5.0"     },
         { -0.0,   "-0.0"    },
+        /* values that "%.16g" silently changed */
+        { 0.30000000000000004, "0.30000000000000004" },
+        { 123456789.12345679,  "123456789.12345679"  },
     };
 
     for (i = 0; i < (int) (sizeof(cases) / sizeof(cases[0])); i++) {
@@ -1028,13 +1031,11 @@ void test_json_pack_float()
             TEST_MSG("value %.17g did not round-trip, got \"%s\"",
                      cases[i].val, json_str);
         }
-#ifdef FLB_HAVE_YYJSON
-        /* with the yyjson backend the shortest number token is emitted */
+        /* the shortest number token is emitted with any JSON backend */
         if (!TEST_CHECK(strcmp(json_str, cases[i].expected) == 0)) {
             TEST_MSG("expected \"%s\", got \"%s\"",
                      cases[i].expected, json_str);
         }
-#endif
 
         msgpack_zone_destroy(&mempool);
         msgpack_sbuffer_destroy(&mp_sbuf);
@@ -1042,17 +1043,19 @@ void test_json_pack_float()
 }
 
 /*
- * Direct coverage of flb_pack_double_to_str(), including the non-finite
- * fallback path, negatives, exponent and subnormal formatting, and the
- * undersized-buffer boundary.
+ * Direct coverage of flb_pack_double_to_str(), including non-finite values,
+ * negatives, exponent and subnormal formatting, and the undersized-buffer
+ * boundary.
  */
 void test_pack_double_to_str()
 {
     int i;
     int len;
     char buf[64];
+    char small[8];
     double vals[] = {
         0.072, -0.072, 0.1, 3.14, 1.005, 5.0, 100.0, 0.0, -0.0,
+        0.30000000000000004, 123456789.12345679, 9007199254740993.0,
         1e-7, 1e20, 1e-300, 1e300,
         2.2250738585072014e-308, /* DBL_MIN */
         4.9e-324                 /* smallest subnormal */
@@ -1069,41 +1072,125 @@ void test_pack_double_to_str()
         }
     }
 
-#ifdef FLB_HAVE_YYJSON
-    /* known shortest representations (only with the yyjson backend) */
+    /* known shortest representations, with any JSON backend */
     flb_pack_double_to_str(0.072, buf, sizeof(buf));
     TEST_CHECK(strcmp(buf, "0.072") == 0);
+    flb_pack_double_to_str(0.1, buf, sizeof(buf));
+    TEST_CHECK(strcmp(buf, "0.1") == 0);
+    flb_pack_double_to_str(0.30000000000000004, buf, sizeof(buf));
+    TEST_CHECK(strcmp(buf, "0.30000000000000004") == 0);
     flb_pack_double_to_str(5.0, buf, sizeof(buf));
     TEST_CHECK(strcmp(buf, "5.0") == 0);
     flb_pack_double_to_str(-0.0, buf, sizeof(buf));
     TEST_CHECK(strcmp(buf, "-0.0") == 0);
-#else
-    /* without yyjson, integer-valued doubles still keep the float marker */
-    flb_pack_double_to_str(5.0, buf, sizeof(buf));
-    TEST_CHECK(strcmp(buf, "5.0") == 0);
-    flb_pack_double_to_str(-0.0, buf, sizeof(buf));
-    TEST_CHECK(strcmp(buf, "-0.0") == 0);
-#endif
 
-    /* non-finite values fall back to legacy formatting */
+    /* non-finite values have a fixed spelling, a NaN never carries a sign */
     flb_pack_double_to_str(NAN, buf, sizeof(buf));
+    TEST_CHECK(strcmp(buf, "nan") == 0);
+    flb_pack_double_to_str(-NAN, buf, sizeof(buf));
     TEST_CHECK(strcmp(buf, "nan") == 0);
     flb_pack_double_to_str(INFINITY, buf, sizeof(buf));
     TEST_CHECK(strcmp(buf, "inf") == 0);
     flb_pack_double_to_str(-INFINITY, buf, sizeof(buf));
     TEST_CHECK(strcmp(buf, "-inf") == 0);
 
-    /* an undersized buffer must truncate safely, never overflow */
-    {
-        char small[4];
-        len = flb_pack_double_to_str(3.14159, small, sizeof(small));
-        TEST_CHECK(len >= 0 && len < (int) sizeof(small));
-        TEST_CHECK((int) strlen(small) == len);
-    }
+    /* a number is never truncated: a short buffer is an error */
+    memset(small, 'x', sizeof(small));
+    TEST_CHECK(flb_pack_double_to_str(3.14159, small, 4) == -1);
+    TEST_CHECK(small[4] == 'x');
+
+    /* the exact size needs room for the terminator */
+    TEST_CHECK(flb_pack_double_to_str(3.14159, small, 7) == -1);
+    TEST_CHECK(flb_pack_double_to_str(3.14159, small, 8) == 7);
+    TEST_CHECK(strcmp(small, "3.14159") == 0);
 
     /* invalid arguments must be rejected without touching memory */
     TEST_CHECK(flb_pack_double_to_str(3.14, NULL, sizeof(buf)) == -1);
     TEST_CHECK(flb_pack_double_to_str(3.14, buf, 0) == -1);
+}
+
+/* Plain text form: same digits, no ".0" marker on integer-valued doubles */
+void test_pack_double_to_text()
+{
+    int i;
+    int len;
+    char buf[64];
+    struct text_case {
+        double val;
+        const char *expected;
+    };
+    struct text_case cases[] = {
+        { 5.0,    "5"      },
+        { -5.0,   "-5"     },
+        { 0.0,    "0"      },
+        { 100.0,  "100"    },
+        { 0.1,    "0.1"    },
+        { 0.072,  "0.072"  },
+        { 10.05,  "10.05"  },
+        { 123.456, "123.456" },
+        { NAN,    "nan"    },
+        { INFINITY, "inf"  },
+    };
+
+    for (i = 0; i < (int) (sizeof(cases) / sizeof(cases[0])); i++) {
+        len = flb_pack_double_to_text(cases[i].val, buf, sizeof(buf));
+        TEST_CHECK(len == (int) strlen(cases[i].expected));
+        if (!TEST_CHECK(strcmp(buf, cases[i].expected) == 0)) {
+            TEST_MSG("expected \"%s\", got \"%s\"", cases[i].expected, buf);
+        }
+    }
+
+    /* large magnitudes still parse back to the same value */
+    len = flb_pack_double_to_text(1e300, buf, sizeof(buf));
+    TEST_CHECK(len > 0);
+    TEST_CHECK(strtod(buf, NULL) == 1e300);
+
+    TEST_CHECK(flb_pack_double_to_text(5.0, NULL, sizeof(buf)) == -1);
+    TEST_CHECK(flb_pack_double_to_text(0.072, buf, 3) == -1);
+}
+
+/* JSON has no token for NaN or Infinity: they are serialized as null */
+void test_json_pack_float_non_finite()
+{
+    int ret;
+    char json_str[256];
+    msgpack_sbuffer mp_sbuf;
+    msgpack_packer mp_pck;
+    msgpack_object obj;
+    msgpack_zone mempool;
+    const char *expected = "{\"nan\":null,\"neg_nan\":null,\"inf\":null,"
+                           "\"neg_inf\":null,\"f32_inf\":null,\"ok\":1.5}";
+
+    memset(json_str, 0, sizeof(json_str));
+
+    msgpack_sbuffer_init(&mp_sbuf);
+    msgpack_packer_init(&mp_pck, &mp_sbuf, msgpack_sbuffer_write);
+
+    msgpack_pack_map(&mp_pck, 6);
+    msgpack_pack_str_with_body(&mp_pck, "nan", 3);
+    msgpack_pack_double(&mp_pck, NAN);
+    msgpack_pack_str_with_body(&mp_pck, "neg_nan", 7);
+    msgpack_pack_double(&mp_pck, -NAN);
+    msgpack_pack_str_with_body(&mp_pck, "inf", 3);
+    msgpack_pack_double(&mp_pck, INFINITY);
+    msgpack_pack_str_with_body(&mp_pck, "neg_inf", 7);
+    msgpack_pack_double(&mp_pck, -INFINITY);
+    msgpack_pack_str_with_body(&mp_pck, "f32_inf", 7);
+    msgpack_pack_float(&mp_pck, INFINITY);
+    msgpack_pack_str_with_body(&mp_pck, "ok", 2);
+    msgpack_pack_double(&mp_pck, 1.5);
+
+    msgpack_zone_init(&mempool, 2048);
+    msgpack_unpack(mp_sbuf.data, mp_sbuf.size, NULL, &mempool, &obj);
+
+    ret = flb_msgpack_to_json(&json_str[0], sizeof(json_str), &obj, FLB_TRUE);
+    TEST_CHECK(ret == (int) strlen(expected));
+    if (!TEST_CHECK(strcmp(json_str, expected) == 0)) {
+        TEST_MSG("expected %s, got %s", expected, json_str);
+    }
+
+    msgpack_zone_destroy(&mempool);
+    msgpack_sbuffer_destroy(&mp_sbuf);
 }
 
 static int check_msgpack_val(msgpack_object obj, int expected_type, char *expected_val)
@@ -2191,6 +2278,8 @@ TEST_LIST = {
     { "json_pack_truncation", test_json_pack_truncation},
     { "json_pack_float"    , test_json_pack_float},
     { "pack_double_to_str" , test_pack_double_to_str},
+    { "pack_double_to_text", test_pack_double_to_text},
+    { "json_pack_float_non_finite", test_json_pack_float_non_finite},
     { "json_pack_bug5336"  , test_json_pack_bug5336},
     { "json_pack_empty_array", test_json_pack_empty_array},
     { "json_pack_deep_map_boundary", test_json_pack_deep_map_boundary},
