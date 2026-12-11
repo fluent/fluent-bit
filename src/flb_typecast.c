@@ -19,6 +19,7 @@
 
 #include <fluent-bit/flb_mem.h>
 #include <fluent-bit/flb_utils.h>
+#include <fluent-bit/flb_pack.h>
 #include <fluent-bit/flb_typecast.h>
 #include <string.h>
 #include <inttypes.h>
@@ -307,11 +308,9 @@ static int flb_typecast_conv_float(double input,
 
     switch(rule->to_type) {
     case FLB_TYPECAST_TYPE_STR:
-      if (input == (double)(long long int)input) {
-        i = snprintf(temp, sizeof(temp)-1, "%.1f", input);
-      }
-      else {
-        i = snprintf(temp, sizeof(temp)-1, "%.16g", input);
+      i = flb_pack_double_to_str(input, temp, sizeof(temp));
+      if (i < 0) {
+          return -1;
       }
       output->val.str = flb_sds_create_len(temp, i);
       if(pck != NULL) {
