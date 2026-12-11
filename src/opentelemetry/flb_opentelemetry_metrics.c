@@ -483,6 +483,8 @@ static struct cmt_metric *get_otlp_sample(struct cmt_map *map, int count, char *
 
 static int object_to_sds(msgpack_object *obj, flb_sds_t *out)
 {
+    int len;
+    char tmp[64];
     flb_sds_t value;
 
     value = NULL;
@@ -512,9 +514,9 @@ static int object_to_sds(msgpack_object *obj, flb_sds_t *out)
     }
     else if (obj->type == MSGPACK_OBJECT_FLOAT32 ||
              obj->type == MSGPACK_OBJECT_FLOAT64) {
-        value = flb_sds_create_size(64);
-        if (value != NULL) {
-            flb_sds_printf(&value, "%.17g", obj->via.f64);
+        len = flb_pack_double_to_text(obj->via.f64, tmp, sizeof(tmp));
+        if (len >= 0) {
+            value = flb_sds_create_len(tmp, len);
         }
     }
     else if (obj->type == MSGPACK_OBJECT_NIL) {
