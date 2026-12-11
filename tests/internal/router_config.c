@@ -645,7 +645,7 @@ static struct cfl_variant *create_inputs_variant()
 
     condition = cfl_kvlist_create();
     TEST_CHECK(condition != NULL);
-    rules = cfl_array_create(1);
+    rules = cfl_array_create(3);
     TEST_CHECK(rules != NULL);
 
     rule_kv = cfl_kvlist_create();
@@ -653,6 +653,25 @@ static struct cfl_variant *create_inputs_variant()
     TEST_CHECK(cfl_kvlist_insert_string(rule_kv, "field", "$level") == 0);
     TEST_CHECK(cfl_kvlist_insert_string(rule_kv, "op", "eq") == 0);
     TEST_CHECK(cfl_kvlist_insert_string(rule_kv, "value", "error") == 0);
+    rule_variant = cfl_variant_create_from_kvlist(rule_kv);
+    TEST_CHECK(rule_variant != NULL);
+    TEST_CHECK(cfl_array_append(rules, rule_variant) == 0);
+
+    /* numeric rule values reach the condition as their shortest text */
+    rule_kv = cfl_kvlist_create();
+    TEST_CHECK(rule_kv != NULL);
+    TEST_CHECK(cfl_kvlist_insert_string(rule_kv, "field", "$ratio") == 0);
+    TEST_CHECK(cfl_kvlist_insert_string(rule_kv, "op", "gt") == 0);
+    TEST_CHECK(cfl_kvlist_insert_double(rule_kv, "value", 0.1) == 0);
+    rule_variant = cfl_variant_create_from_kvlist(rule_kv);
+    TEST_CHECK(rule_variant != NULL);
+    TEST_CHECK(cfl_array_append(rules, rule_variant) == 0);
+
+    rule_kv = cfl_kvlist_create();
+    TEST_CHECK(rule_kv != NULL);
+    TEST_CHECK(cfl_kvlist_insert_string(rule_kv, "field", "$count") == 0);
+    TEST_CHECK(cfl_kvlist_insert_string(rule_kv, "op", "gte") == 0);
+    TEST_CHECK(cfl_kvlist_insert_double(rule_kv, "value", 5.0) == 0);
     rule_variant = cfl_variant_create_from_kvlist(rule_kv);
     TEST_CHECK(rule_variant != NULL);
     TEST_CHECK(cfl_array_append(rules, rule_variant) == 0);
@@ -883,9 +902,12 @@ void test_router_config_parse_basic()
     struct flb_route *first_route;
     struct flb_route *second_route;
     struct flb_route_output *output;
+    struct flb_route_condition_rule *rule;
     struct cfl_list *head;
     struct cfl_list *route_head;
+    int idx;
     int ret;
+    static const char *expected_values[] = {"error", "0.1", "5"};
 
     cfl_list_init(&routes);
 
@@ -917,6 +939,20 @@ void test_router_config_parse_basic()
         TEST_CHECK(strcmp(first_route->name, "error_logs") == 0);
         TEST_CHECK(first_route->signals == FLB_ROUTER_SIGNAL_LOGS);
         TEST_CHECK(first_route->condition != NULL);
+
+        idx = 0;
+        cfl_list_foreach(head, &first_route->condition->rules) {
+            rule = cfl_list_entry(head, struct flb_route_condition_rule, _head);
+            if (TEST_CHECK(idx < 3) && TEST_CHECK(rule->value != NULL)) {
+                if (!TEST_CHECK(strcmp(rule->value, expected_values[idx]) == 0)) {
+                    TEST_MSG("rule %d: expected %s, got %s",
+                             idx, expected_values[idx], rule->value);
+                }
+            }
+            idx++;
+        }
+        TEST_CHECK(idx == 3);
+
         TEST_CHECK(cfl_list_size(&first_route->outputs) == 1);
         output = cfl_list_entry(first_route->outputs.next,
                                 struct flb_route_output, _head);
