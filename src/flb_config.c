@@ -1450,6 +1450,9 @@ static int configure_plugins_type(struct flb_config *config, struct flb_cf *cf, 
                     for (i = 0; i < kv->val->data.as_array->entry_count; i++) {
                         val = kv->val->data.as_array->entries[i];
                         ret = flb_custom_set_property(ins, kv->key, val->data.as_string);
+                        if (ret == -1) {
+                            break;
+                        }
                     }
                 }
             }
@@ -1460,6 +1463,9 @@ static int configure_plugins_type(struct flb_config *config, struct flb_cf *cf, 
                     for (i = 0; i < kv->val->data.as_array->entry_count; i++) {
                         val = kv->val->data.as_array->entries[i];
                         ret = flb_input_set_property(ins, kv->key, val->data.as_string);
+                        if (ret == -1) {
+                            break;
+                        }
                     }
                 } else if (kv->val->type == CFL_VARIANT_KVLIST) {
                     /* nested map blocks: only 'telemetry' is recognized */
@@ -1475,6 +1481,9 @@ static int configure_plugins_type(struct flb_config *config, struct flb_cf *cf, 
                     for (i = 0; i < kv->val->data.as_array->entry_count; i++) {
                         val = kv->val->data.as_array->entries[i];
                         ret = flb_filter_set_property(ins, kv->key, val->data.as_string);
+                        if (ret == -1) {
+                            break;
+                        }
                     }
                 }
             }
@@ -1485,6 +1494,9 @@ static int configure_plugins_type(struct flb_config *config, struct flb_cf *cf, 
                     for (i = 0; i < kv->val->data.as_array->entry_count; i++) {
                         val = kv->val->data.as_array->entries[i];
                         ret = flb_output_set_property(ins, kv->key, val->data.as_string);
+                        if (ret == -1) {
+                            break;
+                        }
                     }
                 }
             }
