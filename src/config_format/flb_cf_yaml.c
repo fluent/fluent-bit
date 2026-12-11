@@ -783,7 +783,7 @@ static struct parser_state *get_current_state(struct local_ctx *ctx)
 {
     struct parser_state *state;
 
-    if (cfl_list_size(&ctx->states) <= 0) {
+    if (cfl_list_is_empty(&ctx->states)) {
         return NULL;
     }
     state = cfl_list_entry_last(&ctx->states, struct parser_state, _head);
@@ -2856,7 +2856,7 @@ static struct parser_state *state_push(struct local_ctx *ctx, enum state state_n
     struct parser_state *last = NULL;
     struct parser_state *state;
 
-    if (cfl_list_size(&ctx->states) <= 0) {
+    if (cfl_list_is_empty(&ctx->states)) {
         return NULL;
     }
 
@@ -3177,7 +3177,7 @@ static struct parser_state *state_pop_with_cleanup(struct local_ctx *ctx, int de
         return NULL;
     }
 
-    if (cfl_list_size(&ctx->states) <= 0) {
+    if (cfl_list_is_empty(&ctx->states)) {
         return NULL;
     }
 
@@ -3217,7 +3217,7 @@ static struct parser_state *state_pop_with_cleanup(struct local_ctx *ctx, int de
 
     state_destroy(last);
 
-    if (cfl_list_size(&ctx->states) <= 0) {
+    if (cfl_list_is_empty(&ctx->states)) {
         return NULL;
     }
 
