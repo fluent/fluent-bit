@@ -658,7 +658,7 @@ static int cfl_to_json(struct cfl_variant *var, flb_sds_t *buf)
                 return -1;
             }
 
-            if (head->next != &kvlist->list) {
+            if (kv != cfl_list_entry_last(&kvlist->list, struct cfl_kvpair, _head)) {
                 if (flb_sds_cat_safe(buf, ",", 1) != 0) {
                     return -1;
                 }
