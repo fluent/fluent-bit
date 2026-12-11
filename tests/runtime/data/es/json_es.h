@@ -18,6 +18,8 @@
     "\"END_KEY\": \"JSON_END\""                 \
     "}]"
 
+#define JSON_ES_ID_AND_NO_ID JSON_ES JSON_ES_NO_ID
+
 
 #define JSON_DOTS                                                       \
     "[1448403340,"                                                      \
