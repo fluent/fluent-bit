@@ -1079,6 +1079,20 @@ static int double_to_str_printf(double val, char *buf, size_t size)
         }
     }
 
+    /*
+     * A large integer-valued double can be printed with digits only, which
+     * is read back as an integer: mark it as a float.
+     */
+    if (strpbrk(buf, ".eE") == NULL) {
+        if ((size_t) len + 2 >= size) {
+            return -1;
+        }
+
+        buf[len++] = '.';
+        buf[len++] = '0';
+        buf[len] = '\0';
+    }
+
     return len;
 }
 
