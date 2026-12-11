@@ -24,6 +24,7 @@
 #include <msgpack.h>
 #include "flb_tests_runtime.h"
 #include "../../plugins/processor_content_modifier/cm.h"
+#include "../../plugins/processor_content_modifier/cm_utils.h"
 
 struct processor_test {
     flb_ctx_t *flb;    /* Fluent Bit library context */
@@ -868,6 +869,26 @@ static void flb_logs_action_convert_from_int_to_string()
     TEST_CHECK(bytes == len);
 
     processor_test_destroy(ctx);
+}
+
+static void test_referenced_string_to_double(void)
+{
+    struct cfl_variant input = {
+        .type = CFL_VARIANT_STRING,
+        .referenced = CFL_TRUE,
+        .data.as_string = "invalid",
+        .size = 7
+    };
+    struct cfl_variant *output = NULL;
+
+    TEST_CHECK(cm_utils_variant_convert(&input, &output, CFL_VARIANT_DOUBLE) == CFL_FALSE);
+    TEST_CHECK(output == NULL);
+    input.data.as_string = "0.5";
+    input.size = 1;
+    TEST_ASSERT(cm_utils_variant_convert(&input, &output, CFL_VARIANT_DOUBLE) == CFL_TRUE);
+    TEST_ASSERT(output != NULL);
+    TEST_CHECK(output->type == CFL_VARIANT_DOUBLE && output->data.as_double == 0.0);
+    cfl_variant_destroy(output);
 }
 
 static void flb_logs_action_convert_from_string_to_double()
@@ -2326,6 +2347,7 @@ static void flb_logs_raw_results(void)
 }
 
 TEST_LIST = {
+    {"referenced_string_to_double", test_referenced_string_to_double},
     {"logs.raw.chain_equivalence", flb_logs_raw_chain_equivalence},
     {"logs.raw.results", flb_logs_raw_results},
     {"logs.raw.equivalence", flb_logs_raw_equivalence},
