@@ -291,7 +291,7 @@ int flb_hs_push_health_metrics(struct flb_hs *hs, void *data, size_t size)
     hs->health_counter.period_counter++;
 
     while (hs->health_counter.period_counter > hs->health_counter.period_limit &&
-           mk_list_size(&hs->health_metrics) > 0) {
+           mk_list_is_empty(&hs->health_metrics) != 0) {
         old_buf = mk_list_entry_first(&hs->health_metrics,
                                       struct flb_hs_hc_buf, _head);
         if (old_buf->users > 0) {
