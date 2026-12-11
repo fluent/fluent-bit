@@ -131,6 +131,134 @@ void test_destroy_releases_busy_connection(void)
     downstream_test_network_cleanup();
 }
 
+static flb_sockfd_t downstream_test_connect(unsigned short int port)
+{
+    int ret;
+    flb_sockfd_t fd;
+    struct sockaddr_in address;
+
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == FLB_INVALID_SOCKET) {
+        return FLB_INVALID_SOCKET;
+    }
+
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    address.sin_addr.s_addr = inet_addr("127.0.0.1");
+
+    ret = connect(fd, (struct sockaddr *) &address, sizeof(address));
+    if (ret != 0) {
+        flb_socket_close(fd);
+        return FLB_INVALID_SOCKET;
+    }
+
+    return fd;
+}
+
+/*
+ * flb_downstream_conn_get() honors net.max_connections on a stream listener:
+ * a client above the limit is taken out of the backlog and closed, and a new
+ * one is accepted again once a connection has been released.
+ */
+void test_conn_get_honors_max_connections(void)
+{
+    int i;
+    int ret;
+    char byte;
+    unsigned short int port;
+    flb_sockfd_t clients[3];
+    struct flb_config *config;
+    struct flb_downstream *stream;
+    struct flb_connection *first;
+    struct flb_connection *connection;
+    struct flb_net_setup net_setup;
+
+    if (!TEST_CHECK(downstream_test_network_init() == 0)) {
+        return;
+    }
+
+    config = flb_config_init();
+    TEST_CHECK(config != NULL);
+    if (config == NULL) {
+        downstream_test_network_cleanup();
+        return;
+    }
+
+    flb_net_setup_init(&net_setup);
+    net_setup.max_connections = 1;
+
+    stream = flb_downstream_create(FLB_TRANSPORT_TCP, FLB_IO_TCP,
+                                   "127.0.0.1", 0, NULL, config,
+                                   &net_setup);
+    TEST_CHECK(stream != NULL);
+    if (stream == NULL) {
+        flb_config_exit(config);
+        downstream_test_network_cleanup();
+        return;
+    }
+
+    port = get_listener_port(stream->server_fd);
+    TEST_CHECK(port != 0);
+
+    for (i = 0; i < 3; i++) {
+        clients[i] = FLB_INVALID_SOCKET;
+    }
+
+    /* the first client fits in the limit */
+    clients[0] = downstream_test_connect(port);
+    TEST_CHECK(clients[0] != FLB_INVALID_SOCKET);
+
+    first = flb_downstream_conn_get(stream);
+    TEST_CHECK(first != NULL);
+    TEST_CHECK(mk_list_size(&stream->busy_queue) == 1);
+
+    /* the second one is over the limit: no connection and the peer is closed */
+    clients[1] = downstream_test_connect(port);
+    TEST_CHECK(clients[1] != FLB_INVALID_SOCKET);
+
+    connection = flb_downstream_conn_get(stream);
+    TEST_CHECK(connection == NULL);
+    TEST_CHECK(mk_list_size(&stream->busy_queue) == 1);
+
+    if (connection != NULL) {
+        connection->busy_flag = FLB_FALSE;
+    }
+    else if (clients[1] != FLB_INVALID_SOCKET) {
+        /* only wait for the close when the client was refused */
+        ret = recv(clients[1], &byte, 1, 0);
+        TEST_CHECK(ret <= 0);
+    }
+
+    /* releasing the first connection makes room for a new client */
+    if (first != NULL) {
+        first->busy_flag = FLB_FALSE;
+        flb_downstream_conn_release(first);
+    }
+    TEST_CHECK(mk_list_size(&stream->busy_queue) == 0);
+
+    clients[2] = downstream_test_connect(port);
+    TEST_CHECK(clients[2] != FLB_INVALID_SOCKET);
+
+    connection = flb_downstream_conn_get(stream);
+    TEST_CHECK(connection != NULL);
+    if (connection != NULL) {
+        connection->busy_flag = FLB_FALSE;
+    }
+
+    flb_downstream_destroy(stream);
+
+    for (i = 0; i < 3; i++) {
+        if (clients[i] != FLB_INVALID_SOCKET) {
+            flb_socket_close(clients[i]);
+        }
+    }
+
+    flb_config_exit(config);
+
+    downstream_test_network_cleanup();
+}
+
 #define EVENT_BUDGET_TEST_BYTES  (FLB_DOWNSTREAM_EVENT_BUDGET * 4)
 
 struct event_budget_test {
@@ -371,6 +499,8 @@ void test_event_callback_cost_follows_consumed_bytes(void)
 TEST_LIST = {
     { "destroy_releases_busy_connection",
       test_destroy_releases_busy_connection },
+    { "conn_get_honors_max_connections",
+      test_conn_get_honors_max_connections },
     { "event_callbacks_are_bounded_per_resume",
       test_event_callbacks_are_bounded_per_resume },
     { "event_callback_cost_follows_consumed_bytes",
