@@ -179,7 +179,9 @@ static struct flb_config_map config_map[] = {
     {
      FLB_CONFIG_MAP_BOOL, "add_remote_addr", "false",
      0, FLB_TRUE, offsetof(struct flb_http, add_remote_addr),
-     "Adds REMOTE_ADDR field to the record. The value of REMOTE_ADDR is the client's address."
+     "Add the first X-Forwarded-For value (up to 128 bytes) to records. "
+     "Preserve IPv4 and IPv6 text, including a zone identifier or [IPv6]:port. "
+     "The encoded records in an enriched request must fit within http_server.buffer_max_size."
     },
 
     {

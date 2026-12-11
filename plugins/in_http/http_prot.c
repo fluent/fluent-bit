@@ -20,6 +20,9 @@
 #include <fluent-bit/flb_input_plugin.h>
 #include <fluent-bit/flb_error.h>
 #include <fluent-bit/flb_pack.h>
+#include <fluent-bit/flb_log_event_decoder.h>
+#include <fluent-bit/flb_output.h>
+#include <fluent-bit/flb_storage.h>
 
 #include <ctype.h>
 
@@ -34,10 +37,12 @@
 #define HTTP_CONTENT_JSON       0
 #define HTTP_CONTENT_URLENCODED 1
 
-static int http_header_lookup(struct flb_http_request *request, char *key,
-                              char **val, size_t *val_len);
-static int process_pack_ng(struct flb_http *ctx, flb_sds_t tag,
-                           char *buf, size_t size, void *request,
+/* Bound each copy while allowing IPv6 zone identifiers and [address]:port. */
+#define HTTP_REMOTE_ADDR_MAX_LENGTH 128
+#define HTTP_ENRICHED_PAYLOAD_TOO_LARGE -413
+
+static int process_pack_ng(struct flb_http *ctx, flb_sds_t tag, char *buf, size_t size,
+                           const msgpack_object_kv *remote_addr,
                            struct flb_log_event_encoder *encoder);
 
 static int content_type_is_json(const char *content_type)
@@ -237,153 +242,150 @@ static flb_sds_t tag_key(struct flb_http *ctx, msgpack_object *map)
 }
 
 /* Extract the client IP address from the X-Forwarded-For header */
-static flb_sds_t get_remote_addr(struct flb_http_request *request)
+static int get_remote_addr(struct flb_http_request *request, msgpack_object_str *address)
 {
-    int ret;
-    char *ptr = NULL;
-    size_t len = 0;
-    flb_sds_t remote_addr;
+    const char *start;
+    size_t length;
 
-    ret = http_header_lookup(request,
-                             "X-Forwarded-For",
-                             &ptr, &len);
-
-    if (ret != 0) {
-        return NULL;
+    start = flb_http_request_get_header(request, "X-Forwarded-For");
+    if (!start) {
+        return 0;
     }
 
-    remote_addr = flb_sds_create_len(ptr, len);
-    if (!remote_addr) {
-        return NULL;
+    length = strcspn(start, ",");
+    while (length > 0 && isspace((unsigned char) *start)) {
+        start++;
+        length--;
+    }
+    while (length > 0 && isspace((unsigned char) start[length - 1])) {
+        length--;
     }
 
-    ptr = strchr(remote_addr, ',');
-    if (ptr) {
-        *ptr = '\0';
-        flb_sds_len_set(remote_addr, ptr - remote_addr);
+    if (length > HTTP_REMOTE_ADDR_MAX_LENGTH) {
+        return -1;
     }
-
-    /* need to trim spaces due to mk_http_header */
-    if (flb_sds_trim(remote_addr) <= 0) {
-         flb_sds_destroy(remote_addr);
-         return NULL;
-    }
-
-    return remote_addr;
+    address->ptr = start;
+    address->size = length;
+    return 0;
 }
 
-static int append_remote_addr(
-    msgpack_object *obj,
-    msgpack_unpacked *unpck,
-    msgpack_sbuffer *sbuf,
-    struct flb_http *ctx,
-    char *remote_addr)
+/* Extend the unpacked map for the encoder without repacking its values. */
+static int set_record_body(struct flb_log_event_encoder *encoder, msgpack_object *record,
+                           const msgpack_object_kv *remote_addr)
 {
+    int ret;
+    size_t i;
+    size_t count;
     msgpack_object *key;
-    msgpack_packer pck;
-    size_t off = 0;
-    size_t key_len;
-    int i;
+    msgpack_object_kv *fields;
+    msgpack_object body;
 
-    /* check if remote_addr_key already exists */
-    key_len = strlen(ctx->remote_addr_key);
-    for (i = 0; i < obj->via.map.size; i++) {
-        key = &obj->via.map.ptr[i].key;
-        if (key->type == MSGPACK_OBJECT_STR &&
-            key->via.str.size == key_len &&
-            memcmp(key->via.str.ptr, ctx->remote_addr_key, key_len) == 0) {
-            flb_plg_warn(ctx->ins, "remote_addr_key already present in record, skipping injection");
-            return -1;
+    if (!remote_addr) {
+        return flb_log_event_encoder_set_body_from_msgpack_object(encoder, record);
+    }
+
+    if (record->type != MSGPACK_OBJECT_MAP) {
+        return -1;
+    }
+
+    count = record->via.map.size;
+    for (i = 0; i < count; i++) {
+        key = &record->via.map.ptr[i].key;
+        if (key->type == MSGPACK_OBJECT_STR && key->via.str.size == remote_addr->key.via.str.size &&
+            memcmp(key->via.str.ptr, remote_addr->key.via.str.ptr, key->via.str.size) == 0) {
+            return flb_log_event_encoder_set_body_from_msgpack_object(encoder, record);
         }
     }
 
-    msgpack_sbuffer_clear(sbuf);
-    msgpack_packer_init(&pck, sbuf, msgpack_sbuffer_write);
-
-    /* create new map with +1 size */
-    msgpack_pack_map(&pck, obj->via.map.size + 1);
-
-    /* copy existing map entries */
-    for (i = 0; i < obj->via.map.size; i++) {
-        msgpack_pack_object(&pck, obj->via.map.ptr[i].key);
-        msgpack_pack_object(&pck, obj->via.map.ptr[i].val);
-    }
-
-    /* append REMOTE_ADDR entry */
-    msgpack_pack_str(&pck, key_len);
-    msgpack_pack_str_body(&pck, ctx->remote_addr_key, key_len);
-    msgpack_pack_str(&pck, strlen(remote_addr));
-    msgpack_pack_str_body(&pck, remote_addr, strlen(remote_addr));
-
-    /* unpack the new record */
-    if (msgpack_unpack_next(unpck, sbuf->data, sbuf->size, &off) != MSGPACK_UNPACK_SUCCESS) {
-        flb_plg_debug(ctx->ins, "error repacking record with remote_addr");
+    if (count == UINT32_MAX) {
         return -1;
     }
 
-    return 0;
+    fields = flb_calloc(count + 1, sizeof(*fields));
+    if (!fields) {
+        return -1;
+    }
+    if (count > 0) {
+        memcpy(fields, record->via.map.ptr, count * sizeof(*fields));
+    }
+    fields[count] = *remote_addr;
+    body = *record;
+    body.via.map.ptr = fields;
+    body.via.map.size++;
+    ret = flb_log_event_encoder_set_body_from_msgpack_object(encoder, &body);
+    flb_free(fields);
+    return ret;
 }
 
-static int process_pack_record(struct flb_http *ctx,
-                               struct flb_log_event_encoder *encoder,
-                               struct flb_time *tm,
-                               flb_sds_t tag,
-                               msgpack_object *record)
+static int ingest_record(struct flb_http *ctx, flb_sds_t tag, msgpack_object *record,
+                         const char *buffer, size_t size)
 {
     int ret;
+    flb_sds_t record_tag;
 
-    ret = flb_log_event_encoder_begin_record(encoder);
-    if (ret != FLB_EVENT_ENCODER_SUCCESS) {
-        return -1;
+    record_tag = tag_key(ctx, record);
+    if (record_tag) {
+        tag = record_tag;
     }
 
-    ret = flb_log_event_encoder_set_timestamp(encoder, tm);
-    if (ret != FLB_EVENT_ENCODER_SUCCESS) {
-        return -1;
+    ret = http_ingest_logs(ctx, tag, tag ? flb_sds_len(tag) : 0, buffer, size);
+    flb_sds_destroy(record_tag);
+    return ret;
+}
+
+static int has_filesystem_output_limit(struct flb_input_instance *ins)
+{
+    struct mk_list *head;
+    struct flb_output_instance *output;
+
+    if (ins->storage_type == FLB_STORAGE_FS) {
+        mk_list_foreach(head, &ins->config->outputs) {
+            output = mk_list_entry(head, struct flb_output_instance, _head);
+            if (output->total_limit_size != SIZE_MAX) {
+                return FLB_TRUE;
+            }
+        }
     }
 
-    ret = flb_log_event_encoder_set_body_from_msgpack_object(
-            encoder,
-            record);
-    if (ret != FLB_EVENT_ENCODER_SUCCESS) {
-        return -1;
+    return FLB_FALSE;
+}
+
+static int ingest_enriched_batch(struct flb_http *ctx, flb_sds_t tag, msgpack_sbuffer *batch)
+{
+    int ret;
+    struct flb_log_event_decoder decoder;
+    struct flb_log_event event;
+
+    if (!ctx->tag_key && !ctx->ins->rate_gate_enabled && ctx->ins->mem_buf_limit == 0 &&
+        (!http_uses_worker_ingress_queue(ctx) || ctx->ins->ingress_queue_byte_limit == 0 ||
+         batch->size <= ctx->ins->ingress_queue_byte_limit) &&
+        !has_filesystem_output_limit(ctx->ins)) {
+        return http_ingest_logs(ctx, tag, tag ? flb_sds_len(tag) : 0, batch->data, batch->size);
     }
 
-    ret = flb_log_event_encoder_commit_record(encoder);
-
-    if (ret != FLB_EVENT_ENCODER_SUCCESS) {
-        return -1;
+    /* Keep per-record routing and the granularity of configured input limits. */
+    ret = flb_log_event_decoder_init(&decoder, batch->data, batch->size);
+    if (ret == FLB_EVENT_DECODER_SUCCESS) {
+        while (decoder.offset < batch->size) {
+            ret = flb_log_event_decoder_next(&decoder, &event);
+            if (ret != FLB_EVENT_DECODER_SUCCESS) {
+                ret = -1;
+                break;
+            }
+            ret = ingest_record(ctx, tag, event.body, decoder.record_base, decoder.record_length);
+            if (ret != 0) {
+                break;
+            }
+        }
     }
-
-    if (tag) {
-        ret = http_ingest_logs(ctx,
-                               tag,
-                               flb_sds_len(tag),
-                               encoder->output_buffer,
-                               encoder->output_length);
-    }
-    else {
-        /* use default plugin Tag (it internal name, e.g: http.0 */
-        ret = http_ingest_logs(ctx, NULL, 0,
-                               encoder->output_buffer,
-                               encoder->output_length);
-    }
-
-    if (ret == FLB_INPUT_INGRESS_BUSY) {
-        return FLB_INPUT_INGRESS_BUSY;
-    }
-
-    if (ret != FLB_EVENT_ENCODER_SUCCESS) {
-        return -1;
-    }
-
-    return 0;
+    flb_log_event_decoder_destroy(&decoder);
+    return ret;
 }
 
 static ssize_t parse_payload_urlencoded(struct flb_http *ctx,
                                         struct flb_log_event_encoder *encoder,
                                         flb_sds_t tag,
-                                        char *payload, size_t size, void *request)
+                                        char *payload, const msgpack_object_kv *remote_addr)
 {
     int i;
     int idx = 0;
@@ -478,7 +480,7 @@ static ssize_t parse_payload_urlencoded(struct flb_http *ctx,
         msgpack_pack_str_body(&pck, vals[i], flb_sds_len(vals[i]));
     }
 
-    ret = process_pack_ng(ctx, tag, sbuf.data, sbuf.size, request, encoder);
+    ret = process_pack_ng(ctx, tag, sbuf.data, sbuf.size, remote_addr, encoder);
 
 decode_error:
     /* only the first 'idx' entries were populated */
@@ -498,25 +500,6 @@ keys_calloc_error:
 split_error:
     msgpack_sbuffer_destroy(&sbuf);
     return ret;
-}
-
-static int http_header_lookup(struct flb_http_request *request, char *key,
-                              char **val, size_t *val_len)
-{
-    char *value;
-
-    if (request == NULL || key == NULL) {
-        return -1;
-    }
-
-    value = flb_http_request_get_header(request, key);
-    if (!value) {
-        return -1;
-    }
-
-    *val = value;
-    *val_len = strlen(value);
-    return 0;
 }
 
 /* New gen HTTP server */
@@ -592,191 +575,94 @@ static int send_response_ng(struct flb_http_response *response,
     return 0;
 }
 
-static int process_pack_ng(struct flb_http *ctx, flb_sds_t tag, char *buf,
-                           size_t size, void *request,
+static int process_pack_ng(struct flb_http *ctx, flb_sds_t tag, char *buf, size_t size,
+                           const msgpack_object_kv *remote_addr,
                            struct flb_log_event_encoder *encoder)
 {
-    int ret;
+    int ret = 0;
     size_t off = 0;
+    size_t i;
+    size_t count;
+    size_t limit;
     msgpack_unpacked result;
+    msgpack_object *records;
+    msgpack_sbuffer batch;
     struct flb_time tm;
-    int i = 0;
-    msgpack_object *obj;
-    msgpack_object record;
-    flb_sds_t tag_from_record = NULL;
-
-    flb_sds_t remote_addr = NULL;
-    msgpack_unpacked appended_result;
-    msgpack_sbuffer appended_sbuf;
-    int appended_initialized = 0;
 
     flb_time_get(&tm);
-
-    if (ctx->add_remote_addr == FLB_TRUE && ctx->remote_addr_key != NULL) {
-        remote_addr = get_remote_addr((struct flb_http_request *) request);
+    limit = flb_http_server_get_buffer_max_size(&ctx->http_server);
+    /* The encoded events also include a timestamp and metadata per record. */
+    if (remote_addr && size > limit) {
+        return HTTP_ENRICHED_PAYLOAD_TOO_LARGE;
     }
-
+    msgpack_sbuffer_init(&batch);
     msgpack_unpacked_init(&result);
-    while (msgpack_unpack_next(&result, buf, size, &off) == MSGPACK_UNPACK_SUCCESS) {
-        if (result.data.type == MSGPACK_OBJECT_MAP) {
-            obj = &result.data;
-            if (remote_addr != NULL && flb_sds_len(remote_addr) > 0) {
-                if (!appended_initialized) {
-                    /* doing this only once, since it can be cleared and reused */
-                    msgpack_sbuffer_init(&appended_sbuf);
-                    appended_initialized = 1;
-                }
-                else if (appended_result.zone != NULL) {
-                        msgpack_unpacked_destroy(&appended_result);
-                }
 
-                /* if we fail to append, we just continue with the original object */
-                msgpack_unpacked_init(&appended_result);
-                if (append_remote_addr(obj, &appended_result, &appended_sbuf, ctx, remote_addr) == 0) {
-                    obj = &appended_result.data;
-                }
-            }
-
-            tag_from_record = NULL;
-
-            if (ctx->tag_key) {
-                tag_from_record = tag_key(ctx, obj);
-            }
-
-            if (tag_from_record) {
-                ret = process_pack_record(ctx, encoder, &tm, tag_from_record, obj);
-                flb_sds_destroy(tag_from_record);
-            }
-            else if (tag) {
-                ret = process_pack_record(ctx, encoder, &tm, tag, obj);
-            }
-            else {
-                ret = process_pack_record(ctx, encoder, &tm, NULL, obj);
-            }
-
-            if (ret == FLB_INPUT_INGRESS_BUSY) {
-                flb_log_event_encoder_reset(encoder);
-                goto ingress_busy;
-            }
-
-            if (ret != 0) {
-                goto log_event_error;
-            }
-
-            flb_log_event_encoder_reset(encoder);
-        }
-        else if (result.data.type == MSGPACK_OBJECT_ARRAY) {
-            obj = &result.data;
-            for (i = 0; i < obj->via.array.size; i++)
-            {
-                record = obj->via.array.ptr[i];
-                if (record.type == MSGPACK_OBJECT_MAP &&
-                    remote_addr != NULL && flb_sds_len(remote_addr) > 0) {
-                    if (!appended_initialized) {
-                        /* doing this only once, since it can be cleared and reused */
-                        msgpack_sbuffer_init(&appended_sbuf);
-                        appended_initialized = 1;
-                    }
-                    else if (appended_result.zone != NULL) {
-                        msgpack_unpacked_destroy(&appended_result);
-                    }
-
-                    /* if we fail to append, we just continue with the original object */
-                    msgpack_unpacked_init(&appended_result);
-                    if (append_remote_addr(&record, &appended_result, &appended_sbuf, ctx, remote_addr) == 0) {
-                        record = appended_result.data;
-                    }
-                }
-
-                tag_from_record = NULL;
-                if (ctx->tag_key) {
-                    tag_from_record = tag_key(ctx, &record);
-                }
-
-                if (tag_from_record) {
-                    ret = process_pack_record(ctx, encoder, &tm, tag_from_record, &record);
-                    flb_sds_destroy(tag_from_record);
-                }
-                else if (tag) {
-                    ret = process_pack_record(ctx, encoder, &tm, tag, &record);
-                }
-                else {
-                    ret = process_pack_record(ctx, encoder, &tm, NULL, &record);
-                }
-
-                if (ret == FLB_INPUT_INGRESS_BUSY) {
-                    flb_log_event_encoder_reset(encoder);
-                    goto ingress_busy;
-                }
-
-                if (ret != 0) {
-                    goto log_event_error;
-                }
-
-                /* TODO : Optimize this
-                 *
-                 * This is wasteful, considering that we are emitting a series
-                 * of records we should start and commit each one and then
-                 * emit them all at once after the loop.
-                 */
-
-                flb_log_event_encoder_reset(encoder);
-            }
-
+    while (off < size) {
+        if (msgpack_unpack_next(&result, buf, size, &off) != MSGPACK_UNPACK_SUCCESS) {
+            ret = -1;
             break;
         }
-        else {
-            flb_plg_error(ctx->ins, "skip record from invalid type: %i",
-                         result.data.type);
 
-            msgpack_unpacked_destroy(&result);
-            if (remote_addr != NULL) {
-                flb_sds_destroy(remote_addr);
+        if (result.data.type == MSGPACK_OBJECT_MAP) {
+            records = &result.data;
+            count = 1;
+        }
+        else if (result.data.type == MSGPACK_OBJECT_ARRAY) {
+            records = result.data.via.array.ptr;
+            count = result.data.via.array.size;
+        }
+        else {
+            flb_plg_error(ctx->ins, "skip record from invalid type: %i", result.data.type);
+            ret = -1;
+            break;
+        }
+
+        for (i = 0; i < count; i++) {
+            /* Every enriched record carries the key, including on collision. */
+            if (remote_addr && remote_addr->key.via.str.size > limit - batch.size) {
+                ret = HTTP_ENRICHED_PAYLOAD_TOO_LARGE;
+                break;
+            }
+            if (flb_log_event_encoder_begin_record(encoder) != FLB_EVENT_ENCODER_SUCCESS ||
+                flb_log_event_encoder_set_timestamp(encoder, &tm) != FLB_EVENT_ENCODER_SUCCESS ||
+                set_record_body(encoder, &records[i], remote_addr) != FLB_EVENT_ENCODER_SUCCESS ||
+                flb_log_event_encoder_commit_record(encoder) != FLB_EVENT_ENCODER_SUCCESS) {
+                ret = -1;
+                break;
             }
 
-            return -1;
+            if (!remote_addr) {
+                ret = ingest_record(ctx, tag, &records[i], encoder->output_buffer,
+                                    encoder->output_length);
+            }
+            else if (encoder->output_length > limit - batch.size) {
+                ret = HTTP_ENRICHED_PAYLOAD_TOO_LARGE;
+            }
+            else {
+                ret = msgpack_sbuffer_write(&batch, encoder->output_buffer, encoder->output_length);
+            }
+            if (ret != 0) {
+                break;
+            }
+            flb_log_event_encoder_reset(encoder);
+        }
+        if (ret != 0 || result.data.type == MSGPACK_OBJECT_ARRAY) {
+            break;
         }
     }
-
     msgpack_unpacked_destroy(&result);
-    if (appended_initialized) {
-        msgpack_unpacked_destroy(&appended_result);
-        msgpack_sbuffer_destroy(&appended_sbuf);
-    }
-    if (remote_addr != NULL) {
-        flb_sds_destroy(remote_addr);
-    }
 
-    return 0;
-
-ingress_busy:
-    msgpack_unpacked_destroy(&result);
-    if (appended_initialized) {
-        msgpack_unpacked_destroy(&appended_result);
-        msgpack_sbuffer_destroy(&appended_sbuf);
+    if (ret == 0 && batch.size > 0) {
+        ret = ingest_enriched_batch(ctx, tag, &batch);
     }
-    if (remote_addr != NULL) {
-        flb_sds_destroy(remote_addr);
-    }
-
-    return FLB_INPUT_INGRESS_BUSY;
-
-log_event_error:
-    flb_plg_error(ctx->ins, "Error encoding record : %d", ret);
-    msgpack_unpacked_destroy(&result);
-    if (appended_initialized) {
-        msgpack_unpacked_destroy(&appended_result);
-        msgpack_sbuffer_destroy(&appended_sbuf);
-    }
-    if (remote_addr != NULL) {
-        flb_sds_destroy(remote_addr);
-    }
-
-    return -1;
+    msgpack_sbuffer_destroy(&batch);
+    return ret;
 }
 
 static ssize_t parse_payload_json_ng(flb_sds_t tag,
                                      struct flb_http_request *request,
+                                     const msgpack_object_kv *remote_addr,
                                      struct flb_log_event_encoder *encoder)
 {
     int ret;
@@ -816,7 +702,7 @@ static ssize_t parse_payload_json_ng(flb_sds_t tag,
     }
 
     /* Process the packaged JSON and return the last byte used */
-    ret = process_pack_ng(ctx, tag, pack, out_size, request, encoder);
+    ret = process_pack_ng(ctx, tag, pack, out_size, remote_addr, encoder);
     flb_free(pack);
 
     return ret;
@@ -828,7 +714,9 @@ static int process_payload_ng(flb_sds_t tag,
 {
     int type = -1;
     int ret;
-    cfl_sds_t payload;
+    msgpack_object_kv address = {0};
+    const msgpack_object_kv *remote_addr = NULL;
+    size_t key_len;
     struct flb_log_event_encoder encoder;
     struct flb_http *ctx;
 
@@ -858,6 +746,24 @@ static int process_payload_ng(flb_sds_t tag,
         return -1;
     }
 
+    if (ctx->add_remote_addr && ctx->remote_addr_key) {
+        if (get_remote_addr(request, &address.val.via.str) != 0) {
+            *error_message = "error: first X-Forwarded-For address is too long\n";
+            return -1;
+        }
+        if (address.val.via.str.size > 0) {
+            key_len = strlen(ctx->remote_addr_key);
+            if (key_len > UINT32_MAX) {
+                return HTTP_ENRICHED_PAYLOAD_TOO_LARGE;
+            }
+            address.key.type = MSGPACK_OBJECT_STR;
+            address.key.via.str.ptr = ctx->remote_addr_key;
+            address.key.via.str.size = key_len;
+            address.val.type = MSGPACK_OBJECT_STR;
+            remote_addr = &address;
+        }
+    }
+
     ret = flb_log_event_encoder_init(&encoder, FLB_LOG_EVENT_FORMAT_DEFAULT);
     if (ret != FLB_EVENT_ENCODER_SUCCESS) {
         flb_plg_error(ctx->ins, "error initializing event encoder : %d", ret);
@@ -865,20 +771,10 @@ static int process_payload_ng(flb_sds_t tag,
     }
 
     if (type == HTTP_CONTENT_JSON) {
-        ret = parse_payload_json_ng(tag, request, &encoder);
-    }
-    else if (type == HTTP_CONTENT_URLENCODED) {
-        payload = (char *) request->body;
-        if (payload) {
-            ret = parse_payload_urlencoded(ctx, &encoder, tag, payload,
-                                           cfl_sds_len(payload), request);
-        }
-        else {
-            ret = 0;
-        }
+        ret = parse_payload_json_ng(tag, request, remote_addr, &encoder);
     }
     else {
-        ret = 0;
+        ret = parse_payload_urlencoded(ctx, &encoder, tag, request->body, remote_addr);
     }
 
     flb_log_event_encoder_destroy(&encoder);
@@ -1021,6 +917,9 @@ int http_prot_handle_ng(struct flb_http_request *request,
 
     if (ret == 0) {
         send_response_ng(response, ctx->successful_response_code, NULL);
+    }
+    else if (ret == HTTP_ENRICHED_PAYLOAD_TOO_LARGE) {
+        send_response_ng(response, 413, "error: enriched records exceed http_server.buffer_max_size\n");
     }
     else if (ret == FLB_INPUT_INGRESS_BUSY) {
         send_response_ng(response, 503, "error: deferred ingress queue is full\n");
