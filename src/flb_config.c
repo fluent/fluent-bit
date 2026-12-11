@@ -709,11 +709,6 @@ void flb_config_exit(struct flb_config *config)
         flb_free(config->workdir);
     }
 
-    /* Destroy any DSO context */
-    if (config->dso_plugins) {
-        flb_plugin_destroy(config->dso_plugins);
-    }
-
     /* Workers */
     flb_worker_exit(config);
 
@@ -788,6 +783,11 @@ void flb_config_exit(struct flb_config *config)
     }
 
     flb_plugins_unregister(config);
+
+    /* Descriptor destruction callbacks may reside in the shared objects. */
+    if (config->dso_plugins) {
+        flb_plugin_destroy(config->dso_plugins);
+    }
 
     if (config->cf_main) {
         flb_cf_destroy(config->cf_main);
