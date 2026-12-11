@@ -223,6 +223,33 @@ static void cb_check_id_key(void *ctx, int ffd,
     flb_free(res_data);
 }
 
+static void cb_check_id_key_not_reused(void *ctx, int ffd,
+                                       int res_ret, void *res_data,
+                                       size_t res_size, void *data)
+{
+    int occurrences = 0;
+    char *p = res_data;
+    char *record = "\"_id\":\"some string\""; // see data/es/json_es.h
+
+    while ((p = strstr(p, record)) != NULL) {
+        occurrences++;
+        p += strlen(record);
+    }
+
+    TEST_CHECK(occurrences == 1);
+    TEST_CHECK(strstr(res_data, "\"key_0\":2") != NULL);
+    flb_free(res_data);
+}
+
+static void cb_check_id_key_index_formatted(void *ctx, int ffd,
+                                            int res_ret, void *res_data,
+                                            size_t res_size, void *data)
+{
+    TEST_CHECK(strstr(res_data, "\"_id\":\"some string\"") != NULL);
+    TEST_CHECK(strstr(res_data, "%Y") == NULL);
+    flb_free(res_data);
+}
+
 static void cb_check_empty_bulk(void *ctx, int ffd,
                                 int res_ret, void *res_data, size_t res_size,
                                 void *data)
@@ -710,6 +737,99 @@ void flb_test_id_key()
     /* Enable test mode */
     ret = flb_output_set_test(ctx, out_ffd, "formatter",
                               cb_check_id_key,
+                              NULL, NULL);
+
+    /* Start */
+    ret = flb_start(ctx);
+    TEST_CHECK(ret == 0);
+
+    /* Ingest data sample */
+    flb_lib_push(ctx, in_ffd, (char *) JSON_ES, size);
+
+    sleep(2);
+    flb_stop(ctx);
+    flb_destroy(ctx);
+}
+
+/* https://github.com/fluent/fluent-bit/issues/12986 */
+void flb_test_id_key_not_reused()
+{
+    int ret;
+    int size = sizeof(JSON_ES) - 1;
+    int size_no_id = sizeof(JSON_ES_NO_ID) - 1;
+    flb_ctx_t *ctx;
+    int in_ffd;
+    int out_ffd;
+
+    /* Create context, flush every second (some checks omitted here) */
+    ctx = flb_create();
+    flb_service_set(ctx, "flush", "1", "grace", "1", NULL);
+
+    /* Lib input mode */
+    in_ffd = flb_input(ctx, (char *) "lib", NULL);
+    flb_input_set(ctx, in_ffd, "tag", "test", NULL);
+
+    /* Elasticsearch output */
+    out_ffd = flb_output(ctx, (char *) "es", NULL);
+    flb_output_set(ctx, out_ffd,
+                   "match", "test",
+                   NULL);
+
+    /* Override defaults of index and type */
+    flb_output_set(ctx, out_ffd,
+                   "id_key", "key_2",
+                   NULL);
+
+    /* Enable test mode */
+    ret = flb_output_set_test(ctx, out_ffd, "formatter",
+                              cb_check_id_key_not_reused,
+                              NULL, NULL);
+
+    /* Start */
+    ret = flb_start(ctx);
+    TEST_CHECK(ret == 0);
+
+    /* Ingest data samples */
+    flb_lib_push(ctx, in_ffd, (char *) JSON_ES, size);
+    flb_lib_push(ctx, in_ffd, (char *) JSON_ES_NO_ID, size_no_id);
+
+    sleep(2);
+    flb_stop(ctx);
+    flb_destroy(ctx);
+}
+
+/* https://github.com/fluent/fluent-bit/issues/12986 */
+void flb_test_id_key_index_formatted()
+{
+    int ret;
+    int size = sizeof(JSON_ES) - 1;
+    flb_ctx_t *ctx;
+    int in_ffd;
+    int out_ffd;
+
+    /* Create context, flush every second (some checks omitted here) */
+    ctx = flb_create();
+    flb_service_set(ctx, "flush", "1", "grace", "1", NULL);
+
+    /* Lib input mode */
+    in_ffd = flb_input(ctx, (char *) "lib", NULL);
+    flb_input_set(ctx, in_ffd, "tag", "test", NULL);
+
+    /* Elasticsearch output */
+    out_ffd = flb_output(ctx, (char *) "es", NULL);
+    flb_output_set(ctx, out_ffd,
+                   "match", "test",
+                   NULL);
+
+    /* Override defaults of index and type */
+    flb_output_set(ctx, out_ffd,
+                   "index", "test-%Y",
+                   "id_key", "key_2",
+                   NULL);
+
+    /* Enable test mode */
+    ret = flb_output_set_test(ctx, out_ffd, "formatter",
+                              cb_check_id_key_index_formatted,
                               NULL, NULL);
 
     /* Start */
@@ -1610,6 +1730,8 @@ TEST_LIST = {
     {"tag_key"               , flb_test_tag_key },
     {"replace_dots"          , flb_test_replace_dots },
     {"id_key"                , flb_test_id_key },
+    {"id_key_not_reused"     , flb_test_id_key_not_reused },
+    {"id_key_index_formatted", flb_test_id_key_index_formatted },
     {"http_api_key"          , flb_test_http_api_key },
     {"logstash_prefix_separator" , flb_test_logstash_prefix_separator },
     {"response_success"      , flb_test_response_success },
