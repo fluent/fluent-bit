@@ -1297,13 +1297,10 @@ static void pack_format_line_value(flb_sds_t *buf, msgpack_object *val)
     }
     else if (val->type == MSGPACK_OBJECT_FLOAT32 ||
              val->type == MSGPACK_OBJECT_FLOAT64) {
-        if (val->via.f64 == (double)(long long int) val->via.f64) {
-            len = snprintf(temp, sizeof(temp)-1, "%.1f", val->via.f64);
+        len = flb_pack_double_to_str(val->via.f64, temp, sizeof(temp));
+        if (len > 0) {
+            safe_sds_cat(buf, temp, len);
         }
-        else {
-            len = snprintf(temp, sizeof(temp)-1, "%.16g", val->via.f64);
-        }
-        safe_sds_cat(buf, temp, len);
     }
     else if (val->type == MSGPACK_OBJECT_ARRAY) {
         safe_sds_cat(buf, "\"[", 2);
