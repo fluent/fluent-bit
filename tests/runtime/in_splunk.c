@@ -30,6 +30,7 @@
 #include "../../plugins/in_splunk/splunk_prot.h"
 
 #define JSON_CONTENT_TYPE "application/json"
+#define SPLUNK_TEST_TOKEN "runtime-test-token"
 
 struct in_splunk_client_ctx {
     struct flb_upstream      *u;
@@ -1009,6 +1010,206 @@ void flb_test_splunk_xff_extract()
     test_ctx_destroy(ctx);
 }
 
+/* Send one request on its own connection and check the response */
+static void splunk_check_request(struct test_ctx *ctx, int port, int method,
+                                 char *uri, char *auth, char *encoding,
+                                 void *body, size_t body_len,
+                                 int expected_status, char *expected_payload)
+{
+    struct flb_connection *u_conn;
+    struct flb_http_client *c;
+    size_t b_sent;
+    int ret;
+
+    u_conn = flb_upstream_conn_get(ctx->httpc->u);
+    if (!TEST_CHECK(u_conn != NULL)) {
+        TEST_MSG("could not connect to port %d", port);
+        return;
+    }
+
+    c = flb_http_client(u_conn, method, uri, body, body_len,
+                        "127.0.0.1", port, NULL, 0);
+    if (!TEST_CHECK(c != NULL)) {
+        TEST_MSG("splunk_client failed");
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_http_add_header(c, FLB_HTTP_HEADER_CONTENT_TYPE,
+                              strlen(FLB_HTTP_HEADER_CONTENT_TYPE),
+                              JSON_CONTENT_TYPE, strlen(JSON_CONTENT_TYPE));
+    TEST_CHECK(ret == 0);
+    ret = flb_http_add_header(c, "Content-Encoding", 16, encoding, strlen(encoding));
+    TEST_CHECK(ret == 0);
+    if (auth != NULL) {
+        ret = flb_http_add_header(c, FLB_HTTP_HEADER_AUTH, strlen(FLB_HTTP_HEADER_AUTH),
+                                  auth, strlen(auth));
+        TEST_CHECK(ret == 0);
+    }
+
+    ret = flb_http_do(c, &b_sent);
+    if (!TEST_CHECK(ret == 0)) {
+        TEST_MSG("ret error. ret=%d\n", ret);
+    }
+    else if (!TEST_CHECK(c->resp.status == expected_status)) {
+        TEST_MSG("%s %s auth='%s' encoding=%s: expect: %d, got: %d\n",
+                 method == FLB_HTTP_POST ? "POST" : "PUT", uri,
+                 auth != NULL ? auth : "", encoding,
+                 expected_status, c->resp.status);
+    }
+    else if (expected_payload != NULL) {
+        if (!TEST_CHECK(c->resp.payload != NULL &&
+                        strstr(c->resp.payload, expected_payload) != NULL)) {
+            TEST_MSG("%s: expected '%s' in the response body", uri, expected_payload);
+        }
+    }
+
+    flb_http_client_destroy(c);
+    flb_upstream_conn_release(u_conn);
+}
+
+static struct test_ctx *splunk_token_ctx_create(struct flb_lib_out_cb *cb_data, int port)
+{
+    struct test_ctx *ctx;
+    char sport[16];
+    int ret;
+
+    snprintf(sport, 16, "%d", port);
+
+    clear_output_num();
+
+    ctx = test_ctx_create(cb_data);
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("test_ctx_create failed");
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                        "port", sport,
+                        "splunk_token", SPLUNK_TEST_TOKEN,
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "match", "*",
+                         "format", "json",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(ctx->flb);
+    TEST_CHECK(ret == 0);
+
+    ctx->httpc = splunk_client_ctx_create(port);
+    TEST_CHECK(ctx->httpc != NULL);
+
+    return ctx;
+}
+
+/*
+ * A request that carries an encoded body is answered from its Authorization
+ * header: the status must not depend on whether the body can be decoded.
+ */
+void flb_test_splunk_collector_token_before_decoding()
+{
+    struct flb_lib_out_cb cb_data;
+    struct test_ctx *ctx;
+    int port = 8821;
+    int i;
+    int num;
+    int ret;
+    char *uri = "/services/collector";
+    char *buf = "{\"event\": \"Pony 1 has left the barn\"}";
+    char *invalid = "this body is not encoded";
+    char *encodings[] = {"gzip", "zstd", "snappy"};
+    void *gz_data;
+    size_t gz_size;
+
+    cb_data.cb = cb_check_result_json;
+    cb_data.data = "\"event\":";
+
+    ctx = splunk_token_ctx_create(&cb_data, port);
+
+    ret = flb_gzip_compress((void *) buf, strlen(buf), &gz_data, &gz_size);
+    TEST_CHECK(ret != -1);
+
+    for (i = 0; i < 3; i++) {
+        splunk_check_request(ctx, port, FLB_HTTP_POST, uri, NULL, encodings[i],
+                             invalid, strlen(invalid), 401, "\"code\":2");
+        splunk_check_request(ctx, port, FLB_HTTP_POST, uri, "Basic dXNlcjpwYXNz", encodings[i],
+                             invalid, strlen(invalid), 401, "\"code\":3");
+        splunk_check_request(ctx, port, FLB_HTTP_POST, uri, "Splunk other-token", encodings[i],
+                             invalid, strlen(invalid), 403, "\"code\":4");
+    }
+
+    /* A body that decodes is rejected the same way and is not ingested */
+    splunk_check_request(ctx, port, FLB_HTTP_POST, uri, NULL, "gzip",
+                         gz_data, gz_size, 401, "\"code\":2");
+    splunk_check_request(ctx, port, FLB_HTTP_POST, uri, "Splunk other-token", "gzip",
+                         gz_data, gz_size, 403, "\"code\":4");
+
+    flb_time_msleep(1500);
+
+    num = get_output_num();
+    if (!TEST_CHECK(num == 0)) {
+        TEST_MSG("rejected requests were ingested: %d", num);
+    }
+
+    /* The configured token reaches the decoder */
+    splunk_check_request(ctx, port, FLB_HTTP_POST, uri, "Splunk " SPLUNK_TEST_TOKEN, "zstd",
+                         invalid, strlen(invalid), 400, NULL);
+    splunk_check_request(ctx, port, FLB_HTTP_POST, uri, "Splunk " SPLUNK_TEST_TOKEN, "gzip",
+                         gz_data, gz_size, 200, "\"code\":0");
+
+    flb_time_msleep(1500);
+
+    num = get_output_num();
+    if (!TEST_CHECK(num > 0)) {
+        TEST_MSG("no outputs");
+    }
+
+    flb_free(gz_data);
+    flb_upstream_conn_release(ctx->httpc->u_conn);
+    test_ctx_destroy(ctx);
+}
+
+/* Method, endpoint and raw Content-Type are checked from the headers as well */
+void flb_test_splunk_collector_headers_before_decoding()
+{
+    struct flb_lib_out_cb cb_data;
+    struct test_ctx *ctx;
+    int port = 8822;
+    int num;
+    char *auth = "Splunk " SPLUNK_TEST_TOKEN;
+    char *invalid = "this body is not encoded";
+
+    cb_data.cb = cb_check_result_json;
+    cb_data.data = "\"event\":";
+
+    ctx = splunk_token_ctx_create(&cb_data, port);
+
+    splunk_check_request(ctx, port, FLB_HTTP_PUT, "/services/collector", auth, "gzip",
+                         invalid, strlen(invalid), 400, "error: invalid HTTP method");
+    splunk_check_request(ctx, port, FLB_HTTP_POST, "/services/unknown", auth, "gzip",
+                         invalid, strlen(invalid), 400, "error: invalid HTTP endpoint");
+    splunk_check_request(ctx, port, FLB_HTTP_POST, "/services/unknown", auth, "zstd",
+                         invalid, strlen(invalid), 400, "error: invalid HTTP endpoint");
+
+    /* Credentials are still checked first */
+    splunk_check_request(ctx, port, FLB_HTTP_PUT, "/services/collector", NULL, "gzip",
+                         invalid, strlen(invalid), 401, "\"code\":2");
+    splunk_check_request(ctx, port, FLB_HTTP_POST, "/services/unknown", "Splunk other-token",
+                         "gzip", invalid, strlen(invalid), 403, "\"code\":4");
+
+    flb_time_msleep(1500);
+
+    num = get_output_num();
+    if (!TEST_CHECK(num == 0)) {
+        TEST_MSG("rejected requests were ingested: %d", num);
+    }
+
+    flb_upstream_conn_release(ctx->httpc->u_conn);
+    test_ctx_destroy(ctx);
+}
+
 TEST_LIST = {
     {"health", flb_test_splunk_health},
     {"collector", flb_test_splunk_collector},
@@ -1024,5 +1225,7 @@ TEST_LIST = {
     {"collector_event_with_auth_key", flb_test_splunk_collector_event_hec_token_key},
     {"collector_raw_with_auth_key", flb_test_splunk_collector_raw_hec_token_key},
     {"collector_xff_extract", flb_test_splunk_xff_extract},
+    {"collector_token_before_decoding", flb_test_splunk_collector_token_before_decoding},
+    {"collector_headers_before_decoding", flb_test_splunk_collector_headers_before_decoding},
     {NULL, NULL}
 };
