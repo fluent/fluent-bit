@@ -637,6 +637,7 @@ int pack_metric_metadata(struct cmt_prometheus_remote_write_context *context,
         metadata_entry->data.type = PROMETHEUS__METRIC_METADATA__METRIC_TYPE__HISTOGRAM;
     }
     else {
+        free(metadata_entry);
         return CMT_ENCODE_PROMETHEUS_REMOTE_WRITE_UNEXPECTED_METRIC_TYPE;
     }
 
@@ -648,6 +649,7 @@ int pack_metric_metadata(struct cmt_prometheus_remote_write_context *context,
     }
 
     if (metadata_entry->data.metric_family_name == NULL) {
+        free(metadata_entry);
         return CMT_ENCODE_PROMETHEUS_REMOTE_WRITE_ALLOCATION_ERROR;
     }
 
@@ -659,6 +661,8 @@ int pack_metric_metadata(struct cmt_prometheus_remote_write_context *context,
     }
 
     if (metadata_entry->data.help == NULL) {
+        cfl_sds_destroy(metadata_entry->data.metric_family_name);
+        free(metadata_entry);
         return CMT_ENCODE_PROMETHEUS_REMOTE_WRITE_ALLOCATION_ERROR;
     }
 
@@ -670,6 +674,9 @@ int pack_metric_metadata(struct cmt_prometheus_remote_write_context *context,
     }
 
     if (metadata_entry->data.unit == NULL) {
+        cfl_sds_destroy(metadata_entry->data.help);
+        cfl_sds_destroy(metadata_entry->data.metric_family_name);
+        free(metadata_entry);
         return CMT_ENCODE_PROMETHEUS_REMOTE_WRITE_ALLOCATION_ERROR;
     }
 
