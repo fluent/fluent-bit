@@ -636,13 +636,13 @@ struct flb_elasticsearch *flb_es_conf_create(struct flb_output_instance *ins,
         flb_output_upstream_set(ctx->u, ins);
     }
 
-    /* Set manual Index and Type */
+    /* The output instance owns the URI fields for the lifetime of this context. */
     if (f_index) {
-        ctx->index = flb_strdup(f_index->value); /* FIXME */
+        ctx->index = f_index->value;
     }
 
     if (f_type) {
-        ctx->type = flb_strdup(f_type->value); /* FIXME */
+        ctx->type = f_type->value;
     }
 
     /* HTTP Payload (response) maximum buffer size (0 == unlimited) */
@@ -730,8 +730,10 @@ struct flb_elasticsearch *flb_es_conf_create(struct flb_output_instance *ins,
 #ifdef FLB_HAVE_AWS
     /* AWS Auth Unsigned Headers */
     ctx->aws_unsigned_headers = flb_malloc(sizeof(struct mk_list));
-    if (ret != 0) {
+    if (!ctx->aws_unsigned_headers) {
+        flb_errno();
         flb_es_conf_destroy(ctx);
+        return NULL;
     }
     flb_slist_create(ctx->aws_unsigned_headers);
     ret = flb_slist_add(ctx->aws_unsigned_headers, "Content-Length");
