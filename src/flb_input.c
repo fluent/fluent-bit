@@ -1510,7 +1510,7 @@ int flb_input_net_property_check(struct flb_input_instance *ins,
      * Validate 'net.*' properties: if the plugin use the Downstream interface,
      * it might receive some networking settings.
      */
-    if (mk_list_size(&ins->net_properties) > 0) {
+    if (mk_list_is_empty(&ins->net_properties) != 0) {
         ret = flb_config_map_properties_check(ins->p->name,
                                               &ins->net_properties,
                                               ins->net_config_map);
@@ -1602,7 +1602,7 @@ int flb_input_oauth2_jwt_property_check(struct flb_input_instance *ins,
      * Validate 'oauth2*' properties: if the plugin uses OAuth2 JWT,
      * it might receive OAuth2 JWT settings.
      */
-    if (mk_list_size(&ins->oauth2_jwt_properties) > 0) {
+    if (mk_list_is_empty(&ins->oauth2_jwt_properties) != 0) {
         ret = flb_config_map_properties_check(ins->p->name,
                                               &ins->oauth2_jwt_properties,
                                               ins->oauth2_jwt_config_map);
@@ -1635,7 +1635,7 @@ static int flb_input_http_server_property_check(struct flb_input_instance *ins,
         }
     }
 
-    if (mk_list_size(&ins->http_server_properties) > 0) {
+    if (mk_list_is_empty(&ins->http_server_properties) != 0) {
         ret = flb_config_map_properties_check(ins->p->name,
                                               &ins->http_server_properties,
                                               ins->http_server_config_map);
@@ -1958,14 +1958,14 @@ int flb_input_instance_init(struct flb_input_instance *ins,
      * Validate 'oauth2*' properties: if the plugin uses OAuth2 JWT,
      * it might receive OAuth2 JWT settings.
      */
-    if (mk_list_size(&ins->oauth2_jwt_properties) > 0) {
+    if (mk_list_is_empty(&ins->oauth2_jwt_properties) != 0) {
         if (flb_input_oauth2_jwt_property_check(ins, config) == -1) {
             return -1;
         }
     }
 
     if ((p->flags & FLB_INPUT_HTTP_SERVER) != 0 ||
-        mk_list_size(&ins->http_server_properties) > 0) {
+        mk_list_is_empty(&ins->http_server_properties) != 0) {
         if (flb_input_http_server_property_check(ins, config) == -1) {
             return -1;
         }
