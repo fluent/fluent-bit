@@ -27,6 +27,7 @@
 
 #include <fluent-bit/flb_log.h>
 #include <fluent-bit/flb_mem.h>
+#include <fluent-bit/flb_env.h>
 #include <fluent-bit/flb_router.h>
 #include <fluent-bit/flb_sds.h>
 #include <fluent-bit/flb_conditionals.h>
@@ -44,6 +45,21 @@ static flb_sds_t copy_from_cfl_sds(cfl_sds_t value)
     }
 
     return flb_sds_create_len(value, cfl_sds_len(value));
+}
+
+/*
+ * Resolve a section string the same way instance creation does:
+ * environment variables in 'name' and 'alias' are expanded before the
+ * instance is created, so the router must compare the expanded values.
+ */
+static flb_sds_t resolve_section_string(struct flb_config *config,
+                                        cfl_sds_t value)
+{
+    if (config != NULL && config->env != NULL) {
+        return flb_env_var_translate(config->env, value);
+    }
+
+    return copy_from_cfl_sds(value);
 }
 
 static flb_sds_t variant_to_sds(struct cfl_variant *var)
@@ -1162,6 +1178,7 @@ static int parse_input_section(struct flb_cf_section *section,
     uint32_t mask;
     size_t before_count;
     struct flb_input_routes *input;
+    struct flb_input_instance *candidate;
     struct cfl_kvlist *kvlist;
     struct cfl_variant *name_var;
     struct cfl_variant *processors_var;
@@ -1211,9 +1228,10 @@ static int parse_input_section(struct flb_cf_section *section,
     cfl_list_init(&input->processors);
     cfl_list_init(&input->routes);
     input->has_alias = FLB_FALSE;
-    input->instance = find_input_instance_by_index(config, input_index);
+    input->instance = NULL;
 
-    input->plugin_name = copy_from_cfl_sds(name_var->data.as_string);
+    input->plugin_name = resolve_section_string(config,
+                                                name_var->data.as_string);
     if (!input->plugin_name) {
         flb_free(input);
         return -1;
@@ -1222,15 +1240,50 @@ static int parse_input_section(struct flb_cf_section *section,
     alias_var = cfl_kvlist_fetch(kvlist, "alias");
     if (alias_var && alias_var->type == CFL_VARIANT_STRING &&
         cfl_sds_len(alias_var->data.as_string) > 0) {
-        input->input_name = copy_from_cfl_sds(alias_var->data.as_string);
-        input->has_alias = FLB_TRUE;
+        input->input_name = resolve_section_string(config,
+                                                   alias_var->data.as_string);
+        if (!input->input_name) {
+            input_routes_destroy(input);
+            return -1;
+        }
+
+        if (flb_sds_len(input->input_name) > 0) {
+            input->has_alias = FLB_TRUE;
+        }
+        else {
+            /* the alias expanded to an empty string: use the plugin name */
+            flb_sds_destroy(input->input_name);
+            input->input_name = NULL;
+        }
     }
-    else {
-        input->input_name = copy_from_cfl_sds(name_var->data.as_string);
-    }
+
     if (!input->input_name) {
-        input_routes_destroy(input);
-        return -1;
+        input->input_name = flb_sds_create(input->plugin_name);
+        if (!input->input_name) {
+            input_routes_destroy(input);
+            return -1;
+        }
+    }
+
+    /*
+     * Bind the instance registered for this configuration section. The
+     * candidate is only accepted when its plugin name (and alias, when
+     * one is declared) matches the section: input instances created
+     * through the API before the configuration is loaded shift the
+     * positions in config->inputs, and binding a mismatched instance
+     * would attach routes to the wrong input. Plugin names are matched
+     * case-insensitively, mirroring instance creation. When the
+     * candidate does not match, the instance is resolved later by alias
+     * or name through find_input_instance().
+     */
+    candidate = find_input_instance_by_index(config, input_index);
+    if (candidate != NULL && candidate->p != NULL &&
+        candidate->p->name != NULL &&
+        strcasecmp(candidate->p->name, input->plugin_name) == 0 &&
+        (input->has_alias == FLB_FALSE ||
+         (candidate->alias != NULL &&
+          strcmp(candidate->alias, input->input_name) == 0))) {
+        input->instance = candidate;
     }
 
     processors_var = cfl_kvlist_fetch(kvlist, "processors");
@@ -1285,6 +1338,9 @@ int flb_router_config_parse(struct flb_cf *cf,
     struct mk_list *head;
     struct flb_cf_section *section;
     size_t input_index;
+    size_t instance_count;
+    size_t section_count;
+    size_t instance_offset;
     int routes_found = FLB_FALSE;
     int ret;
 
@@ -1294,10 +1350,27 @@ int flb_router_config_parse(struct flb_cf *cf,
 
     cfl_list_init(input_routes);
 
+    /*
+     * The input sections of this configuration map to the most recently
+     * registered entries of config->inputs: instances created through
+     * the API before the configuration is loaded sit at the head of the
+     * list, so the per-section index is offset by those pre-existing
+     * instances.
+     */
+    instance_offset = 0;
+    if (config) {
+        instance_count = mk_list_size(&config->inputs);
+        section_count = mk_list_size(&cf->inputs);
+        if (instance_count > section_count) {
+            instance_offset = instance_count - section_count;
+        }
+    }
+
     input_index = 0;
     mk_list_foreach(head, &cf->inputs) {
         section = mk_list_entry(head, struct flb_cf_section, _head_section);
-        ret = parse_input_section(section, input_routes, config, input_index);
+        ret = parse_input_section(section, input_routes, config,
+                                  instance_offset + input_index);
         if (ret == -1) {
             flb_router_routes_destroy(input_routes);
             cfl_list_init(input_routes);
