@@ -493,7 +493,7 @@ static int opensearch_format(struct flb_config *config,
     char *index = NULL;
     char logstash_index[256];
     char time_formatted[256];
-    char index_formatted[256];
+    char index_formatted[256] = {0};
     char uuid[37];
     flb_sds_t out_buf;
     flb_sds_t id_key_str = NULL;
@@ -556,7 +556,8 @@ static int opensearch_format(struct flb_config *config,
      * The header stored in 'j_index' will be used for the all records on
      * this payload.
      */
-    if (ctx->logstash_format == FLB_FALSE && ctx->generate_id == FLB_FALSE && ctx->ra_index == NULL) {
+    if (ctx->logstash_format == FLB_FALSE && ctx->ra_index == NULL &&
+        (ctx->generate_id == FLB_FALSE || ctx->index != NULL)) {
         flb_time_get(&tms);
         gmtime_r(&tms.tm.tv_sec, &tm);
         if (ctx->index == NULL ||
@@ -744,7 +745,7 @@ static int opensearch_format(struct flb_config *config,
                                              index, ctx->type);
             }
         }
-        else if (ctx->generate_id == FLB_FALSE) {
+        else if (index_formatted[0] != '\0') {
             index = index_formatted;
         }
 
