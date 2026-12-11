@@ -58,6 +58,10 @@
  */
 #define FLB_PACK_JSON_MAX_DEPTH  512
 
+/*
+ * Kept for the 'json.convert_nan_to_null' service option. The JSON writer
+ * always emits null for NaN and Infinity, since JSON cannot represent them.
+ */
 static int convert_nan_to_null = FLB_FALSE;
 
 static int flb_pack_set_null_as_nan(int b) {
@@ -1185,7 +1189,8 @@ static int msgpack2json_scalar(char *buf, int *off, size_t left,
     case MSGPACK_OBJECT_FLOAT64:
         {
             char temp[64] = {0};
-            if (convert_nan_to_null && isnan(o->via.f64) ) {
+            if (!isfinite(o->via.f64)) {
+                /* JSON has no token for NaN or Infinity */
                 i = snprintf(temp, sizeof(temp)-1, "null");
             }
             else {
