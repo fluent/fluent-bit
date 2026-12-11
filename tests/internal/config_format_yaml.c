@@ -1072,6 +1072,31 @@ static void test_include_glob()
     remove(INCLUDE_PATTERN_YAML);
 }
 
+/*
+ * Relative includes that follow a nested include must still resolve against
+ * the file that declares them.
+ */
+static void test_include_relative_after_nested()
+{
+    struct flb_cf *cf;
+
+    cf = flb_cf_yaml_create(NULL,
+                            FLB_TESTS_CONF_PATH "/include_paths/lit.yaml",
+                            NULL, 0);
+    if (TEST_CHECK(cf != NULL)) {
+        TEST_CHECK(mk_list_size(&cf->inputs) == 3);
+        flb_cf_destroy(cf);
+    }
+
+    cf = flb_cf_yaml_create(NULL,
+                            FLB_TESTS_CONF_PATH "/include_paths/glob.yaml",
+                            NULL, 0);
+    if (TEST_CHECK(cf != NULL)) {
+        TEST_CHECK(mk_list_size(&cf->inputs) == 3);
+        flb_cf_destroy(cf);
+    }
+}
+
 static void test_other_nested_map_rejected()
 {
     struct flb_cf *cf;
@@ -1426,6 +1451,7 @@ TEST_LIST = {
     { "composition_include_order", test_composition_include_order},
     { "composition_errors", test_composition_errors},
     { "include_glob", test_include_glob},
+    { "include_relative_after_nested", test_include_relative_after_nested},
 #ifdef FLB_SYSTEM_WINDOWS
     { "include_hardlink_cycle", test_include_hardlink_cycle},
 #endif
