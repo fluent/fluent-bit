@@ -239,7 +239,7 @@ static flb_sds_t helper_map_options(struct mk_list *map)
 
     mk_list_foreach(head, map) {
         m = mk_list_entry(head, struct flb_config_map, _head);
-        if (head->next != map) {
+        if (m != mk_list_entry_last(map, struct flb_config_map, _head)) {
             tmp = flb_sds_printf(&buf, "%s, ", m->name);
         }
         else {
@@ -968,7 +968,7 @@ const char *flb_config_map_get_raw(struct flb_config_map *map)
         if (!map->value.mult || mk_list_is_empty(map->value.mult) == 0) {
             return NULL;
         }
-        entry = mk_list_entry(map->value.mult->next, struct flb_config_map_val, _head);
+        entry = mk_list_entry_first(map->value.mult, struct flb_config_map_val, _head);
         if (entry->raw) {
             return entry->raw;
         }
