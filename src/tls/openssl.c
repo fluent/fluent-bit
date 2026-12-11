@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 
 #include <fluent-bit/flb_info.h>
 #include <fluent-bit/flb_str.h>
@@ -27,6 +28,7 @@
 #include <fluent-bit/flb_compat.h>
 #include <fluent-bit/tls/flb_tls.h>
 #include <fluent-bit/tls/flb_tls_info.h>
+#include <fluent-bit/tls/flb_tls_spiffe.h>
 
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -1307,6 +1309,561 @@ static void *tls_context_create(int verify, int debug, int mode, const char *vho
                                       crt_file, key_file, key_passwd, FLB_TRUE);
 }
 
+/*
+ * SPIFFE support
+ * --------------
+ * A context can carry a 'tls_spiffe_state' attached to its SSL_CTX. It holds
+ * the trust bundles read from a SPIFFE credential folder (one set of trust
+ * anchors per trust domain, never merged) and the list of SPIFFE IDs the peer
+ * is allowed to present. The state is owned by the SSL_CTX, so sessions which
+ * were created before a context reload keep a valid reference to it.
+ */
+#if OPENSSL_VERSION_NUMBER >= OPENSSL_1_1_0
+
+struct tls_spiffe_bundle {
+    char *trust_domain;
+    STACK_OF(X509) *anchors;
+    struct mk_list _head;
+};
+
+struct tls_spiffe_state {
+    int use_bundles;             /* verify against per trust domain bundles */
+    struct mk_list bundles;      /* struct tls_spiffe_bundle */
+    struct mk_list *allowed_ids; /* struct flb_split_entry, exact match */
+    struct mk_list *allowed_prefixes; /* struct flb_split_entry, prefixes */
+};
+
+static int tls_spiffe_ex_index = -1;
+static pthread_once_t tls_spiffe_ex_once = PTHREAD_ONCE_INIT;
+
+static void tls_spiffe_state_destroy(struct tls_spiffe_state *state)
+{
+    struct mk_list *tmp;
+    struct mk_list *head;
+    struct tls_spiffe_bundle *bundle;
+
+    if (state == NULL) {
+        return;
+    }
+
+    mk_list_foreach_safe(head, tmp, &state->bundles) {
+        bundle = mk_list_entry(head, struct tls_spiffe_bundle, _head);
+        mk_list_del(&bundle->_head);
+        sk_X509_pop_free(bundle->anchors, X509_free);
+        flb_free(bundle->trust_domain);
+        flb_free(bundle);
+    }
+
+    if (state->allowed_ids != NULL) {
+        flb_utils_split_free(state->allowed_ids);
+    }
+    if (state->allowed_prefixes != NULL) {
+        flb_utils_split_free(state->allowed_prefixes);
+    }
+
+    flb_free(state);
+}
+
+static void tls_spiffe_ex_free(void *parent, void *ptr, CRYPTO_EX_DATA *ad,
+                               int idx, long argl, void *argp)
+{
+    (void) parent;
+    (void) ad;
+    (void) idx;
+    (void) argl;
+    (void) argp;
+
+    tls_spiffe_state_destroy(ptr);
+}
+
+static void tls_spiffe_ex_init(void)
+{
+    tls_spiffe_ex_index = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL,
+                                                   tls_spiffe_ex_free);
+}
+
+/* Never prompt on the terminal for a passphrase */
+static int tls_spiffe_passwd_callback(char *buf, int size, int rwflag, void *u)
+{
+    (void) buf;
+    (void) size;
+    (void) rwflag;
+    (void) u;
+
+    return 0;
+}
+
+/* Read every remaining CERTIFICATE block, NULL if there is none or on error */
+static STACK_OF(X509) *tls_spiffe_certs_read(BIO *bio)
+{
+    X509 *cert;
+    unsigned long err;
+    STACK_OF(X509) *certs;
+
+    certs = sk_X509_new_null();
+    if (certs == NULL) {
+        return NULL;
+    }
+
+    ERR_clear_error();
+
+    while ((cert = PEM_read_bio_X509(bio, NULL,
+                                     tls_spiffe_passwd_callback, NULL)) != NULL) {
+        if (sk_X509_push(certs, cert) == 0) {
+            X509_free(cert);
+            sk_X509_pop_free(certs, X509_free);
+            return NULL;
+        }
+    }
+
+    /* The loop is expected to stop because there are no more PEM blocks */
+    err = ERR_peek_last_error();
+    if (ERR_GET_LIB(err) != ERR_LIB_PEM ||
+        ERR_GET_REASON(err) != PEM_R_NO_START_LINE) {
+        sk_X509_pop_free(certs, X509_free);
+        return NULL;
+    }
+    ERR_clear_error();
+
+    if (sk_X509_num(certs) == 0) {
+        sk_X509_free(certs);
+        return NULL;
+    }
+
+    return certs;
+}
+
+/*
+ * Load the credential bundle: a PKCS#8 'PRIVATE KEY' block followed by the
+ * certificate chain in leaf to root order. Key and chain come from the same
+ * buffer, which was read in one cycle, so they always belong together.
+ */
+static int tls_spiffe_credential_load(SSL_CTX *ssl_ctx,
+                                      const char *data, size_t size)
+{
+    int ret;
+    BIO *bio;
+    X509 *cert;
+    EVP_PKEY *key;
+    STACK_OF(X509) *certs;
+    const char *header = "-----BEGIN PRIVATE KEY-----";
+
+    while (size > 0 && isspace((unsigned char) *data)) {
+        data++;
+        size--;
+    }
+
+    if (size == 0) {
+        flb_error("[tls] spiffe: the credential bundle is empty (redacted)");
+        return -1;
+    }
+
+    if (size < strlen(header) || strncmp(data, header, strlen(header)) != 0) {
+        flb_error("[tls] spiffe: the credential bundle does not start with "
+                  "a PRIVATE KEY block");
+        return -1;
+    }
+
+    bio = BIO_new_mem_buf(data, (int) size);
+    if (bio == NULL) {
+        return -1;
+    }
+
+    key = PEM_read_bio_PrivateKey(bio, NULL, tls_spiffe_passwd_callback, NULL);
+    if (key == NULL) {
+        flb_error("[tls] spiffe: could not parse the credential bundle "
+                  "private key");
+        BIO_free(bio);
+        return -1;
+    }
+
+    certs = tls_spiffe_certs_read(bio);
+    BIO_free(bio);
+
+    if (certs == NULL) {
+        flb_error("[tls] spiffe: could not parse the credential bundle "
+                  "certificate chain");
+        EVP_PKEY_free(key);
+        return -1;
+    }
+
+    /* Leaf */
+    cert = sk_X509_shift(certs);
+    ret = SSL_CTX_use_certificate(ssl_ctx, cert);
+    X509_free(cert);
+
+    /* Intermediates: ownership moves to the context on success */
+    while (ret == 1 && (cert = sk_X509_shift(certs)) != NULL) {
+        ret = SSL_CTX_add0_chain_cert(ssl_ctx, cert);
+        if (ret != 1) {
+            X509_free(cert);
+        }
+    }
+    sk_X509_pop_free(certs, X509_free);
+
+    if (ret == 1) {
+        ret = SSL_CTX_use_PrivateKey(ssl_ctx, key);
+    }
+    EVP_PKEY_free(key);
+
+    if (ret != 1 || SSL_CTX_check_private_key(ssl_ctx) != 1) {
+        flb_error("[tls] spiffe: the credential bundle private key and "
+                  "certificate don't match");
+        ERR_clear_error();
+        return -1;
+    }
+
+    return 0;
+}
+
+static int tls_spiffe_bundles_load(struct tls_spiffe_state *state,
+                                   struct flb_tls_spiffe_snapshot *snapshot)
+{
+    BIO *bio;
+    struct mk_list *head;
+    struct tls_spiffe_bundle *bundle;
+    struct flb_tls_spiffe_bundle *entry;
+
+    mk_list_foreach(head, &snapshot->bundles) {
+        entry = mk_list_entry(head, struct flb_tls_spiffe_bundle, _head);
+
+        if (entry->size == 0) {
+            /* Redacted: the trust domain is no longer trusted */
+            flb_debug("[tls] spiffe: trust bundle for '%s' is redacted",
+                      entry->trust_domain);
+            continue;
+        }
+
+        bundle = flb_calloc(1, sizeof(struct tls_spiffe_bundle));
+        if (bundle == NULL) {
+            flb_errno();
+            return -1;
+        }
+
+        bio = BIO_new_mem_buf(entry->data, (int) entry->size);
+        if (bio != NULL) {
+            bundle->anchors = tls_spiffe_certs_read(bio);
+            BIO_free(bio);
+        }
+
+        if (bundle->anchors == NULL) {
+            flb_error("[tls] spiffe: could not parse the trust bundle for '%s'",
+                      entry->trust_domain);
+            flb_free(bundle);
+            return -1;
+        }
+
+        bundle->trust_domain = flb_strdup(entry->trust_domain);
+        if (bundle->trust_domain == NULL) {
+            flb_errno();
+            sk_X509_pop_free(bundle->anchors, X509_free);
+            flb_free(bundle);
+            return -1;
+        }
+
+        mk_list_add(&bundle->_head, &state->bundles);
+    }
+
+    return 0;
+}
+
+static struct tls_spiffe_bundle *tls_spiffe_bundle_get(struct tls_spiffe_state *state,
+                                                       const char *trust_domain,
+                                                       size_t len)
+{
+    struct mk_list *head;
+    struct tls_spiffe_bundle *bundle;
+
+    mk_list_foreach(head, &state->bundles) {
+        bundle = mk_list_entry(head, struct tls_spiffe_bundle, _head);
+        if (strlen(bundle->trust_domain) == len &&
+            strncmp(bundle->trust_domain, trust_domain, len) == 0) {
+            return bundle;
+        }
+    }
+
+    return NULL;
+}
+
+/*
+ * Copy the SPIFFE ID of a certificate into 'out'. An X.509-SVID carries
+ * exactly one URI SAN, which is its SPIFFE ID. Returns the ID length or -1.
+ */
+static int tls_spiffe_cert_id(X509 *cert, char *out, size_t out_size)
+{
+    int i;
+    int len;
+    int count;
+    GENERAL_NAME *name;
+    GENERAL_NAMES *names;
+    const unsigned char *data;
+
+    names = X509_get_ext_d2i(cert, NID_subject_alt_name, NULL, NULL);
+    if (names == NULL) {
+        return -1;
+    }
+
+    len = -1;
+    count = 0;
+    for (i = 0; i < sk_GENERAL_NAME_num(names); i++) {
+        name = sk_GENERAL_NAME_value(names, i);
+        if (name->type != GEN_URI) {
+            continue;
+        }
+
+        count++;
+        data = ASN1_STRING_get0_data(name->d.uniformResourceIdentifier);
+        len = ASN1_STRING_length(name->d.uniformResourceIdentifier);
+
+        if (data == NULL || len <= 0 || (size_t) len >= out_size) {
+            len = -1;
+            break;
+        }
+
+        memcpy(out, data, len);
+        out[len] = '\0';
+    }
+
+    GENERAL_NAMES_free(names);
+
+    if (count != 1 || len < 0) {
+        return -1;
+    }
+
+    /* This also rejects an ID with an embedded NUL byte */
+    if (flb_tls_spiffe_id_parse(out, len, NULL, NULL) != 0) {
+        return -1;
+    }
+
+    return len;
+}
+
+/*
+ * Certificate verification callback: it replaces the default chain
+ * verification of a context which has a SPIFFE state.
+ */
+static int tls_spiffe_verify_callback(X509_STORE_CTX *store_ctx, void *arg)
+{
+    int ret;
+    int id_len;
+    SSL *ssl;
+    X509 *cert;
+    size_t td_len;
+    const char *td;
+    char id[FLB_TLS_SPIFFE_ID_MAX_LENGTH + 1];
+    struct tls_spiffe_bundle *bundle;
+    struct tls_spiffe_state *state = arg;
+
+    ssl = X509_STORE_CTX_get_ex_data(store_ctx,
+                                     SSL_get_ex_data_X509_STORE_CTX_idx());
+    if (ssl != NULL && (SSL_get_verify_mode(ssl) & SSL_VERIFY_PEER) == 0) {
+        /* 'tls.verify off': the result would be ignored anyway */
+        return 1;
+    }
+
+    cert = X509_STORE_CTX_get0_cert(store_ctx);
+    id_len = -1;
+    if (cert != NULL) {
+        id_len = tls_spiffe_cert_id(cert, id, sizeof(id));
+    }
+
+    if (state->use_bundles == FLB_TRUE) {
+        if (id_len < 0) {
+            flb_error("[tls] spiffe: the peer certificate is not a valid "
+                      "X.509-SVID");
+            X509_STORE_CTX_set_error(store_ctx,
+                                     X509_V_ERR_APPLICATION_VERIFICATION);
+            return 0;
+        }
+
+        /*
+         * The trust domain of the (still unverified) peer selects the one
+         * bundle its chain is verified against.
+         */
+        flb_tls_spiffe_id_parse(id, id_len, &td, &td_len);
+        bundle = tls_spiffe_bundle_get(state, td, td_len);
+        if (bundle == NULL) {
+            flb_error("[tls] spiffe: no trust bundle for the trust domain "
+                      "of peer '%s'", id);
+            X509_STORE_CTX_set_error(store_ctx,
+                                     X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY);
+            return 0;
+        }
+
+        X509_STORE_CTX_set0_trusted_stack(store_ctx, bundle->anchors);
+
+        /* A trust anchor may be an intermediate certificate */
+        X509_VERIFY_PARAM_set_flags(X509_STORE_CTX_get0_param(store_ctx),
+                                    X509_V_FLAG_PARTIAL_CHAIN);
+    }
+
+    ret = X509_verify_cert(store_ctx);
+    if (ret <= 0) {
+        if (state->use_bundles == FLB_TRUE) {
+            flb_error("[tls] spiffe: could not verify peer '%s': %s", id,
+                      X509_verify_cert_error_string(
+                          X509_STORE_CTX_get_error(store_ctx)));
+        }
+        return 0;
+    }
+
+    /* With no list at all, any verified identity is accepted */
+    if (state->allowed_ids != NULL || state->allowed_prefixes != NULL) {
+        if (id_len < 0) {
+            flb_error("[tls] spiffe: the peer certificate has no valid "
+                      "SPIFFE ID");
+            X509_STORE_CTX_set_error(store_ctx,
+                                     X509_V_ERR_APPLICATION_VERIFICATION);
+            return 0;
+        }
+
+        if (flb_tls_spiffe_ids_match(state->allowed_ids,
+                                     id, id_len) == FLB_FALSE &&
+            flb_tls_spiffe_id_prefixes_match(state->allowed_prefixes,
+                                             id, id_len) == FLB_FALSE) {
+            flb_error("[tls] spiffe: peer '%s' is not in the list of "
+                      "allowed SPIFFE IDs", id);
+            X509_STORE_CTX_set_error(store_ctx,
+                                     X509_V_ERR_APPLICATION_VERIFICATION);
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+/* Get the SPIFFE state of a context, creating it if it does not exist */
+static struct tls_spiffe_state *tls_spiffe_state_get(struct tls_context *ctx)
+{
+    struct tls_spiffe_state *state;
+
+    pthread_once(&tls_spiffe_ex_once, tls_spiffe_ex_init);
+    if (tls_spiffe_ex_index < 0) {
+        return NULL;
+    }
+
+    state = SSL_CTX_get_ex_data(ctx->ctx, tls_spiffe_ex_index);
+    if (state != NULL) {
+        return state;
+    }
+
+    state = flb_calloc(1, sizeof(struct tls_spiffe_state));
+    if (state == NULL) {
+        flb_errno();
+        return NULL;
+    }
+    mk_list_init(&state->bundles);
+
+    if (SSL_CTX_set_ex_data(ctx->ctx, tls_spiffe_ex_index, state) != 1) {
+        tls_spiffe_state_destroy(state);
+        return NULL;
+    }
+
+    SSL_CTX_set_cert_verify_callback(ctx->ctx,
+                                     tls_spiffe_verify_callback, state);
+
+    return state;
+}
+
+/*
+ * Set the SPIFFE IDs allowed for the peer: the list of exact IDs or, if
+ * 'prefixes' is set, the list of ID prefixes.
+ */
+static int tls_context_set_spiffe_allowed_ids(void *ctx_backend,
+                                              const char *ids, int prefixes)
+{
+    struct mk_list *list;
+    struct mk_list **slot;
+    struct tls_spiffe_state *state;
+    struct tls_context *ctx = ctx_backend;
+
+    list = flb_tls_spiffe_ids_parse(ids);
+    if (list == NULL) {
+        flb_error("[tls] spiffe: invalid list of allowed SPIFFE %s",
+                  prefixes ? "ID prefixes" : "IDs");
+        return -1;
+    }
+
+    pthread_mutex_lock(&ctx->mutex);
+
+    state = tls_spiffe_state_get(ctx);
+    if (state == NULL) {
+        pthread_mutex_unlock(&ctx->mutex);
+        flb_utils_split_free(list);
+        return -1;
+    }
+
+    slot = prefixes ? &state->allowed_prefixes : &state->allowed_ids;
+    if (*slot != NULL) {
+        flb_utils_split_free(*slot);
+    }
+    *slot = list;
+
+    pthread_mutex_unlock(&ctx->mutex);
+
+    return 0;
+}
+
+static void *tls_context_create_spiffe(int verify, int debug, int mode,
+                                       const char *vhost,
+                                       struct flb_tls_spiffe_snapshot *snapshot)
+{
+    struct tls_context *ctx;
+    struct tls_spiffe_state *state;
+
+    /* No CA or certificate files and no system store: all comes from SPIFFE */
+    ctx = tls_context_create_with_ca(verify, debug, mode, vhost,
+                                     NULL, NULL, NULL, NULL, NULL, FLB_FALSE);
+    if (ctx == NULL) {
+        return NULL;
+    }
+
+    state = tls_spiffe_state_get(ctx);
+    if (state == NULL) {
+        tls_context_destroy(ctx);
+        return NULL;
+    }
+    state->use_bundles = FLB_TRUE;
+
+    if (tls_spiffe_bundles_load(state, snapshot) != 0 ||
+        tls_spiffe_credential_load(ctx->ctx, snapshot->credential,
+                                   snapshot->credential_size) != 0) {
+        tls_context_destroy(ctx);
+        return NULL;
+    }
+
+    return ctx;
+}
+
+#else /* OpenSSL < 1.1.0 */
+
+static int tls_context_set_spiffe_allowed_ids(void *ctx_backend,
+                                              const char *ids, int prefixes)
+{
+    (void) ctx_backend;
+    (void) ids;
+    (void) prefixes;
+
+    flb_error("[tls] spiffe: OpenSSL >= 1.1.0 is required");
+    return -1;
+}
+
+static void *tls_context_create_spiffe(int verify, int debug, int mode,
+                                       const char *vhost,
+                                       struct flb_tls_spiffe_snapshot *snapshot)
+{
+    (void) verify;
+    (void) debug;
+    (void) mode;
+    (void) vhost;
+    (void) snapshot;
+
+    flb_error("[tls] spiffe: OpenSSL >= 1.1.0 is required");
+    return NULL;
+}
+
+#endif
+
 #if !defined(TLS1_3_VERSION)
 #  define TLS1_3_VERSION 0x0304
 #endif
@@ -1613,17 +2170,29 @@ static int tls_context_reload(struct flb_tls *tls)
 
     ctx = tls->ctx;
 
-    /* The configured system store is loaded below, after applying its settings. */
-    new_ctx = tls_context_create_with_ca(tls->verify,
-                                         tls->debug,
-                                         tls->mode,
-                                         tls->vhost,
-                                         tls->ca_path,
-                                         tls->ca_file,
-                                         tls->crt_file,
-                                         tls->key_file,
-                                         tls->key_passwd,
-                                         !tls->system_certificates_loaded);
+    if (tls->spiffe_snapshot != NULL) {
+        new_ctx = tls_context_create_spiffe(tls->verify,
+                                            tls->debug,
+                                            tls->mode,
+                                            tls->vhost,
+                                            tls->spiffe_snapshot);
+    }
+    else {
+        /*
+         * The configured system store is loaded below, after applying its
+         * settings.
+         */
+        new_ctx = tls_context_create_with_ca(tls->verify,
+                                             tls->debug,
+                                             tls->mode,
+                                             tls->vhost,
+                                             tls->ca_path,
+                                             tls->ca_file,
+                                             tls->crt_file,
+                                             tls->key_file,
+                                             tls->key_passwd,
+                                             !tls->system_certificates_loaded);
+    }
     if (new_ctx == NULL) {
         return -1;
     }
@@ -1657,6 +2226,22 @@ static int tls_context_reload(struct flb_tls *tls)
 
     if (tls->crl_file != NULL &&
         tls_context_set_crl_file(new_ctx, tls->crl_file) != 0) {
+        tls_context_destroy(new_ctx);
+        return -1;
+    }
+
+    if (tls->spiffe_allowed_ids != NULL &&
+        tls_context_set_spiffe_allowed_ids(new_ctx,
+                                           tls->spiffe_allowed_ids,
+                                           FLB_FALSE) != 0) {
+        tls_context_destroy(new_ctx);
+        return -1;
+    }
+
+    if (tls->spiffe_allowed_id_prefixes != NULL &&
+        tls_context_set_spiffe_allowed_ids(new_ctx,
+                                           tls->spiffe_allowed_id_prefixes,
+                                           FLB_TRUE) != 0) {
         tls_context_destroy(new_ctx);
         return -1;
     }

@@ -1,0 +1,19 @@
+service:
+  flush: 1
+  log_level: info
+
+pipeline:
+  inputs:
+    - name: forward
+      listen: 127.0.0.1
+      port: 24224
+      tls: on
+      tls.spiffe.fd_path: /run/spiffefs
+      tls.spiffe.allowed_id_prefixes: spiffe://example.org/fluent-bit/sender
+
+  outputs:
+    - name: file
+      match: '*'
+      path: /var/tmp/flb-spiffe-test
+      file: received.log
+      format: plain

@@ -184,6 +184,7 @@ if(FLB_TLS)
   set(src
     ${src}
     "tls/flb_tls.c"
+    "tls/flb_tls_spiffe.c"
     "flb_oauth2.c"
     "flb_oauth2_jwt.c"
     )
