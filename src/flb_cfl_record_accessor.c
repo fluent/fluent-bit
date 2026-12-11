@@ -896,7 +896,7 @@ static struct flb_ra_parser* get_ra_parser(struct flb_cfl_record_accessor *cra)
 {
     struct flb_ra_parser *rp = NULL;
 
-    if (mk_list_size(&cra->list) == 0) {
+    if (mk_list_is_empty(&cra->list) == 0) {
         return NULL;
     }
     rp = mk_list_entry_first(&cra->list, struct flb_ra_parser, _head);
