@@ -3371,12 +3371,11 @@ int flb_processor_instance_check_properties(
 
             return -1;
         }
-        ins->config_map = config_map;
 
         /* Validate incoming properties against config map */
         ret = flb_config_map_properties_check(ins->p->name,
                                               &ins->properties,
-                                              ins->config_map);
+                                              config_map);
 
         /* Put the condition property back */
         if (has_condition) {
@@ -3388,8 +3387,10 @@ int flb_processor_instance_check_properties(
                 flb_helper("try the command: %s -F %s -h\n",
                            config->program_name, ins->p->name);
             }
+            flb_config_map_destroy(config_map);
             return -1;
         }
+        ins->config_map = config_map;
     }
     else if (has_condition) {
         /* Put the condition property back if no config map */
@@ -3406,7 +3407,6 @@ int flb_processor_instance_init(
         struct flb_config *config)
 {
     int ret;
-    char *name;
     struct flb_processor_plugin *p;
 
     if (ins->log_level == -1 &&
@@ -3416,17 +3416,16 @@ int flb_processor_instance_init(
 
     p = ins->p;
 
-    /* Get name or alias for the instance */
-    name = (char *) flb_processor_instance_get_name(ins);
-
+#ifdef FLB_HAVE_METRICS
     /* CMetrics */
     ins->cmt = cmt_create();
 
     if (!ins->cmt) {
         flb_error("[processor] could not create cmetrics context: %s",
-                  name);
+                  flb_processor_instance_get_name(ins));
         return -1;
     }
+#endif
 
     /*
      * Before to call the initialization callback, make sure that the received
