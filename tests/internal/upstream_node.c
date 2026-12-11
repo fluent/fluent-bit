@@ -22,6 +22,7 @@
 #include <fluent-bit/flb_sds.h>
 #include <fluent-bit/flb_hash_table.h>
 #include <fluent-bit/flb_upstream_node.h>
+#include <fluent-bit/flb_upstream_ha.h>
 
 #include "flb_tests_internal.h"
 
@@ -184,7 +185,23 @@ void test_create_tls_failure()
 }
 #endif
 
+static void test_file_missing_port(void)
+{
+    struct flb_config *config;
+    struct flb_upstream_ha *ha;
+
+    config = flb_config_init();
+    TEST_ASSERT(config != NULL);
+    ha = flb_upstream_ha_from_file(FLB_TESTS_DATA_PATH "data/upstream/missing_port.conf", config);
+    TEST_CHECK(ha == NULL);
+    if (ha) {
+        flb_upstream_ha_destroy(ha);
+    }
+    flb_config_exit(config);
+}
+
 TEST_LIST = {
+    {"file_missing_port",       test_file_missing_port},
     {"create_destroy",          test_create_destroy},
     {"create_missing_port",     test_create_missing_port},
     {"create_upstream_failure", test_create_upstream_failure},
