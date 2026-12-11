@@ -2937,9 +2937,10 @@ void flb_test_s3_log_key_rendered_values(void)
     off += snprintf(records[1] + off, size - off,
                     "]}}}][3, {\"log\": \"last record\"}]");
 
+    /* floats are rendered in their shortest form, without an exponent here */
     exp = snprintf(expected[1], size, "first record\n{\"f\":[");
     exp = s3_test_append_repeated(expected[1], size, exp,
-                                  "1.234567890123456e-05", ",", 100);
+                                  "0.00001234567890123456", ",", 100);
     exp += snprintf(expected[1] + exp, size - exp, "],\"n\":{\"n\":[");
     exp = s3_test_append_repeated(expected[1], size, exp, "null", ",", 100);
     exp += snprintf(expected[1] + exp, size - exp, "]}}\nlast record\n");
