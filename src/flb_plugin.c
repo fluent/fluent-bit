@@ -238,15 +238,25 @@ int flb_plugin_load(char *path, struct flb_plugins *ctx,
         return -1;
     }
 
+    /* Allocate everything needed to track the DSO before publishing its descriptor. */
+    plugin = flb_calloc(1, sizeof(struct flb_plugin));
+    if (!plugin) {
+        flb_errno();
+        goto error;
+    }
+    plugin->path = flb_sds_create(path);
+    if (!plugin->path) {
+        goto error;
+    }
+    plugin->dso_handle = dso_handle;
+
     /* Detect plugin type and link it to the main context */
     if (is_input(plugin_stname) == FLB_TRUE) {
         type = FLB_PLUGIN_INPUT;
         input = flb_malloc(sizeof(struct flb_input_plugin));
         if (!input) {
             flb_errno();
-            flb_free(plugin_stname);
-            dlclose(dso_handle);
-            return -1;
+            goto error;
         }
         memcpy(input, symbol, sizeof(struct flb_input_plugin));
         mk_list_add(&input->_head, &config->in_plugins);
@@ -256,9 +266,7 @@ int flb_plugin_load(char *path, struct flb_plugins *ctx,
         processor = flb_calloc(1, sizeof(struct flb_processor_plugin));
         if (processor == NULL) {
             flb_errno();
-            flb_free(plugin_stname);
-            dlclose(dso_handle);
-            return -1;
+            goto error;
         }
         /* Old descriptors end before cb_preflight. Do not read their trailing
          * memory; flags in the stable prefix opt into the new extension. */
@@ -280,9 +288,7 @@ int flb_plugin_load(char *path, struct flb_plugins *ctx,
         filter = flb_malloc(sizeof(struct flb_filter_plugin));
         if (!filter) {
             flb_errno();
-            flb_free(plugin_stname);
-            dlclose(dso_handle);
-            return -1;
+            goto error;
         }
         memcpy(filter, symbol, sizeof(struct flb_filter_plugin));
         mk_list_add(&filter->_head, &config->filter_plugins);
@@ -292,32 +298,17 @@ int flb_plugin_load(char *path, struct flb_plugins *ctx,
         output = flb_malloc(sizeof(struct flb_output_plugin));
         if (!output) {
             flb_errno();
-            flb_free(plugin_stname);
-            dlclose(dso_handle);
-            return -1;
+            goto error;
         }
         memcpy(output, symbol, sizeof(struct flb_output_plugin));
         mk_list_add(&output->_head, &config->out_plugins);
     }
-    flb_free(plugin_stname);
-
-    if (type == -1) {
+    else {
         flb_error("[plugin] plugin type not defined on '%s'", path);
-        dlclose(dso_handle);
-        return -1;
+        goto error;
     }
-
-    /* Create plugin context (internal reference only) */
-    plugin = flb_malloc(sizeof(struct flb_plugin));
-    if (!plugin) {
-        flb_errno();
-        dlclose(dso_handle);
-        return -1;
-    }
-
+    flb_free(plugin_stname);
     plugin->type = type;
-    plugin->path = flb_sds_create(path);
-    plugin->dso_handle = dso_handle;
 
     /* Link by type to the plugins parent context */
     if (type == FLB_PLUGIN_INPUT) {
@@ -334,6 +325,15 @@ int flb_plugin_load(char *path, struct flb_plugins *ctx,
     }
 
     return 0;
+
+error:
+    if (plugin) {
+        flb_sds_destroy(plugin->path);
+        flb_free(plugin);
+    }
+    flb_free(plugin_stname);
+    dlclose(dso_handle);
+    return -1;
 }
 
 int flb_plugin_load_router(char *path, struct flb_config *config)
