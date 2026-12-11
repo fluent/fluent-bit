@@ -247,9 +247,17 @@ static struct cfl_list *split(const char *line, int separator, int max_split, in
 
     len = (int) line_len;
     while (i < len) {
+        /* separators at the end of the line are not followed by a token */
+        while (i < len && line[i] == separator) {
+            i++;
+        }
+        if (i >= len) {
+            break;
+        }
+
         end = next_token(line + i, separator, &val, &val_len, quoted);
         if (end == -1) {
-            cfl_report_runtime_error();
+            /* a token that cannot be parsed sets no errno to report */
             cfl_utils_split_free(list);
             return NULL;
         }
@@ -280,6 +288,14 @@ static struct cfl_list *split(const char *line, int separator, int max_split, in
          * and last entry.
          */
         if (count >= max_split && max_split > 0 && i < len) {
+            /* the rest of the line starts at its first byte, like a token */
+            while (i < len && line[i] == separator) {
+                i++;
+            }
+            if (i >= len) {
+                break;
+            }
+
             new = calloc(1, sizeof(struct cfl_split_entry));
             if (!new) {
                 cfl_errno();
@@ -294,6 +310,7 @@ static struct cfl_list *split(const char *line, int separator, int max_split, in
                 return NULL;
             }
             new->len   = len - i;
+            new->last_pos = len;
             cfl_list_add(&new->_head, list);
             break;
         }

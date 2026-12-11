@@ -28,7 +28,11 @@ struct cfl_arena_options {
  * An arena is not thread-safe. Callers must serialize all operations that use
  * the same arena, including allocation, mutation, reset, and destruction.
  * The reserved byte count includes CFL's allocation headers, but not allocator
- * implementation metadata. The used byte count is the live payload capacity.
+ * implementation metadata. The used byte count is the payload handed out
+ * since the last reset, minus what was given back for reuse: variants, pairs,
+ * small strings and large blocks are given back when they are destroyed,
+ * while arrays, lists and strings between 1 KiB and the large object
+ * threshold stay counted until the arena is reset.
  */
 struct cfl_arena *cfl_arena_create(size_t chunk_size);
 struct cfl_arena *cfl_arena_create_ex(size_t chunk_size,
