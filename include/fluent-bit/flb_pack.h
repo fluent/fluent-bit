@@ -113,13 +113,22 @@ int flb_pack_to_json_format_type(const char *str);
 int flb_pack_to_json_date_type(const char *str);
 
 /*
- * Convert a double to its shortest string representation that round-trips
- * back to the same value (e.g. 0.072 -> "0.072" instead of
- * "0.07199999999999999"). Non-finite values (nan/inf) fall back to the
- * legacy "%.17g" formatting. A 64-byte buffer is always sufficient. Returns
- * the number of bytes written (excluding the NUL) or -1 on error.
+ * Convert a double to the shortest string that parses back to the same value
+ * (e.g. 0.072 -> "0.072" instead of "0.07199999999999999"). Integer-valued
+ * doubles keep a trailing ".0" (5.0 -> "5.0"). Non-finite values are written
+ * as "nan", "inf" and "-inf", which are not valid JSON: JSON writers must
+ * handle them before calling. A 64-byte buffer is always sufficient.
+ *
+ * Returns the number of bytes written (excluding the NUL) or -1 on error,
+ * including a buffer that is too small: the number is never truncated.
  */
 int flb_pack_double_to_str(double val, char *out_buf, size_t buf_size);
+
+/*
+ * Same as flb_pack_double_to_str() for plain text contexts: integer-valued
+ * doubles are written without the trailing ".0" (5.0 -> "5").
+ */
+int flb_pack_double_to_text(double val, char *out_buf, size_t buf_size);
 
 void flb_pack_print(const char *data, size_t bytes);
 int flb_msgpack_to_json(char *json_str, size_t str_len,
