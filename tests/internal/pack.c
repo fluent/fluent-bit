@@ -1056,6 +1056,7 @@ void test_pack_double_to_str()
     double vals[] = {
         0.072, -0.072, 0.1, 3.14, 1.005, 5.0, 100.0, 0.0, -0.0,
         0.30000000000000004, 123456789.12345679, 9007199254740993.0,
+        1e15, 1234567890123456.0, 1e16, 99999999999999984.0, 1e17,
         1e-7, 1e20, 1e-300, 1e300,
         2.2250738585072014e-308, /* DBL_MIN */
         4.9e-324                 /* smallest subnormal */
@@ -1068,6 +1069,12 @@ void test_pack_double_to_str()
         TEST_CHECK((int) strlen(buf) == len);
         if (!TEST_CHECK(strtod(buf, NULL) == vals[i])) {
             TEST_MSG("value %.17g rendered as \"%s\" did not round-trip",
+                     vals[i], buf);
+        }
+
+        /* digits alone would be read back as an integer, not as a float */
+        if (!TEST_CHECK(strpbrk(buf, ".eE") != NULL)) {
+            TEST_MSG("value %.17g rendered as \"%s\" lost its float marker",
                      vals[i], buf);
         }
     }
@@ -1083,6 +1090,8 @@ void test_pack_double_to_str()
     TEST_CHECK(strcmp(buf, "5.0") == 0);
     flb_pack_double_to_str(-0.0, buf, sizeof(buf));
     TEST_CHECK(strcmp(buf, "-0.0") == 0);
+    flb_pack_double_to_str(1234567890123456.0, buf, sizeof(buf));
+    TEST_CHECK(strcmp(buf, "1234567890123456.0") == 0);
 
     /* non-finite values have a fixed spelling, a NaN never carries a sign */
     flb_pack_double_to_str(NAN, buf, sizeof(buf));
