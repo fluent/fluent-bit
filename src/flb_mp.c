@@ -3145,7 +3145,8 @@ int flb_mp_chunk_cobj_record_destroy(struct flb_mp_chunk_cobj *chunk_cobj,
      * iteration restarts from the new head of the list.
      */
     if (chunk_cobj && chunk_cobj->record_pos == record) {
-        if (record->_head.prev == &chunk_cobj->records) {
+        if (record == cfl_list_entry_first(&chunk_cobj->records,
+                                           struct flb_mp_chunk_record, _head)) {
             chunk_cobj->record_pos = NULL;
         }
         else {
