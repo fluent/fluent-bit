@@ -1391,7 +1391,7 @@ static struct aggregate_node * sp_process_aggregate_data(struct flb_sp_task *tas
         }
     }
     else { /* If query doesn't have GROUP BY */
-        if (!mk_list_size(&task->window.aggregate_list)) {
+        if (mk_list_is_empty(&task->window.aggregate_list) == 0) {
             aggr_node = flb_calloc(1, sizeof(struct aggregate_node));
             if (!aggr_node) {
                 flb_errno();
