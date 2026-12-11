@@ -5,6 +5,7 @@ import time
 import pytest
 
 from utils.fluent_bit_manager import FluentBitManager
+from utils.http_matrix import run_curl_request
 from utils.input_pause_resume import (
     assert_connection_closed,
     is_valgrind,
@@ -149,6 +150,30 @@ def test_in_prometheus_remote_write_checks_headers_before_decode():
                 conn.close()
         finally:
             service.stop()
+
+
+@pytest.mark.parametrize("http_mode", ["http1.1", "http2-prior-knowledge"])
+@pytest.mark.parametrize("encoding", ["snappy", "gzip", "zstd"])
+def test_in_prometheus_remote_write_checks_headers_before_decoding_any_encoding(encoding, http_mode):
+    service = Service("receiver_http2_cleartext.yaml", "sender_cleartext.yaml")
+    try:
+        service.start(start_sender=False)
+        base_url = f"http://127.0.0.1:{service.receiver_port}"
+        headers = [f"Content-Encoding: {encoding}", "Content-Type: application/x-protobuf"]
+        cases = [
+            ("POST", "/unknown", "error: invalid endpoint\n"),
+            ("PUT", "/write", "error: invalid HTTP method\n"),
+            ("POST", "/write", ""),
+        ]
+        for method, path, message in cases:
+            result = run_curl_request(base_url + path, b"this body is not encoded", method=method,
+                                      headers=headers, http_mode=http_mode)
+            assert result["http_version"] == ("2" if http_mode == "http2-prior-knowledge" else "1.1")
+            # A request that passes the header checks is answered by the decoder
+            assert result["status_code"] in ((400,) if message else (400, 413)), (method, path)
+            assert result["body"] == message
+    finally:
+        service.stop()
 
 
 @pytest.mark.parametrize("workers_enabled", [False, True], ids=["single_listener", "workers_4"])
