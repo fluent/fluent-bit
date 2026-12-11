@@ -681,7 +681,7 @@ static int destroy_conn(struct flb_connection *u_conn)
      * priority bucket queue).
      */
     if (u_conn->busy_flag ||
-        u_conn->event._priority_head.prev != NULL) {
+        mk_list_entry_is_orphan(&u_conn->event._priority_head) == MK_FALSE) {
         return 0;
     }
 
