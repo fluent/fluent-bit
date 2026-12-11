@@ -2138,6 +2138,20 @@ int flb_http_get_response_data(struct flb_http_client *c, size_t bytes_consumed)
                          c->u_conn->fd);
                 return FLB_HTTP_ERROR;
             }
+
+            /*
+             * A zero-byte read means the peer closed the connection. An
+             * incomplete response can never complete, so fail instead of
+             * reading again.
+             */
+            if (r_bytes == 0 && ret == FLB_HTTP_MORE) {
+                flb_error("[http_client] connection to %s:%i closed before "
+                          "a complete response was received",
+                          c->u_conn->upstream->tcp_host,
+                          c->u_conn->upstream->tcp_port);
+                flb_upstream_conn_recycle(c->u_conn, FLB_FALSE);
+                return FLB_HTTP_ERROR;
+            }
         }
         else {
             flb_error("[http_client] broken connection to %s:%i ?",
