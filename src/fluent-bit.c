@@ -1132,7 +1132,7 @@ static int yaml_write_properties(FILE *stream, struct cfl_kvlist *properties,
     struct cfl_kvpair *other;
     struct cfl_kvpair *last;
 
-    if (cfl_list_size(&properties->list) == 0) {
+    if (cfl_list_is_empty(&properties->list)) {
         yaml_write_indent(stream, indentation);
         fputs("- {}\n", stream);
         return 0;
@@ -1208,7 +1208,7 @@ static int yaml_write_section_list(FILE *stream, const char *name,
     struct mk_list *head;
     struct flb_cf_section *section;
 
-    if (mk_list_size(sections) == 0) {
+    if (mk_list_is_empty(sections) == 0) {
         return 0;
     }
 
@@ -1233,7 +1233,7 @@ static int yaml_write_string_list(FILE *stream, const char *name,
     struct mk_list *head;
     struct flb_slist_entry *entry;
 
-    if (mk_list_size(entries) == 0) {
+    if (mk_list_is_empty(entries) == 0) {
         return 0;
     }
 
@@ -1255,7 +1255,7 @@ static int yaml_write_stream_processor_tasks(FILE *stream, struct mk_list *tasks
     struct mk_list *head;
     struct flb_slist_entry *entry;
 
-    if (mk_list_size(tasks) == 0) {
+    if (mk_list_is_empty(tasks) == 0) {
         return 0;
     }
 
@@ -1296,7 +1296,7 @@ static int generate_yaml_config(FILE *stream, struct flb_cf *cf,
 
     has_content = FLB_FALSE;
 
-    if (mk_list_size(&config->external_plugins) > 0) {
+    if (mk_list_is_empty(&config->external_plugins) != 0) {
         result = yaml_write_string_list(stream, "plugins", &config->external_plugins);
         if (result != 0) {
             return result;
@@ -1305,7 +1305,7 @@ static int generate_yaml_config(FILE *stream, struct flb_cf *cf,
     }
 
 #ifdef FLB_HAVE_STREAM_PROCESSOR
-    if (mk_list_size(&config->stream_processor_tasks) > 0) {
+    if (mk_list_is_empty(&config->stream_processor_tasks) != 0) {
         result = yaml_write_stream_processor_tasks(stream,
                                                    &config->stream_processor_tasks);
         if (result != 0) {
@@ -1315,7 +1315,7 @@ static int generate_yaml_config(FILE *stream, struct flb_cf *cf,
     }
 #endif
 
-    if (cfl_list_size(&cf->service->properties->list) > 0) {
+    if (!cfl_list_is_empty(&cf->service->properties->list)) {
         fputs("service:\n", stream);
         result = yaml_write_properties(stream, cf->service->properties, 2, FLB_FALSE);
         if (result != 0) {
@@ -1324,7 +1324,7 @@ static int generate_yaml_config(FILE *stream, struct flb_cf *cf,
         has_content = FLB_TRUE;
     }
 
-    if (mk_list_size(&cf->customs) > 0) {
+    if (mk_list_is_empty(&cf->customs) != 0) {
         result = yaml_write_section_list(stream, "customs", &cf->customs, 0);
         if (result != 0) {
             return result;
@@ -1332,9 +1332,9 @@ static int generate_yaml_config(FILE *stream, struct flb_cf *cf,
         has_content = FLB_TRUE;
     }
 
-    has_pipeline = mk_list_size(&cf->inputs) > 0 ||
-                   mk_list_size(&cf->filters) > 0 ||
-                   mk_list_size(&cf->outputs) > 0;
+    has_pipeline = mk_list_is_empty(&cf->inputs) != 0 ||
+                   mk_list_is_empty(&cf->filters) != 0 ||
+                   mk_list_is_empty(&cf->outputs) != 0;
     if (has_pipeline == FLB_TRUE) {
         fputs("pipeline:\n", stream);
         has_content = FLB_TRUE;
