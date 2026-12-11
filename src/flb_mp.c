@@ -1332,7 +1332,7 @@ int flb_mp_normalize_log_buffer_groups(const void *in_buf, size_t in_size,
         return -1;
     }
 
-    if (cfl_list_size(&chunk_cobj->records) == 0) {
+    if (cfl_list_is_empty(&chunk_cobj->records)) {
         flb_mp_chunk_cobj_destroy(chunk_cobj);
         flb_log_event_encoder_destroy(log_encoder);
         flb_log_event_decoder_destroy(log_decoder);
@@ -1834,7 +1834,7 @@ struct flb_mp_accessor *flb_mp_accessor_create(struct mk_list *slist_patterns)
         insert_by_subkey_count(ra, mpa);
     }
 
-    if (mk_list_size(&mpa->ra_list) == 0) {
+    if (mk_list_is_empty(&mpa->ra_list) == 0) {
         return mpa;
     }
 
@@ -3096,7 +3096,7 @@ int flb_mp_chunk_cobj_record_next(struct flb_mp_chunk_cobj *chunk_cobj,
             ret = FLB_MP_CHUNK_RECORD_OK;
         }
         else {
-            if (cfl_list_size(&chunk_cobj->records) == 0) {
+            if (cfl_list_is_empty(&chunk_cobj->records)) {
                 return FLB_MP_CHUNK_RECORD_EOF;
             }
 
