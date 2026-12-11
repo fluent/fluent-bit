@@ -206,7 +206,7 @@ struct flb_task *flb_task_chunk_create(uint64_t ref_id,
 static inline int flb_task_is_releasable(struct flb_task *task)
 {
     return task->users == 0 && task->deferred_routes == 0 &&
-           mk_list_size(&task->retries) == 0;
+           mk_list_is_empty(&task->retries) == 0;
 }
 
 static inline void flb_task_users_release(struct flb_task *task)
