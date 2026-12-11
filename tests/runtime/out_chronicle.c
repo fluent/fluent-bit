@@ -236,7 +236,8 @@ static void cb_check_format_log_key_rendered(void *ctx, int ffd,
     if (count_occurrences(out_json, "u0001") != 256) {
         set_callback_error("the escaped array value is not complete");
     }
-    if (count_occurrences(out_json, "1.234567890123456e-05") != 100) {
+    /* floats are rendered in their shortest form, without an exponent here */
+    if (count_occurrences(out_json, "0.00001234567890123456") != 100) {
         set_callback_error("the nested float values are not complete");
     }
     if (count_occurrences(out_json, "null") != 100) {
