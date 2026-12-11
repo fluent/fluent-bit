@@ -29,7 +29,6 @@
 #include <fluent-bit/flb_kv.h>
 #include <fluent-bit/flb_env.h>
 
-#include <ctype.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 
@@ -109,25 +108,6 @@ struct flb_upstream_node *flb_upstream_ha_node_get(struct flb_upstream_ha *ctx)
     return node;
 }
 
-static inline flb_sds_t translate_environment_variables(flb_sds_t *value,
-                                                        struct flb_config *config,
-                                                        int in_place_operation)
-{
-    flb_sds_t result;
-
-    result = flb_env_var_translate(config->env, *value);
-
-    if (result != NULL) {
-        if (in_place_operation) {
-            flb_sds_destroy(*value);
-
-            *value = (flb_sds_t) result;
-        }
-    }
-
-    return result;
-}
-
 static struct flb_upstream_node *create_node(int id,
                                              struct flb_cf *cf,
                                              struct flb_cf_section *s,
@@ -136,8 +116,7 @@ static struct flb_upstream_node *create_node(int id,
     int i;
     int ret;
     int skip;
-    int klen;
-    int vlen;
+    size_t vlen;
     int tls = FLB_FALSE;
     int tls_verify = FLB_TRUE;
     int tls_verify_hostname = FLB_FALSE;
@@ -152,25 +131,26 @@ static struct flb_upstream_node *create_node(int id,
     char *tls_crt_file = NULL;
     char *tls_key_file = NULL;
     char *tls_key_passwd = NULL;
-    flb_sds_t key;
     flb_sds_t translated_value;
     struct cfl_list *head;
     struct cfl_kvpair *entry;
     struct flb_hash_table *ht = NULL;
+    flb_sds_t *properties[] = {&name, &host, &port, &tls_vhost, &tls_ca_path, &tls_ca_file,
+                               &tls_crt_file, &tls_key_file, &tls_key_passwd, NULL};
     const char *known_keys[] = {"name", "host", "port",
                                 "tls", "tls.vhost", "tls.verify", "tls.debug",
                                 "tls.ca_path", "tls.ca_file", "tls.crt_file",
                                 "tls.key_file", "tls.key_passwd",
                                 "tls.verify_hostname", NULL};
 
-    struct flb_upstream_node *node;
+    struct flb_upstream_node *node = NULL;
 
     /* name */
     name = flb_cf_section_property_get_string(cf, s, "name");
     if (!name) {
         flb_error("[upstream_ha] no 'name' has been set on node #%i",
                   id + 1);
-        return NULL;
+        goto error;
     }
 
     /* host */
@@ -235,15 +215,16 @@ static struct flb_upstream_node *create_node(int id,
     /* tls.key_file */
     tls_key_passwd = flb_cf_section_property_get_string(cf, s, "tls.key_passwd");
 
-    translate_environment_variables((flb_sds_t *) &name, config, FLB_TRUE);
-    translate_environment_variables((flb_sds_t *) &host, config, FLB_TRUE);
-    translate_environment_variables((flb_sds_t *) &port, config, FLB_TRUE);
-    translate_environment_variables((flb_sds_t *) &tls_vhost, config, FLB_TRUE);
-    translate_environment_variables((flb_sds_t *) &tls_ca_path, config, FLB_TRUE);
-    translate_environment_variables((flb_sds_t *) &tls_ca_file, config, FLB_TRUE);
-    translate_environment_variables((flb_sds_t *) &tls_crt_file, config, FLB_TRUE);
-    translate_environment_variables((flb_sds_t *) &tls_key_file, config, FLB_TRUE);
-    translate_environment_variables((flb_sds_t *) &tls_key_passwd, config, FLB_TRUE);
+    for (i = 0; properties[i] != NULL; i++) {
+        if (*properties[i] != NULL) {
+            translated_value = flb_env_var_translate(config->env, *properties[i]);
+            if (!translated_value) {
+                goto error;
+            }
+            flb_sds_destroy(*properties[i]);
+            *properties[i] = translated_value;
+        }
+    }
 
     /*
      * Create hash table to store unknown key/values that might be used
@@ -254,6 +235,8 @@ static struct flb_upstream_node *create_node(int id,
         flb_error("[upstream_ha] error creating hash table");
         goto error;
     }
+
+    flb_hash_table_set_case_sensitivity(ht, FLB_FALSE);
 
     /*
      * Iterate mk_rconf section internals, find all unknown keys and add
@@ -274,30 +257,15 @@ static struct flb_upstream_node *create_node(int id,
             continue;
         }
 
-        klen = flb_sds_len(entry->key);
-        vlen = flb_sds_len(entry->val->data.as_string);
-
-        /* Always store keys in lowercase, the copy has no fixed size */
-        key = flb_sds_create_len(entry->key, klen);
-        if (key == NULL) {
-            flb_errno();
+        if (entry->val->type != CFL_VARIANT_STRING) {
+            flb_error("[upstream_ha] expected a string value for key %s", entry->key);
             goto error;
         }
-
-        for (i = 0; i < klen; i++) {
-            key[i] = tolower((unsigned char) key[i]);
-        }
-
-        translated_value = translate_environment_variables(
-                            (flb_sds_t *) &entry->val->data.as_string,
-                            config,
-                            FLB_FALSE);
-
+        translated_value = flb_env_var_translate(config->env, entry->val->data.as_string);
         if (translated_value == NULL) {
             flb_error("[upstream_ha] cannot perform environment variable "
                       "lookup for key %s",
                       entry->key);
-            flb_sds_destroy(key);
             goto error;
         }
         vlen = flb_sds_len(translated_value);
@@ -313,14 +281,13 @@ static struct flb_upstream_node *create_node(int id,
         }
 
         /* Add the key and value to the hash table */
-        ret = flb_hash_table_add(ht, key, klen, translated_value, vlen);
+        ret = flb_hash_table_add(ht, entry->key, cfl_sds_len(entry->key), translated_value, vlen);
+        flb_sds_destroy(translated_value);
         if (ret == -1) {
             flb_error("[upstream_ha] cannot add key %s to hash table",
                       entry->key);
+            goto error;
         }
-
-        flb_sds_destroy(key);
-        flb_sds_destroy(translated_value);
     }
 
     node = flb_upstream_node_create(name, host, port, tls, tls_verify,
@@ -329,41 +296,18 @@ static struct flb_upstream_node *create_node(int id,
                                     tls_crt_file, tls_key_file,
                                     tls_key_passwd, ht, config);
 
-    /* Teardown for created flb_sds_t stuffs by flb_cf_section_property_get_string(). */
-    if (tls_vhost != NULL) {
-        flb_sds_destroy(tls_vhost);
-    }
-
-    if (tls_ca_path != NULL) {
-        flb_sds_destroy(tls_ca_path);
-    }
-
-    if (tls_ca_file != NULL) {
-        flb_sds_destroy(tls_ca_file);
-    }
-
-    if (tls_crt_file != NULL) {
-        flb_sds_destroy(tls_crt_file);
-    }
-
-    if (tls_key_file != NULL) {
-        flb_sds_destroy(tls_key_file);
-    }
-
-    if (tls_key_passwd != NULL) {
-        flb_sds_destroy(tls_key_passwd);
-    }
-
-    return node;
+    /* The constructor consumes name, host, port and ht even on failure. */
+    goto cleanup_tls;
 
 error:
-    /* the node was not created: nothing took ownership of its arguments */
-    if (ht != NULL) {
-        flb_hash_table_destroy(ht);
-    }
     flb_sds_destroy(name);
     flb_sds_destroy(host);
     flb_sds_destroy(port);
+    if (ht) {
+        flb_hash_table_destroy(ht);
+    }
+
+cleanup_tls:
     flb_sds_destroy(tls_vhost);
     flb_sds_destroy(tls_ca_path);
     flb_sds_destroy(tls_ca_file);
@@ -371,7 +315,7 @@ error:
     flb_sds_destroy(tls_key_file);
     flb_sds_destroy(tls_key_passwd);
 
-    return NULL;
+    return node;
 }
 
 /* Read an upstream file and generate the context */
