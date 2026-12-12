@@ -1048,6 +1048,12 @@ if (FLB_AWS)
   else()
     FLB_OPTION(FLB_HAVE_AWS_CREDENTIAL_PROCESS OFF)
   endif()
+else()
+  # out_s3tables calls the AWS client and credential helpers.
+  if(FLB_OUT_S3TABLES)
+    message(STATUS "Disabling FLB_OUT_S3TABLES: AWS support is disabled")
+    set(FLB_OUT_S3TABLES Off)
+  endif()
 endif()
 
 if (FLB_AWS_ERROR_REPORTER)

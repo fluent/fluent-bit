@@ -165,6 +165,7 @@ DEFINE_OPTION(FLB_OUT_PROMETHEUS_EXPORTER     "Enable Prometheus exporter plugin
 DEFINE_OPTION(FLB_OUT_PROMETHEUS_REMOTE_WRITE "Enable Prometheus remote write plugin"        ON)
 DEFINE_OPTION(FLB_OUT_RETRY                   "Enable Retry test output plugin"              OFF)
 DEFINE_OPTION(FLB_OUT_S3                      "Enable AWS S3 output plugin"                  ON)
+DEFINE_OPTION(FLB_OUT_S3TABLES                "Enable AWS S3 Tables output plugin"           ON)
 DEFINE_OPTION(FLB_OUT_SKYWALKING              "Enable Apache SkyWalking output plugin"       ON)
 DEFINE_OPTION(FLB_OUT_SLACK                   "Enable Slack output plugin"                   ON)
 DEFINE_OPTION(FLB_OUT_SPLUNK                  "Enable Splunk output plugin"                  ON)
