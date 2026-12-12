@@ -22,7 +22,9 @@
 #include <fluent-bit/flb_compat.h>
 #include <fluent-bit/flb_time.h>
 #include <fluent-bit/flb_http_client.h>
+#include <fluent-bit/flb_gzip.h>
 #include <fluent-bit/flb_snappy.h>
+#include <fluent-bit/flb_zstd.h>
 #include <fluent-bit/flb_upstream.h>
 #include <fluent-bit/flb_engine.h>
 #include <monkey/mk_core.h>
@@ -72,7 +74,9 @@ static int cb_count(void *record, size_t size, void *data)
     return 0;
 }
 
-static struct test_ctx *test_ctx_create(struct flb_lib_out_cb *cb, int port)
+static struct test_ctx *test_ctx_create_limits(struct flb_lib_out_cb *cb, int port,
+                                               char *buffer_max_size,
+                                               char *max_decoded_body_size)
 {
     struct test_ctx *ctx;
     char sport[16];
@@ -100,6 +104,19 @@ static struct test_ctx *test_ctx_create(struct flb_lib_out_cb *cb, int port)
                         "uri", "/api/prom/push",
                         NULL);
     TEST_CHECK(ret == 0);
+    if (buffer_max_size != NULL) {
+        ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                            "http_server.buffer_chunk_size", "16K",
+                            "http_server.buffer_max_size", buffer_max_size,
+                            NULL);
+        TEST_CHECK(ret == 0);
+    }
+    if (max_decoded_body_size != NULL) {
+        ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                            "http_server.max_decoded_body_size", max_decoded_body_size,
+                            NULL);
+        TEST_CHECK(ret == 0);
+    }
 
     ctx->o_ffd = flb_output(ctx->flb, (char *) "lib", (void *) cb);
     TEST_CHECK(ctx->o_ffd >= 0);
@@ -124,6 +141,11 @@ static struct test_ctx *test_ctx_create(struct flb_lib_out_cb *cb, int port)
     TEST_CHECK(ctx->u != NULL);
 
     return ctx;
+}
+
+static struct test_ctx *test_ctx_create(struct flb_lib_out_cb *cb, int port)
+{
+    return test_ctx_create_limits(cb, port, NULL, NULL);
 }
 
 static void test_ctx_destroy(struct test_ctx *ctx)
@@ -261,7 +283,123 @@ void flb_test_headers_before_decoding()
     test_ctx_destroy(ctx);
 }
 
+/*
+ * When http_server.max_decoded_body_size is not set, a decoded body is limited
+ * to four times http_server.buffer_max_size. An explicit value replaces it.
+ */
+static void flb_test_decoded_body_limit(int port, char *limit, int expected_status)
+{
+    struct flb_lib_out_cb cb = {0};
+    struct test_ctx *ctx;
+    int num;
+    int ret;
+    size_t i;
+    size_t count;
+    char *uri = "/api/prom/push";
+    char *large;
+    size_t large_size;
+    char *snappy_large;
+    size_t snappy_large_size;
+    void *gz_large;
+    size_t gz_large_size;
+    void *zstd_large;
+    size_t zstd_large_size;
+    char *snappy_small;
+    size_t snappy_small_size;
+
+    pthread_mutex_lock(&result_mutex);
+    num_output = 0;
+    pthread_mutex_unlock(&result_mutex);
+
+    cb.cb = cb_count;
+    cb.data = NULL;
+
+    ctx = test_ctx_create_limits(&cb, port, "64K", limit);
+    if (!TEST_CHECK(ctx != NULL)) {
+        exit(EXIT_FAILURE);
+    }
+
+    /*
+     * Concatenated WriteRequest messages are one valid WriteRequest. 300000
+     * decoded bytes are above 4 * 64K and stay small once encoded.
+     */
+    count = (300000 / sizeof(write_request)) + 1;
+    large_size = count * sizeof(write_request);
+    large = flb_malloc(large_size);
+    if (!TEST_CHECK(large != NULL)) {
+        exit(EXIT_FAILURE);
+    }
+    for (i = 0; i < count; i++) {
+        memcpy(large + (i * sizeof(write_request)), write_request, sizeof(write_request));
+    }
+
+    ret = flb_snappy_compress(large, large_size, &snappy_large, &snappy_large_size);
+    TEST_CHECK(ret == 0);
+    ret = flb_gzip_compress(large, large_size, &gz_large, &gz_large_size);
+    TEST_CHECK(ret != -1);
+    ret = flb_zstd_compress(large, large_size, &zstd_large, &zstd_large_size);
+    TEST_CHECK(ret != -1);
+    ret = flb_snappy_compress((char *) write_request, sizeof(write_request),
+                              &snappy_small, &snappy_small_size);
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(snappy_large_size < 64000 && gz_large_size < 64000 &&
+               zstd_large_size < 64000);
+
+    check_request(ctx, port, FLB_HTTP_POST, uri, "snappy",
+                  snappy_large, snappy_large_size, expected_status, NULL);
+    check_request(ctx, port, FLB_HTTP_POST, uri, "gzip",
+                  gz_large, gz_large_size, expected_status, NULL);
+    check_request(ctx, port, FLB_HTTP_POST, uri, "zstd",
+                  zstd_large, zstd_large_size, expected_status, NULL);
+
+    flb_time_msleep(1500);
+
+    num = get_output_num();
+    if (expected_status == 413) {
+        if (!TEST_CHECK(num == 0)) {
+            TEST_MSG("rejected requests were ingested: %d", num);
+        }
+    }
+    else if (!TEST_CHECK(num > 0)) {
+        TEST_MSG("no outputs");
+    }
+
+    /* A body within the limit is accepted */
+    pthread_mutex_lock(&result_mutex);
+    num_output = 0;
+    pthread_mutex_unlock(&result_mutex);
+
+    check_request(ctx, port, FLB_HTTP_POST, uri, "snappy",
+                  snappy_small, snappy_small_size, 201, NULL);
+
+    flb_time_msleep(1500);
+
+    num = get_output_num();
+    if (!TEST_CHECK(num > 0)) {
+        TEST_MSG("no outputs");
+    }
+
+    flb_free(large);
+    flb_free(snappy_large);
+    flb_free(gz_large);
+    flb_free(zstd_large);
+    flb_free(snappy_small);
+    test_ctx_destroy(ctx);
+}
+
+void flb_test_decoded_body_limit_default()
+{
+    flb_test_decoded_body_limit(9312, NULL, 413);
+}
+
+void flb_test_decoded_body_limit_explicit()
+{
+    flb_test_decoded_body_limit(9313, "1M", 201);
+}
+
 TEST_LIST = {
     {"headers_before_decoding", flb_test_headers_before_decoding},
+    {"decoded_body_limit_default", flb_test_decoded_body_limit_default},
+    {"decoded_body_limit_explicit", flb_test_decoded_body_limit_explicit},
     {NULL, NULL}
 };

@@ -23,6 +23,8 @@
 #include <fluent-bit/flb_time.h>
 #include <fluent-bit/flb_pack.h>
 #include <fluent-bit/flb_http_client.h>
+#include <fluent-bit/flb_gzip.h>
+#include <fluent-bit/flb_zstd.h>
 #include <fluent-bit/flb_log_event_decoder.h>
 #include <fluent-bit/flb_input.h>
 
@@ -898,6 +900,140 @@ void flb_test_oauth2_settings_need_validate(void)
     TEST_CHECK(oauth2_settings_start("true", "issuer", jwks_url, "audience") == 0);
 }
 
+/* Send one encoded OTLP/HTTP JSON request on its own connection and check the status */
+static void check_encoded_request(struct test_ctx *ctx, char *encoding,
+                                  void *body, size_t body_len, int expected_status)
+{
+    struct flb_connection *u_conn;
+    struct flb_http_client *c;
+    size_t b_sent;
+    int ret;
+
+    u_conn = flb_upstream_conn_get(ctx->httpc->u);
+    if (!TEST_CHECK(u_conn != NULL)) {
+        TEST_MSG("could not connect");
+        return;
+    }
+
+    c = flb_http_client(u_conn, FLB_HTTP_POST, V1_ENDPOINT_LOGS, body, body_len,
+                        "127.0.0.1", PORT_OTEL, NULL, 0);
+    if (!TEST_CHECK(c != NULL)) {
+        TEST_MSG("http_client failed");
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_http_add_header(c, FLB_HTTP_HEADER_CONTENT_TYPE,
+                              strlen(FLB_HTTP_HEADER_CONTENT_TYPE),
+                              JSON_CONTENT_TYPE, strlen(JSON_CONTENT_TYPE));
+    TEST_CHECK(ret == 0);
+    ret = flb_http_add_header(c, "Content-Encoding", 16, encoding, strlen(encoding));
+    TEST_CHECK(ret == 0);
+
+    ret = flb_http_do(c, &b_sent);
+    if (!TEST_CHECK(ret == 0)) {
+        TEST_MSG("ret error. ret=%d\n", ret);
+    }
+    else if (!TEST_CHECK(c->resp.status == expected_status)) {
+        TEST_MSG("%s: expect: %d, got: %d\n", encoding, expected_status, c->resp.status);
+    }
+
+    flb_http_client_destroy(c);
+    flb_upstream_conn_release(u_conn);
+}
+
+/*
+ * This input limits a decoded body to http_server.buffer_max_size unless
+ * http_server.max_decoded_body_size is set.
+ */
+void flb_test_decoded_body_limit()
+{
+    struct flb_lib_out_cb cb_data = {0};
+    struct test_ctx *ctx;
+    int ret;
+    int num;
+    char *buf = TEST_MSG_OTEL_LOGS;
+    char *large;
+    size_t large_size = 300000;
+    void *gz_large;
+    size_t gz_large_size;
+    void *zstd_large;
+    size_t zstd_large_size;
+    void *gz_small;
+    size_t gz_small_size;
+
+    clear_output_num();
+
+    cb_data.cb = cb_no_check;
+    cb_data.data = NULL;
+
+    ctx = test_ctx_create(&cb_data);
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("test_ctx_create failed");
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                        "http_server.buffer_chunk_size", "16K",
+                        "http_server.buffer_max_size", "64K",
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "match", "*",
+                         "format", "json",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(ctx->flb);
+    TEST_CHECK(ret == 0);
+
+    ctx->httpc = http_client_ctx_create();
+    TEST_CHECK(ctx->httpc != NULL);
+
+    /* A valid request padded to 300000 bytes: a few hundred bytes once encoded */
+    large = flb_malloc(large_size);
+    if (!TEST_CHECK(large != NULL)) {
+        exit(EXIT_FAILURE);
+    }
+    memset(large, ' ', large_size);
+    memcpy(large, buf, strlen(buf));
+
+    ret = flb_gzip_compress(large, large_size, &gz_large, &gz_large_size);
+    TEST_CHECK(ret != -1);
+    ret = flb_zstd_compress(large, large_size, &zstd_large, &zstd_large_size);
+    TEST_CHECK(ret != -1);
+    ret = flb_gzip_compress(buf, strlen(buf), &gz_small, &gz_small_size);
+    TEST_CHECK(ret != -1);
+    TEST_CHECK(gz_large_size < 64000 && zstd_large_size < 64000);
+
+    check_encoded_request(ctx, "gzip", gz_large, gz_large_size, 413);
+    check_encoded_request(ctx, "zstd", zstd_large, zstd_large_size, 413);
+
+    flb_time_msleep(1500);
+
+    num = get_output_num();
+    if (!TEST_CHECK(num == 0)) {
+        TEST_MSG("rejected requests were ingested: %d", num);
+    }
+
+    /* A body within the limit is accepted */
+    check_encoded_request(ctx, "gzip", gz_small, gz_small_size, 201);
+
+    flb_time_msleep(1500);
+
+    num = get_output_num();
+    if (!TEST_CHECK(num > 0)) {
+        TEST_MSG("no outputs");
+    }
+
+    flb_free(large);
+    flb_free(gz_large);
+    flb_free(zstd_large);
+    flb_free(gz_small);
+    flb_upstream_conn_release(ctx->httpc->u_conn);
+    test_ctx_destroy(ctx);
+}
+
 TEST_LIST = {
     {"log_group_metadata"          , flb_test_log_group_metadata},
     {"log_group_body"              , flb_test_log_group_body},
@@ -908,5 +1044,6 @@ TEST_LIST = {
     {"tag_from_uri_false"          , flb_test_tag_from_uri_false},
     {"tag_explicit_overrides_uri_for_all_signals", flb_test_tag_explicit_overrides_uri_for_all_signals},
     {"oauth2_settings_need_validate", flb_test_oauth2_settings_need_validate},
+    {"decoded_body_limit"          , flb_test_decoded_body_limit},
     {NULL, NULL}
 };
