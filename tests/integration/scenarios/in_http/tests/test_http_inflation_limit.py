@@ -131,6 +131,37 @@ def test_http_inflation_budget(tmp_path, codec, decoded_limit):
         service.stop()
 
 
+@pytest.mark.parametrize("codec", ["gzip", "zstd", "zstd-unknown", "snappy", "snappy-framed"])
+def test_http_default_decoded_limit_follows_wire_limit(tmp_path, codec):
+    """Without an explicit limit, a decoded body may be four times the wire limit."""
+    config = {
+        "service": {"flush": 0.1, "grace": 1, "http_server": "on",
+                    "http_port": "${FLUENT_BIT_HTTP_MONITORING_PORT}"},
+        "pipeline": {
+            "inputs": [{"name": "http", "listen": "127.0.0.1",
+                        "port": "${FLUENT_BIT_TEST_LISTENER_PORT}",
+                        "http_server.buffer_chunk_size": "1K",
+                        "http_server.buffer_max_size": str(WIRE_LIMIT)}],
+            "outputs": [{"name": "null", "match": "*"}],
+        },
+    }
+    path = tmp_path / "http.yaml"
+    path.write_text(json.dumps(config))
+    service = FluentBitTestService(str(path))
+    encoding = codec.split("-")[0]
+    prefix = b'{"message":"bounded"}'
+    try:
+        service.start()
+        port = service.flb_listener_port
+        for size, expected in ((4 * WIRE_LIMIT, 201), (4 * WIRE_LIMIT + 1, 413),
+                               (WIRE_LIMIT, 201)):
+            payload = encode(prefix + b" " * (size - len(prefix)), codec)
+            assert len(payload) < WIRE_LIMIT
+            assert post(port, payload, encoding) == expected
+    finally:
+        service.stop()
+
+
 @pytest.mark.parametrize("value", ["100MiB", "-1"])
 def test_http_rejects_invalid_decoded_limit(tmp_path, value):
     config = {
