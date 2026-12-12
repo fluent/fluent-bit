@@ -211,13 +211,6 @@ static int task_collect_output_references(struct flb_config *config,
             if (name_length == label_length &&
                 strncmp(o_ins->name, label, (size_t) label_length) == 0 &&
                 flb_chunk_route_plugin_matches(o_ins, route) == FLB_TRUE) {
-                if (o_ins->alias != NULL) {
-                    alias_length = (int) strlen(o_ins->alias);
-                    if (alias_length == label_length &&
-                        strncmp(o_ins->alias, label, (size_t) label_length) == 0) {
-                        continue;
-                    }
-                }
                 count++;
             }
         }
@@ -269,13 +262,6 @@ static int task_collect_output_references(struct flb_config *config,
             if (name_length == label_length &&
                 strncmp(o_ins->name, label, (size_t) label_length) == 0 &&
                 flb_chunk_route_plugin_matches(o_ins, route) == FLB_TRUE) {
-                if (o_ins->alias != NULL) {
-                    alias_length = (int) strlen(o_ins->alias);
-                    if (alias_length == label_length &&
-                        strncmp(o_ins->alias, label, (size_t) label_length) == 0) {
-                        continue;
-                    }
-                }
                 matches[index++] = o_ins;
             }
         }
