@@ -927,12 +927,10 @@ struct flb_output_flush *flb_output_flush_create(struct flb_task *task,
             size_t normalized_size;
 
             /* run the processor */
-            ret = flb_processor_run(o_ins->processor,
-                                    0,
-                                    FLB_PROCESSOR_LOGS,
-                                    evc->tag, flb_sds_len(evc->tag),
-                                    evc->data, evc->size,
-                                    &p_buf, &p_size);
+            ret = flb_processor_run_output_logs(o_ins->processor, task->i_ins,
+                                                evc->tag, flb_sds_len(evc->tag),
+                                                evc->data, evc->size,
+                                                &p_buf, &p_size);
             if (ret == -1) {
                 flb_coro_destroy(coro);
                 flb_free(out_flush);

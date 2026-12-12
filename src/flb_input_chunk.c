@@ -1228,6 +1228,7 @@ static int input_chunk_collect_output_references(struct flb_config *config,
 {
     size_t index;
     size_t count;
+    size_t alias_matches;
     int alias_length;
     int label_length;
     int name_length;
@@ -1243,6 +1244,7 @@ static int input_chunk_collect_output_references(struct flb_config *config,
 
     *out_matches = NULL;
     *out_count = 0;
+    alias_matches = 0;
 
     label = route->label;
     label_length = 0;
@@ -1256,9 +1258,15 @@ static int input_chunk_collect_output_references(struct flb_config *config,
 
     count = 0;
     if (label != NULL && label_length > 0) {
+        /*
+         * An alias label resolves to aliases and a name label to names, so an
+         * output alias equal to another output name does not fan out. Older
+         * metadata marks every label as an alias, so fall back to names when
+         * no alias matches.
+         */
         mk_list_foreach(head, &config->outputs) {
             o_ins = mk_list_entry(head, struct flb_output_instance, _head);
-            if (o_ins->alias != NULL) {
+            if (route->label_is_alias != 0 && o_ins->alias != NULL) {
                 alias_length = (int) strlen(o_ins->alias);
                 if (alias_length == label_length &&
                     strncmp(o_ins->alias, label, (size_t) label_length) == 0 &&
@@ -1267,20 +1275,17 @@ static int input_chunk_collect_output_references(struct flb_config *config,
                 }
             }
         }
+        alias_matches = count;
 
         mk_list_foreach(head, &config->outputs) {
             o_ins = mk_list_entry(head, struct flb_output_instance, _head);
+            if (route->label_is_alias != 0 && alias_matches > 0) {
+                break;
+            }
             name_length = (int) strlen(o_ins->name);
             if (name_length == label_length &&
                 strncmp(o_ins->name, label, (size_t) label_length) == 0 &&
                 flb_chunk_route_plugin_matches(o_ins, route) == FLB_TRUE) {
-                if (o_ins->alias != NULL) {
-                    alias_length = (int) strlen(o_ins->alias);
-                    if (alias_length == label_length &&
-                        strncmp(o_ins->alias, label, (size_t) label_length) == 0) {
-                        continue;
-                    }
-                }
                 count++;
             }
         }
@@ -1313,7 +1318,7 @@ static int input_chunk_collect_output_references(struct flb_config *config,
     if (label != NULL && label_length > 0) {
         mk_list_foreach(head, &config->outputs) {
             o_ins = mk_list_entry(head, struct flb_output_instance, _head);
-            if (o_ins->alias != NULL) {
+            if (route->label_is_alias != 0 && o_ins->alias != NULL) {
                 alias_length = (int) strlen(o_ins->alias);
                 if (alias_length == label_length &&
                     strncmp(o_ins->alias, label, (size_t) label_length) == 0 &&
@@ -1325,17 +1330,13 @@ static int input_chunk_collect_output_references(struct flb_config *config,
 
         mk_list_foreach(head, &config->outputs) {
             o_ins = mk_list_entry(head, struct flb_output_instance, _head);
+            if (route->label_is_alias != 0 && alias_matches > 0) {
+                break;
+            }
             name_length = (int) strlen(o_ins->name);
             if (name_length == label_length &&
                 strncmp(o_ins->name, label, (size_t) label_length) == 0 &&
                 flb_chunk_route_plugin_matches(o_ins, route) == FLB_TRUE) {
-                if (o_ins->alias != NULL) {
-                    alias_length = (int) strlen(o_ins->alias);
-                    if (alias_length == label_length &&
-                        strncmp(o_ins->alias, label, (size_t) label_length) == 0) {
-                        continue;
-                    }
-                }
                 matches[index++] = o_ins;
             }
         }
@@ -1930,7 +1931,7 @@ int flb_input_chunk_write_header_v2(struct cio_chunk *chunk,
     if (routing_payload_bytes > UINT16_MAX) {
         flb_free(resolved_lengths);
         flb_free(resolved_plugin_lengths);
-        return -1;
+        return FLB_INPUT_CHUNK_HEADER_NO_SPACE;
     }
 
     routing_length = (uint16_t) routing_payload_bytes;
@@ -1942,7 +1943,7 @@ int flb_input_chunk_write_header_v2(struct cio_chunk *chunk,
         /* truncating the tag would break the chunk hash table lookups */
         flb_free(resolved_lengths);
         flb_free(resolved_plugin_lengths);
-        return -1;
+        return FLB_INPUT_CHUNK_HEADER_NO_SPACE;
     }
 
     meta_size = FLB_INPUT_CHUNK_META_HEADER + tag_len + 1 + sizeof(uint16_t) + routing_length;
@@ -2426,6 +2427,115 @@ void flb_input_chunk_destroy_direct_routes(struct flb_chunk_direct_route *routes
     flb_free(routes);
 }
 
+/*
+ * An input connected to outputs only through flb_router_connect_direct(),
+ * without a configured route, delivers its tasks to those outputs alone.
+ * Restrict the chunk routes to them, so other outputs matching the tag do
+ * not reserve or account its bytes, and persist the routes in the chunk
+ * metadata so a filesystem backlog replays them instead of the tag routes.
+ * Conditional routes (path->route != NULL) are handled by flb_input_log.c.
+ *
+ * Returns the number of routes left in the mask, -1 when the input does not
+ * use static direct routes, or INPUT_CHUNK_DIRECT_ROUTES_ERROR when the routes
+ * cannot be restricted and persisted, so the chunk must not be created.
+ */
+#define INPUT_CHUNK_DIRECT_ROUTES_ERROR -2
+
+static int input_chunk_restrict_direct_routes(struct flb_input_chunk *ic,
+                                              struct flb_input_instance *in,
+                                              struct flb_chunk_direct_route **out_routes)
+{
+    int count;
+    int index;
+    size_t length;
+    size_t mask_size;
+    const char *label;
+    struct cfl_list *head;
+    struct mk_list *o_head;
+    struct flb_router_path *path;
+    struct flb_output_instance *o_ins;
+    struct flb_router *router;
+    flb_route_mask_element *direct_mask;
+    struct flb_chunk_direct_route *routes;
+
+    *out_routes = NULL;
+    router = in->config->router;
+
+    if (cfl_list_is_empty(&in->routes_direct)) {
+        return -1;
+    }
+
+    cfl_list_foreach(head, &in->routes_direct) {
+        path = cfl_list_entry(head, struct flb_router_path, _head);
+        if (path->route != NULL) {
+            return -1;
+        }
+    }
+
+    mask_size = flb_routes_mask_get_size(router);
+    direct_mask = flb_calloc(mask_size, sizeof(flb_route_mask_element));
+    if (direct_mask == NULL) {
+        flb_errno();
+        return INPUT_CHUNK_DIRECT_ROUTES_ERROR;
+    }
+
+    /* Keep tag routing semantics: a direct output must also match the tag. */
+    count = 0;
+    cfl_list_foreach(head, &in->routes_direct) {
+        path = cfl_list_entry(head, struct flb_router_path, _head);
+        o_ins = path->ins;
+        if (o_ins == NULL ||
+            flb_routes_mask_get_bit(ic->routes_mask, o_ins->id, router) == 0 ||
+            flb_routes_mask_get_bit(direct_mask, o_ins->id, router) != 0) {
+            continue;
+        }
+        flb_routes_mask_set_bit(direct_mask, o_ins->id, router);
+        count++;
+    }
+    memcpy(ic->routes_mask, direct_mask, sizeof(flb_route_mask_element) * mask_size);
+    flb_free(direct_mask);
+
+    if (count == 0) {
+        return 0;
+    }
+
+    routes = flb_calloc(count, sizeof(struct flb_chunk_direct_route));
+    if (routes == NULL) {
+        flb_errno();
+        return INPUT_CHUNK_DIRECT_ROUTES_ERROR;
+    }
+
+    index = 0;
+    mk_list_foreach(o_head, &in->config->outputs) {
+        o_ins = mk_list_entry(o_head, struct flb_output_instance, _head);
+        if (index >= count ||
+            flb_routes_mask_get_bit(ic->routes_mask, o_ins->id, router) == 0) {
+            continue;
+        }
+
+        label = o_ins->alias;
+        routes[index].label_is_alias = FLB_TRUE;
+        if (label == NULL || label[0] == '\0') {
+            label = o_ins->name;
+            routes[index].label_is_alias = FLB_FALSE;
+        }
+        routes[index].id = (uint32_t) o_ins->id;
+        routes[index].label = label;
+        length = label != NULL ? strlen(label) : 0;
+        routes[index].label_length = (uint16_t) (length > UINT16_MAX ? UINT16_MAX : length);
+        if (o_ins->p != NULL && o_ins->p->name != NULL) {
+            routes[index].plugin_name = o_ins->p->name;
+            length = strlen(o_ins->p->name);
+            routes[index].plugin_name_length =
+                (uint16_t) (length > UINT16_MAX ? UINT16_MAX : length);
+        }
+        index++;
+    }
+
+    *out_routes = routes;
+    return count;
+}
+
 static struct flb_input_chunk *input_chunk_create(struct flb_input_instance *in, int event_type,
                                                   const char *tag, int tag_len,
                                                   size_t append_size)
@@ -2434,10 +2544,12 @@ static struct flb_input_chunk *input_chunk_create(struct flb_input_instance *in,
     int err;
     int set_down = FLB_FALSE;
     int has_routes;
+    int direct_count;
     size_t mask_size;
     size_t initial_size;
     size_t metadata_size;
     char name[64];
+    struct flb_chunk_direct_route *direct_routes = NULL;
     struct cio_chunk *chunk;
     struct flb_storage_input *storage;
     struct flb_input_chunk *ic;
@@ -2489,13 +2601,6 @@ static struct flb_input_chunk *input_chunk_create(struct flb_input_instance *in,
         set_down = FLB_TRUE;
     }
 
-    /* Write chunk header */
-    ret = input_chunk_write_header(chunk, event_type, (char *) tag, tag_len);
-    if (ret == -1) {
-        cio_chunk_close(chunk, CIO_TRUE);
-        return NULL;
-    }
-
     /* Create context for the input instance */
     ic = flb_calloc(1, sizeof(struct flb_input_chunk));
     if (!ic) {
@@ -2536,9 +2641,50 @@ static struct flb_input_chunk *input_chunk_create(struct flb_input_instance *in,
 
     /* Calculate the routes_mask for the input chunk */
     has_routes = flb_routes_mask_set_by_tag(ic->routes_mask, tag, tag_len, in);
+    direct_count = input_chunk_restrict_direct_routes(ic, in, &direct_routes);
+    if (direct_count == INPUT_CHUNK_DIRECT_ROUTES_ERROR) {
+        flb_error("[input chunk] could not persist direct routes for chunk '%s'",
+                  flb_input_chunk_get_name(ic));
+        flb_free(ic->routes_mask);
+        flb_free(ic);
+        cio_chunk_close(chunk, CIO_TRUE);
+        return NULL;
+    }
+    if (direct_count >= 0) {
+        has_routes = direct_count > 0;
+    }
     if (has_routes == 0) {
         flb_trace("[input chunk] no matching route for input chunk '%s' with tag '%s'",
                   flb_input_chunk_get_name(ic), tag);
+    }
+
+    /* Write chunk header, a filesystem backlog restores direct routes from it */
+    if (direct_routes != NULL && storage->type == FLB_STORAGE_FS) {
+        ret = flb_input_chunk_write_header_v2(chunk, event_type, (char *) tag, tag_len,
+                                              direct_routes, direct_count);
+        if (ret == FLB_INPUT_CHUNK_HEADER_NO_SPACE) {
+            /*
+             * The tag and routes do not fit in one metadata block. Keep the
+             * tag, which the chunk hash key depends on, and the live route
+             * restriction; a restart replays the chunk by tag.
+             */
+            flb_warn("[input chunk] tag too long to store direct routes for "
+                     "chunk '%s', a restart will route it by tag",
+                     flb_input_chunk_get_name(ic));
+            ret = input_chunk_write_header(chunk, event_type, (char *) tag, tag_len);
+        }
+    }
+    else {
+        ret = input_chunk_write_header(chunk, event_type, (char *) tag, tag_len);
+    }
+    if (direct_routes != NULL) {
+        flb_free(direct_routes);
+    }
+    if (ret != 0) {
+        flb_free(ic->routes_mask);
+        flb_free(ic);
+        cio_chunk_close(chunk, CIO_TRUE);
+        return NULL;
     }
 
     msgpack_packer_init(&ic->mp_pck, ic, flb_input_chunk_write);

@@ -324,6 +324,13 @@ int flb_processor_run(struct flb_processor *proc,
                       void **out_buf, size_t *out_size);
 
 
+/* Run output log processors with the input that produced the chunk. */
+int flb_processor_run_output_logs(struct flb_processor *proc,
+                                  struct flb_input_instance *source,
+                                  const char *tag, size_t tag_len,
+                                  void *data, size_t data_size,
+                                  void **out_buf, size_t *out_size);
+
 /* Carry known logical log counts through the pipeline. -1 means unknown. */
 int flb_processor_run_with_count(struct flb_processor *proc, size_t starting_stage, int type,
                                  const char *tag, size_t tag_len, void *data, size_t data_size,

@@ -544,7 +544,8 @@ static int run_filter_with_condition(struct flb_filter_instance *f_ins,
                                      int tag_len,
                                      void **out_buf,
                                      size_t *out_size,
-                                     struct flb_processor *proc)
+                                     struct flb_processor *proc,
+                                     struct flb_input_instance *source)
 {
     int ret;
     int filter_ret;
@@ -621,7 +622,7 @@ static int run_filter_with_condition(struct flb_filter_instance *f_ins,
                                          tag, tag_len,
                                          &tmp_record_buf, &tmp_record_size,
                                          f_ins,
-                                         proc->data,
+                                         source,
                                          f_ins->context,
                                          proc->config);
 
@@ -2123,6 +2124,7 @@ int flb_processor_run(struct flb_processor *proc,
  * or a CMetrics, CTraces or CProfiles context for the other signal types.
  */
 static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
+                                 struct flb_input_instance *source,
                                  struct flb_mp_chunk_cobj *input_chunk,
                                  size_t starting_stage,
                                  int type,
@@ -2378,7 +2380,7 @@ static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
                                                 tag_len,
                                                 &tmp_buf,
                                                 &tmp_size,
-                                                proc);
+                                                proc, source);
             }
             else {
                 /* run the filtering callback */
@@ -2386,7 +2388,7 @@ static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
                                           tag, tag_len,         /* tag */
                                           &tmp_buf, &tmp_size,  /* output buffer */
                                           f_ins,                /* filter instance */
-                                          proc->data,           /* (input/output) instance context */
+                                          source,               /* source input instance */
                                           f_ins->context,       /* filter context */
                                           proc->config);
             }
@@ -2860,9 +2862,26 @@ int flb_processor_run_with_count(struct flb_processor *proc,
     struct chunk_codec codec;
 
     codec.ready = FLB_FALSE;
-    ret = processor_run(proc, &codec, NULL, starting_stage, type, tag, tag_len,
+    ret = processor_run(proc, &codec, proc->data, NULL, starting_stage, type, tag, tag_len,
                         data, data_size, out_buf, out_size,
                         input_records, output_records);
+    chunk_codec_destroy(&codec);
+
+    return ret;
+}
+
+int flb_processor_run_output_logs(struct flb_processor *proc,
+                                  struct flb_input_instance *source,
+                                  const char *tag, size_t tag_len,
+                                  void *data, size_t data_size,
+                                  void **out_buf, size_t *out_size)
+{
+    int ret;
+    struct chunk_codec codec;
+
+    codec.ready = FLB_FALSE;
+    ret = processor_run(proc, &codec, source, NULL, 0, FLB_PROCESSOR_LOGS,
+                        tag, tag_len, data, data_size, out_buf, out_size, -1, NULL);
     chunk_codec_destroy(&codec);
 
     return ret;
@@ -2937,7 +2956,7 @@ int flb_processor_run_logs_chunk(struct flb_processor *proc,
     }
 
     codec.ready = FLB_FALSE;
-    ret = processor_run(proc, &codec, chunk, 0, FLB_PROCESSOR_LOGS, tag, tag_len,
+    ret = processor_run(proc, &codec, proc->data, chunk, 0, FLB_PROCESSOR_LOGS, tag, tag_len,
                         NULL, 0, out_buf, out_size, -1, output_records);
     chunk_codec_destroy(&codec);
 

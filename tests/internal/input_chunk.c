@@ -1308,6 +1308,330 @@ cleanup:
 }
 
 
+/*
+ * Inputs connected to one output through flb_router_connect_direct(), such
+ * as the emitter of an output multiline processor, deliver only to it. The
+ * chunk routes must not reserve or account bytes for other outputs matching
+ * the tag, and a filesystem backlog must replay the direct route only.
+ *
+ * When owner_alias_is_other_name is set, the owner alias equals the name of
+ * the other output, so resolving the stored label must honor its kind.
+ */
+#define DIRECT_ROUTE_NO_ALIAS            0
+#define DIRECT_ROUTE_ALIAS_IS_OTHER_NAME 1
+#define DIRECT_ROUTE_ALIAS_ADDED_AS_NAME 2
+#define DIRECT_ROUTE_MAX_TAG             3
+
+static void direct_route_owner_only(int alias_mode)
+{
+    int ret;
+    int err;
+    int route_count;
+    int task_routes;
+    int other_routes;
+    int tag_len;
+    char *tag;
+    char *task_buf;
+    char *root_path;
+    char *chunk_name;
+    char temp_path[128];
+    struct flb_input_instance *i_ins;
+    struct flb_input_instance *i_backlog;
+    struct flb_output_instance *o_owner;
+    struct flb_output_instance *o_other;
+    struct flb_input_chunk *ic;
+    struct flb_input_chunk *replayed;
+    struct flb_chunk_direct_route *routes;
+    struct flb_task *task;
+    struct flb_task_route *task_route;
+    struct flb_config *cfg;
+    struct cio_ctx *cio;
+    struct cio_stream *stream;
+    struct cio_chunk *chunk;
+    struct mk_event_loop *evl;
+    struct mk_list *head;
+    struct mk_list *tmp;
+    struct cio_options opts = {0};
+    struct flb_log_event_encoder *encoder;
+    const char *tag_buf;
+
+    snprintf(temp_path, sizeof(temp_path) - 1,
+             "/input-chunk-direct-route-%i/", getpid());
+    temp_path[sizeof(temp_path) - 1] = '\0';
+
+    /* The largest tag the legacy chunk header accepts */
+    tag_len = 10;
+    if (alias_mode == DIRECT_ROUTE_MAX_TAG) {
+        tag_len = FLB_INPUT_CHUNK_TAG_MAX;
+    }
+    tag = flb_malloc(tag_len + 1);
+    TEST_CHECK(tag != NULL);
+    if (!tag) {
+        return;
+    }
+    memset(tag, 'x', tag_len);
+    memcpy(tag, "direct.one", 10);
+    tag[tag_len] = '\0';
+
+    root_path = flb_test_tmpdir_cat(temp_path);
+    TEST_CHECK(root_path != NULL);
+    if (!root_path) {
+        flb_free(tag);
+        return;
+    }
+
+    encoder = flb_log_event_encoder_create(FLB_LOG_EVENT_FORMAT_DEFAULT);
+    TEST_CHECK(encoder != NULL);
+    if (!encoder) {
+        flb_free(root_path);
+        flb_free(tag);
+        return;
+    }
+    ret = flb_log_event_encoder_begin_record(encoder);
+    if (ret == FLB_EVENT_ENCODER_SUCCESS) {
+        ret = flb_log_event_encoder_set_current_timestamp(encoder);
+    }
+    if (ret == FLB_EVENT_ENCODER_SUCCESS) {
+        ret = flb_log_event_encoder_append_body_values(
+                encoder,
+                FLB_LOG_EVENT_CSTRING_VALUE("log"),
+                FLB_LOG_EVENT_CSTRING_VALUE("direct route record"));
+    }
+    if (ret == FLB_EVENT_ENCODER_SUCCESS) {
+        ret = flb_log_event_encoder_commit_record(encoder);
+    }
+    TEST_CHECK(ret == FLB_EVENT_ENCODER_SUCCESS);
+
+    flb_init_env();
+    cfg = flb_config_init();
+    evl = mk_event_loop_create(256);
+    TEST_CHECK(evl != NULL);
+    if (!evl) {
+        flb_config_exit(cfg);
+        flb_log_event_encoder_destroy(encoder);
+        flb_free(root_path);
+        flb_free(tag);
+        return;
+    }
+    cfg->evl = evl;
+    flb_log_create(cfg, FLB_LOG_STDERR, FLB_LOG_DEBUG, NULL);
+
+    i_ins = flb_input_new(cfg, "dummy", NULL, FLB_TRUE);
+    i_backlog = flb_input_new(cfg, "dummy", NULL, FLB_TRUE);
+    TEST_CHECK(i_ins != NULL && i_backlog != NULL);
+    if (!i_ins || !i_backlog) {
+        flb_input_exit_all(cfg);
+        flb_config_exit(cfg);
+        flb_log_event_encoder_destroy(encoder);
+        flb_free(root_path);
+        flb_free(tag);
+        return;
+    }
+    i_ins->storage_type = CIO_STORE_FS;
+    i_backlog->storage_type = CIO_STORE_FS;
+
+    cio_options_init(&opts);
+    opts.root_path = root_path;
+    opts.log_cb = log_cb;
+    opts.log_level = CIO_LOG_DEBUG;
+    opts.flags = CIO_OPEN;
+
+    cio = cio_create(&opts);
+    TEST_CHECK(cio != NULL);
+    if (!cio) {
+        flb_input_exit_all(cfg);
+        flb_config_exit(cfg);
+        flb_log_event_encoder_destroy(encoder);
+        flb_free(root_path);
+        flb_free(tag);
+        return;
+    }
+    flb_storage_input_create(cio, i_ins);
+    flb_storage_input_create(cio, i_backlog);
+    flb_input_init_all(cfg);
+
+    o_owner = flb_output_new(cfg, "http", NULL, FLB_TRUE);
+    o_other = flb_output_new(cfg, "http", NULL, FLB_TRUE);
+    TEST_CHECK(o_owner != NULL && o_other != NULL);
+    if (!o_owner || !o_other) {
+        cio_destroy(cio);
+        flb_input_exit_all(cfg);
+        flb_output_exit(cfg);
+        flb_config_exit(cfg);
+        flb_log_event_encoder_destroy(encoder);
+        flb_free(root_path);
+        flb_free(tag);
+        return;
+    }
+    flb_output_set_property(o_owner, "match", "direct.*");
+    flb_output_set_property(o_owner, "storage.total_limit_size", "10M");
+    flb_output_set_property(o_other, "match", "direct.*");
+    flb_output_set_property(o_other, "storage.total_limit_size", "10M");
+    if (alias_mode == DIRECT_ROUTE_ALIAS_IS_OTHER_NAME) {
+        flb_output_set_property(o_owner, "alias", o_other->name);
+    }
+
+    TEST_CHECK(flb_routes_mask_set_size(mk_list_size(&cfg->outputs),
+                                        cfg->router) == 0);
+    TEST_CHECK_(flb_router_io_set(cfg) != -1, "unable to router");
+    TEST_CHECK(flb_router_connect_direct(i_ins, o_owner) == 0);
+
+    TEST_CHECK(flb_input_chunk_append_raw(i_ins, FLB_INPUT_LOGS,
+                                          1, tag, tag_len,
+                                          encoder->output_buffer,
+                                          encoder->output_length) == 0);
+    TEST_CHECK(mk_list_size(&i_ins->chunks) == 1);
+    if (mk_list_size(&i_ins->chunks) != 1) {
+        goto cleanup;
+    }
+    ic = mk_list_entry_first(&i_ins->chunks, struct flb_input_chunk, _head);
+
+    /* Only the direct output reserves and accounts the chunk. */
+    TEST_CHECK(flb_routes_mask_get_bit(ic->routes_mask,
+                                       o_owner->id, cfg->router) == 1);
+    TEST_CHECK(flb_routes_mask_get_bit(ic->routes_mask,
+                                       o_other->id, cfg->router) == 0);
+    TEST_CHECK(o_owner->fs_chunks_size > 0);
+    TEST_CHECK(o_other->fs_chunks_size == 0);
+
+    /* No room for routes next to this tag: the chunk keeps a legacy header. */
+    if (alias_mode == DIRECT_ROUTE_MAX_TAG) {
+        TEST_CHECK(flb_input_chunk_has_direct_routes(ic) == FLB_FALSE);
+        TEST_CHECK(flb_input_chunk_get_tag(ic, &tag_buf, &ret) == 0);
+        TEST_CHECK(ret == tag_len && memcmp(tag_buf, tag, tag_len) == 0);
+        goto cleanup;
+    }
+
+    /* The direct route is persisted in the chunk metadata. */
+    routes = NULL;
+    route_count = 0;
+    TEST_CHECK(flb_input_chunk_has_direct_routes(ic) == FLB_TRUE);
+    ret = flb_input_chunk_get_direct_routes(ic, &routes, &route_count);
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(route_count == 1);
+    if (ret == 0 && route_count == 1) {
+        TEST_CHECK(routes[0].id == (uint32_t) o_owner->id);
+    }
+    if (routes) {
+        flb_input_chunk_destroy_direct_routes(routes, route_count);
+    }
+
+    /* Close the chunk as on shutdown, keeping its file. */
+    chunk = (struct cio_chunk *) ic->chunk;
+    stream = chunk->st;
+    chunk_name = flb_strdup(chunk->name);
+    TEST_CHECK(chunk_name != NULL);
+    if (!chunk_name) {
+        goto cleanup;
+    }
+    flb_hash_table_del_ptr(i_ins->ht_log_chunks, "direct.one", 10, ic);
+    flb_input_chunk_destroy(ic, FLB_FALSE);
+
+    /*
+     * The route was stored by name. An alias equal to that name, added
+     * before the restart, must not hide the output from the name lookup.
+     */
+    if (alias_mode == DIRECT_ROUTE_ALIAS_ADDED_AS_NAME) {
+        TEST_CHECK(flb_output_set_property(o_owner, "alias",
+                                           o_owner->name) == 0);
+    }
+
+    /* Replay it through an input without direct routes, as the backlog does. */
+    chunk = cio_chunk_open(cio, stream, chunk_name, CIO_OPEN, 0, &ret);
+    flb_free(chunk_name);
+    TEST_CHECK(chunk != NULL);
+    if (!chunk) {
+        goto cleanup;
+    }
+    if (cio_chunk_is_up(chunk) == CIO_FALSE) {
+        TEST_CHECK(cio_chunk_up_force(chunk) == CIO_OK);
+    }
+
+    replayed = flb_input_chunk_map(i_backlog, FLB_INPUT_LOGS, chunk);
+    TEST_CHECK(replayed != NULL);
+    if (!replayed) {
+        /* cio_destroy() closes the chunk if mapping did not already free it */
+        goto cleanup;
+    }
+    TEST_CHECK(flb_routes_mask_get_bit(replayed->routes_mask,
+                                       o_owner->id, cfg->router) == 1);
+    TEST_CHECK(flb_routes_mask_get_bit(replayed->routes_mask,
+                                       o_other->id, cfg->router) == 0);
+    TEST_CHECK(o_other->fs_chunks_size == 0);
+
+    /* The task of the replayed chunk delivers to the direct output only. */
+    task_buf = flb_malloc(encoder->output_length);
+    TEST_CHECK(task_buf != NULL);
+    if (!task_buf) {
+        goto cleanup;
+    }
+    memcpy(task_buf, encoder->output_buffer, encoder->output_length);
+    err = FLB_FALSE;
+    task = flb_task_create(1, task_buf, encoder->output_length, i_backlog,
+                           replayed, "direct.one", 10, cfg, &err);
+    TEST_CHECK(task != NULL);
+    if (!task) {
+        flb_free(task_buf);
+        goto cleanup;
+    }
+    task_routes = 0;
+    other_routes = 0;
+    mk_list_foreach(head, &task->routes) {
+        task_route = mk_list_entry(head, struct flb_task_route, _head);
+        task_routes++;
+        if (task_route->out != o_owner) {
+            other_routes++;
+        }
+    }
+    TEST_CHECK(task_routes == 1);
+    TEST_CHECK(other_routes == 0);
+    TEST_MSG("task routes: %d, routes to other outputs: %d", task_routes, other_routes);
+    flb_task_destroy(task, FLB_TRUE);
+
+    /* The task event chunk only references the buffer */
+    flb_free(task_buf);
+
+cleanup:
+    mk_list_foreach_safe(head, tmp, &i_backlog->chunks) {
+        ic = mk_list_entry(head, struct flb_input_chunk, _head);
+        flb_input_chunk_destroy(ic, FLB_TRUE);
+    }
+    mk_list_foreach_safe(head, tmp, &i_ins->chunks) {
+        ic = mk_list_entry(head, struct flb_input_chunk, _head);
+        flb_input_chunk_destroy(ic, FLB_TRUE);
+    }
+
+    cio_destroy(cio);
+    flb_router_exit(cfg);
+    flb_input_exit_all(cfg);
+    flb_output_exit(cfg);
+    flb_config_exit(cfg);
+    flb_log_event_encoder_destroy(encoder);
+    flb_free(root_path);
+    flb_free(tag);
+}
+
+void flb_test_input_chunk_direct_route_owner_only(void)
+{
+    direct_route_owner_only(DIRECT_ROUTE_NO_ALIAS);
+}
+
+void flb_test_input_chunk_direct_route_alias_name_collision(void)
+{
+    direct_route_owner_only(DIRECT_ROUTE_ALIAS_IS_OTHER_NAME);
+}
+
+void flb_test_input_chunk_direct_route_name_gains_alias(void)
+{
+    direct_route_owner_only(DIRECT_ROUTE_ALIAS_ADDED_AS_NAME);
+}
+
+void flb_test_input_chunk_direct_route_max_tag(void)
+{
+    direct_route_owner_only(DIRECT_ROUTE_MAX_TAG);
+}
+
+
 /* Test list */
 TEST_LIST = {
     {"input_chunk_exceed_limit",       flb_test_input_chunk_exceed_limit},
@@ -1322,5 +1646,13 @@ TEST_LIST = {
      flb_test_input_chunk_prefers_deletable_files_on_limit},
     {"input_chunk_limit_with_many_outputs",
      flb_test_input_chunk_limit_with_many_outputs},
+    {"input_chunk_direct_route_owner_only",
+     flb_test_input_chunk_direct_route_owner_only},
+    {"input_chunk_direct_route_alias_name_collision",
+     flb_test_input_chunk_direct_route_alias_name_collision},
+    {"input_chunk_direct_route_name_gains_alias",
+     flb_test_input_chunk_direct_route_name_gains_alias},
+    {"input_chunk_direct_route_max_tag",
+     flb_test_input_chunk_direct_route_max_tag},
     {NULL, NULL}
 };

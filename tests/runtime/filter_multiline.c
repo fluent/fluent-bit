@@ -1692,7 +1692,523 @@ static void flb_test_ml_buffered_16_streams_pausing()
 
 
 
+#define ML_WORKER_STREAMS 6
+#define ML_WORKER_ROUNDS 12
+#define ML_WORKER_RECORDS (ML_WORKER_STREAMS * ML_WORKER_ROUNDS)
+#define ML_WORKER_START "Exception in thread main java.lang.IllegalStateException: worker-"
+#define ML_WORKER_FRAME "     at com.example.worker-frame"
+
+struct worker_multiline_result {
+    int seen[ML_WORKER_RECORDS];
+    int invalid;
+    int worker_count;
+    pthread_t workers[3];
+};
+
+static int cb_check_worker_multiline(void *record, size_t size, void *data)
+{
+    int i;
+    int id;
+    int match = FLB_FALSE;
+    char expected[160];
+    char *marker;
+    pthread_t worker;
+    struct worker_multiline_result *result = data;
+
+    id = -1;
+    marker = strstr(record, ML_WORKER_START);
+    if (marker != NULL && sscanf(marker + strlen(ML_WORKER_START), "%d", &id) == 1 &&
+        id >= 0 && id < ML_WORKER_RECORDS) {
+        snprintf(expected, sizeof(expected), "\"log\":\"%s%d\\n%s\"",
+                 ML_WORKER_START, id, ML_WORKER_FRAME);
+        match = strstr(record, expected) != NULL;
+    }
+
+    worker = pthread_self();
+    pthread_mutex_lock(&result_mutex);
+    for (i = 0; i < result->worker_count; i++) {
+        if (pthread_equal(worker, result->workers[i])) {
+            break;
+        }
+    }
+    if (i == result->worker_count && i < 3) {
+        result->workers[result->worker_count++] = worker;
+    }
+    if (match == FLB_TRUE) {
+        result->seen[id]++;
+    }
+    else {
+        result->invalid++;
+    }
+    num_output++;
+    pthread_mutex_unlock(&result_mutex);
+
+    flb_free(record);
+    return 0;
+}
+
+static flb_ctx_t *create_worker_multiline_pipeline(struct flb_lib_out_cb *cb,
+                                                  const char *workers,
+                                                  const char *flush_ms,
+                                                  const char *emitter_limit)
+{
+    int output;
+    flb_ctx_t *flb;
+    struct flb_processor *processor;
+    struct flb_processor_unit *unit;
+
+    flb = flb_create();
+    TEST_ASSERT(flb != NULL);
+    TEST_ASSERT(flb_service_set(flb, "flush", "0.05", "grace", "2",
+                                "log_level", "error", NULL) == 0);
+
+    output = flb_output(flb, "lib", cb);
+    TEST_ASSERT(output >= 0);
+    TEST_ASSERT(flb_output_set(flb, output, "match", "worker.*", "format", "json",
+                               "workers", workers, NULL) == 0);
+
+    processor = flb_processor_create(flb->config, "worker_multiline", NULL, 0);
+    TEST_ASSERT(processor != NULL);
+    TEST_ASSERT(flb_output_set_processor(flb, output, processor) == 0);
+
+    unit = flb_processor_unit_create(processor, FLB_PROCESSOR_LOGS, "multiline");
+    TEST_ASSERT(unit != NULL);
+    TEST_ASSERT(flb_processor_unit_set_property_str(unit, "multiline.parser", "java") == 0);
+    TEST_ASSERT(flb_processor_unit_set_property_str(unit, "multiline.key_content", "log") == 0);
+    TEST_ASSERT(flb_processor_unit_set_property_str(unit, "buffer", "on") == 0);
+    TEST_ASSERT(flb_processor_unit_set_property_str(unit, "flush_ms", flush_ms) == 0);
+    if (emitter_limit != NULL) {
+        TEST_ASSERT(flb_processor_unit_set_property_str(unit, "emitter_mem_buf_limit",
+                                                        emitter_limit) == 0);
+    }
+
+    return flb;
+}
+
+static void flb_test_multiline_output_workers_timer(void)
+{
+    int i;
+    int id;
+    int len;
+    int round;
+    int records;
+    int inputs[ML_WORKER_STREAMS];
+    char tag[32];
+    char payload[256];
+    flb_ctx_t *flb;
+    struct worker_multiline_result expected = {0};
+    struct flb_lib_out_cb callback = {cb_check_worker_multiline, &expected};
+
+    clear_output_num();
+    flb = create_worker_multiline_pipeline(&callback, "3", "500", NULL);
+    for (i = 0; i < ML_WORKER_STREAMS; i++) {
+        inputs[i] = flb_input(flb, "lib", NULL);
+        TEST_ASSERT(inputs[i] >= 0);
+        snprintf(tag, sizeof(tag), "worker.%d", i);
+        TEST_ASSERT(flb_input_set(flb, inputs[i], "tag", tag, NULL) == 0);
+    }
+    TEST_ASSERT(flb_start(flb) == 0);
+
+    /*
+     * Interleave dispatches on independent streams over several timer ticks.
+     * Each pair shares an input chunk. The last pair for every tag has no
+     * following start line, so it must be emitted by the timer before stop.
+     */
+    for (round = 0; round < ML_WORKER_ROUNDS; round++) {
+        for (i = 0; i < ML_WORKER_STREAMS; i++) {
+            id = round * ML_WORKER_STREAMS + i;
+            len = snprintf(payload, sizeof(payload),
+                           "[1,{\"log\":\"%s%d\"}][2,{\"log\":\"%s\"}]",
+                           ML_WORKER_START, id, ML_WORKER_FRAME);
+            TEST_CHECK(flb_lib_push(flb, inputs[i], payload, len) == len);
+        }
+        flb_time_msleep(110);
+    }
+
+    wait_with_timeout(5000, &records, ML_WORKER_RECORDS);
+    TEST_CHECK(records == ML_WORKER_RECORDS);
+    TEST_CHECK(flb_stop(flb) == 0);
+    TEST_CHECK(get_output_num() == ML_WORKER_RECORDS);
+    TEST_CHECK(expected.worker_count == 3);
+    TEST_CHECK(expected.invalid == 0);
+    for (id = 0; id < ML_WORKER_RECORDS; id++) {
+        TEST_CHECK(expected.seen[id] == 1);
+    }
+    flb_destroy(flb);
+}
+
+static void flb_test_multiline_output_workers_shutdown(void)
+{
+    int input;
+    int records;
+    const char *payload =
+        "[1,{\"log\":\"Exception in thread main java.lang.IllegalStateException: "
+        "first-complete-marker\"}]"
+        "[2,{\"log\":\"     at com.example.first-stack-frame\"}]"
+        "[3,{\"log\":\"Exception in thread main java.lang.RuntimeException: "
+        "dangling-shutdown-marker\"}]";
+    flb_ctx_t *flb;
+    struct shutdown_flush_result expected = {0};
+    struct flb_lib_out_cb callback = {cb_check_shutdown_flush, &expected};
+
+    clear_output_num();
+    flb = create_worker_multiline_pipeline(&callback, "3", "60000", NULL);
+    input = flb_input(flb, "lib", NULL);
+    TEST_ASSERT(input >= 0);
+    TEST_ASSERT(flb_input_set(flb, input, "tag", "worker.shutdown", NULL) == 0);
+    TEST_ASSERT(flb_start(flb) == 0);
+    TEST_CHECK(flb_lib_push(flb, input, payload, strlen(payload)) == strlen(payload));
+
+    wait_with_timeout(5000, &records, 1);
+    TEST_CHECK(records == 1);
+    TEST_CHECK(flb_engine_exit(flb->config) >= 0);
+    wait_with_timeout(5000, &records, 2);
+    TEST_CHECK(records == 2);
+    TEST_CHECK(flb_stop(flb) == 0);
+
+    TEST_CHECK(get_output_num() == 2);
+    TEST_CHECK(expected.complete_records == 1);
+    TEST_CHECK(expected.dangling_records == 1);
+    TEST_CHECK(expected.invalid_records == 0);
+    flb_destroy(flb);
+}
+
+#define ML_QUEUE_GROUPS 600
+#define ML_QUEUE_PAD 900
+#define ML_QUEUE_START "Exception in thread main java.lang.IllegalStateException: queued-"
+
+struct queue_limit_result {
+    int seen[ML_QUEUE_GROUPS];
+    int invalid;
+};
+
+static int cb_check_queue_limit(void *record, size_t size, void *data)
+{
+    int id;
+    char *marker;
+    struct queue_limit_result *result = data;
+
+    id = -1;
+    marker = strstr(record, ML_QUEUE_START);
+    if (marker != NULL &&
+        sscanf(marker + strlen(ML_QUEUE_START), "%d", &id) == 1 &&
+        id >= 0 && id < ML_QUEUE_GROUPS &&
+        strstr(record, "\\n" ML_WORKER_FRAME "\"") == NULL) {
+        id = -1;
+    }
+
+    pthread_mutex_lock(&result_mutex);
+    if (id >= 0 && id < ML_QUEUE_GROUPS) {
+        result->seen[id]++;
+    }
+    else {
+        result->invalid++;
+    }
+    num_output++;
+    pthread_mutex_unlock(&result_mutex);
+
+    flb_free(record);
+    return 0;
+}
+
+/*
+ * One dispatch completes more records than the private output queue and the
+ * emitter can hold. The parser does not keep records refused by its flush
+ * callback, so every completed record must stay queued until the emitter
+ * accepts it, without being lost or emitted twice.
+ */
+static void flb_test_multiline_output_queue_limit_retains_records(void)
+{
+    int i;
+    int input;
+    int records;
+    int len;
+    size_t off;
+    size_t payload_size;
+    char pad[ML_QUEUE_PAD + 1];
+    char *payload;
+    flb_ctx_t *flb;
+    struct queue_limit_result *expected;
+    struct flb_lib_out_cb callback;
+
+    expected = flb_calloc(1, sizeof(struct queue_limit_result));
+    TEST_ASSERT(expected != NULL);
+    callback.cb = cb_check_queue_limit;
+    callback.data = expected;
+
+    memset(pad, 'x', ML_QUEUE_PAD);
+    pad[ML_QUEUE_PAD] = '\0';
+    payload_size = (size_t) ML_QUEUE_GROUPS * (ML_QUEUE_PAD + 256);
+    payload = flb_malloc(payload_size);
+    TEST_ASSERT(payload != NULL);
+
+    off = 0;
+    for (i = 0; i < ML_QUEUE_GROUPS; i++) {
+        len = snprintf(payload + off, payload_size - off,
+                       "[1,{\"log\":\"%s%d %s\"}][2,{\"log\":\"%s\"}]",
+                       ML_QUEUE_START, i, pad, ML_WORKER_FRAME);
+        TEST_ASSERT(len > 0 && (size_t) len < payload_size - off);
+        off += len;
+    }
+
+    clear_output_num();
+    /* 1k is raised to the input chunk size, well below the ~600KB emitted. */
+    flb = create_worker_multiline_pipeline(&callback, "1", "500", "1k");
+    input = flb_input(flb, "lib", NULL);
+    TEST_ASSERT(input >= 0);
+    TEST_ASSERT(flb_input_set(flb, input, "tag", "worker.queue", NULL) == 0);
+    TEST_ASSERT(flb_start(flb) == 0);
+    TEST_CHECK(flb_lib_push(flb, input, payload, off) == off);
+
+    wait_with_timeout(20000, &records, ML_QUEUE_GROUPS);
+    TEST_CHECK(records == ML_QUEUE_GROUPS);
+    TEST_CHECK(flb_stop(flb) == 0);
+
+    TEST_CHECK(get_output_num() == ML_QUEUE_GROUPS);
+    TEST_CHECK(expected->invalid == 0);
+    TEST_MSG("invalid records: %d", expected->invalid);
+    for (i = 0; i < ML_QUEUE_GROUPS; i++) {
+        if (!TEST_CHECK(expected->seen[i] == 1)) {
+            TEST_MSG("record %d seen %d times", i, expected->seen[i]);
+            break;
+        }
+    }
+
+    flb_destroy(flb);
+    flb_free(payload);
+    flb_free(expected);
+}
+
+/* About 1.8MB: several input chunks, the queue stays above its limit. */
+#define ML_BYPASS_GROUPS 1600
+#define ML_BYPASS_PENDING "Exception in thread main java.lang.IllegalStateException: pending-a"
+#define ML_BYPASS_SKIPPED "Exception in thread main java.lang.IllegalStateException: skipped-b"
+#define ML_BYPASS_FRAME "     at com.example.late-frame"
+
+struct queue_bypass_result {
+    int seen[ML_BYPASS_GROUPS];
+    int groups_seen;
+    int pending_seen;
+    int pending_joined;
+    int skipped_seen;
+    int skipped_joined;
+    int groups_before_skipped;
+    int late_seen;
+    int other;
+};
+
+static int cb_check_queue_bypass(void *record, size_t size, void *data)
+{
+    int id;
+    char *marker;
+    struct queue_bypass_result *result = data;
+
+    id = -1;
+    marker = strstr(record, ML_QUEUE_START);
+    if (marker != NULL &&
+        sscanf(marker + strlen(ML_QUEUE_START), "%d", &id) != 1) {
+        id = -1;
+    }
+
+    pthread_mutex_lock(&result_mutex);
+    if (id >= 0 && id < ML_BYPASS_GROUPS) {
+        result->seen[id]++;
+        result->groups_seen++;
+    }
+    else if (strstr(record, ML_BYPASS_PENDING) != NULL) {
+        result->pending_seen++;
+        if (strstr(record, ML_BYPASS_FRAME) != NULL) {
+            result->pending_joined++;
+        }
+    }
+    else if (strstr(record, ML_BYPASS_SKIPPED) != NULL) {
+        result->skipped_seen++;
+        result->groups_before_skipped = result->groups_seen;
+        if (strstr(record, ML_BYPASS_FRAME) != NULL) {
+            result->skipped_joined++;
+        }
+    }
+    else if (strstr(record, ML_BYPASS_FRAME) != NULL) {
+        result->late_seen++;
+    }
+    else if (strstr(record, ML_WORKER_FRAME) == NULL) {
+        /* Filler frames pass through on their own while the queue is full. */
+        result->other++;
+    }
+    num_output++;
+    pthread_mutex_unlock(&result_mutex);
+
+    flb_free(record);
+    return 0;
+}
+
+/*
+ * A message is pending when the output queue fills up. Records arriving
+ * while the queue is full skip the parser, so a continuation line parsed
+ * after the queue drains must not be joined to that earlier message.
+ */
+static int get_skipped_seen(struct queue_bypass_result *result)
+{
+    int seen;
+
+    pthread_mutex_lock(&result_mutex);
+    seen = result->skipped_seen;
+    pthread_mutex_unlock(&result_mutex);
+
+    return seen;
+}
+
+static int wait_for_output_at_least(int expected, int timeout_ms)
+{
+    int elapsed;
+    int records;
+
+    for (elapsed = 0; elapsed < timeout_ms; elapsed++) {
+        records = get_output_num();
+        if (records >= expected) {
+            return records;
+        }
+        flb_time_msleep(1);
+    }
+
+    return get_output_num();
+}
+
+static int get_groups_seen(struct queue_bypass_result *result)
+{
+    int seen;
+
+    pthread_mutex_lock(&result_mutex);
+    seen = result->groups_seen;
+    pthread_mutex_unlock(&result_mutex);
+
+    return seen;
+}
+
+/*
+ * Message A is pending in its own stream when filler records from another
+ * input fill the output queue. B, on A's stream, then skips the parser. A
+ * continuation parsed after the queue drains must not be joined to A.
+ */
+static void flb_test_multiline_output_queue_bypass_resets_pending(void)
+{
+    int i;
+    int input;
+    int filler;
+    int records;
+    int len;
+    size_t off;
+    size_t payload_size;
+    char pad[ML_QUEUE_PAD + 1];
+    char *payload;
+    flb_ctx_t *flb;
+    struct queue_bypass_result *expected;
+    struct flb_lib_out_cb callback;
+    const char *pending = "[1,{\"log\":\"" ML_BYPASS_PENDING "\"}]";
+    const char *skipped = "[3,{\"log\":\"" ML_BYPASS_SKIPPED "\"}]";
+    const char *late_frame = "[4,{\"log\":\"" ML_BYPASS_FRAME "\"}]";
+
+    expected = flb_calloc(1, sizeof(struct queue_bypass_result));
+    TEST_ASSERT(expected != NULL);
+    callback.cb = cb_check_queue_bypass;
+    callback.data = expected;
+
+    memset(pad, 'x', ML_QUEUE_PAD);
+    pad[ML_QUEUE_PAD] = '\0';
+    payload_size = (size_t) ML_BYPASS_GROUPS * (ML_QUEUE_PAD + 256) + 256;
+    payload = flb_malloc(payload_size);
+    TEST_ASSERT(payload != NULL);
+
+    /* Completed groups that fill the output queue. */
+    off = 0;
+    for (i = 0; i < ML_BYPASS_GROUPS; i++) {
+        len = snprintf(payload + off, payload_size - off,
+                       "[1,{\"log\":\"%s%d %s\"}][2,{\"log\":\"%s\"}]",
+                       ML_QUEUE_START, i, pad, ML_WORKER_FRAME);
+        TEST_ASSERT(len > 0 && (size_t) len < payload_size - off);
+        off += len;
+    }
+
+    clear_output_num();
+    flb = create_worker_multiline_pipeline(&callback, "1", "60000", "1k");
+    input = flb_input(flb, "lib", NULL);
+    TEST_ASSERT(input >= 0);
+    TEST_ASSERT(flb_input_set(flb, input, "tag", "worker.bypass", NULL) == 0);
+    filler = flb_input(flb, "lib", NULL);
+    TEST_ASSERT(filler >= 0);
+    TEST_ASSERT(flb_input_set(flb, filler, "tag", "worker.filler", NULL) == 0);
+    TEST_ASSERT(flb_start(flb) == 0);
+
+    /* A starts a message that stays pending with flush_ms at one minute. */
+    TEST_CHECK(flb_lib_push(flb, input, (char *) pending, strlen(pending)) ==
+               strlen(pending));
+    flb_time_msleep(500);
+    TEST_CHECK(get_output_num() == 0);
+
+    TEST_CHECK(flb_lib_push(flb, filler, payload, off) == off);
+    records = wait_for_output_at_least(1, 20000);
+    TEST_CHECK(records >= 1);
+    TEST_CHECK(flb_lib_push(flb, input, (char *) skipped, strlen(skipped)) ==
+               strlen(skipped));
+
+    /*
+     * A record that skips the parser is delivered ahead of the queued groups.
+     * Parsed normally, it would stay pending, so seeing it here means it took
+     * the bypass branch.
+     */
+    for (i = 0; i < 20000 && get_skipped_seen(expected) == 0; i++) {
+        flb_time_msleep(1);
+    }
+    pthread_mutex_lock(&result_mutex);
+    TEST_CHECK(expected->skipped_seen == 1);
+    TEST_CHECK(expected->groups_before_skipped < ML_BYPASS_GROUPS);
+    TEST_MSG("skipped record delivered after %d of %d queued groups",
+             expected->groups_before_skipped, ML_BYPASS_GROUPS);
+    pthread_mutex_unlock(&result_mutex);
+
+    /* Once the queue drains, a continuation line reaches the parser again. */
+    for (i = 0; i < 20000 && get_groups_seen(expected) < ML_BYPASS_GROUPS; i++) {
+        flb_time_msleep(1);
+    }
+    TEST_CHECK(get_groups_seen(expected) == ML_BYPASS_GROUPS);
+    TEST_CHECK(flb_lib_push(flb, input, (char *) late_frame, strlen(late_frame)) ==
+               strlen(late_frame));
+
+    /* Shutdown flushes whatever is still pending, then check every record. */
+    records = get_output_num();
+    flb_time_msleep(500);
+    TEST_CHECK(flb_engine_exit(flb->config) >= 0);
+    wait_with_timeout_at_least(5000, &records, records + 1);
+    TEST_CHECK(flb_stop(flb) == 0);
+
+    TEST_CHECK(expected->pending_seen == 1);
+    TEST_CHECK(expected->pending_joined == 0);
+    TEST_MSG("pending seen %d, joined to a later frame %d",
+             expected->pending_seen, expected->pending_joined);
+    TEST_CHECK(expected->skipped_seen == 1);
+    TEST_CHECK(expected->skipped_joined == 0);
+    TEST_CHECK(expected->late_seen == 1);
+    TEST_MSG("late frame seen alone %d times", expected->late_seen);
+    TEST_CHECK(expected->other == 0);
+    for (i = 0; i < ML_BYPASS_GROUPS; i++) {
+        if (!TEST_CHECK(expected->seen[i] == 1)) {
+            TEST_MSG("record %d seen %d times", i, expected->seen[i]);
+            break;
+        }
+    }
+
+    flb_destroy(flb);
+    flb_free(payload);
+    flb_free(expected);
+}
+
 TEST_LIST = {
+    {"multiline_output_workers_timer", flb_test_multiline_output_workers_timer},
+    {"multiline_output_workers_shutdown", flb_test_multiline_output_workers_shutdown},
+    {"multiline_output_queue_limit_retains_records",
+     flb_test_multiline_output_queue_limit_retains_records},
+    {"multiline_output_queue_bypass_resets_pending",
+     flb_test_multiline_output_queue_bypass_resets_pending},
     {"ml_buffered_two_streams" , flb_test_ml_buffered_two_streams},
     {"ml_buffered_16_streams" , flb_test_ml_buffered_16_streams},
 
