@@ -822,6 +822,82 @@ void flb_test_tag_explicit_overrides_uri_for_all_signals()
     test_ctx_destroy(ctx);
 }
 
+/*
+ * Start a opentelemetry input with a set of oauth2 properties and report whether the
+ * engine started. The oauth2 settings only apply with oauth2.validate enabled.
+ */
+static int oauth2_settings_start(const char *validate, const char *issuer,
+                                 const char *jwks_url, const char *audience)
+{
+    int ret;
+    int in_ffd;
+    int out_ffd;
+    flb_ctx_t *ctx;
+
+    ctx = flb_create();
+    if (!TEST_CHECK(ctx != NULL)) {
+        return -1;
+    }
+
+    flb_service_set(ctx, "Flush", "0.2", "Grace", "1", "Log_Level", "off", NULL);
+
+    in_ffd = flb_input(ctx, (char *) "opentelemetry", NULL);
+    TEST_CHECK(in_ffd >= 0);
+
+    ret = flb_input_set(ctx, in_ffd, "listen", "127.0.0.1", "port", "14318", NULL);
+    TEST_CHECK(ret == 0);
+
+    if (validate != NULL) {
+        ret = flb_input_set(ctx, in_ffd, "oauth2.validate", validate, NULL);
+        TEST_CHECK(ret == 0);
+    }
+    if (issuer != NULL) {
+        ret = flb_input_set(ctx, in_ffd, "oauth2.issuer", issuer, NULL);
+        TEST_CHECK(ret == 0);
+    }
+    if (jwks_url != NULL) {
+        ret = flb_input_set(ctx, in_ffd, "oauth2.jwks_url", jwks_url, NULL);
+        TEST_CHECK(ret == 0);
+    }
+    if (audience != NULL) {
+        ret = flb_input_set(ctx, in_ffd, "oauth2.allowed_audience", audience, NULL);
+        TEST_CHECK(ret == 0);
+    }
+
+    out_ffd = flb_output(ctx, (char *) "null", NULL);
+    TEST_CHECK(out_ffd >= 0);
+    flb_output_set(ctx, out_ffd, "match", "*", NULL);
+
+    ret = flb_start(ctx);
+    if (ret == 0) {
+        flb_stop(ctx);
+    }
+    flb_destroy(ctx);
+
+    return ret;
+}
+
+void flb_test_oauth2_settings_need_validate(void)
+{
+    const char *jwks_url = "http://127.0.0.1:1/jwks";
+
+    /* no oauth2 settings: starts as before */
+    TEST_CHECK(oauth2_settings_start(NULL, NULL, NULL, NULL) == 0);
+
+    /* settings without oauth2.validate describe a validation that never runs */
+    TEST_CHECK(oauth2_settings_start(NULL, "issuer", NULL, NULL) != 0);
+    TEST_CHECK(oauth2_settings_start(NULL, NULL, jwks_url, NULL) != 0);
+    TEST_CHECK(oauth2_settings_start(NULL, NULL, NULL, "audience") != 0);
+    TEST_CHECK(oauth2_settings_start(NULL, "issuer", jwks_url, "audience") != 0);
+
+    /* an explicit oauth2.validate decides: disabled keeps them inactive */
+    TEST_CHECK(oauth2_settings_start("false", "issuer", jwks_url, "audience") == 0);
+    TEST_CHECK(oauth2_settings_start("false", NULL, NULL, NULL) == 0);
+
+    /* enabled with the full set starts */
+    TEST_CHECK(oauth2_settings_start("true", "issuer", jwks_url, "audience") == 0);
+}
+
 TEST_LIST = {
     {"log_group_metadata"          , flb_test_log_group_metadata},
     {"log_group_body"              , flb_test_log_group_body},
@@ -831,5 +907,6 @@ TEST_LIST = {
     {"successful_response_code_204", flb_test_successful_response_code_204},
     {"tag_from_uri_false"          , flb_test_tag_from_uri_false},
     {"tag_explicit_overrides_uri_for_all_signals", flb_test_tag_explicit_overrides_uri_for_all_signals},
+    {"oauth2_settings_need_validate", flb_test_oauth2_settings_need_validate},
     {NULL, NULL}
 };
