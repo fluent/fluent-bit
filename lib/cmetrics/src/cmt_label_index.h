@@ -58,6 +58,13 @@ void cmt_label_index_destroy(struct cmt_label_index *index);
  */
 int cmt_label_index_reserve(struct cmt_label_index *index, size_t count);
 
+/*
+ * Slots the index has once it is reserved for count more keys (index may be
+ * NULL for an empty one), or 0 when that many keys cannot be indexed. The
+ * table takes this many struct cmt_label_index_entry.
+ */
+size_t cmt_label_index_reserved_capacity(struct cmt_label_index *index, size_t count);
+
 /* CMT_TRUE and the key position when the map has the key, CMT_FALSE otherwise */
 int cmt_label_index_lookup(struct cmt_label_index *index, const char *name,
                            size_t *position);
