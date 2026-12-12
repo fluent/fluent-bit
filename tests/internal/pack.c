@@ -2295,8 +2295,78 @@ static void test_json_token_allocation_limit(void)
     flb_pack_state_reset(&state);
 }
 
+/* Pack 'json' with the given limits and return the packer result */
+static int pack_json_with_limits(char *json, int max_tokens, int max_records,
+                                 int state_tokens_max)
+{
+    int ret;
+    int size = 0;
+    char *out = NULL;
+    struct flb_pack_state state;
+
+    ret = flb_pack_state_init(&state);
+    if (!TEST_CHECK(ret == 0)) {
+        return -1;
+    }
+    if (state_tokens_max > 0) {
+        state.tokens_max = state_tokens_max;
+    }
+
+    ret = flb_pack_json_state_limit(json, strlen(json), &out, &size, &state,
+                                    max_tokens, max_records);
+    if (ret == 0) {
+        TEST_CHECK(out != NULL && size > 0);
+        flb_free(out);
+    }
+    else {
+        TEST_CHECK(out == NULL);
+    }
+    flb_pack_state_reset(&state);
+
+    return ret;
+}
+
+/* Top-level values and the elements of a top-level array count as records */
+static void test_json_record_limit(void)
+{
+    char *objects = "{\"a\": 1}{\"a\": 2}{\"a\": 3}";
+    char *array = "[{\"a\": 1},{\"a\": 2},{\"a\": 3}]";
+    char *mixed = "{\"a\": 1}[{\"a\": 2},{\"a\": 3}]";
+
+    TEST_CHECK(pack_json_with_limits(objects, 1024, 3, 0) == 0);
+    TEST_CHECK(pack_json_with_limits(objects, 1024, 2, 0) == FLB_ERR_PARSE_LIMIT);
+    TEST_CHECK(pack_json_with_limits(array, 1024, 3, 0) == 0);
+    TEST_CHECK(pack_json_with_limits(array, 1024, 2, 0) == FLB_ERR_PARSE_LIMIT);
+    TEST_CHECK(pack_json_with_limits(mixed, 1024, 3, 0) == 0);
+    TEST_CHECK(pack_json_with_limits(mixed, 1024, 2, 0) == FLB_ERR_PARSE_LIMIT);
+
+    /* zero disables the record limit, negative values are not accepted */
+    TEST_CHECK(pack_json_with_limits(objects, 1024, 0, 0) == 0);
+    TEST_CHECK(pack_json_with_limits(objects, 1024, -1, 0) == -1);
+    TEST_CHECK(pack_json_with_limits(objects, 0, 3, 0) == -1);
+}
+
+/* The limit of the caller and the limit of the state are both enforced */
+static void test_json_token_limit_precedence(void)
+{
+    /* three objects with one key each: nine tokens */
+    char *json = "{\"a\": 1}{\"a\": 2}{\"a\": 3}";
+
+    TEST_CHECK(pack_json_with_limits(json, 9, 0, 0) == 0);
+    TEST_CHECK(pack_json_with_limits(json, 8, 0, 0) == FLB_ERR_PARSE_LIMIT);
+
+    /* a caller limit above the limit of the state is still a caller limit */
+    TEST_CHECK(pack_json_with_limits(json, 1024, 0, 9) == 0);
+    TEST_CHECK(pack_json_with_limits(json, 1024, 0, 8) == FLB_ERR_PARSE_LIMIT);
+
+    /* without a caller limit the state limit keeps its own error code */
+    TEST_CHECK(pack_json_with_limits(json, INT_MAX, 0, 8) == FLB_ERR_JSON_INVAL);
+}
+
 TEST_LIST = {
     { "json_token_allocation_limit", test_json_token_allocation_limit },
+    { "json_record_limit", test_json_record_limit },
+    { "json_token_limit_precedence", test_json_token_limit_precedence },
     { "json_pack_buffer_capacity", test_json_pack_buffer_capacity },
 #ifdef FLB_HAVE_YYJSON
     { "json_pack_depth_limit", test_json_pack_depth_limit },
