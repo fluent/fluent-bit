@@ -25,6 +25,7 @@
 #include <fluent-bit/flb_pack.h>
 #include <fluent-bit/flb_http_client.h>
 #include <fluent-bit/flb_gzip.h>
+#include <fluent-bit/flb_zstd.h>
 #include <monkey/mk_core.h>
 #include "flb_tests_runtime.h"
 #include "../../plugins/in_splunk/splunk_prot.h"
@@ -1494,6 +1495,144 @@ void flb_test_splunk_parser_limits_invalid()
     flb_free(ctx);
 }
 
+/* Repeat a payload until the buffer holds at least 'size' bytes */
+static char *splunk_repeat_payload(const char *unit, size_t unit_len, size_t size, size_t *out_len)
+{
+    char *buf;
+    size_t count;
+    size_t i;
+
+    count = (size / unit_len) + 1;
+    buf = flb_malloc(count * unit_len);
+    if (!TEST_CHECK(buf != NULL)) {
+        exit(EXIT_FAILURE);
+    }
+
+    for (i = 0; i < count; i++) {
+        memcpy(buf + (i * unit_len), unit, unit_len);
+    }
+    *out_len = count * unit_len;
+
+    return buf;
+}
+
+/*
+ * When http_server.max_decoded_body_size is not set, a decoded body is limited
+ * to four times http_server.buffer_max_size. An explicit value replaces it.
+ */
+static void flb_test_splunk_decoded_body_limit(int port, char *limit, int expected_status)
+{
+    struct flb_lib_out_cb cb_data;
+    struct test_ctx *ctx;
+    int ret;
+    int num;
+    char sport[16];
+    char *uri = "/services/collector";
+    char *unit = "{\"event\": \"Pony 1 has left the barn\"}";
+    char *large;
+    size_t large_size;
+    void *gz_large;
+    size_t gz_large_size;
+    void *zstd_large;
+    size_t zstd_large_size;
+    void *gz_small;
+    size_t gz_small_size;
+
+    snprintf(sport, 16, "%d", port);
+
+    clear_output_num();
+
+    cb_data.cb = cb_check_result_json;
+    cb_data.data = "\"event\":";
+
+    ctx = test_ctx_create(&cb_data);
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("test_ctx_create failed");
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                        "port", sport,
+                        "http_server.buffer_chunk_size", "16K",
+                        "http_server.buffer_max_size", "64K",
+                        NULL);
+    TEST_CHECK(ret == 0);
+    if (limit != NULL) {
+        ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                            "http_server.max_decoded_body_size", limit,
+                            NULL);
+        TEST_CHECK(ret == 0);
+    }
+
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "match", "*",
+                         "format", "json",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(ctx->flb);
+    TEST_CHECK(ret == 0);
+
+    ctx->httpc = splunk_client_ctx_create(port);
+    TEST_CHECK(ctx->httpc != NULL);
+
+    /* 300000 decoded bytes: above 4 * 64K, a few hundred bytes once encoded */
+    large = splunk_repeat_payload(unit, strlen(unit), 300000, &large_size);
+    ret = flb_gzip_compress(large, large_size, &gz_large, &gz_large_size);
+    TEST_CHECK(ret != -1);
+    ret = flb_zstd_compress(large, large_size, &zstd_large, &zstd_large_size);
+    TEST_CHECK(ret != -1);
+    ret = flb_gzip_compress((void *) unit, strlen(unit), &gz_small, &gz_small_size);
+    TEST_CHECK(ret != -1);
+    TEST_CHECK(gz_large_size < 64000 && zstd_large_size < 64000);
+
+    splunk_check_request(ctx, port, FLB_HTTP_POST, uri, NULL, "gzip",
+                         gz_large, gz_large_size, expected_status, NULL);
+    splunk_check_request(ctx, port, FLB_HTTP_POST, uri, NULL, "zstd",
+                         zstd_large, zstd_large_size, expected_status, NULL);
+
+    flb_time_msleep(1500);
+
+    num = get_output_num();
+    if (expected_status == 413) {
+        if (!TEST_CHECK(num == 0)) {
+            TEST_MSG("rejected requests were ingested: %d", num);
+        }
+    }
+    else if (!TEST_CHECK(num > 0)) {
+        TEST_MSG("no outputs");
+    }
+
+    /* A body within the limit is accepted */
+    clear_output_num();
+    splunk_check_request(ctx, port, FLB_HTTP_POST, uri, NULL, "gzip",
+                         gz_small, gz_small_size, 200, "\"code\":0");
+
+    flb_time_msleep(1500);
+
+    num = get_output_num();
+    if (!TEST_CHECK(num > 0)) {
+        TEST_MSG("no outputs");
+    }
+
+    flb_free(large);
+    flb_free(gz_large);
+    flb_free(zstd_large);
+    flb_free(gz_small);
+    flb_upstream_conn_release(ctx->httpc->u_conn);
+    test_ctx_destroy(ctx);
+}
+
+void flb_test_splunk_decoded_body_limit_default()
+{
+    flb_test_splunk_decoded_body_limit(8823, NULL, 413);
+}
+
+void flb_test_splunk_decoded_body_limit_explicit()
+{
+    flb_test_splunk_decoded_body_limit(8824, "1M", 200);
+}
+
 TEST_LIST = {
     {"health", flb_test_splunk_health},
     {"collector", flb_test_splunk_collector},
@@ -1514,5 +1653,7 @@ TEST_LIST = {
     {"parser_limits", flb_test_splunk_parser_limits},
     {"parser_limits_default", flb_test_splunk_parser_limits_default},
     {"parser_limits_invalid", flb_test_splunk_parser_limits_invalid},
+    {"decoded_body_limit_default", flb_test_splunk_decoded_body_limit_default},
+    {"decoded_body_limit_explicit", flb_test_splunk_decoded_body_limit_explicit},
     {NULL, NULL}
 };
