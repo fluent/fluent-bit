@@ -522,10 +522,6 @@ int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
         return FLB_RELOAD_NOT_ENABLED;
     }
 
-    if (old_config->ensure_thread_safety_on_hot_reloading) {
-        old_config->grace = -1;
-    }
-
     /* Normally, we should create a service section before using this cf
      * context. However, this context of config format will be used
      * for copying contents from other one. So, we just need to create
@@ -591,8 +587,6 @@ int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
     new_config->verbose = verbose;
     /* Increment and store the number of hot reloaded times */
     reloaded_count = ctx->config->hot_reloaded_count + 1;
-    /* Mark shutdown reason as hot_reloading */
-    ctx->config->shutdown_by_hot_reloading = FLB_TRUE;
     /* Mark hot reloading */
     new_config->hot_reloading = FLB_TRUE;
     /* Mark hot reloading for old ctx to prevent duplicated request via HTTP */
@@ -690,6 +684,16 @@ int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
     if (file != NULL) {
         new_config->conf_path_file = file;
     }
+
+    /*
+     * The new configuration passed every check and the old context is
+     * replaced from here on: only now change how it shuts down. A reload
+     * halted earlier leaves the running context as it was.
+     */
+    if (old_config->ensure_thread_safety_on_hot_reloading) {
+        old_config->grace = -1;
+    }
+    old_config->shutdown_by_hot_reloading = FLB_TRUE;
 
     flb_info("[reload] stop everything of the old context");
     flb_stop(ctx);
