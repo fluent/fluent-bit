@@ -30,6 +30,7 @@
     "arn:aws:s3tables:us-east-1:123456789012:bucket/test-bucket/table/test-table"
 
 void flb_test_s3tables_success(void);
+void flb_test_s3tables_split_requests(void);
 void flb_test_s3tables_retryable_error(void);
 void flb_test_s3tables_partial_accept(void);
 void flb_test_s3tables_auth_error(void);
@@ -40,6 +41,7 @@ void flb_test_s3tables_invalid_endpoint(void);
 
 TEST_LIST = {
     {"success", flb_test_s3tables_success},
+    {"split_requests", flb_test_s3tables_split_requests},
     {"retryable_error", flb_test_s3tables_retryable_error},
     {"partial_accept", flb_test_s3tables_partial_accept},
     {"auth_error", flb_test_s3tables_auth_error},
@@ -49,6 +51,10 @@ TEST_LIST = {
     {"invalid_endpoint", flb_test_s3tables_invalid_endpoint},
     {NULL, NULL}
 };
+
+/* Optional per-test settings read by create_context() and run_push(). */
+static const char *test_max_records = NULL;
+static int test_push_count = 1;
 
 /* Wait until the mocked PutRows endpoint was called at least min_calls times. */
 static int wait_for_calls(int min_calls, int timeout_seconds)
@@ -99,6 +105,10 @@ static flb_ctx_t *create_context(int *input_id, const char *endpoint)
     if (endpoint != NULL) {
         flb_output_set(ctx, output, "endpoint", endpoint, NULL);
     }
+    if (test_max_records != NULL) {
+        flb_output_set(ctx, output, "max_records_per_request",
+                       test_max_records, NULL);
+    }
 
     return ctx;
 }
@@ -116,6 +126,7 @@ static int run_push(const char *endpoint, int min_calls, int settle_seconds,
     int input;
     int ret;
     int calls;
+    int i;
     static const char record[] = "[1,{\"message\":\"one\"}]";
 
     s3tables_mock_call_count_reset();
@@ -135,7 +146,9 @@ static int run_push(const char *endpoint, int min_calls, int settle_seconds,
     }
     *started = FLB_TRUE;
 
-    flb_lib_push(ctx, input, (char *) record, strlen(record));
+    for (i = 0; i < test_push_count; i++) {
+        flb_lib_push(ctx, input, (char *) record, strlen(record));
+    }
     wait_for_calls(min_calls, 15);
     sleep(settle_seconds);
     calls = s3tables_mock_call_count_get();
@@ -156,6 +169,27 @@ void flb_test_s3tables_success(void)
     TEST_CHECK(started == FLB_TRUE);
     /* A successful request is not retried. */
     TEST_CHECK(calls == 1);
+    TEST_MSG("calls=%d", calls);
+
+    unsetenv("FLB_S3TABLES_PLUGIN_UNDER_TEST");
+}
+
+void flb_test_s3tables_split_requests(void)
+{
+    int started;
+    int calls;
+
+    setenv("FLB_S3TABLES_PLUGIN_UNDER_TEST", "true", 1);
+
+    /* Five records with at most two rows per request need three requests. */
+    test_max_records = "2";
+    test_push_count = 5;
+    calls = run_push(NULL, 3, 2, &started);
+    test_max_records = NULL;
+    test_push_count = 1;
+
+    TEST_CHECK(started == FLB_TRUE);
+    TEST_CHECK(calls == 3);
     TEST_MSG("calls=%d", calls);
 
     unsetenv("FLB_S3TABLES_PLUGIN_UNDER_TEST");
@@ -322,7 +356,7 @@ void flb_test_s3tables_invalid_max_records(void)
         flb_output_set(ctx, output, "match", "*", NULL);
         flb_output_set(ctx, output, "region", "us-east-1", NULL);
         flb_output_set(ctx, output, "table_arn", TABLE_ARN, NULL);
-        flb_output_set(ctx, output, "max_records_per_request", "500001", NULL);
+        flb_output_set(ctx, output, "max_records_per_request", "100001", NULL);
         ret = flb_start(ctx);
         TEST_CHECK(ret == -1);
     }
