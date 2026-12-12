@@ -54,6 +54,8 @@
 FLB_TLS_DEFINE(struct flb_out_flush_params, out_flush_params);
 
 #define FLB_OUTPUT_THROTTLE_RESUME_BATCH 32
+#define FLB_OUTPUT_HANDOFF_BACKOFF_MIN_MS 100
+#define FLB_OUTPUT_HANDOFF_BACKOFF_MAX_MS 1000
 
 int flb_output_throttle_complete(struct flb_output_flush *out_flush, int result)
 {
@@ -102,11 +104,26 @@ static int output_throttle_has_pending(struct flb_output_instance *ins)
     return FLB_FALSE;
 }
 
+static void output_handoff_backoff(struct flb_output_instance *ins)
+{
+    if (ins->handoff_backoff_ms == 0) {
+        ins->handoff_backoff_ms = FLB_OUTPUT_HANDOFF_BACKOFF_MIN_MS;
+    }
+    else if (ins->handoff_backoff_ms <= FLB_OUTPUT_HANDOFF_BACKOFF_MAX_MS / 2) {
+        ins->handoff_backoff_ms *= 2;
+    }
+    else {
+        ins->handoff_backoff_ms = FLB_OUTPUT_HANDOFF_BACKOFF_MAX_MS;
+    }
+    ins->handoff_retry_at_ms = flb_output_throttle_now_ms() + ins->handoff_backoff_ms;
+}
+
 static void output_throttle_wakeup_callback(struct flb_config *config, void *data)
 {
     int count;
     int ret;
     size_t pending_count;
+    uint64_t now_ms;
     uint64_t generation;
     struct mk_list *head;
     struct mk_list *tmp;
@@ -116,13 +133,21 @@ static void output_throttle_wakeup_callback(struct flb_config *config, void *dat
     struct flb_output_instance *ins;
 
     ins = data;
+    now_ms = flb_output_throttle_now_ms();
+    if (ins->throttle_wakeup != NULL &&
+        ins->throttle_wakeup->type == FLB_SCHED_TIMER_CB_PERM) {
+        /* Some timer backends deliver an early first tick. Keep the interval armed. */
+        if (now_ms < ins->handoff_retry_at_ms) {
+            return;
+        }
+        flb_output_throttle_wakeup_cancel(ins);
+    }
     ins->throttle_wakeup = NULL;
     ins->throttle_wakeup_pending = FLB_FALSE;
-    flb_output_throttle_metrics_update(ins, flb_output_throttle_now_ms());
+    flb_output_throttle_metrics_update(ins, now_ms);
 
-    if (flb_output_throttle_admit(&ins->throttle,
-                                  flb_output_throttle_now_ms(),
-                                  &generation) == FLB_FALSE) {
+    if (now_ms < ins->handoff_retry_at_ms ||
+        flb_output_throttle_admit(&ins->throttle, now_ms, &generation) == FLB_FALSE) {
         flb_output_throttle_wakeup_schedule(ins);
         return;
     }
@@ -172,7 +197,14 @@ static void output_throttle_wakeup_callback(struct flb_config *config, void *dat
                     flb_task_route_unqueue(task, ins);
                     flb_task_users_dec(task, FLB_FALSE);
                 }
-                flb_task_users_release(task);
+                /* Keep an undelivered route on the list for the next wakeup. */
+                if (flb_task_route_defer(task, ins, FLB_FALSE) == -1) {
+                    flb_task_users_release(task);
+                }
+                else {
+                    output_handoff_backoff(ins);
+                    break;
+                }
             }
         }
 
@@ -188,8 +220,10 @@ int flb_output_throttle_wakeup_schedule(struct flb_output_instance *ins)
 {
     int delay;
     int ret;
+    int timer_type;
     uint64_t now_ms;
     uint64_t remaining;
+    uint64_t deadline;
     struct flb_output_throttle_snapshot snapshot;
 
     if (ins == NULL || ins->throttle_wakeup != NULL) {
@@ -208,8 +242,12 @@ int flb_output_throttle_wakeup_schedule(struct flb_output_instance *ins)
     }
 
     now_ms = flb_output_throttle_now_ms();
-    if (snapshot.until_ms > now_ms) {
-        remaining = snapshot.until_ms - now_ms;
+    deadline = snapshot.until_ms;
+    if (ins->handoff_retry_at_ms > deadline) {
+        deadline = ins->handoff_retry_at_ms;
+    }
+    if (deadline > now_ms) {
+        remaining = deadline - now_ms;
     }
     else {
         remaining = 1;
@@ -222,9 +260,9 @@ int flb_output_throttle_wakeup_schedule(struct flb_output_instance *ins)
         delay = (int) remaining;
     }
 
-    ret = flb_sched_timer_cb_create(ins->config->sched,
-                                    FLB_SCHED_TIMER_CB_ONESHOT,
-                                    delay,
+    timer_type = ins->handoff_retry_at_ms > now_ms ? FLB_SCHED_TIMER_CB_PERM :
+                                                    FLB_SCHED_TIMER_CB_ONESHOT;
+    ret = flb_sched_timer_cb_create(ins->config->sched, timer_type, delay,
                                     output_throttle_wakeup_callback,
                                     ins, &ins->throttle_wakeup);
     if (ret == -1) {
@@ -272,6 +310,10 @@ void flb_output_throttle_wakeup_scan(struct flb_config *config)
         flb_output_throttle_snapshot(&ins->throttle, &snapshot);
         if (snapshot.state == FLB_OUTPUT_THROTTLE_STOPPING) {
             ins->throttle_wakeup_pending = FLB_FALSE;
+        }
+        else if (now_ms < ins->handoff_retry_at_ms) {
+            /* Timer allocation failed. Leave the scan pending until the deadline. */
+            continue;
         }
         else if (snapshot.until_ms <= now_ms) {
             output_throttle_wakeup_callback(config, ins);
@@ -714,7 +756,9 @@ int flb_output_task_singleplex_enqueue(struct flb_task_queue *queue,
         return -1;
     }
 
-    /* Enqueue task */
+    /* An older pending entry already has a wakeup or completion to drive it. */
+    is_empty = mk_list_is_empty(&queue->pending) == 0 &&
+               mk_list_is_empty(&queue->in_progress) == 0;
     ret = flb_output_task_queue_enqueue(queue, retry, task, out_ins, config);
     if (ret == -1) {
         if (acquired_owner == FLB_TRUE) {
@@ -725,9 +769,8 @@ int flb_output_task_singleplex_enqueue(struct flb_task_queue *queue,
     }
 
     /* Launch task if nothing is running */
-    is_empty = mk_list_is_empty(&out_ins->singleplex_queue->in_progress) == 0;
     if (is_empty) {
-        return flb_output_task_queue_flush_one(out_ins->singleplex_queue);
+        return flb_output_task_queue_flush_one(queue);
     }
 
     return 0;
@@ -898,6 +941,8 @@ int flb_output_task_flush(struct flb_task *task,
         config->flush_in_flight++;
     }
 
+    out_ins->handoff_backoff_ms = 0;
+    out_ins->handoff_retry_at_ms = 0;
     return 0;
 }
 

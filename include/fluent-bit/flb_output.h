@@ -392,6 +392,8 @@ struct flb_output_instance {
     size_t dispatches_inflight;          /* queued, active, or completing */
     struct flb_sched_timer *throttle_wakeup;
     int throttle_wakeup_pending;
+    unsigned int handoff_backoff_ms;     /* engine-thread deferred dispatch backoff */
+    uint64_t handoff_retry_at_ms;        /* monotonic deadline */
     uint64_t throttle_duration_accounted_ms;
     int use_tls;                         /* bool, try to use TLS for I/O */
 #ifdef __EMSCRIPTEN__

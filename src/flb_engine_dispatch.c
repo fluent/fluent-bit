@@ -125,6 +125,10 @@ int flb_engine_dispatch_retry(struct flb_task_retry *retry,
         flb_debug("[engine] %i flush requests in flight, deferring retry of "
                   "task_id=%i", config->flush_in_flight, task->id);
 
+        if (transfer_queued_owner == FLB_TRUE) {
+            flb_task_route_unqueue(task, ins);
+            flb_task_users_dec(task, FLB_FALSE);
+        }
         ret = flb_task_retry_reschedule(retry, config);
         if (ret == -1) {
             return -1;
@@ -362,35 +366,22 @@ static int tasks_start(struct flb_input_instance *in,
                 }
             }
 
-            hits++;
-
-            /*
-             * If the plugin is in synchronous mode, enqueue the task and flush
-             * when appropriate.
-             */
             if (out->flags & FLB_OUTPUT_SYNCHRONOUS) {
-                flb_output_task_singleplex_enqueue(route->out->singleplex_queue, NULL,
-                                                   task, route->out, config);
+                ret = flb_output_task_singleplex_enqueue(out->singleplex_queue, NULL,
+                                                        task, out, config);
             }
             else {
-                /*
-                 * We have the Task and the Route, created a thread context for the
-                 * data handling.
-                 */
-                flb_output_task_flush(task, route->out, config);
+                ret = flb_output_task_flush(task, out, config);
             }
 
-            /*
-            th = flb_output_thread(task,
-                                   in,
-                                   route->out,
-                                   config,
-                                   task->buf, task->size,
-                                   task->tag,
-                                   task->tag_len);
-            flb_task_add_thread(th, task);
-            flb_thread_resume(th);
-            */
+            if (ret == -1) {
+                /* Re-submit only this route after the failed handoff. */
+                if (flb_task_route_defer(task, out, FLB_FALSE) == -1) {
+                    continue;
+                }
+                flb_output_throttle_wakeup_schedule(out);
+            }
+            hits++;
         }
 
         if (hits == 0) {
