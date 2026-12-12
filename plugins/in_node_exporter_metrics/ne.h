@@ -54,6 +54,7 @@ struct flb_ne {
     flb_sds_t path_textfile;
     int scrape_interval;
     int scrape_on_start;
+    int sync_updates;               /* update collectors just before append */
 
     int coll_fd;                                      /* collector fd     */
     int coll_fd_start;                                /* start collector  */
