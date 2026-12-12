@@ -1214,6 +1214,44 @@ def test_in_opentelemetry_handles_json_logs_with_invalid_any_value_container(
         service.stop()
 
 
+@pytest.mark.parametrize("setting,limit", [
+    ("0", 0), ("8", 8), ("1KiB", 1024), ("1MiB", 1024 * 1024), (None, 2 * 1024 * 1024),
+])
+def test_in_opentelemetry_metrics_resource_budget(tmp_path, setting, limit):
+    budget_option = f"      metrics_resource_budget: {setting}\n" if setting is not None else ""
+    config = tmp_path / "metrics-budget.yaml"
+    config.write_text("""service:
+  http_server: on
+  http_port: ${FLUENT_BIT_HTTP_MONITORING_PORT}
+pipeline:
+  inputs:
+    - name: opentelemetry
+      port: ${FLUENT_BIT_TEST_LISTENER_PORT}
+      http2: on
+%s  outputs:
+    - name: null
+      match: '*'
+""" % budget_option)
+    service = Service(str(config))
+    request = ExportMetricsServiceRequest()
+    group = request.resource_metrics.add()
+    group.scope_metrics.add()
+    group.scope_metrics.add()
+
+    try:
+        service.start()
+        for length in [limit + 1, limit]:
+            group.schema_url = "x" * length
+            payload = request.SerializeToString()
+            response = service.send_raw_request(
+                "/v1/metrics", payload, content_type="application/x-protobuf")
+            assert response.status_code == (400 if length > limit else 201)
+            status = send_grpc_limit_frames(service, [(payload, False)], "metrics")
+            assert (status == 0) == (length <= limit)
+    finally:
+        service.stop()
+
+
 def test_in_opentelemetry_rejects_invalid_metrics_payload():
     service = Service("001-fluent-bit.yaml")
     service.start()

@@ -20,6 +20,7 @@
 #ifndef FLB_IN_OPENTELEMETRY_H
 #define FLB_IN_OPENTELEMETRY_H
 
+#include <cmetrics/cmt_decode_opentelemetry.h>
 #include <fluent-bit/flb_config.h>
 #include <fluent-bit/flb_input.h>
 #include <fluent-bit/flb_oauth2_jwt.h>
@@ -44,6 +45,8 @@ struct flb_opentelemetry {
     flb_sds_t logs_body_key;
     size_t logs_max_size;
     size_t protobuf_decode_max_size;
+    flb_sds_t metrics_resource_budget;
+    struct cmt_decode_opentelemetry_options metrics_decode_options;
     size_t request_max_size;
     int grpc_max_frames;
     int profile_support_enabled;
