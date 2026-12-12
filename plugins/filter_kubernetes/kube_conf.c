@@ -151,6 +151,17 @@ struct flb_kube *flb_kube_conf_create(struct flb_filter_instance *ins,
                                             FLB_HASH_TABLE_SIZE);
     }
 
+    if (ctx->use_journal && ctx->otel_resource_attributes != NULL &&
+        mk_list_is_empty(ctx->otel_resource_attributes) != 0) {
+        ctx->journal_uid_rejections = flb_hash_table_create_with_ttl(FLB_KUBE_JOURNAL_UID_RETRY,
+                                                                     FLB_HASH_TABLE_EVICT_OLDER,
+                                                                     FLB_HASH_TABLE_SIZE,
+                                                                     FLB_HASH_TABLE_SIZE);
+        if (ctx->journal_uid_rejections == NULL) {
+            flb_kube_conf_destroy(ctx);
+            return NULL;
+        }
+    }
 
     if (!ctx->hash_table || !ctx->namespace_hash_table) {
         flb_kube_conf_destroy(ctx);
@@ -209,6 +220,10 @@ void flb_kube_conf_destroy(struct flb_kube *ctx)
 
     if (ctx->hash_table) {
         flb_hash_table_destroy(ctx->hash_table);
+    }
+
+    if (ctx->journal_uid_rejections) {
+        flb_hash_table_destroy(ctx->journal_uid_rejections);
     }
 
     if (ctx->namespace_hash_table) {

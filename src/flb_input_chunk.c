@@ -2647,6 +2647,10 @@ int flb_input_chunk_destroy_corrupted(struct flb_input_chunk *ic,
         ic->routes_mask = NULL;
     }
 
+    if (ic->filter_log_groups != NULL) {
+        flb_hash_table_destroy(ic->filter_log_groups);
+    }
+
     flb_free(ic);
 
     return 0;
@@ -2752,6 +2756,10 @@ int flb_input_chunk_destroy(struct flb_input_chunk *ic, int del)
     if (ic->routes_mask != NULL) {
         flb_free(ic->routes_mask);
         ic->routes_mask = NULL;
+    }
+
+    if (ic->filter_log_groups != NULL) {
+        flb_hash_table_destroy(ic->filter_log_groups);
     }
 
     flb_free(ic);
@@ -3162,6 +3170,7 @@ static int input_chunk_append_raw(struct flb_input_instance *in,
                                   const void *buf, size_t buf_size)
 {
     int ret;
+    int group_flags;
 #ifdef FLB_HAVE_METRICS
     int total_records_start;
 #endif
@@ -3388,6 +3397,15 @@ static int input_chunk_append_raw(struct flb_input_instance *in,
         ret = flb_input_chunk_write(ic,
                                     final_data_buffer,
                                     final_data_size);
+        if (ret == CIO_OK && ic->track_log_groups) {
+            group_flags = flb_mp_log_group_boundaries(final_data_buffer, final_data_size);
+            if (group_flags & FLB_MP_GROUPS_KEEP_LEADING_END) {
+                ic->log_group_open = false;
+            }
+            if (group_flags & FLB_MP_GROUPS_KEEP_TRAILING_OPEN) {
+                ic->log_group_open = true;
+            }
+        }
     }
     else {
         ret = 0;

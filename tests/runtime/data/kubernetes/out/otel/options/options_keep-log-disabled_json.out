@@ -1,0 +1,14 @@
+[
+  {
+    "timestamp_ns": 1554141513598656444,
+    "body": {
+      "stream": "stdout",
+      "text": "Simple text"
+    },
+    "resource": {
+      "k8s.namespace.name": "options",
+      "k8s.pod.name": "keep-log-disabled",
+      "k8s.container.name": "json"
+    }
+  }
+]

@@ -86,6 +86,9 @@ struct flb_chunk_direct_route {
 struct flb_input_chunk {
     int  event_type;                 /* chunk type: logs, metrics or traces */
     bool fs_counted;
+    bool track_log_groups;
+    bool log_group_open;
+    struct flb_hash_table *filter_log_groups;
     int  busy;                       /* buffer is being flushed  */
     int  fs_backlog;                 /* chunk originated from fs backlog */
     int  sp_done;                    /* sp already processed this chunk */

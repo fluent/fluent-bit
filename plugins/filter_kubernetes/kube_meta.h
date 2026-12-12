@@ -20,6 +20,8 @@
 #ifndef FLB_FILTER_KUBE_META_H
 #define FLB_FILTER_KUBE_META_H
 
+#include <fluent-bit/flb_sds.h>
+
 #include "kube_props.h"
 
 struct flb_kube;
@@ -40,6 +42,7 @@ struct flb_kube_meta {
     char *cluster;
     char *namespace;
     char *podname;
+    flb_sds_t pod_uid;
     char *container_name;
     char *container_image;
     char *docker_id;
