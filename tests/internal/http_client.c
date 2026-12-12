@@ -1181,6 +1181,59 @@ void test_http_response_chunked_consume_full_payload()
     test_ctx_destroy(ctx);
 }
 
+/*
+ * The last chunk and the start of the trailer section arrive with a data
+ * chunk. Consuming the decoded payload must keep the pending trailer bytes
+ * right after it, so the trailer is parsed once the rest arrives.
+ */
+void test_http_response_chunked_consume_keeps_partial_trailer()
+{
+    int ret;
+    struct test_ctx *ctx;
+    struct flb_http_client *c;
+
+    ctx = test_ctx_create();
+    if (!TEST_CHECK(ctx != NULL)) {
+        exit(EXIT_FAILURE);
+    }
+
+    c = flb_http_client(ctx->u_conn, FLB_HTTP_GET, "/", NULL, 0,
+                        "127.0.0.1", 80, NULL, FLB_HTTP_11);
+    if (!TEST_CHECK(c != NULL)) {
+        TEST_MSG("flb_http_client failed");
+        test_ctx_destroy(ctx);
+        exit(EXIT_FAILURE);
+    }
+
+    append_response_fragment(c,
+                             "HTTP/1.1 200 OK\r\n"
+                             "Transfer-Encoding: chunked\r\n"
+                             "\r\n"
+                             "6\r\nline1\n\r\n"
+                             "0\r\n"
+                             "X-Check: a\r");
+    ret = flb_http_client_process_response_buffer(c);
+    TEST_CHECK(ret == FLB_HTTP_CHUNK_AVAILABLE);
+    TEST_CHECK(c->resp.payload_size == 6);
+    TEST_CHECK(strncmp(c->resp.payload, "line1\n", 6) == 0);
+
+    ret = flb_http_client_consume_payload(c, 6);
+    TEST_CHECK(ret == FLB_HTTP_OK);
+    TEST_CHECK(c->resp.payload_size == 0);
+    TEST_CHECK(c->resp.chunk_processed_end == c->resp.payload);
+    TEST_CHECK(strncmp(c->resp.payload, "X-Check: a\r", 11) == 0);
+    TEST_MSG("pending trailer bytes were not kept after the payload");
+
+    append_response_fragment(c, "\n\r\n");
+    ret = flb_http_client_process_response_buffer(c);
+    TEST_CHECK(ret == FLB_HTTP_OK);
+    TEST_MSG("ret=%d (expected FLB_HTTP_OK=%d)", ret, FLB_HTTP_OK);
+    TEST_CHECK(c->resp.payload_size == 0);
+
+    flb_http_client_destroy(c);
+    test_ctx_destroy(ctx);
+}
+
 void test_http_timeout_setters_preserve_upstream_io_timeout()
 {
     struct test_ctx *ctx;
@@ -1442,6 +1495,7 @@ TEST_LIST = {
     { "response_chunked_oversized_length", test_http_response_chunked_oversized_length},
     { "response_chunked_consume_keeps_partial_size_line", test_http_response_chunked_consume_keeps_partial_size_line},
     { "response_chunked_consume_full_payload", test_http_response_chunked_consume_full_payload},
+    { "response_chunked_consume_keeps_partial_trailer", test_http_response_chunked_consume_keeps_partial_trailer},
     { "timeout_setters_preserve_upstream_io_timeout", test_http_timeout_setters_preserve_upstream_io_timeout},
     { 0 }
 };
