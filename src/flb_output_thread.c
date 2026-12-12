@@ -590,7 +590,7 @@ static void output_thread(void *data)
         /* Check if we should stop the event loop */
         if (stopping == FLB_TRUE &&
             output_thread_dispatch_queue_is_empty(th_ins) == FLB_TRUE &&
-            mk_list_size(&th_ins->flush_list) == 0) {
+            mk_list_is_empty(&th_ins->flush_list) == 0) {
             /*
              * If there are no busy network connections (and no coroutines) its
              * safe to stop it.

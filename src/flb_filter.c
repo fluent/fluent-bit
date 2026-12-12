@@ -81,7 +81,7 @@ static inline int instance_id(struct flb_config *config)
 {
     struct flb_filter_instance *entry;
 
-    if (mk_list_size(&config->filters) == 0) {
+    if (mk_list_is_empty(&config->filters) == 0) {
         return 0;
     }
 

@@ -730,7 +730,7 @@ static inline int handle_output_event(uint64_t ts,
         }
 #endif
         /* Inform the user if a 'retry' succedeed */
-        if (mk_list_size(&task->retries) > 0) {
+        if (mk_list_is_empty(&task->retries) != 0) {
             retries = flb_task_retry_count(task, ins);
             if (retries > 0) {
                 flb_info("[engine] flush chunk '%s' succeeded at retry %i: "

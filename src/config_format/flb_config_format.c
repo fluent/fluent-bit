@@ -1087,7 +1087,7 @@ static void dump_section(struct flb_cf_section *s)
     printf("> section:\n  name: %s\n  type: %s\n",
            s->name, section_type_str(s->type));
 
-    if (cfl_list_size(&s->properties->list) > 0) {
+    if (!cfl_list_is_empty(&s->properties->list)) {
         printf("  properties:\n");
         cfl_list_foreach(p_head, &s->properties->list) {
             kv = cfl_list_entry(p_head, struct cfl_kvpair, _head);
@@ -1098,7 +1098,7 @@ static void dump_section(struct flb_cf_section *s)
         printf("  properties: NONE\n");
     }
 
-    if (mk_list_size(&s->groups) <= 0) {
+    if (mk_list_is_empty(&s->groups) == 0) {
         printf("  groups    : NONE\n");
         return;
     }
@@ -1107,7 +1107,7 @@ static void dump_section(struct flb_cf_section *s)
         g = mk_list_entry(head, struct flb_cf_group, _head);
         printf("    > group:\n      name: %s\n", g->name);
 
-        if (cfl_list_size(&g->properties->list) > 0) {
+        if (!cfl_list_is_empty(&g->properties->list)) {
             printf("      properties:\n");
             cfl_list_foreach(p_head, &g->properties->list) {
                 kv = cfl_list_entry(p_head, struct cfl_kvpair, _head);
@@ -1125,7 +1125,7 @@ static void dump_env(struct mk_list *list)
     struct mk_list *head;
     struct flb_cf_env_var *ev;
 
-    if (mk_list_size(list) == 0) {
+    if (mk_list_is_empty(list) == 0) {
         return;
     }
 
@@ -1150,7 +1150,7 @@ static void dump_metas(struct mk_list *list)
     struct mk_list *head;
     struct flb_kv *kv;
 
-    if (mk_list_size(list) == 0) {
+    if (mk_list_is_empty(list) == 0) {
         return;
     }
 

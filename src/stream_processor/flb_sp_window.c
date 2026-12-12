@@ -54,7 +54,7 @@ void flb_sp_window_prune(struct flb_sp_task *task)
         }
         break;
     case FLB_SP_WINDOW_HOPPING:
-        if (mk_list_size(&task->window.hopping_slot) == 0) {
+        if (mk_list_is_empty(&task->window.hopping_slot) == 0) {
             return;
         }
 

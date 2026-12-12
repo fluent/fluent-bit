@@ -2059,7 +2059,7 @@ static int run_log_windows(struct flb_processor *proc, struct chunk_codec *codec
         }
         total_records += flb_mp_chunk_cobj_count_log_records(chunk_cobj);
 
-        if (cfl_list_size(&chunk_cobj->records) > 0 &&
+        if (!cfl_list_is_empty(&chunk_cobj->records) &&
             flb_mp_chunk_cobj_encode_append(chunk_cobj) != 0) {
             goto error;
         }
@@ -2573,7 +2573,7 @@ static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
                                 input_group_flags(&group_flags, data, data_size) : 0) == 0;
                         log_buffer_records = flb_mp_chunk_cobj_count_log_records(chunk_cobj);
 
-                        if (cfl_list_size(&chunk_cobj->records) == 0) {
+                        if (cfl_list_is_empty(&chunk_cobj->records)) {
                             if (output_records) {
                                 *output_records = 0;
                             }
