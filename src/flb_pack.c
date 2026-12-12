@@ -45,6 +45,7 @@
 #include <msgpack.h>
 #include <msgpack/unpack_define.h>
 #include <math.h>
+#include <float.h>
 #include <jsmn/jsmn.h>
 #ifdef FLB_HAVE_YYJSON
 #include <yyjson.h>
@@ -1067,8 +1068,18 @@ static int double_to_str_printf(double val, char *buf, size_t size)
         return snprintf(buf, size, "%.1f", val);
     }
 
+    /*
+     * 15 digits always describe a normal double without noise. A subnormal
+     * holds fewer, so its shortest form is searched from a single digit
+     * (4.9e-324 is "5e-324", not "4.94065645841247e-324").
+     */
+    precision = 15;
+    if (fabs(val) < DBL_MIN) {
+        precision = 1;
+    }
+
     len = -1;
-    for (precision = 15; precision <= 17; precision++) {
+    for (; precision <= 17; precision++) {
         len = snprintf(buf, size, "%.*g", precision, val);
         if (len < 0 || (size_t) len >= size) {
             return -1;
@@ -1154,14 +1165,26 @@ int flb_pack_double_to_str(double val, char *out_buf, size_t buf_size)
 int flb_pack_double_to_text(double val, char *out_buf, size_t buf_size)
 {
     int len;
+    char tmp[64];
 
-    len = flb_pack_double_to_str(val, out_buf, buf_size);
+    if (out_buf == NULL || buf_size == 0) {
+        return -1;
+    }
+
+    len = flb_pack_double_to_str(val, tmp, sizeof(tmp));
 
     /* only an integer-valued double ends with ".0" */
-    if (len > 2 && out_buf[len - 2] == '.' && out_buf[len - 1] == '0') {
+    if (len > 2 && tmp[len - 2] == '.' && tmp[len - 1] == '0') {
         len -= 2;
-        out_buf[len] = '\0';
     }
+
+    /* the size is checked on the final text, without the marker */
+    if (len < 0 || (size_t) len >= buf_size) {
+        return -1;
+    }
+
+    memcpy(out_buf, tmp, len);
+    out_buf[len] = '\0';
 
     return len;
 }
