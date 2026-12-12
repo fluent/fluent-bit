@@ -1979,7 +1979,7 @@ static void flb_test_multiline_output_queue_limit_retains_records(void)
     flb_free(expected);
 }
 
-/* About 1.8MB: one input chunk that takes several emitter cycles to drain. */
+/* About 1.8MB: several input chunks, the queue stays above its limit. */
 #define ML_BYPASS_GROUPS 1600
 #define ML_BYPASS_PENDING "Exception in thread main java.lang.IllegalStateException: pending-a"
 #define ML_BYPASS_SKIPPED "Exception in thread main java.lang.IllegalStateException: skipped-b"
@@ -1987,9 +1987,13 @@ static void flb_test_multiline_output_queue_limit_retains_records(void)
 
 struct queue_bypass_result {
     int seen[ML_BYPASS_GROUPS];
+    int groups_seen;
     int pending_seen;
     int pending_joined;
     int skipped_seen;
+    int skipped_joined;
+    int groups_before_skipped;
+    int late_seen;
     int other;
 };
 
@@ -2009,6 +2013,7 @@ static int cb_check_queue_bypass(void *record, size_t size, void *data)
     pthread_mutex_lock(&result_mutex);
     if (id >= 0 && id < ML_BYPASS_GROUPS) {
         result->seen[id]++;
+        result->groups_seen++;
     }
     else if (strstr(record, ML_BYPASS_PENDING) != NULL) {
         result->pending_seen++;
@@ -2018,8 +2023,16 @@ static int cb_check_queue_bypass(void *record, size_t size, void *data)
     }
     else if (strstr(record, ML_BYPASS_SKIPPED) != NULL) {
         result->skipped_seen++;
+        result->groups_before_skipped = result->groups_seen;
+        if (strstr(record, ML_BYPASS_FRAME) != NULL) {
+            result->skipped_joined++;
+        }
     }
-    else {
+    else if (strstr(record, ML_BYPASS_FRAME) != NULL) {
+        result->late_seen++;
+    }
+    else if (strstr(record, ML_WORKER_FRAME) == NULL) {
+        /* Filler frames pass through on their own while the queue is full. */
         result->other++;
     }
     num_output++;
@@ -2034,6 +2047,17 @@ static int cb_check_queue_bypass(void *record, size_t size, void *data)
  * while the queue is full skip the parser, so a continuation line parsed
  * after the queue drains must not be joined to that earlier message.
  */
+static int get_skipped_seen(struct queue_bypass_result *result)
+{
+    int seen;
+
+    pthread_mutex_lock(&result_mutex);
+    seen = result->skipped_seen;
+    pthread_mutex_unlock(&result_mutex);
+
+    return seen;
+}
+
 static int wait_for_output_at_least(int expected, int timeout_ms)
 {
     int elapsed;
@@ -2050,10 +2074,27 @@ static int wait_for_output_at_least(int expected, int timeout_ms)
     return get_output_num();
 }
 
+static int get_groups_seen(struct queue_bypass_result *result)
+{
+    int seen;
+
+    pthread_mutex_lock(&result_mutex);
+    seen = result->groups_seen;
+    pthread_mutex_unlock(&result_mutex);
+
+    return seen;
+}
+
+/*
+ * Message A is pending in its own stream when filler records from another
+ * input fill the output queue. B, on A's stream, then skips the parser. A
+ * continuation parsed after the queue drains must not be joined to A.
+ */
 static void flb_test_multiline_output_queue_bypass_resets_pending(void)
 {
     int i;
     int input;
+    int filler;
     int records;
     int len;
     size_t off;
@@ -2063,6 +2104,7 @@ static void flb_test_multiline_output_queue_bypass_resets_pending(void)
     flb_ctx_t *flb;
     struct queue_bypass_result *expected;
     struct flb_lib_out_cb callback;
+    const char *pending = "[1,{\"log\":\"" ML_BYPASS_PENDING "\"}]";
     const char *skipped = "[3,{\"log\":\"" ML_BYPASS_SKIPPED "\"}]";
     const char *late_frame = "[4,{\"log\":\"" ML_BYPASS_FRAME "\"}]";
 
@@ -2077,7 +2119,7 @@ static void flb_test_multiline_output_queue_bypass_resets_pending(void)
     payload = flb_malloc(payload_size);
     TEST_ASSERT(payload != NULL);
 
-    /* Completed groups that fill the output queue, then a pending message. */
+    /* Completed groups that fill the output queue. */
     off = 0;
     for (i = 0; i < ML_BYPASS_GROUPS; i++) {
         len = snprintf(payload + off, payload_size - off,
@@ -2086,31 +2128,57 @@ static void flb_test_multiline_output_queue_bypass_resets_pending(void)
         TEST_ASSERT(len > 0 && (size_t) len < payload_size - off);
         off += len;
     }
-    len = snprintf(payload + off, payload_size - off,
-                   "[2,{\"log\":\"%s\"}]", ML_BYPASS_PENDING);
-    TEST_ASSERT(len > 0 && (size_t) len < payload_size - off);
-    off += len;
 
     clear_output_num();
     flb = create_worker_multiline_pipeline(&callback, "1", "60000", "1k");
     input = flb_input(flb, "lib", NULL);
     TEST_ASSERT(input >= 0);
     TEST_ASSERT(flb_input_set(flb, input, "tag", "worker.bypass", NULL) == 0);
+    filler = flb_input(flb, "lib", NULL);
+    TEST_ASSERT(filler >= 0);
+    TEST_ASSERT(flb_input_set(flb, filler, "tag", "worker.filler", NULL) == 0);
     TEST_ASSERT(flb_start(flb) == 0);
-    TEST_CHECK(flb_lib_push(flb, input, payload, off) == off);
 
-    /* The first records leave the queue while it is still above its limit. */
+    /* A starts a message that stays pending with flush_ms at one minute. */
+    TEST_CHECK(flb_lib_push(flb, input, (char *) pending, strlen(pending)) ==
+               strlen(pending));
+    flb_time_msleep(500);
+    TEST_CHECK(get_output_num() == 0);
+
+    TEST_CHECK(flb_lib_push(flb, filler, payload, off) == off);
     records = wait_for_output_at_least(1, 20000);
     TEST_CHECK(records >= 1);
     TEST_CHECK(flb_lib_push(flb, input, (char *) skipped, strlen(skipped)) ==
                strlen(skipped));
 
+    /*
+     * A record that skips the parser is delivered ahead of the queued groups.
+     * Parsed normally, it would stay pending, so seeing it here means it took
+     * the bypass branch.
+     */
+    for (i = 0; i < 20000 && get_skipped_seen(expected) == 0; i++) {
+        flb_time_msleep(1);
+    }
+    pthread_mutex_lock(&result_mutex);
+    TEST_CHECK(expected->skipped_seen == 1);
+    TEST_CHECK(expected->groups_before_skipped < ML_BYPASS_GROUPS);
+    TEST_MSG("skipped record delivered after %d of %d queued groups",
+             expected->groups_before_skipped, ML_BYPASS_GROUPS);
+    pthread_mutex_unlock(&result_mutex);
+
     /* Once the queue drains, a continuation line reaches the parser again. */
-    records = wait_for_output_at_least(ML_BYPASS_GROUPS + 1, 20000);
-    TEST_CHECK(records >= ML_BYPASS_GROUPS + 1);
+    for (i = 0; i < 20000 && get_groups_seen(expected) < ML_BYPASS_GROUPS; i++) {
+        flb_time_msleep(1);
+    }
+    TEST_CHECK(get_groups_seen(expected) == ML_BYPASS_GROUPS);
     TEST_CHECK(flb_lib_push(flb, input, (char *) late_frame, strlen(late_frame)) ==
                strlen(late_frame));
+
+    /* Shutdown flushes whatever is still pending, then check every record. */
+    records = get_output_num();
     flb_time_msleep(500);
+    TEST_CHECK(flb_engine_exit(flb->config) >= 0);
+    wait_with_timeout_at_least(5000, &records, records + 1);
     TEST_CHECK(flb_stop(flb) == 0);
 
     TEST_CHECK(expected->pending_seen == 1);
@@ -2118,6 +2186,10 @@ static void flb_test_multiline_output_queue_bypass_resets_pending(void)
     TEST_MSG("pending seen %d, joined to a later frame %d",
              expected->pending_seen, expected->pending_joined);
     TEST_CHECK(expected->skipped_seen == 1);
+    TEST_CHECK(expected->skipped_joined == 0);
+    TEST_CHECK(expected->late_seen == 1);
+    TEST_MSG("late frame seen alone %d times", expected->late_seen);
+    TEST_CHECK(expected->other == 0);
     for (i = 0; i < ML_BYPASS_GROUPS; i++) {
         if (!TEST_CHECK(expected->seen[i] == 1)) {
             TEST_MSG("record %d seen %d times", i, expected->seen[i]);
