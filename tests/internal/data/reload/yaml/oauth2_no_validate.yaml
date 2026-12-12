@@ -1,0 +1,8 @@
+pipeline:
+  inputs:
+    - name: dummy
+      oauth2.issuer: issuer
+
+  outputs:
+    - name: "null"
+      match: "*"
