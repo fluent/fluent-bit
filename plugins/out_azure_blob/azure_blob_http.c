@@ -38,6 +38,22 @@ static int hmac_sha256_sign(unsigned char out[32],
                            out, 32);
 }
 
+/* value of the If-None-Match header for the string to sign, or empty */
+static const char *if_none_match_value(struct flb_http_client *c)
+{
+    struct flb_kv *kv;
+    struct mk_list *head;
+
+    mk_list_foreach(head, &c->headers) {
+        kv = mk_list_entry(head, struct flb_kv, _head);
+        if (strcasecmp(kv->key, "If-None-Match") == 0) {
+            return kv->val;
+        }
+    }
+
+    return "";
+}
+
 static flb_sds_t canonical_headers(struct flb_http_client *c)
 {
     flb_sds_t ch;
@@ -236,10 +252,10 @@ flb_sds_t azb_http_canonical_request(struct flb_azure_blob *ctx,
                    "\n"    /* Date */
                    "\n"    /* If-Modified-Since */
                    "\n"    /* If-Match */
-                   "\n"    /* If-None-Match */
+                   "%s\n"  /* If-None-Match */
                    "\n"    /* If-Unmodified-Since */
                    "\n"    /* Range */,
-                   ctype);
+                   ctype, if_none_match_value(c));
 
     /* Append canonicalized headers */
     can_headers = canonical_headers(c);
