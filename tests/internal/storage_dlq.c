@@ -638,10 +638,13 @@ static void test_dlq_preserves_chunk_state_when_initially_up(void)
     }
     TEST_CHECK(cio_chunk_is_up(src) == CIO_TRUE);
 
+    /* The source holds the only up slot throughout the copy. */
+    TEST_CHECK(cio_set_max_chunks_up(ctx->cio, 1) == CIO_OK);
     rc = flb_storage_quarantine_chunk(ctx, src,
                                       "tag.up", 502, "out_es");
     TEST_CHECK(rc == 0);
-
+    TEST_CHECK(count_flb_files(rejdir) == 1);
+    TEST_CHECK(((struct cio_ctx *) ctx->cio)->total_chunks_up == 1);
     TEST_CHECK(cio_chunk_is_up(src) == CIO_TRUE);
 
     cio_chunk_close(src, CIO_FALSE);
@@ -811,6 +814,11 @@ static void test_dlq_limit_uses_content_size_of_down_chunks(void)
 
     rc = flb_storage_quarantine_chunk(ctx, src, "tag.room", 500, "out_http");
     TEST_CHECK(rc == 0);
+    TEST_CHECK(count_flb_files(rejdir) == 2);
+
+    /* Closing the successful copy must not free its share of the limit. */
+    rc = flb_storage_quarantine_chunk(ctx, src, "tag.full", 500, "out_http");
+    TEST_CHECK(rc != 0);
     TEST_CHECK(count_flb_files(rejdir) == 2);
     if (dlq_chunk) {
         TEST_CHECK(cio_chunk_is_up(dlq_chunk) == CIO_FALSE);
