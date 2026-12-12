@@ -120,4 +120,10 @@ const char *flb_oauth2_jwt_status_message(int status);
 /* Get OAuth2 JWT config map for input plugins */
 struct mk_list *flb_oauth2_jwt_get_config_map(struct flb_config *config);
 
+/*
+ * Check that a set of 'oauth2.*' properties enables the validation it
+ * configures. Returns 0 when the set is consistent and -1 otherwise.
+ */
+int flb_oauth2_jwt_properties_check(const char *name, struct mk_list *properties);
+
 #endif

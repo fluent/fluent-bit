@@ -27,6 +27,7 @@
 #include <fluent-bit/flb_oauth2_jwt.h>
 #include <fluent-bit/flb_base64.h>
 #include <fluent-bit/flb_slist.h>
+#include <fluent-bit/flb_kv.h>
 #include <fluent-bit/flb_http_client.h>
 #include <fluent-bit/flb_upstream.h>
 #include <fluent-bit/flb_utils.h>
@@ -1640,4 +1641,54 @@ struct mk_list *flb_oauth2_jwt_get_config_map(struct flb_config *config)
     config_map = flb_config_map_create(config, oauth2_jwt_config_map);
 
     return config_map;
+}
+
+/*
+ * The 'oauth2.*' settings of an input only take effect when oauth2.validate
+ * is enabled. A set of them without it describes a validation that would
+ * never run, so it is refused instead of being ignored. When the option is
+ * explicitly disabled the other settings are kept as inactive and reported.
+ */
+int flb_oauth2_jwt_properties_check(const char *name, struct mk_list *properties)
+{
+    int validate_set = FLB_FALSE;
+    int validate = FLB_FALSE;
+    const char *other = NULL;
+    struct mk_list *head;
+    struct flb_kv *kv;
+
+    if (properties == NULL) {
+        return 0;
+    }
+
+    mk_list_foreach(head, properties) {
+        kv = mk_list_entry(head, struct flb_kv, _head);
+
+        if (strcasecmp(kv->key, "oauth2.validate") == 0) {
+            validate_set = FLB_TRUE;
+            validate = (flb_utils_bool(kv->val) == FLB_TRUE);
+        }
+        else if (other == NULL) {
+            other = kv->key;
+        }
+    }
+
+    if (other == NULL || validate == FLB_TRUE) {
+        return 0;
+    }
+
+    if (validate_set == FLB_TRUE) {
+        flb_warn("[oauth2_jwt] %s: oauth2.validate is disabled, '%s' and the "
+                 "other oauth2 settings are not applied and requests are "
+                 "accepted without a token",
+                 name, other);
+        return 0;
+    }
+
+    flb_error("[oauth2_jwt] %s: '%s' is set but oauth2.validate is not enabled; "
+              "set 'oauth2.validate true' to validate tokens or remove the "
+              "oauth2 settings",
+              name, other);
+
+    return -1;
 }
