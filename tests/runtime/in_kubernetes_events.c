@@ -889,6 +889,88 @@ void flb_test_events_watch_crlf_lines()
     flb_sds_destroy(event_3);
 }
 
+/* a line that is valid JSON but not an object is skipped */
+void flb_test_events_watch_non_object_line()
+{
+    flb_sds_t body = flb_sds_create_size(1024);
+    flb_sds_t event_1 = watch_event(1);
+    flb_sds_t event_2 = watch_event(2);
+    struct test_ctx *ctx;
+    struct watch_server server = {0};
+
+    flb_sds_printf(&body, "%s\n[{\"type\":\"ADDED\"}]\n%s\n", event_1, event_2);
+    server.writes[0] = watch_chunk(body);
+
+    ctx = watch_test_start(&server, "1");
+    if (ctx != NULL) {
+        TEST_CHECK(wait_watch_event(1, 5000) > 0);
+        TEST_CHECK(wait_watch_event(2, 3000) > 0);
+        TEST_MSG("the event after the non object line was not ingested");
+        watch_test_stop(&server, ctx);
+    }
+
+    flb_sds_destroy(server.writes[0]);
+    flb_sds_destroy(body);
+    flb_sds_destroy(event_1);
+    flb_sds_destroy(event_2);
+}
+
+/*
+ * The server ends the watch in the same write that carries the last event.
+ * The LIST of the mock never returns it, so it can only come from the watch.
+ */
+void flb_test_events_watch_event_with_end_of_stream()
+{
+    flb_sds_t body = flb_sds_create_size(1024);
+    flb_sds_t event_1 = watch_event(1);
+    struct test_ctx *ctx;
+    struct watch_server server = {0};
+
+    flb_sds_printf(&body, "%s\n", event_1);
+    server.writes[0] = watch_chunk(body);
+    flb_sds_cat_safe(&server.writes[0], "0\r\n\r\n", 5);
+
+    ctx = watch_test_start(&server, "1");
+    if (ctx != NULL) {
+        TEST_CHECK(wait_watch_event(1, 5000) > 0);
+        TEST_MSG("the event sent with the end of the watch was not ingested");
+        watch_test_stop(&server, ctx);
+    }
+
+    flb_sds_destroy(server.writes[0]);
+    flb_sds_destroy(body);
+    flb_sds_destroy(event_1);
+}
+
+/*
+ * Stop the service while the collector is still waiting on an open watch. The
+ * suspended collector coroutine has to be released with the instance: nothing
+ * is checked here beyond a clean stop, the memory checker reports the leak.
+ */
+void flb_test_events_watch_stop_with_open_watch()
+{
+    flb_sds_t body = flb_sds_create_size(1024);
+    flb_sds_t event_1 = watch_event(1);
+    struct test_ctx *ctx;
+    struct watch_server server = {0};
+
+    flb_sds_printf(&body, "%s\n", event_1);
+    server.writes[0] = watch_chunk(body);
+
+    ctx = watch_test_start(&server, "1");
+    if (ctx != NULL) {
+        TEST_CHECK(wait_watch_event(1, 5000) > 0);
+
+        /* the watch stays open until the mock is stopped, after the service */
+        test_ctx_destroy(ctx);
+        watch_server_stop(&server);
+    }
+
+    flb_sds_destroy(server.writes[0]);
+    flb_sds_destroy(body);
+    flb_sds_destroy(event_1);
+}
+
 #ifdef FLB_HAVE_SQLDB
 static int database_contains_index(sqlite3 *database, const char *index_name)
 {
@@ -1165,6 +1247,9 @@ TEST_LIST = {
     {"events_watch_line_split_across_chunks", flb_test_events_watch_line_split_across_chunks},
     {"events_watch_malformed_line", flb_test_events_watch_malformed_line},
     {"events_watch_crlf_lines", flb_test_events_watch_crlf_lines},
+    {"events_watch_non_object_line", flb_test_events_watch_non_object_line},
+    {"events_watch_event_with_end_of_stream", flb_test_events_watch_event_with_end_of_stream},
+    {"events_watch_stop_with_open_watch", flb_test_events_watch_stop_with_open_watch},
 #ifdef FLB_HAVE_SQLDB
     {"database_indexes_created", flb_test_database_indexes_created},
     {"database_indexes_migrated", flb_test_database_indexes_migrated},
