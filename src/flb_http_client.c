@@ -2008,6 +2008,8 @@ static int http_client_read_idle_timeout_reached(struct flb_http_client *c,
  */
 int flb_http_client_consume_payload(struct flb_http_client *c, size_t bytes_consumed)
 {
+    size_t pending;
+
     if (bytes_consumed > c->resp.payload_size) {
         flb_error("[http_client] attempting to consume more bytes than "
                   "available. Attempted bytes_consumed=%zu payload_size=%zu ",
@@ -2016,9 +2018,16 @@ int flb_http_client_consume_payload(struct flb_http_client *c, size_t bytes_cons
         return FLB_HTTP_ERROR;
     }
 
+    /*
+     * Move everything that follows the consumed bytes. While a chunked trailer
+     * is pending the buffer holds more than 'payload_size' bytes, the raw
+     * trailer bytes after the payload have to move with it.
+     */
+    pending = (c->resp.data + c->resp.data_len) - (c->resp.payload + bytes_consumed);
+
     c->resp.payload_size -= bytes_consumed;
     c->resp.data_len -= bytes_consumed;
-    memmove(c->resp.payload, c->resp.payload + bytes_consumed, c->resp.payload_size);
+    memmove(c->resp.payload, c->resp.payload + bytes_consumed, pending);
     if (c->resp.chunked_encoding == FLB_TRUE && c->resp.chunk_processed_end != NULL &&
         c->resp.chunk_processed_end - c->resp.payload >= (ssize_t) bytes_consumed) {
         /* keep the decoder position; any undecoded tail is still raw chunk framing */
