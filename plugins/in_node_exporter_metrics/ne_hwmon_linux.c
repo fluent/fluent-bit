@@ -20,6 +20,9 @@
 #include <fluent-bit/flb_info.h>
 #include <fluent-bit/flb_input_plugin.h>
 
+#include <cmetrics/cmt_gauge.h>
+#include <cmetrics/cmt_map.h>
+
 #include "ne.h"
 #include "ne_utils.h"
 #include "ne_hwmon_linux.h"
@@ -317,6 +320,15 @@ static int ne_hwmon_update(struct flb_input_instance *ins,
     }
 
     flb_slist_destroy(&hwmons);
+
+    /* Remove label sets for chips and sensors not observed in this scan. */
+    cmt_map_metrics_expire(ctx->hwmon_temp_celsius->map, tstamp);
+    cmt_map_metrics_expire(ctx->hwmon_temp_max_celsius->map, tstamp);
+    cmt_map_metrics_expire(ctx->hwmon_temp_crit_celsius->map, tstamp);
+    cmt_map_metrics_expire(ctx->hwmon_in_volts->map, tstamp);
+    cmt_map_metrics_expire(ctx->hwmon_fan_rpm->map, tstamp);
+    cmt_map_metrics_expire(ctx->hwmon_power_watts->map, tstamp);
+
     return 0;
 }
 

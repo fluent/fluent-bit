@@ -20,6 +20,9 @@
 #include <fluent-bit/flb_info.h>
 #include <fluent-bit/flb_input_plugin.h>
 
+#include <cmetrics/cmt_gauge.h>
+#include <cmetrics/cmt_map.h>
+
 #include "ne.h"
 #include "ne_utils.h"
 #include "ne_thermalzone_linux.h"
@@ -151,6 +154,9 @@ static int ne_thermalzone_update_thermal_zones(struct flb_ne *ctx)
     flb_slist_destroy(&list);
     flb_sds_destroy(full_path_sysfs);
 
+    /* Remove label sets for zones not observed during this scan. */
+    cmt_map_metrics_expire(ctx->thermalzone_temp->map, tstamp);
+
     return 0;
 }
 
@@ -243,6 +249,10 @@ static int ne_thermalzone_update_cooling_devices(struct flb_ne *ctx)
 
     flb_slist_destroy(&list);
     flb_sds_destroy(full_path_sysfs);
+
+    /* Remove label sets for cooling devices not observed during this scan. */
+    cmt_map_metrics_expire(ctx->cooling_device_cur_state->map, tstamp);
+    cmt_map_metrics_expire(ctx->cooling_device_max_state->map, tstamp);
 
     return 0;
 }
