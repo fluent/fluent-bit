@@ -42,6 +42,9 @@ class ConnectionFlood:
                 with self.attempts_lock:
                     self.attempts += 1
 
+            # Keep connections arriving through shutdown without starving the trigger request.
+            self.stop_event.wait(0.1)
+
     def start(self):
         for _ in range(self.workers):
             thread = threading.Thread(target=self._run, daemon=True)
@@ -271,7 +274,6 @@ def assert_shutdown_while_paused(
     success_status,
     connection_factory=open_partial_http_request,
     connection_count=8,
-    pause_trigger_requests=2,
     http_mode="http1.1",
     ca_cert_path=None,
 ):
@@ -285,30 +287,34 @@ def assert_shutdown_while_paused(
         connection_flood.start()
         connection_flood.wait_for_attempts(128)
 
-        for _ in range(pause_trigger_requests):
+        # A trigger can lose its connection while workers pause, or before
+        # ingesting anything. Only the monitoring metric confirms the pause.
+        deadline = time.monotonic() + (30 if is_valgrind() else 15)
+        accepted = 0
+        last_error = None
+        while time.monotonic() < deadline:
             result = run_curl_without_check(
                 url,
                 payload,
                 headers=headers,
                 http_mode=http_mode,
-                max_time=10,
+                max_time=3,
                 ca_cert_path=ca_cert_path,
             )
+            status = curl_status_code(result)
+            if status:
+                assert status == success_status, (status, result.stdout)
+                accepted += 1
+            else:
+                last_error = result.stderr
+
             if input_pause_state(flb, input_name) == 1:
                 break
-
-            if result.returncode != 0 or curl_status_code(result) == 0:
-                wait_for_input_pause_state(flb, input_name, True, timeout=2)
-                break
-
-            assert curl_status_code(result) == success_status, result.stdout
-
-        wait_for_input_pause_state(
-            flb,
-            input_name,
-            True,
-            timeout=30 if is_valgrind() else 15,
-        )
+        else:
+            raise AssertionError(
+                f"{input_name} did not pause after {accepted} accepted requests; "
+                f"last transport error: {last_error!r}"
+            )
 
         shutdown_started = time.monotonic()
         stop_service()
