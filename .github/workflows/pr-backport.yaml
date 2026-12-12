@@ -1,0 +1,59 @@
+name: 'Pull requests backport'
+
+# A merged pull request labelled `backport-<branch>`, for example `backport-5.2`,
+# gets its commits cherry-picked into that release branch as a new pull request.
+# The label can be set before the merge or added afterwards.
+#
+# pull_request_target is used so the job has a token able to push the backport
+# branch. It checks out the base repository only and never runs code from the
+# pull request.
+on:
+  pull_request_target:
+    types:
+      - closed
+      - labeled
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backport-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  backport:
+    name: PR - backport to release branch
+    if: >-
+      github.repository == 'fluent/fluent-bit' &&
+      github.event.pull_request.merged == true &&
+      (
+        (github.event.action == 'labeled' && startsWith(github.event.label.name, 'backport-')) ||
+        (github.event.action == 'closed' &&
+         contains(join(github.event.pull_request.labels.*.name, ','), 'backport-'))
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout the default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          # Pull requests opened with GITHUB_TOKEN do not start CI. Set the
+          # BACKPORT_TOKEN secret to a token with contents, pull request and
+          # workflow write access to get checks on the backport automatically.
+          token: ${{ secrets.BACKPORT_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Cherry-pick and open the backport
+        env:
+          GH_TOKEN: ${{ secrets.BACKPORT_TOKEN || secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # Every run handles all the backport labels the pull request has at
+          # that moment, so a run that replaced a pending one loses nothing.
+          python3 .github/scripts/backport.py --pr "$PR_NUMBER"

@@ -15,6 +15,7 @@
 | [pr-package-tests](./pr-package-tests.yaml)     | Runs the package build for all targets on a PR branch | pr opened / label created 'ok-package-test' / on new commit/push on PR(s) |
 | [cron-stale](./cron-stale.yaml)                  | Marks issues and PR(s) stale after 90 days with no activity and closes stale issues 5 days later; PR(s) are not closed | scheduled daily 01:30 AM UTC|
 | [unit-tests](./unit-tests.yaml)     | Runs the unit tests suite on master push or new PR | PR opened, merge in master branch |
+| [pr-backport](./pr-backport.yaml)   | Cherry-picks a merged PR into a release branch and opens the backport PR | merged PR labelled `backport-<branch>` |
 
 ## Available labels
 
@@ -29,6 +30,7 @@
 | ci:qemu | also run the unit tests under QEMU on a PR |
 | long-term | long running pull request, don't close |
 | exempt-stale | prevent stale checks running |
+| backport-`<branch>` | once the PR is merged, open its backport to that release branch, for example `backport-5.2` |
 
 ## Required secrets
 
@@ -60,6 +62,16 @@ releases):
 * GH_PA_TOKEN
 * RELEASE_REPO
 * RELEASE_TOKEN
+
+Opening backport pull requests (optional):
+
+* BACKPORT_TOKEN - token with contents, pull requests and workflows write access. Without it
+  the workflow token is used, with these limits:
+  * the repository setting "Allow GitHub Actions to create and approve pull requests"
+    (Settings, Actions, General, Workflow permissions) must be enabled, otherwise the branch
+    is pushed but the backport pull request cannot be opened;
+  * GitHub does not start CI on pull requests created with that token;
+  * a change under `.github/workflows/` cannot be pushed.
 
 Integration tests:
 
@@ -414,6 +426,46 @@ The following workflows can be triggered manually for specific PRs too:
 * [Full package build](./pr-package-tests.yaml): builds all Linux, macOs and Windows packages as well as container images.
 
 To trigger these, apply the relevant label.
+
+## Backports
+
+[pr-backport](./pr-backport.yaml) turns a label into the backport pull request:
+
+1. Add `backport-<branch>` to a pull request against `master`, for example `backport-5.2`.
+   The label can be set before the merge or after it; a label per branch is allowed.
+2. When the pull request is merged, its commits are cherry-picked with `-x` on top of the
+   release branch, pushed as `backport/<branch>/pr-<number>` and proposed as
+   `<title> [Backport to <branch>]`. Authors and `Signed-off-by` lines are kept.
+3. A comment on the original pull request links the backport. Commits that are already in
+   the release branch are skipped.
+
+When a commit does not apply, nothing is pushed and the comment lists the conflicting files
+and the commands to finish the backport by hand. The job is marked as failed in that case.
+
+The workflow also stops with a comment, instead of guessing, when:
+
+- the pull request was merged with a merge commit;
+- only part of the commits on `master` match, by subject and author date, the commits of
+  the pull request, and a missing one is not an empty commit. A squash merge is not such a
+  case: it is recognised because the single commit carries the change of the whole pull
+  request, and that commit is backported;
+- the merge commit matches nothing and cannot be confirmed as the squash of the pull
+  request, or the pull request has more commits than the API lists (250);
+- the branch `backport/<branch>/pr-<number>` already exists without a pull request. It is
+  never overwritten.
+
+The logic is in [backport.py](../scripts/backport.py). To see what it would do without
+pushing anything, run it from a full (not shallow) checkout with `origin` fetched. It needs
+the `gh` command line tool authenticated (`gh auth login`) and Git configured with
+`user.name` and `user.email`, which cherry-pick uses for the commits it creates. The tests
+need PyYAML (`pip install pyyaml`). The dry run works in a temporary worktree and leaves the checkout
+and its branches as they are:
+
+```shell
+python3 .github/scripts/backport.py --repository fluent/fluent-bit --pr <number> \
+    --label backport-5.2 --dry-run
+python3 -m unittest discover -s .github/scripts/tests -p test_backport.py -v
+```
 
 ## Rebuilding released container images
 
