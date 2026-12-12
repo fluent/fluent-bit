@@ -198,45 +198,48 @@ def test_rejected_chunks_release_up_slots_on_startup(tmp_path, seeded_chunk,
     assert sorted(path.read_bytes() for path in rejected.glob("*.flb")) == [contents] * 2
 
 
-def test_recovered_rejected_chunks_enforce_limit_on_startup(tmp_path,
-                                                            seeded_chunk):
+@pytest.mark.parametrize("room", [0, 1])
+def test_recovered_rejected_chunks_enforce_limit_on_startup(tmp_path, seeded_chunk, room):
     storage_path, rejected, contents = seed_rejected_chunks(seeded_chunk, None)
     content_length = chunk_content_length(contents)
     assert content_length > 0
 
-    # The recovered chunks fill the DLQ. A new rejected chunk of about the
-    # same size would still fit if their content were not counted.
+    # Both outputs reject the same record while it holds the only up slot.
+    # The recovered files leave room for at most one more copy.
     config_path = tmp_path / "rejected-limit.yaml"
     config_path.write_text(yaml.safe_dump({
         "service": {
             "flush": 1, "grace": 1, "storage.path": str(storage_path),
             "storage.max_chunks_up": 1, "storage.keep.rejected": True,
-            "storage.rejected.limit": str(content_length * 2),
+            "storage.rejected.limit": str(content_length * (2 + room)),
             "storage.metrics": True, "http_server": True,
             "http_port": "${FLUENT_BIT_HTTP_MONITORING_PORT}",
         },
         "pipeline": {
-            "inputs": [{"name": "dummy", "samples": 1}],
+            "inputs": [{"name": "dummy", "samples": 1, "storage.type": "filesystem"}],
             "outputs": [{
                 "name": "http", "match": "*", "host": "127.0.0.1",
                 "port": 9, "retry_limit": "no_retries",
-            }],
+            } for _ in range(2)],
         },
     }), encoding="utf-8")
     manager = FluentBitManager(str(config_path))
     try:
         manager.start()
-        wait_for_storage_chunks(manager, fs_chunks_up=0, fs_chunks_down=2)
         wait_for_log_occurrences(
-            Path(manager.log_file), DLQ_LIMIT_MESSAGE, expected=1
+            Path(manager.log_file), DLQ_LIMIT_MESSAGE, expected=2 - room
         )
         wait_for_storage_chunks(manager, fs_chunks_up=0, fs_chunks_down=2)
         log = Path(manager.log_file).read_text(encoding="utf-8", errors="replace")
     finally:
         manager.stop()
 
-    assert DLQ_COPY_MESSAGE not in log
-    assert sorted(path.read_bytes() for path in rejected.glob("*.flb")) == [contents] * 2
+    assert log.count(DLQ_COPY_MESSAGE) == room
+    files = list(rejected.glob("*.flb"))
+    assert len(files) == 2 + room
+    assert all(chunk_content_length(path.read_bytes()) == content_length for path in files)
+    for index in range(2):
+        assert (rejected / f"rejected-{index}.flb").read_bytes() == contents
 
 
 def test_routable_persisted_chunk_is_replayed_on_startup(seeded_chunk):
