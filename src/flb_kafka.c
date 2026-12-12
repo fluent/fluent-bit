@@ -117,7 +117,7 @@ static int add_topic_partitions(rd_kafka_topic_partition_list_t *list,
 
     len = mk_list_size(split);
     if (len == 1) {
-        str = mk_list_entry(split->next, struct flb_split_entry, _head)->value;
+        str = mk_list_entry_first(split, struct flb_split_entry, _head)->value;
         start = strtol(str, &end, 10);
         if (end == str || *end != '\0') {
             flb_error("[flb_kafka] invalid partition \"%s\"", str);
@@ -126,13 +126,13 @@ static int add_topic_partitions(rd_kafka_topic_partition_list_t *list,
         // single partition
         rd_kafka_topic_partition_list_add(list, topic_str, start);
     } else if (len == 2) {
-        str = mk_list_entry(split->next, struct flb_split_entry, _head)->value;
+        str = mk_list_entry_first(split, struct flb_split_entry, _head)->value;
         start = strtol(str, &end, 10);
         if (end == str || *end != '\0') {
             flb_error("[flb_kafka] invalid partition \"%s\"", str);
             goto end;
         }
-        str = mk_list_entry(split->next->next, struct flb_split_entry, _head)->value;
+        str = mk_list_entry_last(split, struct flb_split_entry, _head)->value;
         stop = strtol(str, &end, 10);
         if (end == str || *end != '\0') {
             flb_error("[flb_kafka] invalid partition \"%s\"", str);
@@ -187,10 +187,8 @@ rd_kafka_topic_partition_list_t *flb_kafka_parse_topics(const char *topics_str)
         if (len == 1) {
             rd_kafka_topic_partition_list_add(ret, entry->value, 0);
         } else if (len == 2) {
-            topic_entry = mk_list_entry(
-                    partitions->next, struct flb_split_entry, _head);
-            partitions_entry = mk_list_entry(
-                    partitions->next->next, struct flb_split_entry, _head);
+            topic_entry = mk_list_entry_first(partitions, struct flb_split_entry, _head);
+            partitions_entry = mk_list_entry_last(partitions, struct flb_split_entry, _head);
             if (add_topic_partitions(ret, topic_entry->value, partitions_entry->value)) {
                 goto err;
             }

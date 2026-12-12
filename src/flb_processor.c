@@ -2546,11 +2546,12 @@ static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
                     finalize = FLB_FALSE;
 
                     /* is this processing_unit the last one from the list ? */
-                    if (head->next == list ) {
+                    if (pu == mk_list_entry_last(list, struct flb_processor_unit, _head)) {
                         finalize = FLB_TRUE;
                     }
                     else {
-                        pu_next = mk_list_entry(head->next, struct flb_processor_unit, _head);
+                        pu_next = mk_list_entry_next(head, struct flb_processor_unit,
+                                                     _head, list);
                         if (pu_next->unit_type == FLB_PROCESSOR_UNIT_FILTER) {
                             /*
                              * The next iterationm requires a raw msgpack buffer, let's do the

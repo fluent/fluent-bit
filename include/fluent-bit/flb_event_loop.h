@@ -28,7 +28,7 @@
 static inline void flb_event_load_bucket_queue_event(struct flb_bucket_queue *bktq,
                                                     struct mk_event *event)
 {
-    if (event->_priority_head.prev == NULL) { /* not in bktq */
+    if (mk_list_entry_is_orphan(&event->_priority_head) == MK_TRUE) { /* not in bktq */
         flb_bucket_queue_add(bktq, &event->_priority_head, event->priority);
     }
 }
