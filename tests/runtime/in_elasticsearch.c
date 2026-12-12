@@ -25,6 +25,7 @@
 #include <fluent-bit/flb_pack.h>
 #include <fluent-bit/flb_http_client.h>
 #include <fluent-bit/flb_gzip.h>
+#include <fluent-bit/flb_zstd.h>
 #include <fluent-bit/flb_input.h>
 #include <monkey/mk_core.h>
 #include "flb_tests_runtime.h"
@@ -1079,6 +1080,146 @@ void flb_test_in_elasticsearch_headers_before_decoding()
     test_ctx_destroy(ctx);
 }
 
+/* One index operation whose document carries a value of 'size' bytes */
+static char *in_elasticsearch_large_document(size_t size, size_t *out_len)
+{
+    char *head = "{ \"index\" : { \"_index\" : \"test\", \"_id\" : \"1\" } }\n{ \"field1\" : \"";
+    char *tail = "\" }\n";
+    char *buf;
+
+    buf = flb_malloc(strlen(head) + size + strlen(tail));
+    if (!TEST_CHECK(buf != NULL)) {
+        exit(EXIT_FAILURE);
+    }
+
+    memcpy(buf, head, strlen(head));
+    memset(buf + strlen(head), 'a', size);
+    memcpy(buf + strlen(head) + size, tail, strlen(tail));
+    *out_len = strlen(head) + size + strlen(tail);
+
+    return buf;
+}
+
+/*
+ * When http_server.max_decoded_body_size is not set, a decoded body is limited
+ * to four times http_server.buffer_max_size. An explicit value replaces it.
+ */
+static void flb_test_in_elasticsearch_decoded_body_limit(int port, char *limit,
+                                                         int expected_status)
+{
+    struct flb_lib_out_cb cb_data;
+    struct test_ctx *ctx;
+    int ret;
+    int num;
+    char sport[16];
+    char *unit = NDJSON_BULK;
+    char *large;
+    size_t large_size;
+    void *gz_large;
+    size_t gz_large_size;
+    void *zstd_large;
+    size_t zstd_large_size;
+    void *gz_small;
+    size_t gz_small_size;
+
+    snprintf(sport, 16, "%d", port);
+
+    clear_output_num();
+
+    cb_data.cb = cb_check_result_json;
+    cb_data.data = ":{\"_index\":\"test\",\"_id\":";
+
+    ctx = test_ctx_create(&cb_data);
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("test_ctx_create failed");
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                        "port", sport,
+                        "http_server.buffer_chunk_size", "16K",
+                        "http_server.buffer_max_size", "64K",
+                        NULL);
+    TEST_CHECK(ret == 0);
+    if (limit != NULL) {
+        ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                            "http_server.max_decoded_body_size", limit,
+                            NULL);
+        TEST_CHECK(ret == 0);
+    }
+
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "match", "*",
+                         "format", "json",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(ctx->flb);
+    TEST_CHECK(ret == 0);
+
+    ctx->httpc = in_elasticsearch_client_ctx_create(port);
+    TEST_CHECK(ctx->httpc != NULL);
+
+    /* 300000 decoded bytes: above 4 * 64K, a few hundred bytes once encoded */
+    large = in_elasticsearch_large_document(300000, &large_size);
+    ret = flb_gzip_compress(large, large_size, &gz_large, &gz_large_size);
+    TEST_CHECK(ret != -1);
+    ret = flb_zstd_compress(large, large_size, &zstd_large, &zstd_large_size);
+    TEST_CHECK(ret != -1);
+    ret = flb_gzip_compress((void *) unit, strlen(unit), &gz_small, &gz_small_size);
+    TEST_CHECK(ret != -1);
+    TEST_CHECK(gz_large_size < 64000 && zstd_large_size < 64000);
+
+    in_elasticsearch_check_request(ctx, port, FLB_HTTP_POST, "/_bulk",
+                                   NDJSON_CONTENT_TYPE, "gzip", gz_large, gz_large_size,
+                                   expected_status, NULL);
+    in_elasticsearch_check_request(ctx, port, FLB_HTTP_POST, "/_bulk",
+                                   NDJSON_CONTENT_TYPE, "zstd", zstd_large, zstd_large_size,
+                                   expected_status, NULL);
+
+    flb_time_msleep(1500);
+
+    num = get_output_num();
+    if (expected_status == 413) {
+        if (!TEST_CHECK(num == 0)) {
+            TEST_MSG("rejected requests were ingested: %d", num);
+        }
+    }
+    else if (!TEST_CHECK(num > 0)) {
+        TEST_MSG("no outputs");
+    }
+
+    /* A body within the limit is accepted */
+    clear_output_num();
+    in_elasticsearch_check_request(ctx, port, FLB_HTTP_POST, "/_bulk",
+                                   NDJSON_CONTENT_TYPE, "gzip", gz_small, gz_small_size,
+                                   200, "\"items\":[");
+
+    flb_time_msleep(1500);
+
+    num = get_output_num();
+    if (!TEST_CHECK(num > 0)) {
+        TEST_MSG("no outputs");
+    }
+
+    flb_free(large);
+    flb_free(gz_large);
+    flb_free(zstd_large);
+    flb_free(gz_small);
+    flb_upstream_conn_release(ctx->httpc->u_conn);
+    test_ctx_destroy(ctx);
+}
+
+void flb_test_in_elasticsearch_decoded_body_limit_default()
+{
+    flb_test_in_elasticsearch_decoded_body_limit(9213, NULL, 413);
+}
+
+void flb_test_in_elasticsearch_decoded_body_limit_explicit()
+{
+    flb_test_in_elasticsearch_decoded_body_limit(9214, "1M", 200);
+}
+
 TEST_LIST = {
     {"ingestion_failure", flb_test_in_elasticsearch_ingestion_failure},
     {"version", flb_test_in_elasticsearch_version},
@@ -1094,5 +1235,7 @@ TEST_LIST = {
     {"node_info", flb_test_in_elasticsearch_node_info},
     {"tag_key", flb_test_in_elasticsearch_tag_key},
     {"headers_before_decoding", flb_test_in_elasticsearch_headers_before_decoding},
+    {"decoded_body_limit_default", flb_test_in_elasticsearch_decoded_body_limit_default},
+    {"decoded_body_limit_explicit", flb_test_in_elasticsearch_decoded_body_limit_explicit},
     {NULL, NULL}
 };
