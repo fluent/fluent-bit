@@ -521,12 +521,15 @@ static int process_watched_event(struct k8s_events *ctx, char *buf_data, size_t 
     ret = msgpack_unpack_next(&result, buf_data, buf_size, &off);
     if (ret != MSGPACK_UNPACK_SUCCESS) {
         flb_plg_error(ctx->ins, "Cannot unpack response");
-        return -1;
+        ret = -1;
+        goto msg_error;
     }
 
     root = result.data;
     if (root.type != MSGPACK_OBJECT_MAP) {
-        return -1;
+        flb_plg_warn(ctx->ins, "Streamed Event is not a JSON object");
+        ret = -1;
+        goto msg_error;
     }
 
     ret = record_get_field_sds(&root, "type", &event_type);
