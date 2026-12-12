@@ -54,10 +54,12 @@
 #endif
 
 #include <fluent-bit/flb_unicode.h>
+#include <fluent-bit/flb_utf8.h>
 
 #include <cfl/cfl.h>
 
 #define FLB_TAIL_DB_OFFSET_MARKER_SIZE 32
+#define FLB_TAIL_ENCODING_PROBE_MIN 4
 
 #ifdef FLB_SYSTEM_WINDOWS
 static flb_tail_file_handle tail_file_open(struct flb_tail_config *ctx, const char *path)
@@ -283,6 +285,11 @@ int flb_tail_file_reset_on_truncate(struct flb_tail_file *file,
     file->stream_offset = offset;
     file->last_processed_bytes = 0;
     file->buf_len = 0;
+    file->retry_content = FLB_FALSE;
+#ifdef FLB_HAVE_UNICODE_ENCODER
+    file->input_encoding = ctx->preferred_input_encoding;
+#endif
+    file->skip_next = FLB_FALSE;
 
     update_resumable_offset_state(file);
     return 0;
@@ -711,15 +718,190 @@ static size_t utf8_safe_truncate_pos(const char *s, size_t len, size_t max)
     return cut;
 }
 
-static int process_content(struct flb_tail_file *file, size_t *bytes)
+#ifdef FLB_HAVE_UNICODE_ENCODER
+/* A read may end between the two bytes of a code unit or between surrogates. */
+static size_t complete_utf16_bytes(int encoding, const char *data, size_t len)
+{
+    unsigned char high;
+
+    len -= len % 2;
+    if (len >= 2) {
+        high = data[len - (encoding == FLB_UNICODE_ENCODING_UTF16_LE ? 1 : 2)];
+        if (high >= 0xd8 && high <= 0xdb) {
+            len -= 2;
+        }
+    }
+    return len;
+}
+
+/* Return a source prefix ending at LF, or a character boundary for truncation. */
+static size_t utf16_batch_length(struct flb_tail_file *file, const char *data, size_t len,
+                                 size_t *skipped)
+{
+    const char *lf = file->input_encoding == FLB_UNICODE_ENCODING_UTF16_LE ? "\n\0" : "\0\n";
+    size_t complete = complete_utf16_bytes(file->input_encoding, data, len);
+    size_t end = complete;
+
+    *skipped = 0;
+    /* A skipped chunk may start with the low half of a discarded surrogate pair. */
+    if (file->skip_next) {
+        while (*skipped < complete) {
+            *skipped += 2;
+            if (memcmp(data + *skipped - 2, lf, 2) == 0) {
+                file->skip_next = FLB_FALSE;
+                break;
+            }
+        }
+    }
+
+    /* Copy-truncate padding can exceed the whole buffer without an LF. */
+    while (*skipped < complete && data[*skipped] == '\0' && data[*skipped + 1] == '\0') {
+        *skipped += 2;
+    }
+
+    while (end > *skipped && memcmp(data + end - 2, lf, 2) != 0) {
+        end -= 2;
+    }
+    if (end == 0 && file->config->truncate_long_lines && len == file->config->buf_max_size - 1) {
+        return complete;
+    }
+    return end - *skipped;
+}
+
+static size_t unicode_prefix_bytes(struct flb_tail_file *file, int utf16)
+{
+    const char *data = file->buf_data;
+    int encoding = file->input_encoding;
+
+    if (file->stream_offset != 0) {
+        /* Starting at EOF can land in the middle of a code unit. */
+        return utf16 && file->stream_offset % 2 && file->buf_len > 0;
+    }
+    if (encoding == FLB_UNICODE_ENCODING_UTF8 && file->buf_len >= 3 &&
+        memcmp(data, "\xef\xbb\xbf", 3) == 0) {
+        return 3;
+    }
+    if (utf16 && file->buf_len >= 2 &&
+        memcmp(data, encoding == FLB_UNICODE_ENCODING_UTF16_LE ? "\xff\xfe" : "\xfe\xff", 2) == 0) {
+        return 2;
+    }
+    return 0;
+}
+
+static void detect_file_encoding(struct flb_tail_file *file, const char *data, size_t len)
+{
+    size_t prefix;
+    int encodings;
+
+    if (len < FLB_TAIL_ENCODING_PROBE_MIN && !memchr(data, '\n', len) &&
+        len < file->config->buf_max_size - 1) {
+        /* The first write can contain only part of the BOM. */
+        return;
+    }
+    encodings = flb_simdutf_connector_detect_encodings(data, len);
+    if (!(encodings & FLB_UNICODE_ENCODING_UTF8) && len > 0) {
+        /* A split UTF-8 character at the end must not rule out UTF-8. */
+        prefix = utf8_safe_truncate_pos(data, len, len - 1);
+        if ((unsigned char) data[prefix] >= 0xc2 && (unsigned char) data[prefix] <= 0xf4 &&
+            (size_t) flb_utf8_len(data + prefix) > len - prefix &&
+            flb_unicode_validate(data, prefix)) {
+            encodings = FLB_UNICODE_ENCODING_UTF8;
+        }
+    }
+    if (encodings == 0) {
+        prefix = complete_utf16_bytes(FLB_UNICODE_ENCODING_UTF16_LE, data, len);
+        if (prefix > 0 && prefix < len) {
+            encodings = flb_simdutf_connector_detect_encodings(data, prefix);
+            encodings &= FLB_UNICODE_ENCODING_UTF16_LE;
+        }
+    }
+    if (encodings & FLB_UNICODE_ENCODING_UTF8) {
+        file->input_encoding = FLB_UNICODE_ENCODING_UTF8;
+    }
+    else if (encodings & FLB_UNICODE_ENCODING_UTF16_LE) {
+        file->input_encoding = FLB_UNICODE_ENCODING_UTF16_LE;
+    }
+    else if (encodings & FLB_UNICODE_ENCODING_UTF16_BE) {
+        file->input_encoding = FLB_UNICODE_ENCODING_UTF16_BE;
+    }
+    else {
+        flb_plg_warn(file->config->ins, "could not detect Unicode encoding for %s", file->name);
+        file->input_encoding = FLB_UNICODE_ENCODING_UTF8;
+    }
+}
+
+#endif
+
+static int read_error_is_retryable(int err)
+{
+#ifdef FLB_SYSTEM_WINDOWS
+    if (err == EACCES) {
+        return FLB_TRUE;
+    }
+#endif
+    return err == EAGAIN || err == EINTR;
+}
+
+#ifdef FLB_HAVE_UNICODE_ENCODER
+static int resolve_file_encoding(struct flb_tail_file *file)
+{
+    char *header;
+    size_t size;
+    ssize_t n;
+    int read_error;
+
+    if (file->stream_offset == 0 || file->decompression_context != NULL) {
+        detect_file_encoding(file, file->buf_data, file->buf_len);
+        return 0;
+    }
+
+    /* At EOF or a saved offset, sample the same first chunk as a read from the head. */
+    size = file->config->buf_chunk_size - 1;
+    if (size < FLB_TAIL_ENCODING_PROBE_MIN) {
+        size = FLB_TAIL_ENCODING_PROBE_MIN;
+    }
+    header = flb_malloc(size);
+    if (!header) {
+        return FLB_TAIL_RETRY;
+    }
+    if (tail_file_seek(file->fd, 0, SEEK_SET) == -1) {
+        flb_free(header);
+        return -1;
+    }
+    n = tail_file_read(file->fd, header, size);
+    read_error = errno;
+    if (tail_file_seek(file->fd, file->offset, SEEK_SET) == -1) {
+        flb_free(header);
+        return FLB_TAIL_ERROR;
+    }
+    if (n < 0) {
+        flb_free(header);
+        errno = read_error;
+        return read_error_is_retryable(read_error) ? FLB_TAIL_RETRY : FLB_TAIL_ERROR;
+    }
+    detect_file_encoding(file, header, n);
+    flb_free(header);
+    return 0;
+}
+#endif
+
+enum tail_line_format {
+    TAIL_LINE_BYTES,
+    TAIL_LINE_DECODED_UTF16,
+    TAIL_LINE_RAW_UTF16
+};
+
+static int process_lines(struct flb_tail_file *file, char *data, size_t length, size_t *bytes,
+                         enum tail_line_format format)
 {
     size_t len;
     int lines = 0;
     int ret;
-    int data_len;
-    size_t processed_bytes = 0;
-    char *data;
-    char *end;
+    size_t processed_bytes = *bytes;
+    size_t line_bytes;
+    size_t zeros = 0;
+    char *end = data + length;
+    char *raw_lf = NULL;
     char *p;
     void *out_buf;
     size_t out_size;
@@ -728,86 +910,31 @@ static int process_content(struct flb_tail_file *file, size_t *bytes)
     size_t line_len;
     char *repl_line;
     size_t repl_line_len;
-    size_t original_len = 0;
     time_t now = time(NULL);
     struct flb_time out_time = {0};
-    struct flb_tail_config *ctx;
-    char *decoded = NULL;
-#ifdef FLB_HAVE_UNICODE_ENCODER
-    size_t decoded_len;
-#endif
+    struct flb_tail_config *ctx = file->config;
     size_t cut = 0;
     size_t eff_max = 0;
     size_t dec_len = 0;
     size_t window = 0;
-    int truncation_happened = FLB_FALSE;
-    size_t bytes_override = 0;
     void *nl = NULL;
 #ifdef FLB_HAVE_METRICS
     uint64_t ts;
     char *name;
 #endif
 
-
-    ctx = (struct flb_tail_config *) file->config;
-
-    /* Parse the data content */
-    data = file->buf_data;
-    end = data + file->buf_len;
-
-    /* reset last processed bytes */
-    file->last_processed_bytes = 0;
-
 #ifdef FLB_HAVE_UNICODE_ENCODER
-    if (ctx->preferred_input_encoding != FLB_UNICODE_ENCODING_UNSPECIFIED) {
-        original_len = end - data;
-        decoded = NULL;
-        ret = flb_unicode_convert(ctx->preferred_input_encoding,
-                                  data, end - data, &decoded, &decoded_len);
-        if (ret == FLB_SIMDUTF_CONNECTOR_CONVERT_OK) {
-            data = decoded;
-            end  = data + decoded_len;
-        }
-        else if (ret == FLB_UNICODE_CONVERT_NOP) {
-            data_len = (int) (end - data);
-            flb_plg_debug(ctx->ins, "nothing to convert encoding '%.*s'",
-                          data_len, data);
-            /* Skip the UTF-8 BOM */
-            if (file->buf_len >= 3 &&
-                data[0] == '\xEF' &&
-                data[1] == '\xBB' &&
-                data[2] == '\xBF') {
-                data += 3;
-                processed_bytes += 3;
-            }
-        }
-        else {
-            data_len = (int) (end - data);
-            flb_plg_error(ctx->ins, "encoding failed '%.*s'", data_len, data);
-        }
+    if (format == TAIL_LINE_RAW_UTF16 && length >= 2 &&
+        memcmp(end - 2, file->input_encoding == FLB_UNICODE_ENCODING_UTF16_LE ? "\n\0" : "\0\n", 2) == 0) {
+        /* Treat only the aligned UTF-16 LF as the delimiter for a malformed line. */
+        raw_lf = end - 2;
+        end = raw_lf + 1;
     }
 #endif
-    if (ctx->generic_input_encoding_type != FLB_GENERIC_UNSPECIFIED) {
-        original_len = end - data;
-        decoded = NULL;
-        ret = flb_unicode_generic_convert_to_utf8(ctx->generic_input_encoding_name,
-                                                  (unsigned char*)data, (unsigned char**)&decoded,
-                                                  end - data);
-        if (ret > 0) {
-            data = decoded;
-            /* Generic encoding conversion returns decoded length precisely with ret. */
-            end  = data + (size_t) ret;
-        }
-        else {
-            data_len = (int) (end - data);
-            flb_plg_error(ctx->ins, "encoding failed '%.*s' with status %d",
-                          data_len, data, ret);
-        }
-    }
-
     /* Skip null characters from the head (sometimes introduced by copy-truncate log rotation) */
-    if (data < end) {
-        data = (char *)flb_skip_leading_zeros_simd(data, end, &processed_bytes);
+    if (format == TAIL_LINE_BYTES && data < end) {
+        data = (char *) flb_skip_leading_zeros_simd(data, end, &zeros);
+        processed_bytes += zeros;
     }
 
     if (ctx->truncate_long_lines == FLB_TRUE &&
@@ -820,15 +947,16 @@ static int process_content(struct flb_tail_file *file, size_t *bytes)
             eff_max = 0;
         }
         dec_len = (size_t)(end - data);
-        window = ctx->buf_max_size + 1;
-        if (window > dec_len) {
-            window = dec_len;
+        /* Complete UTF-16 lines can expand beyond the source buffer when decoded. */
+        window = dec_len;
+        if (format == TAIL_LINE_BYTES && window > ctx->buf_max_size + 1) {
+            window = ctx->buf_max_size + 1;
         }
 
-        nl = memchr(data, '\n', window);
-        if (nl == NULL && eff_max > 0 && dec_len >= eff_max) {
+        nl = format == TAIL_LINE_RAW_UTF16 ? raw_lf : memchr(data, '\n', window);
+        if (nl == NULL && eff_max > 0 &&
+            (dec_len >= eff_max || (format != TAIL_LINE_BYTES && file->buf_len == eff_max))) {
             if (file->skip_next == FLB_TRUE) {
-                bytes_override = (original_len > 0) ? original_len : file->buf_len;
                 goto truncation_end;
             }
             cut = utf8_safe_truncate_pos(data, dec_len, eff_max);
@@ -848,26 +976,25 @@ static int process_content(struct flb_tail_file *file, size_t *bytes)
                 /* Old api */
                 flb_metrics_sum(FLB_TAIL_METRIC_L_TRUNCATED, 1, ctx->ins->metrics);
     #endif
-                if (original_len > 0) {
-                    bytes_override = original_len;
-                }
-                else {
-                    bytes_override = file->buf_len;
-                }
-                truncation_happened = FLB_TRUE;
-
                 lines++;
+                processed_bytes = file->buf_len;
                 goto truncation_end;
             }
         }
     }
 
-    while (data < end && (p = memchr(data, '\n', end - data))) {
+    while (data < end && (p = format == TAIL_LINE_RAW_UTF16 ? raw_lf : memchr(data, '\n', end - data))) {
         len = (p - data);
+        line_bytes = len + 1;
+#ifdef FLB_HAVE_UNICODE_ENCODER
+        if (format == TAIL_LINE_DECODED_UTF16 && ctx->offset_key) {
+            line_bytes = 2 * flb_simdutf_connector_utf16_length_from_utf8(data, line_bytes);
+        }
+#endif
         crlf = 0;
         if (file->skip_next == FLB_TRUE) {
             data += len + 1;
-            processed_bytes += len + 1;
+            processed_bytes += line_bytes;
             file->skip_next = FLB_FALSE;
             continue;
         }
@@ -888,12 +1015,12 @@ static int process_content(struct flb_tail_file *file, size_t *bytes)
         if (ctx->skip_empty_lines) {
             if (len == 0) { /* LF */
                 data++;
-                processed_bytes++;
+                processed_bytes += line_bytes;
                 continue;
             }
             else if (len == 1 && data[0] == '\r')  { /* CR LF */
                 data += 2;
-                processed_bytes += 2;
+                processed_bytes += line_bytes;
                 continue;
             }
         }
@@ -903,7 +1030,7 @@ static int process_content(struct flb_tail_file *file, size_t *bytes)
             crlf = (data[len-1] == '\r');
             if (len == 1 && crlf) {
                 data += 2;
-                processed_bytes += 2;
+                processed_bytes += line_bytes;
                 continue;
             }
         }
@@ -1014,59 +1141,131 @@ static int process_content(struct flb_tail_file *file, size_t *bytes)
         repl_line = NULL;
         /* Adjust counters */
         data += len + 1;
-        processed_bytes += len + 1;
+        processed_bytes += line_bytes;
         lines++;
         file->parsed = 0;
         file->last_processed_bytes = processed_bytes;
     }
 
 truncation_end:
-    if (decoded) {
-        flb_free(decoded);
-        decoded = NULL;
-    }
+    *bytes = lines == 0 && file->skip_next ? file->buf_len : processed_bytes;
+    return lines;
+}
 
-    file->parsed = file->buf_len;
+static int process_content(struct flb_tail_file *file, size_t *bytes)
+{
+    char *data = file->buf_data;
+    size_t len = file->buf_len;
+    struct flb_tail_config *ctx = file->config;
+    char *decoded = NULL;
+    size_t processed = 0;
+    int lines = 0;
+    int ret = FLB_TAIL_OK;
+    int status;
+#ifdef FLB_HAVE_UNICODE_ENCODER
+    int encoding;
+    int utf16;
+    int single_line = FLB_FALSE;
+    size_t skipped;
+    size_t batch_len;
+    size_t source_len;
+    size_t decoded_len;
+    const char *lf;
+#endif
 
-    if (lines > 0) {
-        /* Append buffer content to a chunk */
-        if (truncation_happened) {
-            *bytes = bytes_override;
+    file->last_processed_bytes = 0;
+    *bytes = 0;
+
+#ifdef FLB_HAVE_UNICODE_ENCODER
+    if (file->input_encoding == FLB_UNICODE_ENCODING_AUTO) {
+        ret = resolve_file_encoding(file);
+        if (ret != FLB_TAIL_OK || file->input_encoding == FLB_UNICODE_ENCODING_AUTO) {
+            return ret;
         }
-        else if (original_len > 0) {
-            *bytes = original_len;
+    }
+    encoding = file->input_encoding;
+    utf16 = encoding == FLB_UNICODE_ENCODING_UTF16_LE || encoding == FLB_UNICODE_ENCODING_UTF16_BE;
+    processed = unicode_prefix_bytes(file, utf16);
+    data += processed;
+    len -= processed;
+    if (utf16) {
+        batch_len = utf16_batch_length(file, data, len, &skipped);
+        data += skipped;
+        *bytes = processed + skipped;
+        lf = encoding == FLB_UNICODE_ENCODING_UTF16_LE ? "\n\0" : "\0\n";
+        while (batch_len > 0) {
+            source_len = batch_len;
+            if (single_line) {
+                for (source_len = 2; source_len < batch_len; source_len += 2) {
+                    if (memcmp(data + source_len - 2, lf, 2) == 0) {
+                        break;
+                    }
+                }
+            }
+            status = flb_simdutf_connector_convert_utf16_bytes(encoding, data, source_len,
+                                                               &decoded, &decoded_len);
+            processed = *bytes;
+            if (status == FLB_UNICODE_CONVERT_OK) {
+                lines += process_lines(file, decoded, decoded_len, &processed, TAIL_LINE_DECODED_UTF16);
+                flb_free(decoded);
+            }
+            else if (status == FLB_UNICODE_CONVERT_ERROR) {
+                ret = FLB_TAIL_RETRY;
+                break;
+            }
+            else if (!single_line) {
+                /* Isolate malformed lines while preserving the successful batch fast path. */
+                single_line = FLB_TRUE;
+                continue;
+            }
+            else {
+                flb_plg_error(ctx->ins, "UTF-16 conversion failed for %s at offset %zu (status %d)",
+                              file->name, file->stream_offset + *bytes, status);
+                lines += process_lines(file, data, source_len, &processed, TAIL_LINE_RAW_UTF16);
+            }
+            *bytes += source_len;
+            data += source_len;
+            batch_len -= source_len;
+            file->last_processed_bytes = *bytes;
+        }
+        goto flush;
+    }
+#endif
+    if (ctx->generic_input_encoding_type != FLB_GENERIC_UNSPECIFIED) {
+        *bytes = len;
+        status = flb_unicode_generic_convert_to_utf8(ctx->generic_input_encoding_name,
+                                                     (unsigned char *) data,
+                                                     (unsigned char **) &decoded, len);
+        if (status > 0) {
+            data = decoded;
+            len = status;
         }
         else {
-            *bytes = processed_bytes;
-        }
-
-        if (file->sl_log_event_encoder->output_length > 0) {
-            flb_input_log_append_records(ctx->ins,
-                                         lines,
-                                         file->tag_buf,
-                                         file->tag_len,
-                                         file->sl_log_event_encoder->output_buffer,
-                                         file->sl_log_event_encoder->output_length);
-
-            flb_log_event_encoder_reset(file->sl_log_event_encoder);
+            flb_plg_error(ctx->ins, "encoding failed '%.*s' with status %d", (int) len, data, status);
         }
     }
-    else if (file->skip_next) {
-        *bytes = file->buf_len;
+    lines = process_lines(file, data, len, &processed, TAIL_LINE_BYTES);
+    if (*bytes == 0) {
+        *bytes = processed;
     }
-    else {
-        if (original_len > 0) {
-            *bytes = original_len;
-        } else {
-            *bytes = processed_bytes;
-        }
+    flb_free(decoded);
+
+#ifdef FLB_HAVE_UNICODE_ENCODER
+flush:
+#endif
+    file->parsed = file->buf_len;
+    if (lines > 0 && file->sl_log_event_encoder->output_length > 0) {
+        flb_input_log_append_records(ctx->ins, lines, file->tag_buf, file->tag_len,
+                                     file->sl_log_event_encoder->output_buffer,
+                                     file->sl_log_event_encoder->output_length);
+        flb_log_event_encoder_reset(file->sl_log_event_encoder);
     }
 
     if (ctx->ml_ctx) {
         ml_stream_buffer_flush(ctx, file);
     }
 
-    return lines;
+    return ret;
 }
 
 static inline void drop_bytes(char *buf, size_t len, int pos, int bytes)
@@ -1463,6 +1662,9 @@ int flb_tail_file_append(char *path, struct stat *st, int mode,
     file->fd        = fd;
     file->watch_fd  = -1;
     file->tail_mode = mode;
+#ifdef FLB_HAVE_UNICODE_ENCODER
+    file->input_encoding = ctx->preferred_input_encoding;
+#endif
 
     /* Check if the original path is a link. */
     ret = tail_file_lstat(ctx, path, &lst);
@@ -1930,6 +2132,42 @@ static int adjust_counters(struct flb_tail_config *ctx, struct flb_tail_file *fi
     return FLB_TAIL_OK;
 }
 
+static int defer_file_retry(struct flb_tail_file *file)
+{
+    file->read_retry_pending = FLB_TRUE;
+    mk_list_add(&file->_retry_head, &file->config->files_retry);
+    return FLB_TAIL_RETRY;
+}
+
+static int process_file_buffer(struct flb_tail_file *file, size_t *bytes)
+{
+    int ret;
+
+    ret = process_content(file, bytes);
+    if (ret == FLB_TAIL_ERROR) {
+        flb_errno();
+        flb_plg_error(file->config->ins, "could not process buffered data for %s", file->name);
+        return ret;
+    }
+    if (*bytes > 0) {
+        file->stream_offset += *bytes;
+        consume_bytes(file->buf_data, *bytes, file->buf_len);
+        file->buf_len -= *bytes;
+        file->buf_data[file->buf_len] = '\0';
+    }
+    file->last_processed_bytes = 0;
+    file->retry_content = ret == FLB_TAIL_RETRY;
+    if (file->retry_content) {
+        if (*bytes > 0) {
+            update_resumable_offset_state(file);
+        }
+        return defer_file_retry(file);
+    }
+
+    update_resumable_offset_state(file);
+    return adjust_counters(file->config, file);
+}
+
 int flb_tail_file_chunk(struct flb_tail_file *file)
 {
     size_t                  decompression_buffer_capacity;
@@ -1943,7 +2181,6 @@ int flb_tail_file_chunk(struct flb_tail_file *file)
     size_t                  size;
     char                   *tmp;
     int                     ret;
-    int                     lines;
     struct flb_tail_config *ctx;
 
     /* Check if we the engine issued a pause */
@@ -1957,6 +2194,10 @@ int flb_tail_file_chunk(struct flb_tail_file *file)
         return FLB_TAIL_RETRY;
     }
 
+    if (file->retry_content) {
+        return process_file_buffer(file, &processed_bytes);
+    }
+
     file_buffer_capacity = (file->buf_size - file->buf_len) - 1;
     stream_data_length = 0;
 
@@ -1966,22 +2207,9 @@ int flb_tail_file_chunk(struct flb_tail_file *file)
          * buffer under the limit of buffer_max_size.
          */
         if (ctx->truncate_long_lines == FLB_TRUE) {
-            lines = process_content(file, &processed_bytes);
-            if (lines < 0) {
-                flb_plg_debug(ctx->ins, "inode=%"PRIu64" file=%s process content ERROR",
-                              file->inode, file->name);
-                return FLB_TAIL_ERROR;
-            }
-
-            if (lines > 0) {
-                file->stream_offset += processed_bytes;
-                file->last_processed_bytes = 0;
-                consume_bytes(file->buf_data, processed_bytes, file->buf_len);
-                file->buf_len -= processed_bytes;
-                file->buf_data[file->buf_len] = '\0';
-
-                update_resumable_offset_state(file);
-                return adjust_counters(ctx, file);
+            ret = process_file_buffer(file, &processed_bytes);
+            if (ret != FLB_TAIL_OK || file->buf_len + 1 < file->buf_size) {
+                return ret;
             }
         }
         if (file->buf_size >= ctx->buf_max_size) {
@@ -2011,6 +2239,7 @@ int flb_tail_file_chunk(struct flb_tail_file *file)
             }
 
             /* Do buffer adjustments */
+            file->stream_offset += file->buf_len;
             file->buf_len = 0;
             file->skip_next = FLB_TRUE;
         }
@@ -2143,34 +2372,7 @@ int flb_tail_file_chunk(struct flb_tail_file *file)
         file->buf_len += stream_data_length;
         file->buf_data[file->buf_len] = '\0';
 
-        /* Now that we have some data in the buffer, call the data processor
-         * which aims to cut lines and register the entries into the engine.
-         *
-         * The returned value is the absolute offset the file must be seek
-         * now. It may need to get back a few bytes at the beginning of a new
-         * line.
-         */
-        ret = process_content(file, &processed_bytes);
-        if (ret < 0) {
-            flb_plg_debug(ctx->ins, "inode=%"PRIu64" file=%s process content ERROR",
-                          file->inode, file->name);
-            return FLB_TAIL_ERROR;
-        }
-
-        /* Adjust the file offset and buffer */
-        file->stream_offset += processed_bytes;
-        file->last_processed_bytes = 0;
-        consume_bytes(file->buf_data, processed_bytes, file->buf_len);
-        file->buf_len -= processed_bytes;
-        file->buf_data[file->buf_len] = '\0';
-
-        update_resumable_offset_state(file);
-
-        /* adjust file counters, returns FLB_TAIL_OK or FLB_TAIL_ERROR */
-        ret = adjust_counters(ctx, file);
-
-        /* Data was consumed but likely some bytes still remain */
-        return ret;
+        return process_file_buffer(file, &processed_bytes);
     }
     else if (raw_data_length == 0) {
         /* We reached the end of file, let's wait for some incoming data */
@@ -2184,14 +2386,8 @@ int flb_tail_file_chunk(struct flb_tail_file *file)
     }
     else {
         /* Preserve the buffer and offsets so transient failures can be retried. */
-        if (errno == EAGAIN || errno == EINTR
-#ifdef FLB_SYSTEM_WINDOWS
-            || errno == EACCES
-#endif
-           ) {
-            file->read_retry_pending = FLB_TRUE;
-            mk_list_add(&file->_retry_head, &ctx->files_retry);
-            return FLB_TAIL_RETRY;
+        if (read_error_is_retryable(errno)) {
+            return defer_file_retry(file);
         }
 
         flb_errno();

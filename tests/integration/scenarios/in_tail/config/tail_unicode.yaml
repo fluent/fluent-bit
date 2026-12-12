@@ -1,0 +1,28 @@
+service:
+  flush: 0.2
+  log_level: debug
+  http_server: on
+  http_port: ${FLUENT_BIT_HTTP_MONITORING_PORT}
+
+pipeline:
+  inputs:
+    - name: tail
+      tag: tail.integration
+      path: ${TAIL_TEST_PATH}
+      db: ${TAIL_TEST_DB}
+      read_from_head: true
+      buffer_chunk_size: 4k
+      buffer_max_size: 1M
+      unicode.encoding: ${TAIL_TEST_ENCODING}
+      path_key: file
+      offset_key: offset
+
+  outputs:
+    - name: http
+      match: tail.integration
+      workers: 1
+      host: 127.0.0.1
+      port: ${TEST_SUITE_HTTP_PORT}
+      uri: /data
+      format: json
+      json_date_key: false

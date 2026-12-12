@@ -20,17 +20,20 @@
 #ifndef FLB_SIMDUTF_CONNECTOR_H
 #define FLB_SIMDUTF_CONNECTOR_H
 
-#ifdef __cplusplus
-extern "C" {
-#endif /* __cplusplus */
-
-#ifdef __APPLE__
-#include <stdint.h>
 #include <stddef.h>
+
+#ifdef __cplusplus
+typedef char16_t CHAR16_T;
+#elif defined(__APPLE__)
+#include <stdint.h>
 typedef int_least16_t CHAR16_T;
 #else
 #include <uchar.h>
 typedef char16_t CHAR16_T;
+#endif
+
+#ifdef __cplusplus
+extern "C" {
 #endif
 
 #define FLB_SIMDUTF_CONNECTOR_CONVERT_OK           0
@@ -69,6 +72,7 @@ int flb_simdutf_connector_utf8_length_from_utf16le(const CHAR16_T *buf, size_t l
 int flb_simdutf_connector_utf8_length_from_utf16be(const CHAR16_T *buf, size_t len);
 int flb_simdutf_connector_utf8_length_from_utf16(const CHAR16_T *buf, size_t len);
 int flb_simdutf_connector_validate_utf8(const char *buf, size_t len);
+size_t flb_simdutf_connector_utf16_length_from_utf8(const char *buf, size_t len);
 int flb_simdutf_connector_validate_utf16le(const CHAR16_T *buf, size_t len);
 int flb_simdutf_connector_validate_utf16be(const CHAR16_T *buf, size_t len);
 int flb_simdutf_connector_validate_utf16(const CHAR16_T *buf, size_t len);
@@ -80,6 +84,8 @@ int flb_simdutf_connector_convert_utf16_to_utf8(const CHAR16_T *buf, size_t len,
                                                 char **utf8_output, size_t *out_size);
 void flb_simdutf_connector_change_endianness_utf16(const CHAR16_T *input, size_t length, CHAR16_T *output);
 int flb_simdutf_connector_detect_encodings(const char *input, size_t length);
+int flb_simdutf_connector_convert_utf16_bytes(int encoding, const char *input, size_t length,
+                                              char **output, size_t *out_size);
 int flb_simdutf_connector_convert_from_unicode(int preferred_encoding,
                                                const char *input, size_t length,
                                                char **output, size_t *out_size);

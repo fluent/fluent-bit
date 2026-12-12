@@ -91,7 +91,7 @@ static int in_tail_collect_pending(struct flb_input_instance *ins,
             memset(&st, 0, sizeof(struct stat));
         }
 
-        if (file->pending_bytes <= 0) {
+        if (file->pending_bytes <= 0 && !file->retry_content) {
             if(file->decompression_context == NULL ||
                file->decompression_context->input_buffer_length == 0) {
                 continue;
