@@ -24,6 +24,8 @@
 #include <fluent-bit/flb_http_client.h>
 #include "azure_blob.h"
 
+int azb_http_do(struct flb_azure_blob *ctx, struct flb_http_client *c, size_t *bytes);
+
 int azb_http_client_setup(struct flb_azure_blob *ctx, struct flb_http_client *c,
                           ssize_t content_length, int blob_type,
                           int content_type, int content_encoding);
