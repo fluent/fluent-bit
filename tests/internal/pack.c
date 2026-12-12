@@ -1093,6 +1093,12 @@ void test_pack_double_to_str()
     flb_pack_double_to_str(1234567890123456.0, buf, sizeof(buf));
     TEST_CHECK(strcmp(buf, "1234567890123456.0") == 0);
 
+    /* a subnormal holds few digits: its shortest form is still found */
+    flb_pack_double_to_str(4.9e-324, buf, sizeof(buf));
+    TEST_CHECK(strcmp(buf, "5e-324") == 0);
+    flb_pack_double_to_str(1e-310, buf, sizeof(buf));
+    TEST_CHECK(strcmp(buf, "1e-310") == 0);
+
     /* non-finite values have a fixed spelling, a NaN never carries a sign */
     flb_pack_double_to_str(NAN, buf, sizeof(buf));
     TEST_CHECK(strcmp(buf, "nan") == 0);
@@ -1154,8 +1160,21 @@ void test_pack_double_to_text()
     TEST_CHECK(len > 0);
     TEST_CHECK(strtod(buf, NULL) == 1e300);
 
-    TEST_CHECK(flb_pack_double_to_text(5.0, NULL, sizeof(buf)) == -1);
+    /* the size applies to the final text, not to the ".0" that is removed */
+    memset(buf, 'x', sizeof(buf));
+    TEST_CHECK(flb_pack_double_to_text(5.0, buf, 2) == 1);
+    TEST_CHECK(strcmp(buf, "5") == 0);
+    TEST_CHECK(flb_pack_double_to_text(1234567890123456.0, buf, 17) == 16);
+    TEST_CHECK(strcmp(buf, "1234567890123456") == 0);
+
+    /* a failed call leaves the destination untouched */
+    memset(buf, 'x', sizeof(buf));
+    TEST_CHECK(flb_pack_double_to_text(5.0, buf, 1) == -1);
     TEST_CHECK(flb_pack_double_to_text(0.072, buf, 3) == -1);
+    TEST_CHECK(buf[0] == 'x');
+
+    TEST_CHECK(flb_pack_double_to_text(5.0, NULL, sizeof(buf)) == -1);
+    TEST_CHECK(flb_pack_double_to_text(5.0, buf, 0) == -1);
 }
 
 /* JSON has no token for NaN or Infinity: they are serialized as null */
