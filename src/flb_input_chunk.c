@@ -1931,7 +1931,7 @@ int flb_input_chunk_write_header_v2(struct cio_chunk *chunk,
     if (routing_payload_bytes > UINT16_MAX) {
         flb_free(resolved_lengths);
         flb_free(resolved_plugin_lengths);
-        return -1;
+        return FLB_INPUT_CHUNK_HEADER_NO_SPACE;
     }
 
     routing_length = (uint16_t) routing_payload_bytes;
@@ -1943,7 +1943,7 @@ int flb_input_chunk_write_header_v2(struct cio_chunk *chunk,
         /* truncating the tag would break the chunk hash table lookups */
         flb_free(resolved_lengths);
         flb_free(resolved_plugin_lengths);
-        return -1;
+        return FLB_INPUT_CHUNK_HEADER_NO_SPACE;
     }
 
     meta_size = FLB_INPUT_CHUNK_META_HEADER + tag_len + 1 + sizeof(uint16_t) + routing_length;
@@ -2662,6 +2662,17 @@ static struct flb_input_chunk *input_chunk_create(struct flb_input_instance *in,
     if (direct_routes != NULL && storage->type == FLB_STORAGE_FS) {
         ret = flb_input_chunk_write_header_v2(chunk, event_type, (char *) tag, tag_len,
                                               direct_routes, direct_count);
+        if (ret == FLB_INPUT_CHUNK_HEADER_NO_SPACE) {
+            /*
+             * The tag and routes do not fit in one metadata block. Keep the
+             * tag, which the chunk hash key depends on, and the live route
+             * restriction; a restart replays the chunk by tag.
+             */
+            flb_warn("[input chunk] tag too long to store direct routes for "
+                     "chunk '%s', a restart will route it by tag",
+                     flb_input_chunk_get_name(ic));
+            ret = input_chunk_write_header(chunk, event_type, (char *) tag, tag_len);
+        }
     }
     else {
         ret = input_chunk_write_header(chunk, event_type, (char *) tag, tag_len);
