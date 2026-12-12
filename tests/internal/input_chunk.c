@@ -1317,13 +1317,20 @@ cleanup:
  * When owner_alias_is_other_name is set, the owner alias equals the name of
  * the other output, so resolving the stored label must honor its kind.
  */
-static void direct_route_owner_only(int owner_alias_is_other_name)
+#define DIRECT_ROUTE_NO_ALIAS            0
+#define DIRECT_ROUTE_ALIAS_IS_OTHER_NAME 1
+#define DIRECT_ROUTE_ALIAS_ADDED_AS_NAME 2
+#define DIRECT_ROUTE_MAX_TAG             3
+
+static void direct_route_owner_only(int alias_mode)
 {
     int ret;
     int err;
     int route_count;
     int task_routes;
     int other_routes;
+    int tag_len;
+    char *tag;
     char *task_buf;
     char *root_path;
     char *chunk_name;
@@ -1346,14 +1353,30 @@ static void direct_route_owner_only(int owner_alias_is_other_name)
     struct mk_list *tmp;
     struct cio_options opts = {0};
     struct flb_log_event_encoder *encoder;
+    const char *tag_buf;
 
     snprintf(temp_path, sizeof(temp_path) - 1,
              "/input-chunk-direct-route-%i/", getpid());
     temp_path[sizeof(temp_path) - 1] = '\0';
 
+    /* The largest tag the legacy chunk header accepts */
+    tag_len = 10;
+    if (alias_mode == DIRECT_ROUTE_MAX_TAG) {
+        tag_len = FLB_INPUT_CHUNK_TAG_MAX;
+    }
+    tag = flb_malloc(tag_len + 1);
+    TEST_CHECK(tag != NULL);
+    if (!tag) {
+        return;
+    }
+    memset(tag, 'x', tag_len);
+    memcpy(tag, "direct.one", 10);
+    tag[tag_len] = '\0';
+
     root_path = flb_test_tmpdir_cat(temp_path);
     TEST_CHECK(root_path != NULL);
     if (!root_path) {
+        flb_free(tag);
         return;
     }
 
@@ -1361,6 +1384,7 @@ static void direct_route_owner_only(int owner_alias_is_other_name)
     TEST_CHECK(encoder != NULL);
     if (!encoder) {
         flb_free(root_path);
+        flb_free(tag);
         return;
     }
     ret = flb_log_event_encoder_begin_record(encoder);
@@ -1386,6 +1410,7 @@ static void direct_route_owner_only(int owner_alias_is_other_name)
         flb_config_exit(cfg);
         flb_log_event_encoder_destroy(encoder);
         flb_free(root_path);
+        flb_free(tag);
         return;
     }
     cfg->evl = evl;
@@ -1399,6 +1424,7 @@ static void direct_route_owner_only(int owner_alias_is_other_name)
         flb_config_exit(cfg);
         flb_log_event_encoder_destroy(encoder);
         flb_free(root_path);
+        flb_free(tag);
         return;
     }
     i_ins->storage_type = CIO_STORE_FS;
@@ -1417,6 +1443,7 @@ static void direct_route_owner_only(int owner_alias_is_other_name)
         flb_config_exit(cfg);
         flb_log_event_encoder_destroy(encoder);
         flb_free(root_path);
+        flb_free(tag);
         return;
     }
     flb_storage_input_create(cio, i_ins);
@@ -1433,13 +1460,14 @@ static void direct_route_owner_only(int owner_alias_is_other_name)
         flb_config_exit(cfg);
         flb_log_event_encoder_destroy(encoder);
         flb_free(root_path);
+        flb_free(tag);
         return;
     }
     flb_output_set_property(o_owner, "match", "direct.*");
     flb_output_set_property(o_owner, "storage.total_limit_size", "10M");
     flb_output_set_property(o_other, "match", "direct.*");
     flb_output_set_property(o_other, "storage.total_limit_size", "10M");
-    if (owner_alias_is_other_name == FLB_TRUE) {
+    if (alias_mode == DIRECT_ROUTE_ALIAS_IS_OTHER_NAME) {
         flb_output_set_property(o_owner, "alias", o_other->name);
     }
 
@@ -1449,7 +1477,7 @@ static void direct_route_owner_only(int owner_alias_is_other_name)
     TEST_CHECK(flb_router_connect_direct(i_ins, o_owner) == 0);
 
     TEST_CHECK(flb_input_chunk_append_raw(i_ins, FLB_INPUT_LOGS,
-                                          1, "direct.one", 10,
+                                          1, tag, tag_len,
                                           encoder->output_buffer,
                                           encoder->output_length) == 0);
     TEST_CHECK(mk_list_size(&i_ins->chunks) == 1);
@@ -1465,6 +1493,14 @@ static void direct_route_owner_only(int owner_alias_is_other_name)
                                        o_other->id, cfg->router) == 0);
     TEST_CHECK(o_owner->fs_chunks_size > 0);
     TEST_CHECK(o_other->fs_chunks_size == 0);
+
+    /* No room for routes next to this tag: the chunk keeps a legacy header. */
+    if (alias_mode == DIRECT_ROUTE_MAX_TAG) {
+        TEST_CHECK(flb_input_chunk_has_direct_routes(ic) == FLB_FALSE);
+        TEST_CHECK(flb_input_chunk_get_tag(ic, &tag_buf, &ret) == 0);
+        TEST_CHECK(ret == tag_len && memcmp(tag_buf, tag, tag_len) == 0);
+        goto cleanup;
+    }
 
     /* The direct route is persisted in the chunk metadata. */
     routes = NULL;
@@ -1490,6 +1526,15 @@ static void direct_route_owner_only(int owner_alias_is_other_name)
     }
     flb_hash_table_del_ptr(i_ins->ht_log_chunks, "direct.one", 10, ic);
     flb_input_chunk_destroy(ic, FLB_FALSE);
+
+    /*
+     * The route was stored by name. An alias equal to that name, added
+     * before the restart, must not hide the output from the name lookup.
+     */
+    if (alias_mode == DIRECT_ROUTE_ALIAS_ADDED_AS_NAME) {
+        TEST_CHECK(flb_output_set_property(o_owner, "alias",
+                                           o_owner->name) == 0);
+    }
 
     /* Replay it through an input without direct routes, as the backlog does. */
     chunk = cio_chunk_open(cio, stream, chunk_name, CIO_OPEN, 0, &ret);
@@ -1563,16 +1608,27 @@ cleanup:
     flb_config_exit(cfg);
     flb_log_event_encoder_destroy(encoder);
     flb_free(root_path);
+    flb_free(tag);
 }
 
 void flb_test_input_chunk_direct_route_owner_only(void)
 {
-    direct_route_owner_only(FLB_FALSE);
+    direct_route_owner_only(DIRECT_ROUTE_NO_ALIAS);
 }
 
 void flb_test_input_chunk_direct_route_alias_name_collision(void)
 {
-    direct_route_owner_only(FLB_TRUE);
+    direct_route_owner_only(DIRECT_ROUTE_ALIAS_IS_OTHER_NAME);
+}
+
+void flb_test_input_chunk_direct_route_name_gains_alias(void)
+{
+    direct_route_owner_only(DIRECT_ROUTE_ALIAS_ADDED_AS_NAME);
+}
+
+void flb_test_input_chunk_direct_route_max_tag(void)
+{
+    direct_route_owner_only(DIRECT_ROUTE_MAX_TAG);
 }
 
 
@@ -1594,5 +1650,9 @@ TEST_LIST = {
      flb_test_input_chunk_direct_route_owner_only},
     {"input_chunk_direct_route_alias_name_collision",
      flb_test_input_chunk_direct_route_alias_name_collision},
+    {"input_chunk_direct_route_name_gains_alias",
+     flb_test_input_chunk_direct_route_name_gains_alias},
+    {"input_chunk_direct_route_max_tag",
+     flb_test_input_chunk_direct_route_max_tag},
     {NULL, NULL}
 };
