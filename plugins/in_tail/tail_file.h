@@ -168,5 +168,9 @@ int flb_tail_file_read_offset_is_valid(struct flb_tail_file *file);
 int flb_tail_file_reset_on_truncate(struct flb_tail_file *file,
                                     int64_t size_delta,
                                     const char *caller);
+int flb_tail_file_has_pending_append(struct flb_tail_file *file);
+void flb_tail_file_schedule_retry(struct flb_tail_file *file);
+int flb_tail_file_flush_pending(struct flb_tail_file *file,
+                                size_t sl_records);
 
 #endif

@@ -91,7 +91,8 @@ static int in_tail_collect_pending(struct flb_input_instance *ins,
             memset(&st, 0, sizeof(struct stat));
         }
 
-        if (file->pending_bytes <= 0) {
+        if (file->pending_bytes <= 0 &&
+            !flb_tail_file_has_pending_append(file)) {
             if(file->decompression_context == NULL ||
                file->decompression_context->input_buffer_length == 0) {
                 continue;
@@ -133,6 +134,9 @@ static int in_tail_collect_pending(struct flb_input_instance *ins,
             }
             else if(file->decompression_context != NULL &&
                     file->decompression_context->input_buffer_length > 0) {
+                active++;
+            }
+            else if (flb_tail_file_has_pending_append(file)) {
                 active++;
             }
             else {

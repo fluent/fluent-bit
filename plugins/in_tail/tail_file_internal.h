@@ -143,6 +143,7 @@ struct flb_tail_file {
     /* reference */
     int tail_mode;
     int read_retry_pending;
+    size_t pending_processed_bytes;
     struct mk_list _retry_head;
     struct flb_tail_config *config;
     struct mk_list _head;
