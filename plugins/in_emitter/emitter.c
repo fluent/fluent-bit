@@ -43,6 +43,9 @@
 /* return values */
 #define FLB_EMITTER_BUSY     -2
 
+/* retry interval for a spill drain that failed during shutdown */
+#define EMITTER_SPILL_RETRY_MS 100
+
 struct em_chunk {
     flb_sds_t tag;
     struct msgpack_sbuffer mp_sbuf;  /* msgpack sbuffer        */
@@ -68,6 +71,7 @@ struct flb_emitter {
     fpos_t spill_read_pos;
     fpos_t spill_write_pos;
     size_t spill_records;
+    struct flb_sched_timer *spill_retry; /* pending shutdown drain retry */
     struct flb_input_instance *ins;     /* input instance */
     struct flb_ring_buffer *msgs;       /* ring buffer for cross-thread messages */
     int ring_buffer_size;               /* size of the ring buffer */
@@ -83,6 +87,7 @@ struct flb_emitter {
 
 static int cb_queue_chunks(struct flb_input_instance *in,
                            struct flb_config *config, void *data);
+static void spill_retry_schedule(struct flb_emitter *ctx);
 
 static inline int shutdown_flush_enabled(struct flb_emitter *ctx)
 {
@@ -457,8 +462,9 @@ int in_emitter_add_record(const char *tag, int tag_len,
              */
             ret = spill_record_write(ctx, tag, tag_len, buf_data, buf_size);
             if (ret == 0 && shutdown_flush_enabled(ctx) == FLB_TRUE &&
-                ctx->shutdown_flush_done == FLB_TRUE && ctx->shutdown_flush_active == FLB_FALSE) {
-                cb_queue_chunks(in, in->config, ctx);
+                ctx->shutdown_flush_done == FLB_TRUE && ctx->shutdown_flush_active == FLB_FALSE &&
+                cb_queue_chunks(in, in->config, ctx) != 0) {
+                spill_retry_schedule(ctx);
             }
             return ret;
         }
@@ -535,6 +541,45 @@ static int in_emitter_ingest_ring_buffer(struct flb_input_instance *in,
         msgpack_sbuffer_destroy(&ec.mp_sbuf);
     }
     return ret;
+}
+
+/*
+ * The collector cannot be resumed once ingestion stops, so nothing else
+ * would retry a spill drain that failed during shutdown. Retry it from a
+ * timer while the engine flushes during the grace period.
+ */
+static void cb_spill_retry(struct flb_config *config, void *data)
+{
+    struct flb_emitter *ctx = data;
+
+    /* A one-shot timer is destroyed by the scheduler after this callback. */
+    ctx->spill_retry = NULL;
+    if (cb_queue_chunks(ctx->ins, config, ctx) != 0) {
+        spill_retry_schedule(ctx);
+    }
+}
+
+static void spill_retry_schedule(struct flb_emitter *ctx)
+{
+    int ret;
+    struct flb_sched *sched;
+
+    if (ctx->spill == NULL || ctx->spill_retry != NULL) {
+        return;
+    }
+
+    sched = flb_sched_ctx_get();
+    ret = -1;
+    if (sched != NULL) {
+        ret = flb_sched_timer_cb_create(sched, FLB_SCHED_TIMER_CB_ONESHOT,
+                                        EMITTER_SPILL_RETRY_MS, cb_spill_retry,
+                                        ctx, &ctx->spill_retry);
+    }
+    if (ret != 0) {
+        ctx->spill_retry = NULL;
+        flb_plg_error(ctx->ins, "could not schedule a retry for %zu pending records",
+                      ctx->spill_records);
+    }
 }
 
 static int cb_queue_chunks(struct flb_input_instance *in,
@@ -712,7 +757,9 @@ static void cb_emitter_pause(void *data, struct flb_config *config)
             callbacks->pause(callbacks->data, config);
             ctx->shutdown_flush_active = FLB_FALSE;
         }
-        cb_queue_chunks(ctx->ins, config, ctx);
+        if (cb_queue_chunks(ctx->ins, config, ctx) != 0) {
+            spill_retry_schedule(ctx);
+        }
     }
 
     /* Pause all known senders */
@@ -766,7 +813,15 @@ static int cb_emitter_exit(void *data, struct flb_config *config)
         em_chunk_destroy(ctx, echunk);
     }
 
+    if (ctx->spill_retry != NULL) {
+        flb_sched_timer_cb_disable(ctx->spill_retry);
+        flb_sched_timer_cb_destroy(ctx->spill_retry);
+        ctx->spill_retry = NULL;
+    }
+
     if (ctx->spill != NULL) {
+        flb_plg_error(ctx->ins, "%zu pending records were not published before shutdown",
+                      ctx->spill_records);
         fclose(ctx->spill);
     }
 
