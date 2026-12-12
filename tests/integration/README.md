@@ -543,6 +543,29 @@ Covers:
 - headers
 - selected HTTP/2 access
 
+### `tls_groups`
+
+Path: [`scenarios/tls_groups`](scenarios/tls_groups)
+
+Entry point: [`scenarios/tls_groups/tests/test_tls_groups_001.py`](scenarios/tls_groups/tests/test_tls_groups_001.py)
+
+Covers:
+
+- `tls.groups` on a TLS listener (`in_http`) and on TLS clients (`out_http`, `out_tcp`)
+- enforcement of the configured groups, and startup failure for an unknown group
+- unchanged defaults when `tls.groups` is not set
+- post-quantum key exchange: `X25519MLKEM768`, a hybrid list falling back to `X25519`,
+  and pure `MLKEM1024`
+- `openssl s_client` / `openssl s_server` and a second Fluent Bit as TLS peers
+
+Certificates are generated when the tests start; none are stored in the repository.
+
+The post-quantum cases need OpenSSL 3.5 or later and are skipped otherwise. The
+version that matters is the one Fluent Bit is linked against, which the tests read
+from Fluent Bit itself. Cases that use the `openssl` command as peer also need that
+command to be 3.5 or later; `OPENSSL_BINARY` selects one that is not first in `PATH`.
+Set `TLS_GROUPS_REQUIRE_PQC=1` to fail instead of skipping.
+
 ## Running
 
 Run the full suite with the wrapper:

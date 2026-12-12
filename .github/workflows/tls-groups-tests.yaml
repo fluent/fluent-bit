@@ -1,0 +1,97 @@
+name: TLS groups tests
+
+# The post-quantum cases of the tls_groups scenario need OpenSSL 3.5 or later,
+# which the Ubuntu runner images do not ship: run them on Debian 13.
+
+on:
+  pull_request:
+    branches:
+      - master
+      - '5.2'
+    paths:
+      - '.github/workflows/tls-groups-tests.yaml'
+      - 'include/fluent-bit/tls/**'
+      - 'src/tls/**'
+      - 'src/flb_input.c'
+      - 'src/flb_output.c'
+      - 'tests/integration/scenarios/tls_groups/**'
+      - 'tests/integration/src/**'
+      - 'tests/integration/requirements.txt'
+      - 'tests/internal/upstream_tls.c'
+  push:
+    branches:
+      - master
+      - '5.2'
+    paths:
+      - 'include/fluent-bit/tls/**'
+      - 'src/tls/**'
+      - 'src/flb_input.c'
+      - 'src/flb_output.c'
+      - 'tests/integration/scenarios/tls_groups/**'
+      - 'tests/integration/src/**'
+      - 'tests/integration/requirements.txt'
+      - 'tests/internal/upstream_tls.c'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tls-groups-tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  openssl-3-5:
+    name: OpenSSL 3.5 integration and Valgrind
+    runs-on: ubuntu-24.04
+    container: debian:13
+    timeout-minutes: 30
+
+    steps:
+      - name: Install build and test dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            bison \
+            build-essential \
+            ca-certificates \
+            cmake \
+            flex \
+            git \
+            libssl-dev \
+            libyaml-dev \
+            openssl \
+            pkg-config \
+            python3-venv \
+            valgrind
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configure and build
+        run: |
+          openssl version
+          tests/integration/setup-venv.sh
+          cmake -S . -B build -DFLB_TESTS_INTERNAL=On
+          cmake --build build -j8 --target fluent-bit-bin flb-it-upstream_tls
+
+      - name: Run internal TLS groups tests
+        run: |
+          build/bin/flb-it-upstream_tls groups
+
+      - name: Run TLS groups integration tests
+        env:
+          TLS_GROUPS_REQUIRE_PQC: 1
+        run: |
+          tests/integration/.venv/bin/python -m pytest -q \
+            tests/integration/scenarios/tls_groups
+
+      - name: Run TLS groups integration tests with strict Valgrind
+        env:
+          TLS_GROUPS_REQUIRE_PQC: 1
+          VALGRIND: 1
+          VALGRIND_STRICT: 1
+        run: |
+          tests/integration/.venv/bin/python -m pytest -q \
+            tests/integration/scenarios/tls_groups

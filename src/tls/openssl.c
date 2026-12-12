@@ -66,6 +66,26 @@
 #define WINDOWS_ROOT_LOOKUP_INTERVAL_MS 60000
 #endif
 
+/*
+ * Key exchange groups selection: OpenSSL (1.1.1 and later) exposes it as a
+ * macro, LibreSSL and BoringSSL as a function. OpenSSL 1.0.2 only knows the
+ * former 'curves' name.
+ */
+#if defined(SSL_CTX_set1_groups_list) || defined(LIBRESSL_VERSION_NUMBER) || \
+    defined(OPENSSL_IS_BORINGSSL)
+#define FLB_TLS_HAVE_GROUPS_LIST
+#define flb_ssl_ctx_set_groups_list(ctx, list) SSL_CTX_set1_groups_list(ctx, list)
+#elif defined(SSL_CTX_set1_curves_list)
+#define FLB_TLS_HAVE_GROUPS_LIST
+#define flb_ssl_ctx_set_groups_list(ctx, list) SSL_CTX_set1_curves_list(ctx, list)
+#endif
+
+/* The negotiated group can be queried by name since OpenSSL 3.0 */
+#if defined(SSL_get_negotiated_group) && !defined(LIBRESSL_VERSION_NUMBER) && \
+    !defined(OPENSSL_IS_BORINGSSL) && OPENSSL_VERSION_NUMBER >= 0x30000000L
+#define FLB_TLS_HAVE_NEGOTIATED_GROUP
+#endif
+
 /* OpenSSL library context */
 struct tls_context {
     int debug_level;
@@ -1426,6 +1446,92 @@ static int tls_set_ciphers(struct flb_tls *tls, const char *ciphers)
     return 0;
 }
 
+static const char *tls_library_version(void)
+{
+#if OPENSSL_VERSION_NUMBER >= OPENSSL_1_1_0
+    return OpenSSL_version(OPENSSL_VERSION);
+#else
+    return SSLeay_version(SSLEAY_VERSION);
+#endif
+}
+
+/*
+ * Set the list of key exchange groups offered (client) or accepted (server).
+ * The list is passed as is to the library; a group that the linked library
+ * does not know is a configuration error, there is no fallback.
+ */
+static int tls_set_groups(struct flb_tls *tls, const char *groups)
+{
+#if defined(FLB_TLS_HAVE_GROUPS_LIST)
+    int ret;
+    unsigned long err_code;
+    char err_buf[256];
+    struct tls_context *ctx = tls->ctx;
+
+    if (!ctx || !groups) {
+        return -1;
+    }
+
+    pthread_mutex_lock(&ctx->mutex);
+
+    ERR_clear_error();
+    ret = flb_ssl_ctx_set_groups_list(ctx->ctx, groups);
+    err_code = ERR_get_error();
+    ERR_clear_error();
+
+    pthread_mutex_unlock(&ctx->mutex);
+
+    if (ret != 1) {
+        if (err_code != 0) {
+            ERR_error_string_n(err_code, err_buf, sizeof(err_buf) - 1);
+        }
+        else {
+            snprintf(err_buf, sizeof(err_buf) - 1, "unknown or unsupported group");
+        }
+
+        flb_error("[tls] could not set tls.groups '%s' with %s: %s",
+                  groups, tls_library_version(), err_buf);
+
+        return -1;
+    }
+
+    return 0;
+#else
+    (void) tls;
+
+    flb_error("[tls] tls.groups '%s' is not supported by %s",
+              groups, tls_library_version());
+
+    return -1;
+#endif
+}
+
+#if defined(FLB_TLS_HAVE_NEGOTIATED_GROUP)
+static void tls_session_debug_negotiated_group(struct tls_session *session)
+{
+    int nid;
+    const char *name;
+
+    /* avoid the lookups when the message would be discarded */
+    if (!flb_log_check(FLB_LOG_DEBUG)) {
+        return;
+    }
+
+    nid = SSL_get_negotiated_group(session->ssl);
+    if (nid == NID_undef) {
+        return;
+    }
+
+    name = SSL_group_to_name(session->ssl, nid);
+    if (name == NULL) {
+        return;
+    }
+
+    flb_debug("[tls] connection #%i %s negotiated group: %s",
+              session->fd, SSL_get_version(session->ssl), name);
+}
+#endif
+
 #if defined(FLB_SYSTEM_WINDOWS)
 static int tls_set_certstore_name(struct flb_tls *tls, const char *certstore_name)
 {
@@ -1645,6 +1751,12 @@ static int tls_context_reload(struct flb_tls *tls)
 
     if (tls->ciphers != NULL &&
         tls_set_ciphers(&tmp_tls, tls->ciphers) != 0) {
+        tls_context_destroy(new_ctx);
+        return -1;
+    }
+
+    if (tls->groups != NULL &&
+        tls_set_groups(&tmp_tls, tls->groups) != 0) {
         tls_context_destroy(new_ctx);
         return -1;
     }
@@ -2286,6 +2398,10 @@ static int tls_net_handshake(struct flb_tls *tls,
 
     session->continuation_flag = FLB_FALSE;
 
+#if defined(FLB_TLS_HAVE_NEGOTIATED_GROUP)
+    tls_session_debug_negotiated_group(session);
+#endif
+
     pthread_mutex_unlock(&ctx->mutex);
     flb_trace("[tls] connection and handshake OK");
     return 0;
@@ -2303,6 +2419,7 @@ static struct flb_tls_backend tls_openssl = {
     .session_alpn_get     = tls_session_alpn_get,
     .set_minmax_proto     = tls_set_minmax_proto,
     .set_ciphers          = tls_set_ciphers,
+    .set_groups           = tls_set_groups,
     .session_create       = tls_session_create,
     .session_invalidate   = tls_session_invalidate,
     .session_destroy      = tls_session_destroy,

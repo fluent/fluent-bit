@@ -519,6 +519,7 @@ struct flb_input_instance {
     char *tls_min_version;               /* Minimum protocol version of TLS */
     char *tls_max_version;               /* Maximum protocol version of TLS */
     char *tls_ciphers;                   /* TLS ciphers */
+    char *tls_groups;                    /* TLS key exchange groups */
 
     struct mk_list *tls_config_map;
 
