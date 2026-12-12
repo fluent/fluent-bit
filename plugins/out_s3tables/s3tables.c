@@ -44,7 +44,7 @@
 #include "s3tables.h"
 
 #define S3TABLES_DEFAULT_MAX_PAYLOAD_SIZE "48M"
-#define S3TABLES_DEFAULT_MAX_RECORDS      "500000"
+#define S3TABLES_DEFAULT_MAX_RECORDS      "100000"
 #define S3TABLES_DEFAULT_PORT             443
 #define S3TABLES_CRC32_BASE64_SIZE        9
 
@@ -778,7 +778,8 @@ static int cb_s3tables_init(struct flb_output_instance *ins,
     }
     if (ctx->max_records_per_request < 1 ||
         ctx->max_records_per_request > S3TABLES_MAX_ROWS) {
-        flb_plg_error(ins, "max_records_per_request must be from 1 to 500000");
+        flb_plg_error(ins, "max_records_per_request must be from 1 to %d",
+                      S3TABLES_MAX_ROWS);
         goto error;
     }
 
@@ -902,7 +903,7 @@ static struct flb_config_map config_map[] = {
     {
      FLB_CONFIG_MAP_INT, "max_records_per_request", S3TABLES_DEFAULT_MAX_RECORDS,
      0, FLB_TRUE, offsetof(struct flb_s3tables, max_records_per_request),
-     "Maximum log records per PutRows request; maximum is 500000"
+     "Maximum log records per PutRows request; maximum is 100000"
     },
     {
      FLB_CONFIG_MAP_BOOL, "auto_retry_requests", "true",

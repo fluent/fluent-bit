@@ -24,7 +24,7 @@
 #include <fluent-bit/flb_sds.h>
 
 #define S3TABLES_MAX_PAYLOAD_SIZE 52428800
-#define S3TABLES_MAX_ROWS         500000
+#define S3TABLES_MAX_ROWS         100000
 
 struct flb_s3tables {
     const char *table_arn;
