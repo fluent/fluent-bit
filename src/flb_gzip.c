@@ -193,8 +193,12 @@ int flb_gzip_compress(void *in_data, size_t in_len,
     strm.total_out = 0;
 
     /* Deflate mode */
-    deflateInit2(&strm, Z_DEFAULT_COMPRESSION,
-                 Z_DEFLATED, -Z_DEFAULT_WINDOW_BITS, 9, Z_DEFAULT_STRATEGY);
+    status = deflateInit2(&strm, Z_DEFAULT_COMPRESSION, Z_DEFLATED,
+                          -Z_DEFAULT_WINDOW_BITS, 9, Z_DEFAULT_STRATEGY);
+    if (status != Z_OK) {
+        flb_free(out_buf);
+        return -1;
+    }
 
     /*
      * Miniz don't support GZip format directly, instead we will:
@@ -223,6 +227,7 @@ int flb_gzip_compress(void *in_data, size_t in_len,
         }
         else if (status != Z_OK) {
             deflateEnd(&strm);
+            flb_free(out_buf);
             return -1;
         }
     }

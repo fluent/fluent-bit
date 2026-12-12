@@ -714,7 +714,7 @@ int opentelemetry_legacy_post(struct opentelemetry_context *ctx,
             flb_plg_error(ctx->ins, "cannot zstd payload, disabling compression");
         }
     }
-    else {
+    if (!compressed) {
         final_body = (void *) body;
         final_body_len = body_len;
     }

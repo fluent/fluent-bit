@@ -453,7 +453,7 @@ void flb_test_null_index()
     flb_destroy(ctx);
 }
 
-void flb_test_index_type()
+static void check_index_type(char *output_name, int use_properties)
 {
     int ret;
     int size = sizeof(JSON_ES) - 1;
@@ -470,21 +470,22 @@ void flb_test_index_type()
     flb_input_set(ctx, in_ffd, "tag", "test", NULL);
 
     /* Elasticsearch output */
-    out_ffd = flb_output(ctx, (char *) "es", NULL);
+    out_ffd = flb_output(ctx, output_name, NULL);
+    TEST_ASSERT(out_ffd >= 0);
     flb_output_set(ctx, out_ffd,
                    "match", "test",
                    NULL);
 
     /* Override defaults of index and type */
-    flb_output_set(ctx, out_ffd,
-                   "index", "index_test",
-                   "type", "type_test",
-                   NULL);
+    if (use_properties) {
+        flb_output_set(ctx, out_ffd, "index", "index_test", "type", "type_test", NULL);
+    }
 
     /* Enable test mode */
     ret = flb_output_set_test(ctx, out_ffd, "formatter",
                               cb_check_index_type,
                               NULL, NULL);
+    TEST_CHECK(ret == 0);
 
     /* Start */
     ret = flb_start(ctx);
@@ -496,6 +497,16 @@ void flb_test_index_type()
     sleep(2);
     flb_stop(ctx);
     flb_destroy(ctx);
+}
+
+static void flb_test_index_type(void)
+{
+    check_index_type("es", FLB_TRUE);
+}
+
+static void flb_test_uri_index_type(void)
+{
+    check_index_type("es://127.0.0.1:9200/index_test/type_test", FLB_FALSE);
 }
 
 void flb_test_logstash_format()
@@ -1605,6 +1616,7 @@ TEST_LIST = {
     {"write_operation_update", flb_test_write_operation_update },
     {"write_operation_upsert", flb_test_write_operation_upsert },
     {"index_type"            , flb_test_index_type },
+    {"uri_index_type"        , flb_test_uri_index_type },
     {"logstash_format"       , flb_test_logstash_format },
     {"logstash_format_nanos" , flb_test_logstash_format_nanos },
     {"tag_key"               , flb_test_tag_key },
