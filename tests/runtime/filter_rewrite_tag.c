@@ -20,12 +20,23 @@
 
 #include <fluent-bit.h>
 #include <fluent-bit/flb_time.h>
+#include <fluent-bit/flb_engine.h>
+#include <fluent-bit/flb_scheduler.h>
 #include <fluent-bit/flb_input.h>
 #include <fluent-bit/flb_input_chunk.h>
+#include <fluent-bit/flb_storage.h>
 #include <fluent-bit/flb_log_event_decoder.h>
 #include <fluent-bit/flb_log_event_encoder.h>
+#include <chunkio/cio_utils.h>
+#ifndef FLB_SYSTEM_WINDOWS
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include <msgpack.h>
 #include "flb_tests_runtime.h"
+#include "../include/flb_tests_tmpdir.h"
+#include "../../plugins/filter_rewrite_tag/rewrite_tag.h"
 
 struct filter_test {
     flb_ctx_t *flb;    /* Fluent Bit library context */
@@ -388,6 +399,396 @@ static void flb_test_heavy_input_pause_emitter()
 
     filter_test_destroy(ctx);
 }
+
+static void flb_test_filesystem_emitter_mem_buf_limit(void)
+{
+    enum { record_count = 64 };
+    const char record[] = "[0, {\"key\":\"rewrite\"}]";
+    char burst[record_count * (sizeof(record) - 1)];
+    char *storage_path;
+    struct flb_lib_out_cb cb_data;
+    struct filter_test *ctx;
+    int not_used = 0;
+    int ret;
+    int got;
+    int i;
+
+    storage_path = flb_test_tmpdir_cat("/flb-rewrite-tag-XXXXXX");
+    TEST_ASSERT(storage_path != NULL);
+    TEST_ASSERT(mkdtemp(storage_path) != NULL);
+
+    cb_data.cb = cb_count_msgpack;
+    cb_data.data = &not_used;
+    ctx = filter_test_create(&cb_data);
+    TEST_ASSERT(ctx != NULL);
+    clear_output_num();
+
+    ret = flb_service_set(ctx->flb, "storage.path", storage_path, NULL);
+    TEST_CHECK(ret == 0);
+    ret = flb_filter_set(ctx->flb, ctx->f_ffd,
+                         "Rule", "$key ^rewrite$ updated false",
+                         "emitter_storage.type", "filesystem",
+                         "emitter_mem_buf_limit", "128",
+                         NULL);
+    TEST_CHECK(ret == 0);
+    ret = flb_output_set(ctx->flb, ctx->o_ffd, "Match", "updated", NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(ctx->flb);
+    if (TEST_CHECK(ret == 0)) {
+        /* Submit one batch whose pending bytes exceed the emitter memory limit. */
+        for (i = 0; i < record_count; i++) {
+            memcpy(burst + i * (sizeof(record) - 1), record, sizeof(record) - 1);
+        }
+        ret = flb_lib_push(ctx->flb, ctx->i_ffd, burst, sizeof(burst));
+        TEST_CHECK(ret == sizeof(burst));
+        wait_for_output_num(5000, record_count, &got);
+        filter_test_destroy(ctx);
+        TEST_CHECK_(get_output_num() == record_count,
+                    "expected %d retagged records, got %d", record_count, get_output_num());
+    }
+    else {
+        flb_destroy(ctx->flb);
+        flb_free(ctx);
+    }
+
+    cio_utils_recursive_delete(storage_path);
+    flb_free(storage_path);
+}
+
+enum { propagated_pause_records = 64 };
+
+struct propagated_pause_ctx {
+    struct flb_input_instance *sender;
+    struct flb_log_event_encoder *encoder;
+    struct flb_input_instance *emitter;
+    int collector_id;
+    int resume;
+    int fail_replay;
+    /* shared with the engine thread, protected by lock */
+    pthread_mutex_t lock;
+    int triggered;
+    int release_gate;
+};
+
+#ifndef FLB_SYSTEM_WINDOWS
+/* Set the mode of a storage root and its stream directories. */
+static void set_storage_mode(const char *root, mode_t mode)
+{
+    char path[PATH_MAX];
+    DIR *dir;
+    struct dirent *entry;
+    struct stat st;
+
+    dir = opendir(root);
+    TEST_ASSERT(dir != NULL);
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+        snprintf(path, sizeof(path), "%s/%s", root, entry->d_name);
+        if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+            TEST_CHECK(chmod(path, mode) == 0);
+        }
+    }
+    closedir(dir);
+    TEST_CHECK(chmod(root, mode) == 0);
+}
+#endif
+
+static int propagated_pause_triggered(struct propagated_pause_ctx *pctx)
+{
+    int triggered;
+
+    pthread_mutex_lock(&pctx->lock);
+    triggered = pctx->triggered;
+    pthread_mutex_unlock(&pctx->lock);
+
+    return triggered;
+}
+
+static void propagated_pause_release_gate(struct propagated_pause_ctx *pctx)
+{
+    pthread_mutex_lock(&pctx->lock);
+    pctx->release_gate = FLB_TRUE;
+    pthread_mutex_unlock(&pctx->lock);
+}
+
+#ifdef FLB_HAVE_METRICS
+/* Reopen the emitter rate gate on the engine thread, which also reads it. */
+static void cb_release_rate_gate(struct flb_config *config, void *data)
+{
+    struct propagated_pause_ctx *pctx = data;
+
+    (void) config;
+
+    pthread_mutex_lock(&pctx->lock);
+    if (pctx->release_gate == FLB_TRUE && pctx->emitter != NULL) {
+        pctx->emitter->rate_gate_status = FLB_INPUT_RUNNING;
+    }
+    pthread_mutex_unlock(&pctx->lock);
+}
+#endif
+
+static int propagated_sender_paused = 0;
+
+static void cb_record_sender_pause(void *data, struct flb_config *config)
+{
+    (void) data;
+    (void) config;
+
+    propagated_sender_paused++;
+}
+
+static int cb_trigger_propagated_pause(struct flb_input_instance *input,
+                                       struct flb_config *config, void *context)
+{
+    int ret;
+    struct mk_list *head;
+    struct flb_input_instance *ins;
+    struct flb_input_instance *emitter = NULL;
+    struct propagated_pause_ctx *pctx = input->data;
+
+    (void) context;
+    flb_input_collector_pause(pctx->collector_id, input);
+
+    mk_list_foreach(head, &config->inputs) {
+        ins = mk_list_entry(head, struct flb_input_instance, _head);
+        if (ins->alias != NULL && strcmp(ins->alias, "re_em_pause") == 0) {
+            emitter = ins;
+            break;
+        }
+    }
+    TEST_ASSERT(emitter != NULL);
+    TEST_CHECK(emitter->storage_type == FLB_STORAGE_FS);
+    TEST_CHECK(flb_input_buf_paused(emitter) == FLB_FALSE);
+
+    /* Simulate a downstream emitter propagating a pause without setting buf_status. */
+    ret = flb_input_pause(emitter);
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(flb_input_buf_paused(emitter) == FLB_FALSE);
+    TEST_CHECK(propagated_sender_paused == 0);
+
+    /* Deliver the sender's first batch through the actual rewrite_tag filter. */
+    ret = flb_input_log_append(pctx->sender, NULL, 0, pctx->encoder->output_buffer,
+                               pctx->encoder->output_length);
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(propagated_sender_paused == 1);
+    TEST_CHECK(emitter->mem_chunks_size == 0);
+
+#ifdef FLB_HAVE_METRICS
+    /*
+     * Reject spill replay appends without pausing the emitter collector, until
+     * the test thread asks a timer on this thread to reopen the gate. Unlike
+     * input collectors, scheduler timers keep running during shutdown.
+     */
+    if (pctx->fail_replay == FLB_TRUE) {
+        emitter->rate_gate_status = FLB_INPUT_PAUSED;
+        ret = flb_sched_timer_cb_create(flb_sched_ctx_get(), FLB_SCHED_TIMER_CB_PERM,
+                                        20, cb_release_rate_gate, pctx, NULL);
+        TEST_CHECK(ret == 0);
+    }
+#endif
+
+    if (pctx->resume == FLB_TRUE) {
+        ret = flb_input_resume(emitter);
+        TEST_CHECK(ret == 0);
+    }
+
+    pthread_mutex_lock(&pctx->lock);
+    pctx->emitter = emitter;
+    pctx->triggered = FLB_TRUE;
+    pthread_mutex_unlock(&pctx->lock);
+    return 0;
+}
+
+static int cb_setup_propagated_pause(struct flb_input_instance *input,
+                                     struct flb_config *config, void *context)
+{
+    struct propagated_pause_ctx *pctx = input->data;
+
+    (void) context;
+
+    pctx->collector_id = flb_input_set_collector_time(input, cb_trigger_propagated_pause,
+                                                     0, 1000000, config);
+    TEST_CHECK(pctx->collector_id >= 0);
+    return 0;
+}
+
+static void test_filesystem_emitter_propagated_pause(int resume, int fail_replay)
+{
+    char *storage_path;
+    struct flb_lib_out_cb cb_data;
+    struct filter_test *ctx;
+    struct flb_input_instance *input;
+    struct flb_input_instance *sender;
+    struct flb_input_plugin input_plugin;
+    struct flb_input_plugin sender_plugin;
+    struct flb_log_event_encoder encoder;
+    struct propagated_pause_ctx pctx;
+    struct flb_time timestamp;
+    int sender_ffd;
+    int not_used = 0;
+    int ret;
+    int got;
+    int i;
+
+    storage_path = flb_test_tmpdir_cat("/flb-rewrite-tag-pause-XXXXXX");
+    TEST_ASSERT(storage_path != NULL);
+    TEST_ASSERT(mkdtemp(storage_path) != NULL);
+
+    cb_data.cb = cb_count_msgpack;
+    cb_data.data = &not_used;
+    ctx = filter_test_create(&cb_data);
+    TEST_ASSERT(ctx != NULL);
+    clear_output_num();
+
+    sender_ffd = flb_input(ctx->flb, (char *) "lib", NULL);
+    TEST_ASSERT(sender_ffd >= 0);
+    ret = flb_input_set(ctx->flb, sender_ffd, "tag", "rewrite", NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_service_set(ctx->flb, "storage.path", storage_path, NULL);
+    TEST_CHECK(ret == 0);
+    ret = flb_filter_set(ctx->flb, ctx->f_ffd,
+                         "Rule", "$key ^rewrite$ updated false",
+                         "emitter_name", "re_em_pause",
+                         "emitter_storage.type", "filesystem",
+                         "emitter_mem_buf_limit", fail_replay == FLB_TRUE ? "1" : "128",
+                         NULL);
+    TEST_CHECK(ret == 0);
+    ret = flb_output_set(ctx->flb, ctx->o_ffd, "Match", "updated", NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_log_event_encoder_init(&encoder, FLB_LOG_EVENT_FORMAT_DEFAULT);
+    TEST_ASSERT(ret == FLB_EVENT_ENCODER_SUCCESS);
+    flb_time_set(&timestamp, 1700000000, 0);
+    for (i = 0; i < propagated_pause_records; i++) {
+        ret = flb_log_event_encoder_begin_record(&encoder);
+        TEST_ASSERT(ret == FLB_EVENT_ENCODER_SUCCESS);
+        ret = flb_log_event_encoder_set_timestamp(&encoder, &timestamp);
+        TEST_ASSERT(ret == FLB_EVENT_ENCODER_SUCCESS);
+        ret = flb_log_event_encoder_append_body_values(
+                &encoder,
+                FLB_LOG_EVENT_CSTRING_VALUE("key"),
+                FLB_LOG_EVENT_CSTRING_VALUE("rewrite"));
+        TEST_ASSERT(ret == FLB_EVENT_ENCODER_SUCCESS);
+        ret = flb_log_event_encoder_commit_record(&encoder);
+        TEST_ASSERT(ret == FLB_EVENT_ENCODER_SUCCESS);
+    }
+    TEST_ASSERT(encoder.output_length > 128);
+
+    input = flb_input_get_instance(ctx->flb->config, ctx->i_ffd);
+    sender = flb_input_get_instance(ctx->flb->config, sender_ffd);
+    TEST_ASSERT(input != NULL && sender != NULL);
+
+    pctx.sender = sender;
+    pctx.encoder = &encoder;
+    pctx.resume = resume;
+    pctx.fail_replay = fail_replay;
+    pctx.emitter = NULL;
+    pctx.triggered = FLB_FALSE;
+    pctx.release_gate = FLB_FALSE;
+    pthread_mutex_init(&pctx.lock, NULL);
+    propagated_sender_paused = 0;
+
+    sender_plugin = *sender->p;
+    sender_plugin.cb_pause = cb_record_sender_pause;
+    sender->p = &sender_plugin;
+
+    input_plugin = *input->p;
+    input_plugin.cb_pre_run = cb_setup_propagated_pause;
+    input->p = &input_plugin;
+    input->data = &pctx;
+
+    if (fail_replay == FLB_TRUE && resume == FLB_FALSE) {
+        /* Leave time for the shutdown drain retries after the gate reopens. */
+        ret = flb_service_set(ctx->flb, "grace", "5", NULL);
+        TEST_CHECK(ret == 0);
+    }
+
+    ret = flb_start(ctx->flb);
+    if (TEST_CHECK(ret == 0)) {
+        if (fail_replay == FLB_TRUE) {
+            for (i = 0; i < 50 && propagated_pause_triggered(&pctx) == FLB_FALSE; i++) {
+                flb_time_msleep(100);
+            }
+            TEST_ASSERT(propagated_pause_triggered(&pctx) == FLB_TRUE);
+
+            /* Let several replay attempts fail, then allow publication again. */
+            flb_time_msleep(500);
+            got = get_output_num();
+            TEST_CHECK_(got == 0, "expected no rewrites while replay fails, got %d", got);
+
+            if (resume == FLB_FALSE) {
+#ifndef FLB_SYSTEM_WINDOWS
+                /*
+                 * The shutdown drain ignores the rate gate. Make the storage
+                 * read-only so its first chunk cannot be created, then
+                 * restore it while the drain must be retried.
+                 */
+                set_storage_mode(storage_path, 0500);
+                TEST_CHECK(flb_engine_exit(ctx->flb->config) >= 0);
+                flb_time_msleep(300);
+                got = get_output_num();
+                TEST_CHECK_(got == 0, "expected no rewrites while chunks fail, got %d", got);
+                set_storage_mode(storage_path, 0700);
+                wait_for_output_num(4000, propagated_pause_records, &got);
+#endif
+            }
+            else {
+                propagated_pause_release_gate(&pctx);
+            }
+        }
+        if (resume == FLB_TRUE) {
+            wait_for_output_num(5000, propagated_pause_records, &got);
+            TEST_CHECK_(got == propagated_pause_records,
+                        "expected %d rewrites after resume, got %d", propagated_pause_records, got);
+        }
+        filter_test_destroy(ctx);
+        got = get_output_num();
+        TEST_CHECK_(got == propagated_pause_records,
+                    "expected %d rewrites after shutdown, got %d", propagated_pause_records, got);
+    }
+    else {
+        flb_destroy(ctx->flb);
+        flb_free(ctx);
+    }
+
+    pthread_mutex_destroy(&pctx.lock);
+    flb_log_event_encoder_destroy(&encoder);
+    cio_utils_recursive_delete(storage_path);
+    flb_free(storage_path);
+}
+
+static void flb_test_filesystem_emitter_propagated_pause(void)
+{
+    test_filesystem_emitter_propagated_pause(FLB_TRUE, FLB_FALSE);
+}
+
+static void flb_test_filesystem_emitter_spill_shutdown(void)
+{
+    test_filesystem_emitter_propagated_pause(FLB_FALSE, FLB_FALSE);
+}
+
+#ifdef FLB_HAVE_METRICS
+static void flb_test_filesystem_emitter_spill_replay_failure(void)
+{
+    test_filesystem_emitter_propagated_pause(FLB_TRUE, FLB_TRUE);
+}
+
+static void flb_test_filesystem_emitter_spill_shutdown_retry(void)
+{
+#ifndef FLB_SYSTEM_WINDOWS
+    /* Directory permissions do not restrict the superuser. */
+    if (geteuid() == 0) {
+        TEST_MSG("skipped: storage permissions cannot fail chunks as root");
+        return;
+    }
+    test_filesystem_emitter_propagated_pause(FLB_FALSE, FLB_TRUE);
+#endif
+}
+#endif
 
 static void flb_test_busy_emitter_keeps_original()
 {
@@ -956,6 +1357,13 @@ TEST_LIST = {
     {"not_matched",      flb_test_not_matched},
     {"keep_true",        flb_test_keep_true},
     {"heavy_input_pause_emitter", flb_test_heavy_input_pause_emitter},
+    {"filesystem_emitter_mem_buf_limit", flb_test_filesystem_emitter_mem_buf_limit},
+    {"filesystem_emitter_propagated_pause", flb_test_filesystem_emitter_propagated_pause},
+    {"filesystem_emitter_spill_shutdown", flb_test_filesystem_emitter_spill_shutdown},
+#ifdef FLB_HAVE_METRICS
+    {"filesystem_emitter_spill_replay_failure", flb_test_filesystem_emitter_spill_replay_failure},
+    {"filesystem_emitter_spill_shutdown_retry", flb_test_filesystem_emitter_spill_shutdown_retry},
+#endif
     {"busy_emitter_keeps_original", flb_test_busy_emitter_keeps_original},
     {"issue_4518", flb_test_issue_4518},
     {"issue_4793", flb_test_issue_4793},

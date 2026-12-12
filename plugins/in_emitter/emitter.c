@@ -23,19 +23,28 @@
 #include <fluent-bit/flb_input.h>
 #include <fluent-bit/flb_input_chunk.h>
 #include <fluent-bit/flb_input_plugin.h>
+#include <fluent-bit/flb_random.h>
 #include <fluent-bit/flb_utils.h>
 #include <fluent-bit/flb_sds.h>
 #include <fluent-bit/flb_scheduler.h>
 #include <fluent-bit/flb_ring_buffer.h>
 #include <fluent-bit/flb_storage.h>
 
+#include <fcntl.h>
+#include <stdio.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#ifdef FLB_SYSTEM_WINDOWS
+#include <io.h>
+#endif
 
 #define DEFAULT_EMITTER_RING_BUFFER_FLUSH_FREQUENCY 2000
 
 /* return values */
 #define FLB_EMITTER_BUSY     -2
+
+/* retry interval for a spill drain that failed during shutdown */
+#define EMITTER_SPILL_RETRY_MS 100
 
 struct em_chunk {
     flb_sds_t tag;
@@ -49,15 +58,26 @@ struct input_ref {
     struct mk_list _head;
 };
 
+struct spill_record {
+    size_t tag_len;
+    size_t size;
+};
+
 struct flb_emitter {
     int coll_fd;                        /* collector id */
     size_t pending_bytes;               /* bytes waiting in chunks list */
     struct mk_list chunks;              /* list of all pending chunks */
+    FILE *spill;                        /* pending filesystem records beyond the memory limit */
+    fpos_t spill_read_pos;
+    fpos_t spill_write_pos;
+    size_t spill_records;
+    struct flb_sched_timer *spill_retry; /* pending shutdown drain retry */
     struct flb_input_instance *ins;     /* input instance */
     struct flb_ring_buffer *msgs;       /* ring buffer for cross-thread messages */
     int ring_buffer_size;               /* size of the ring buffer */
     struct mk_list i_ins_list;          /* instance list of linked/sending inputs */
     int cycle_reported;                 /* self-emission cycle already logged ? */
+    int paused;                         /* emitter paused (own or propagated) */
     int propagating;                    /* pause/resume propagation in progress */
     int ingesting;                      /* currently publishing a pending chunk */
     int owner_flush_enabled;             /* owner supports lossless shutdown flush */
@@ -65,9 +85,22 @@ struct flb_emitter {
     int shutdown_flush_active;          /* owner shutdown hook is emitting */
 };
 
+static int cb_queue_chunks(struct flb_input_instance *in,
+                           struct flb_config *config, void *data);
+static void spill_retry_schedule(struct flb_emitter *ctx);
+
 static inline int shutdown_flush_enabled(struct flb_emitter *ctx)
 {
     if (ctx->ins->config->is_shutting_down == FLB_TRUE) {
+        return FLB_TRUE;
+    }
+
+    return FLB_FALSE;
+}
+
+static inline int emitter_is_paused(struct flb_emitter *ctx)
+{
+    if (ctx->paused == FLB_TRUE || flb_input_buf_paused(ctx->ins) == FLB_TRUE) {
         return FLB_TRUE;
     }
 
@@ -117,6 +150,12 @@ static void em_chunk_destroy(struct flb_emitter *ctx, struct em_chunk *ec)
 
 static int is_queue_overlimit(struct flb_emitter *ctx, size_t append_size)
 {
+    /* Let the chunk layer enforce filesystem limits while it can accept data. */
+    if (ctx->ins->storage_type == FLB_STORAGE_FS &&
+        emitter_is_paused(ctx) == FLB_FALSE) {
+        return FLB_FALSE;
+    }
+
     if (ctx->ins->mem_buf_limit == 0) {
         return FLB_FALSE;
     }
@@ -149,13 +188,153 @@ static int is_owner_queue_overlimit(struct flb_emitter *ctx, size_t append_size)
     return FLB_FALSE;
 }
 
+static FILE *spill_file_create(struct flb_emitter *ctx)
+{
+    int fd;
+    int len;
+    char path[PATH_MAX];
+    FILE *file;
+    uint64_t random;
+    struct flb_storage_input *storage = ctx->ins->storage;
+
+    if (flb_random_bytes((unsigned char *) &random, sizeof(random)) != 0) {
+        return NULL;
+    }
+    len = snprintf(path, sizeof(path), "%s" FLB_PATH_SEPARATOR ".emitter-%016" PRIx64,
+                   storage->cio->options.root_path, random);
+    if (len < 0 || (size_t) len >= sizeof(path)) {
+        return NULL;
+    }
+
+    /* Put the spill on the configured storage volume and remove it on close. */
+#ifdef FLB_SYSTEM_WINDOWS
+    fd = _open(path, _O_RDWR | _O_CREAT | _O_EXCL | _O_BINARY | _O_NOINHERIT | _O_TEMPORARY,
+               _S_IREAD | _S_IWRITE);
+#else
+    fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd >= 0 && unlink(path) != 0) {
+        close(fd);
+        return NULL;
+    }
+#endif
+    if (fd < 0) {
+        return NULL;
+    }
+    file = fdopen(fd, "w+b");
+    if (file == NULL) {
+        close(fd);
+    }
+    return file;
+}
+
+static int spill_record_write(struct flb_emitter *ctx, const char *tag, size_t tag_len,
+                              const char *buf, size_t size)
+{
+    struct spill_record record = {tag_len, size};
+    fpos_t end;
+
+    if (ctx->spill == NULL) {
+        ctx->spill = spill_file_create(ctx);
+        if (ctx->spill == NULL ||
+            fgetpos(ctx->spill, &ctx->spill_read_pos) != 0) {
+            goto error;
+        }
+        ctx->spill_write_pos = ctx->spill_read_pos;
+    }
+
+    /* Commit the write cursor only when the complete record has been written. */
+    if (fsetpos(ctx->spill, &ctx->spill_write_pos) != 0 ||
+        fwrite(&record, sizeof(record), 1, ctx->spill) != 1 ||
+        fwrite(tag, 1, tag_len, ctx->spill) != tag_len ||
+        fwrite(buf, 1, size, ctx->spill) != size ||
+        fflush(ctx->spill) != 0 ||
+        fgetpos(ctx->spill, &end) != 0) {
+        goto error;
+    }
+    ctx->spill_write_pos = end;
+    ctx->spill_records++;
+    return 0;
+
+error:
+    flb_plg_error(ctx->ins, "could not write pending record to temporary file");
+    if (ctx->spill != NULL) {
+        clearerr(ctx->spill);
+        if (ctx->spill_records == 0) {
+            fclose(ctx->spill);
+            ctx->spill = NULL;
+        }
+    }
+    return -1;
+}
+
+static int publish_record(struct flb_emitter *ctx, const char *tag, size_t tag_len,
+                          const char *buf, size_t size)
+{
+    int ret;
+
+    ctx->ingesting = FLB_TRUE;
+    ret = flb_input_log_append(ctx->ins, tag, tag_len, buf, size);
+    ctx->ingesting = FLB_FALSE;
+
+    if (ret == -1) {
+        flb_plg_error(ctx->ins, "error registering chunk with tag: %.*s", (int) tag_len, tag);
+    }
+    return ret;
+}
+
+static int spill_record_replay(struct flb_emitter *ctx)
+{
+    int ret;
+    char *data;
+    fpos_t next;
+    struct spill_record record;
+
+    if (fsetpos(ctx->spill, &ctx->spill_read_pos) != 0 ||
+        fread(&record, sizeof(record), 1, ctx->spill) != 1 ||
+        record.size > SIZE_MAX - record.tag_len) {
+        goto error;
+    }
+
+    data = flb_malloc(record.tag_len + record.size);
+    if (data == NULL) {
+        flb_errno();
+        return -1;
+    }
+    if (fread(data, 1, record.tag_len + record.size, ctx->spill) !=
+        record.tag_len + record.size ||
+        fgetpos(ctx->spill, &next) != 0) {
+        flb_free(data);
+        goto error;
+    }
+
+    ret = publish_record(ctx, data, record.tag_len, data + record.tag_len, record.size);
+    flb_free(data);
+
+    /* Keep the record and its cursor so the next collector run retries it. */
+    if (ret != 0) {
+        return -1;
+    }
+
+    ctx->spill_read_pos = next;
+    if (--ctx->spill_records == 0) {
+        fclose(ctx->spill);
+        ctx->spill = NULL;
+    }
+    return 0;
+
+error:
+    flb_plg_error(ctx->ins, "could not read pending record from temporary file");
+    clearerr(ctx->spill);
+    return -1;
+}
+
 int static do_in_emitter_add_record(struct em_chunk *ec,
                                     struct flb_input_instance *in)
 {
     struct flb_emitter *ctx = (struct flb_emitter *) in->context;
     int ret;
 
-    if (flb_input_buf_paused(ctx->ins) == FLB_TRUE &&
+    if (emitter_is_paused(ctx) == FLB_TRUE &&
         shutdown_flush_enabled(ctx) == FLB_FALSE) {
         flb_plg_debug(ctx->ins, "_emitter %s paused. Not processing records.",
                          ctx->ins->name);
@@ -163,20 +342,10 @@ int static do_in_emitter_add_record(struct em_chunk *ec,
     }
 
     /* Associate this backlog chunk to this instance into the engine */
-    ctx->ingesting = FLB_TRUE;
-    ret = flb_input_log_append(in,
-                               ec->tag, flb_sds_len(ec->tag),
-                               ec->mp_sbuf.data,
-                               ec->mp_sbuf.size);
-    ctx->ingesting = FLB_FALSE;
-    if (ret == -1) {
-        flb_plg_error(ctx->ins, "error registering chunk with tag: %s", ec->tag);
-        /* Release the echunk */
-        em_chunk_destroy(ctx, ec);
-        return -1;
-    }
+    ret = publish_record(ctx, ec->tag, flb_sds_len(ec->tag),
+                         ec->mp_sbuf.data, ec->mp_sbuf.size);
     em_chunk_destroy(ctx, ec);
-    return 0;
+    return ret;
 }
 
 /*
@@ -240,8 +409,8 @@ int in_emitter_add_record(const char *tag, int tag_len,
         i_ref->i_ins = i_ins;
         mk_list_add(&i_ref->_head, &ctx->i_ins_list);
         /* If in_emitter is paused, but new input plugin is not paused, pause it */
-        if (flb_input_buf_paused(ctx->ins) == FLB_TRUE &&
-                flb_input_buf_paused(i_ins) == FLB_FALSE) {
+        if (emitter_is_paused(ctx) == FLB_TRUE &&
+            flb_input_buf_paused(i_ins) == FLB_FALSE) {
             flb_input_pause(i_ins);
         }
     }
@@ -250,7 +419,7 @@ int in_emitter_add_record(const char *tag, int tag_len,
     /* Use the ring buffer first if it exists */
     if (ctx->msgs && ctx->shutdown_flush_active == FLB_FALSE) {
         /* Restricted by mem_buf_limit */
-        if (flb_input_buf_paused(ctx->ins) == FLB_TRUE &&
+        if (emitter_is_paused(ctx) == FLB_TRUE &&
             shutdown_flush_enabled(ctx) == FLB_FALSE) {
             flb_plg_debug(ctx->ins,
                           "emitter memory buffer limit reached. Not accepting record.");
@@ -281,10 +450,24 @@ int in_emitter_add_record(const char *tag, int tag_len,
      * input-chunk-sized pending batch while normal chunk accounting pauses
      * the emitter, but retain a hard bound under sustained backpressure.
      */
-    if (shutdown_flush_enabled(ctx) == FLB_FALSE &&
-        is_queue_overlimit(ctx, buf_size) == FLB_TRUE &&
-        (ctx->owner_flush_enabled == FLB_FALSE ||
-         is_owner_queue_overlimit(ctx, buf_size) == FLB_TRUE)) {
+    if (ctx->spill != NULL ||
+        (shutdown_flush_enabled(ctx) == FLB_FALSE &&
+         is_queue_overlimit(ctx, buf_size) == FLB_TRUE &&
+         (ctx->owner_flush_enabled == FLB_FALSE ||
+          is_owner_queue_overlimit(ctx, buf_size) == FLB_TRUE))) {
+        if (in->storage_type == FLB_STORAGE_FS) {
+            /*
+             * Pausing a sender cannot stop its current filter callback. Spill
+             * its rewrites and queue later records behind them until replay.
+             */
+            ret = spill_record_write(ctx, tag, tag_len, buf_data, buf_size);
+            if (ret == 0 && shutdown_flush_enabled(ctx) == FLB_TRUE &&
+                ctx->shutdown_flush_done == FLB_TRUE && ctx->shutdown_flush_active == FLB_FALSE &&
+                cb_queue_chunks(in, in->config, ctx) != 0) {
+                spill_retry_schedule(ctx);
+            }
+            return ret;
+        }
         flb_plg_debug(ctx->ins,
                       "emitter memory buffer limit reached. Not accepting record.");
         return FLB_EMITTER_BUSY;
@@ -315,7 +498,7 @@ int in_emitter_add_record(const char *tag, int tag_len,
      * retry the same record. Keep it in the emitter queue so the collector can
      * ingest it after resume instead of forcing callers to drop or retag it.
      */
-    if (flb_input_buf_paused(ctx->ins) == FLB_TRUE) {
+    if (emitter_is_paused(ctx) == FLB_TRUE) {
         flb_plg_debug(ctx->ins,
                       "emitter memory buffer limit reached. Buffering record.");
     }
@@ -360,6 +543,45 @@ static int in_emitter_ingest_ring_buffer(struct flb_input_instance *in,
     return ret;
 }
 
+/*
+ * The collector cannot be resumed once ingestion stops, so nothing else
+ * would retry a spill drain that failed during shutdown. Retry it from a
+ * timer while the engine flushes during the grace period.
+ */
+static void cb_spill_retry(struct flb_config *config, void *data)
+{
+    struct flb_emitter *ctx = data;
+
+    /* A one-shot timer is destroyed by the scheduler after this callback. */
+    ctx->spill_retry = NULL;
+    if (cb_queue_chunks(ctx->ins, config, ctx) != 0) {
+        spill_retry_schedule(ctx);
+    }
+}
+
+static void spill_retry_schedule(struct flb_emitter *ctx)
+{
+    int ret;
+    struct flb_sched *sched;
+
+    if (ctx->spill == NULL || ctx->spill_retry != NULL) {
+        return;
+    }
+
+    sched = flb_sched_ctx_get();
+    ret = -1;
+    if (sched != NULL) {
+        ret = flb_sched_timer_cb_create(sched, FLB_SCHED_TIMER_CB_ONESHOT,
+                                        EMITTER_SPILL_RETRY_MS, cb_spill_retry,
+                                        ctx, &ctx->spill_retry);
+    }
+    if (ret != 0) {
+        ctx->spill_retry = NULL;
+        flb_plg_error(ctx->ins, "could not schedule a retry for %zu pending records",
+                      ctx->spill_records);
+    }
+}
+
 static int cb_queue_chunks(struct flb_input_instance *in,
                            struct flb_config *config, void *data)
 {
@@ -378,8 +600,15 @@ static int cb_queue_chunks(struct flb_input_instance *in,
 
         /* Associate this backlog chunk to this instance into the engine */
         ret = do_in_emitter_add_record(echunk, in);
-        if (ret == -1) {
-            continue;
+        if (ret == FLB_EMITTER_BUSY) {
+            return 0;
+        }
+    }
+
+    while (ctx->spill != NULL &&
+           (emitter_is_paused(ctx) == FLB_FALSE || shutdown_flush_enabled(ctx) == FLB_TRUE)) {
+        if (spill_record_replay(ctx) != 0) {
+            return -1;
         }
     }
 
@@ -528,10 +757,13 @@ static void cb_emitter_pause(void *data, struct flb_config *config)
             callbacks->pause(callbacks->data, config);
             ctx->shutdown_flush_active = FLB_FALSE;
         }
-        cb_queue_chunks(ctx->ins, config, ctx);
+        if (cb_queue_chunks(ctx->ins, config, ctx) != 0) {
+            spill_retry_schedule(ctx);
+        }
     }
 
     /* Pause all known senders */
+    ctx->paused = FLB_TRUE;
     flb_input_collector_pause(ctx->coll_fd, ctx->ins);
     mk_list_foreach_safe(head, tmp, &ctx->i_ins_list) {
         i_ref = mk_list_entry(head, struct input_ref, _head);
@@ -555,6 +787,9 @@ static void cb_emitter_resume(void *data, struct flb_config *config)
 
     /* Resume all known senders */
     flb_input_collector_resume(ctx->coll_fd, ctx->ins);
+    if (flb_input_collector_running(ctx->coll_fd, ctx->ins) == FLB_TRUE) {
+        ctx->paused = FLB_FALSE;
+    }
     mk_list_foreach_safe(head, tmp, &ctx->i_ins_list) {
         i_ref = mk_list_entry(head, struct input_ref, _head);
         flb_input_resume(i_ref->i_ins);
@@ -576,6 +811,18 @@ static int cb_emitter_exit(void *data, struct flb_config *config)
     mk_list_foreach_safe(head, tmp, &ctx->chunks) {
         echunk = mk_list_entry(head, struct em_chunk, _head);
         em_chunk_destroy(ctx, echunk);
+    }
+
+    if (ctx->spill_retry != NULL) {
+        flb_sched_timer_cb_disable(ctx->spill_retry);
+        flb_sched_timer_cb_destroy(ctx->spill_retry);
+        ctx->spill_retry = NULL;
+    }
+
+    if (ctx->spill != NULL) {
+        flb_plg_error(ctx->ins, "%zu pending records were not published before shutdown",
+                      ctx->spill_records);
+        fclose(ctx->spill);
     }
 
     if (ctx->msgs) {
