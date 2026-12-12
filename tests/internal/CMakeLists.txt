@@ -77,6 +77,7 @@ set(UNIT_TESTS_FILES
   output_throttle.c
   search_bulk.c
   upstream_node.c
+  upstream_ha.c
 )
 
 if(FLB_OUT_AZURE_BLOB)
