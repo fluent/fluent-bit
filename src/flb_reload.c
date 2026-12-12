@@ -41,6 +41,9 @@
 #include <cfl/cfl_kvlist.h>
 
 #include <fluent-bit/flb_pthread.h>
+#ifdef FLB_HAVE_TLS
+#include <fluent-bit/flb_oauth2_jwt.h>
+#endif
 #include <stdlib.h>
 
 static int flb_input_propery_check_all(struct flb_config *config)
@@ -72,6 +75,15 @@ static int flb_input_propery_check_all(struct flb_config *config)
         if (ret == -1) {
             return -1;
         }
+
+#ifdef FLB_HAVE_TLS
+        /* Check that the oauth2 settings enable the validation they configure */
+        ret = flb_oauth2_jwt_properties_check(flb_input_name(ins),
+                                              &ins->oauth2_jwt_properties);
+        if (ret == -1) {
+            return -1;
+        }
+#endif
 
         /* destroy net config map (will be recreated at flb_start) */
         if (ins->net_config_map) {
