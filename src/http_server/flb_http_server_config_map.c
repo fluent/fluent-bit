@@ -59,10 +59,11 @@ struct flb_config_map flb_http_server_config_map[] = {
      "Set the maximum size of the HTTP request buffer"
     },
     {
-     FLB_CONFIG_MAP_SIZE, "http_server.max_decoded_body_size", "100M",
+     FLB_CONFIG_MAP_SIZE, "http_server.max_decoded_body_size", NULL,
      0, FLB_TRUE, offsetof(struct flb_http_server_config, max_decoded_body_size),
-     "Set the maximum decoded body size for automatic HTTP decompression, independently "
-     "of buffer_max_size. 0 uses the default 100M limit."
+     "Set the maximum decoded body size for automatic HTTP decompression. When it is "
+     "not set, the limit is four times http_server.buffer_max_size unless the plugin "
+     "sets its own default. 0 uses the 100M limit."
     },
     {
      FLB_CONFIG_MAP_STR, "http_server.http1_max_header_size",
