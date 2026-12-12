@@ -1297,13 +1297,10 @@ static void pack_format_line_value(flb_sds_t *buf, msgpack_object *val)
     }
     else if (val->type == MSGPACK_OBJECT_FLOAT32 ||
              val->type == MSGPACK_OBJECT_FLOAT64) {
-        if (val->via.f64 == (double)(long long int) val->via.f64) {
-            len = snprintf(temp, sizeof(temp)-1, "%.1f", val->via.f64);
+        len = flb_pack_double_to_str(val->via.f64, temp, sizeof(temp));
+        if (len > 0) {
+            safe_sds_cat(buf, temp, len);
         }
-        else {
-            len = snprintf(temp, sizeof(temp)-1, "%.16g", val->via.f64);
-        }
-        safe_sds_cat(buf, temp, len);
     }
     else if (val->type == MSGPACK_OBJECT_ARRAY) {
         safe_sds_cat(buf, "\"[", 2);
@@ -2365,13 +2362,13 @@ static struct flb_config_map config_map[] = {
 
     {
      FLB_CONFIG_MAP_STR, "http_user", NULL,
-     0, FLB_TRUE, offsetof(struct flb_loki, http_user),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_loki, http_user),
      "Set HTTP auth user"
     },
 
     {
      FLB_CONFIG_MAP_STR, "http_passwd", "",
-     0, FLB_TRUE, offsetof(struct flb_loki, http_passwd),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_loki, http_passwd),
      "Set HTTP auth password"
     },
 
@@ -2383,13 +2380,13 @@ static struct flb_config_map config_map[] = {
 
     {
      FLB_CONFIG_MAP_STR, "bearer_token", NULL,
-     0, FLB_TRUE, offsetof(struct flb_loki, bearer_token),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_loki, bearer_token),
      "Set bearer token auth"
     },
 
     {
      FLB_CONFIG_MAP_SLIST_1, "header", NULL,
-     FLB_CONFIG_MAP_MULT, FLB_TRUE, offsetof(struct flb_loki, headers),
+     FLB_CONFIG_MAP_MULT | FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_loki, headers),
      "Add a HTTP header key/value pair. Multiple headers can be set"
     },
 

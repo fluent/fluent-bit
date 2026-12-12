@@ -43,6 +43,7 @@ server_options = {
     "shared_key": None,
     "self_hostname": "python-forward-server",
     "corrupt_pong_digest": False,
+    "corrupt_ack": False,
 }
 
 
@@ -440,6 +441,9 @@ def _handle_client(conn, address):
 
                 chunk_id = decoded["options"].get("chunk")
                 if chunk_id is not None:
+                    if server_options["corrupt_ack"]:
+                        # same length, different content
+                        chunk_id = "-" * len(chunk_id)
                     _send_ack(conn, chunk_id)
             else:
                 data_storage["messages"].append({"raw": message, "mode": "unknown", "tag": None, "options": {}, "records": []})
@@ -467,13 +471,15 @@ def run_forward_server(port):
 
 def forward_server_run(port, shared_key=None,
                        self_hostname="python-forward-server",
-                       corrupt_pong_digest=False):
+                       corrupt_pong_digest=False,
+                       corrupt_ack=False):
     global server_thread, server_port
 
     reset_forward_server_state()
     server_options["shared_key"] = shared_key
     server_options["self_hostname"] = self_hostname
     server_options["corrupt_pong_digest"] = corrupt_pong_digest
+    server_options["corrupt_ack"] = corrupt_ack
     server_port = port
     server_thread = threading.Thread(target=run_forward_server, args=(port,), daemon=True)
     server_thread.start()

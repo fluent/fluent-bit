@@ -157,8 +157,11 @@ static void check_document(int type, int mode, const char *duplicate)
     if (mode == 0 && duplicate == NULL) {
         TEST_CHECK(result == CMT_DECODE_MSGPACK_SUCCESS);
         if (result == CMT_DECODE_MSGPACK_SUCCESS) {
+            encoded = NULL;
             TEST_CHECK(cmt_encode_msgpack_create(context, &encoded, &encoded_size) == 0);
-            cmt_encode_msgpack_destroy(encoded);
+            if (encoded != NULL) {
+                cmt_encode_msgpack_destroy(encoded);
+            }
         }
     }
     else {
@@ -302,8 +305,11 @@ static int decode_samples_document(int type, int section, int count)
 
     result = cmt_decode_msgpack_create(&context, data, size, &offset);
     if (result == CMT_DECODE_MSGPACK_SUCCESS) {
+        encoded = NULL;
         TEST_CHECK(cmt_encode_msgpack_create(context, &encoded, &encoded_size) == 0);
-        cmt_encode_msgpack_destroy(encoded);
+        if (encoded != NULL) {
+            cmt_encode_msgpack_destroy(encoded);
+        }
         cmt_decode_msgpack_destroy(context);
     }
     free(data);
@@ -391,6 +397,142 @@ static void test_cat_histogram_without_buckets(void)
     free(data);
 }
 
+/* components: number of strings written for the static label entry */
+static int decode_static_label_document(int components, struct cmt **context)
+{
+    mpack_writer_t writer;
+    char *data;
+    size_t size;
+    size_t offset;
+    int index;
+    int result;
+
+    data = NULL;
+    size = 0;
+    offset = 0;
+    *context = NULL;
+
+    mpack_writer_init_growable(&writer, &data, &size);
+    mpack_start_map(&writer, 2);
+    mpack_write_cstr(&writer, "meta");
+    mpack_start_map(&writer, 1);
+    mpack_write_cstr(&writer, "processing");
+    mpack_start_map(&writer, 1);
+    mpack_write_cstr(&writer, "static_labels");
+    mpack_start_array(&writer, 1);
+    mpack_start_array(&writer, components);
+    for (index = 0; index < components; index++) {
+        mpack_write_cstr(&writer, index == 0 ? "key" : "value");
+    }
+    mpack_finish_array(&writer);
+    mpack_finish_array(&writer);
+    mpack_finish_map(&writer);
+    mpack_finish_map(&writer);
+    mpack_write_cstr(&writer, "metrics");
+    mpack_start_array(&writer, 0);
+    mpack_finish_array(&writer);
+    mpack_finish_map(&writer);
+    TEST_ASSERT(mpack_writer_destroy(&writer) == mpack_ok);
+
+    result = cmt_decode_msgpack_create(context, data, size, &offset);
+    free(data);
+
+    return result;
+}
+
+static void test_static_label_components(void)
+{
+    struct cmt *context;
+    struct cmt_label *label;
+    char *encoded;
+    size_t encoded_size;
+    int components;
+    int result;
+
+    /* a label with a key and a value is decoded and can be encoded again */
+    result = decode_static_label_document(2, &context);
+    TEST_CHECK(result == CMT_DECODE_MSGPACK_SUCCESS);
+    if (result == CMT_DECODE_MSGPACK_SUCCESS) {
+        TEST_CHECK(cfl_list_size(&context->static_labels->list) == 1);
+        if (cfl_list_size(&context->static_labels->list) == 1) {
+            label = cfl_list_entry_first(&context->static_labels->list,
+                                         struct cmt_label, _head);
+            TEST_CHECK(label->key != NULL && strcmp(label->key, "key") == 0);
+            TEST_CHECK(label->val != NULL && strcmp(label->val, "value") == 0);
+        }
+        encoded = NULL;
+        TEST_CHECK(cmt_encode_msgpack_create(context, &encoded, &encoded_size) == 0);
+        if (encoded != NULL) {
+            cmt_encode_msgpack_destroy(encoded);
+        }
+    }
+    if (context != NULL) {
+        cmt_decode_msgpack_destroy(context);
+    }
+
+    /* an empty entry, a key without a value and extra components */
+    for (components = 0; components <= 3; components++) {
+        if (components == 2) {
+            continue;
+        }
+
+        result = decode_static_label_document(components, &context);
+        TEST_CHECK(result != CMT_DECODE_MSGPACK_SUCCESS);
+        TEST_MSG("components: %d, result: %d", components, result);
+        if (context != NULL) {
+            cmt_decode_msgpack_destroy(context);
+        }
+    }
+}
+
+/* the encoder only writes static labels that have a key and a value */
+static void test_encode_incomplete_static_label(void)
+{
+    struct cmt *context;
+    struct cmt *decoded;
+    struct cmt_label *label;
+    char *encoded;
+    size_t encoded_size;
+    size_t offset;
+    int result;
+
+    context = cmt_create();
+    TEST_ASSERT(context != NULL);
+    TEST_ASSERT(cmt_label_add(context, "complete", "value") == 0);
+
+    label = calloc(1, sizeof(struct cmt_label));
+    TEST_ASSERT(label != NULL);
+    label->key = cfl_sds_create("incomplete");
+    TEST_ASSERT(label->key != NULL);
+    cfl_list_add(&label->_head, &context->static_labels->list);
+
+    encoded = NULL;
+    encoded_size = 0;
+    result = cmt_encode_msgpack_create(context, &encoded, &encoded_size);
+    TEST_CHECK(result == 0);
+    if (result == 0) {
+        offset = 0;
+        decoded = NULL;
+        result = cmt_decode_msgpack_create(&decoded, encoded, encoded_size, &offset);
+        TEST_CHECK(result == CMT_DECODE_MSGPACK_SUCCESS);
+        if (result == CMT_DECODE_MSGPACK_SUCCESS) {
+            TEST_CHECK(cfl_list_size(&decoded->static_labels->list) == 1);
+            if (cfl_list_size(&decoded->static_labels->list) == 1) {
+                label = cfl_list_entry_first(&decoded->static_labels->list,
+                                             struct cmt_label, _head);
+                TEST_CHECK(strcmp(label->key, "complete") == 0);
+                TEST_CHECK(strcmp(label->val, "value") == 0);
+            }
+        }
+        if (decoded != NULL) {
+            cmt_decode_msgpack_destroy(decoded);
+        }
+        cmt_encode_msgpack_destroy(encoded);
+    }
+
+    cmt_destroy(context);
+}
+
 TEST_LIST = {
     {"controls", test_controls},
     {"duplicate_meta", test_duplicate_meta},
@@ -402,5 +544,7 @@ TEST_LIST = {
     {"repeated_static_samples", test_repeated_static_samples},
     {"missing_sample_section", test_missing_sample_section},
     {"cat_histogram_without_buckets", test_cat_histogram_without_buckets},
+    {"static_label_components", test_static_label_components},
+    {"encode_incomplete_static_label", test_encode_incomplete_static_label},
     {NULL, NULL}
 };

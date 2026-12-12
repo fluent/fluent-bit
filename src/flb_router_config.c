@@ -27,6 +27,7 @@
 
 #include <fluent-bit/flb_log.h>
 #include <fluent-bit/flb_mem.h>
+#include <fluent-bit/flb_pack.h>
 #include <fluent-bit/flb_router.h>
 #include <fluent-bit/flb_sds.h>
 #include <fluent-bit/flb_conditionals.h>
@@ -71,7 +72,7 @@ static flb_sds_t variant_to_sds(struct cfl_variant *var)
         }
         return flb_sds_create_len(tmp, len);
     case CFL_VARIANT_DOUBLE:
-        len = snprintf(tmp, sizeof(tmp), "%.*g", 17, var->data.as_double);
+        len = flb_pack_double_to_text(var->data.as_double, tmp, sizeof(tmp));
         if (len < 0) {
             return NULL;
         }

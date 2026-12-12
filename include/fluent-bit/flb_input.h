@@ -867,6 +867,7 @@ void *flb_input_get_cmt_instance(struct flb_input_instance *ins);
 int flb_input_check(struct flb_config *config);
 void flb_input_set_context(struct flb_input_instance *ins, void *context);
 int flb_input_channel_init(struct flb_input_instance *ins);
+void flb_input_channel_destroy(struct flb_input_instance *ins);
 
 
 int flb_input_collector_start(int coll_id, struct flb_input_instance *ins);

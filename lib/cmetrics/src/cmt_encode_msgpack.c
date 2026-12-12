@@ -438,14 +438,30 @@ static void pack_static_labels(mpack_writer_t *writer, struct cmt *cmt)
 {
     struct cmt_label *static_label;
     struct cfl_list  *head;
+    uint32_t          count;
+
+    /* only complete labels are written, the array is sized accordingly */
+    count = 0;
+
+    cfl_list_foreach(head, &cmt->static_labels->list) {
+        static_label = cfl_list_entry(head, struct cmt_label, _head);
+
+        if (static_label->key != NULL && static_label->val != NULL) {
+            count++;
+        }
+    }
 
     /* 'static_labels' (static labels) */
     mpack_write_cstr(writer, "static_labels");
 
-    mpack_start_array(writer, cfl_list_size(&cmt->static_labels->list));
+    mpack_start_array(writer, count);
 
     cfl_list_foreach(head, &cmt->static_labels->list) {
         static_label = cfl_list_entry(head, struct cmt_label, _head);
+
+        if (static_label->key == NULL || static_label->val == NULL) {
+            continue;
+        }
 
         mpack_start_array(writer, 2);
 

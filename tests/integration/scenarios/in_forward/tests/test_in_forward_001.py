@@ -24,6 +24,11 @@ import pytest
 import requests
 
 from utils.memory_check import memory_check_enabled
+from utils.sustained_stream import (
+    SECOND_CLIENT_MESSAGE,
+    assert_sustained_stream_is_fair,
+    observe_sustained_stream,
+)
 
 VENDORED_OTEL_PROTO_ROOT = Path(__file__).resolve().parents[3] / "vendor"
 VENDORED_OTEL_PACKAGE_ROOT = VENDORED_OTEL_PROTO_ROOT / "opentelemetry"
@@ -2049,6 +2054,38 @@ def test_in_forward_secure_forward_auth_failure():
     assert "username/password mismatch" in pong[2]
 
 
+def test_in_forward_secure_forward_rejects_non_string_ping_digest():
+    service = Service("in_forward_secure.yaml")
+    service.start()
+
+    try:
+        for _ in range(3):
+            with socket.create_connection(("127.0.0.1", service.flb_listener_port), timeout=5) as sock:
+                helo = _recv_msgpack_value(sock)
+                assert helo[0] == "HELO"
+
+                sock.sendall(_pack_obj(["PING", "client-node", "client-salt-1234", 1,
+                                        SECURE_USERNAME, ""]))
+                try:
+                    assert sock.recv(1) == b""
+                except ConnectionResetError:
+                    pass
+
+        service.wait_for_log_contains("Invalid shared_key_digest type message")
+
+        with socket.create_connection(("127.0.0.1", service.flb_listener_port), timeout=5) as sock:
+            pong = _secure_forward_handshake(
+                sock,
+                username=SECURE_USERNAME,
+                password=SECURE_PASSWORD,
+                shared_key=SECURE_SHARED_KEY,
+            )
+        assert pong[0] == "PONG"
+        assert pong[1] is True
+    finally:
+        service.stop()
+
+
 @pytest.mark.parametrize("header", [b"\xdd\xff\xff\xff\xff", b"\xdf\xff\xff\xff\xff"])
 def test_in_forward_secure_forward_rejects_large_ping_container(header):
     service = Service("in_forward_secure.yaml")
@@ -2110,6 +2147,32 @@ def test_in_forward_secure_forward_shared_key_mismatch_logs_peer():
 
     assert re.search(r"shared_key mismatch: tcp://", log_text)
     assert re.search(r"handshake error checking PING: tcp://", log_text)
+
+
+def test_in_forward_secure_forward_rejects_empty_ping_type():
+    service = Service("in_forward_secure.yaml")
+    service.start()
+
+    try:
+        with socket.create_connection(("127.0.0.1", service.flb_listener_port), timeout=5) as sock:
+            _recv_msgpack_value(sock)
+            sock.sendall(_pack_obj(["", "", "", "", "", ""]))
+            try:
+                assert sock.recv(1) == b""
+            except ConnectionResetError:
+                pass
+
+        with socket.create_connection(("127.0.0.1", service.flb_listener_port), timeout=5) as sock:
+            pong = _secure_forward_handshake(
+                sock,
+                username=SECURE_USERNAME,
+                password=SECURE_PASSWORD,
+                shared_key=SECURE_SHARED_KEY,
+            )
+        assert pong[0] == "PONG"
+        assert pong[1] is True
+    finally:
+        service.stop()
 
 
 def test_in_forward_e2e_forward_receiver_preserves_metadata_and_signal_options():
@@ -2719,3 +2782,33 @@ def test_in_forward_storage_limit_shared_success_route_deletes_old_chunk():
     assert any(b"shared-two" in content for content in chunk_contents)
     assert any(b"shared-three" in content for content in chunk_contents)
     assert failed_chunks & evicted_chunks
+
+
+@pytest.mark.parametrize("stream_tls", [False, True], ids=["plain", "tls"])
+def test_in_forward_sustained_stream_keeps_other_inputs_flowing(monkeypatch, stream_tls):
+    stream_seconds = 5
+    monkeypatch.setenv("STREAM_TLS", "on" if stream_tls else "off")
+    service = Service("in_forward_sustained_stream.yaml")
+    second_port = service.service.allocate_port_env("SECOND_LISTENER_PORT")
+    service.start()
+
+    try:
+        # the heartbeat input is collected and flushed before the stream starts
+        service.wait_for_record_count(1, timeout=20)
+
+        observed = observe_sustained_stream(
+            data_storage["payloads"],
+            stream_port=service.flb_listener_port,
+            stream_block=_message_mode_payload("stream", {"message": "x" * 199}) * 320,
+            stream_seconds=stream_seconds,
+            second_port=second_port,
+            second_payload=_message_mode_payload("second",
+                                                 {"message": SECOND_CLIENT_MESSAGE}),
+            cafile=service.tls_crt_file,
+            stream_tls=stream_tls,
+        )
+    finally:
+        service.stop()
+
+    # the dummy input emits 10 records per second
+    assert_sustained_stream_is_fair(observed, stream_seconds, heartbeat_rate=10)

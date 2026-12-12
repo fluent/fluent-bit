@@ -591,11 +591,18 @@ static int store_init(struct flb_calyptia *ctx)
             flb_plg_info(ctx->ins, "session setup OK");
         }
         else {
+            /*
+             * The session is incomplete: discard the partial information
+             * and clear the references, the context is released later and
+             * a new registration might set them again.
+             */
             if (ctx->agent_id) {
                 flb_sds_destroy(ctx->agent_id);
+                ctx->agent_id = NULL;
             }
             if (ctx->agent_token) {
                 flb_sds_destroy(ctx->agent_token);
+                ctx->agent_token = NULL;
             }
         }
         flb_sds_destroy(buf);
@@ -1083,7 +1090,7 @@ static struct flb_config_map config_map[] = {
 
     {
      FLB_CONFIG_MAP_STR, "api_key", NULL,
-     0, FLB_TRUE, offsetof(struct flb_calyptia, api_key),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_calyptia, api_key),
      "Calyptia Cloud API Key."
     },
     {

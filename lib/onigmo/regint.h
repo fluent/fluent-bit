@@ -95,7 +95,7 @@
 
 #define INIT_MATCH_STACK_SIZE                     160
 #define DEFAULT_MATCH_STACK_LIMIT_SIZE              0 /* unlimited */
-#define DEFAULT_PARSE_DEPTH_LIMIT                4096
+#define DEFAULT_PARSE_DEPTH_LIMIT                 256
 
 #define OPT_EXACT_MAXLEN   24	/* This must be smaller than ONIG_CHAR_TABLE_SIZE. */
 
@@ -110,6 +110,14 @@
 # define ARG_UNUSED  __attribute__ ((unused))
 #else
 # define ARG_UNUSED
+#endif
+
+/* For functions whose error must not be dropped, e.g. those emitting into
+   the compiled program: ignoring one leaves a broken program. */
+#if defined(__GNUC__)
+# define ONIG_NODISCARD  __attribute__ ((warn_unused_result))
+#else
+# define ONIG_NODISCARD
 #endif
 
 #if !defined(RUBY) && defined(RUBY_EXPORT)
@@ -379,23 +387,28 @@ typedef unsigned int  BitStatusType;
 #define BIT_STATUS_CLEAR(stats)      (stats) = 0
 #define BIT_STATUS_ON_ALL(stats)     (stats) = ~((BitStatusType )0)
 #define BIT_STATUS_AT(stats,n) \
-  ((n) < (int )BIT_STATUS_BITS_NUM  ?  ((stats) & ((BitStatusType )1 << n)) : ((stats) & 1))
+  ((n) < (int )BIT_STATUS_BITS_NUM  ?  ((stats) & ((BitStatusType )1 << (n))) : ((stats) & 1))
 
 #define BIT_STATUS_ON_AT(stats,n) do {\
   if ((n) < (int )BIT_STATUS_BITS_NUM)\
-    (stats) |= (1 << (n));\
+    (stats) |= ((BitStatusType )1 << (n));\
   else\
     (stats) |= 1;\
 } while (0)
 
 #define BIT_STATUS_ON_AT_SIMPLE(stats,n) do {\
   if ((n) < (int )BIT_STATUS_BITS_NUM)\
-    (stats) |= (1 << (n));\
+    (stats) |= ((BitStatusType )1 << (n));\
 } while (0)
 
 
 #define INT_MAX_LIMIT            ((1UL << (SIZEOF_INT * 8 - 1)) - 1)
 #define LONG_MAX_LIMIT           ((1UL << (SIZEOF_LONG * 8 - 1)) - 1)
+
+/* Program offsets are RelAddrType, and the compile_length_*() functions sum
+   into int, so a larger program would wrap both.  The quarter leaves room
+   for the sums the offset arithmetic makes out of those lengths. */
+#define MAX_COMPILED_PROGRAM_SIZE  ((unsigned int )(INT_MAX_LIMIT / 4))
 
 #define DIGITVAL(code)    ((code) - '0')
 #define ODIGITVAL(code)   DIGITVAL(code)
@@ -471,46 +484,64 @@ typedef struct _BBuf {
 
 #define BBUF_INIT(buf,size)    onig_bbuf_init((BBuf* )(buf), (size))
 
+/* A BBuf addresses its contents with unsigned int used/alloc fields, so it
+   cannot hold more than this.  Every size below is computed in size_t and
+   checked against it, so neither "pos + n" nor the alloc doubling can wrap.
+   The fields are updated only after the reallocation succeeded: when growing
+   fails the buffer keeps its previous storage and size, and the function
+   using the macro returns ONIGERR_MEMORY. */
+#define ONIG_MAX_BBUF_SIZE  ((size_t )INT_MAX_LIMIT)
+
 #define BBUF_SIZE_INC(buf,inc) do{\
   UChar *tmp;\
-  (buf)->alloc += (inc);\
-  tmp = (UChar* )xrealloc((buf)->p, (buf)->alloc);\
+  size_t new_alloc = (size_t )(buf)->alloc + (size_t )(inc);\
+  if (new_alloc > ONIG_MAX_BBUF_SIZE) return(ONIGERR_MEMORY);\
+  tmp = (UChar* )xrealloc((buf)->p, new_alloc);\
   if (IS_NULL(tmp)) return(ONIGERR_MEMORY);\
   (buf)->p = tmp;\
+  (buf)->alloc = (unsigned int )new_alloc;\
 } while (0)
 
 #define BBUF_EXPAND(buf,low) do{\
   UChar *tmp;\
-  do { (buf)->alloc *= 2; } while ((buf)->alloc < (unsigned int )low);\
-  tmp = (UChar* )xrealloc((buf)->p, (buf)->alloc);\
+  size_t new_alloc = ((buf)->alloc == 0) ? 1 : (size_t )(buf)->alloc;\
+  if ((size_t )(low) > ONIG_MAX_BBUF_SIZE) return(ONIGERR_MEMORY);\
+  do { new_alloc *= 2; } while (new_alloc < (size_t )(low));\
+  if (new_alloc > ONIG_MAX_BBUF_SIZE) new_alloc = ONIG_MAX_BBUF_SIZE;\
+  tmp = (UChar* )xrealloc((buf)->p, new_alloc);\
   if (IS_NULL(tmp)) return(ONIGERR_MEMORY);\
   (buf)->p = tmp;\
+  (buf)->alloc = (unsigned int )new_alloc;\
 } while (0)
 
 #define BBUF_ENSURE_SIZE(buf,size) do{\
-  unsigned int new_alloc = (buf)->alloc;\
-  while (new_alloc < (unsigned int )(size)) { new_alloc *= 2; }\
-  if ((buf)->alloc != new_alloc) {\
+  size_t new_alloc = ((buf)->alloc == 0) ? 1 : (size_t )(buf)->alloc;\
+  if ((size_t )(size) > ONIG_MAX_BBUF_SIZE) return(ONIGERR_MEMORY);\
+  while (new_alloc < (size_t )(size)) { new_alloc *= 2; }\
+  if (new_alloc > ONIG_MAX_BBUF_SIZE) new_alloc = ONIG_MAX_BBUF_SIZE;\
+  if ((buf)->alloc != (unsigned int )new_alloc) {\
     UChar *tmp;\
     tmp = (UChar* )xrealloc((buf)->p, new_alloc);\
     if (IS_NULL(tmp)) return(ONIGERR_MEMORY);\
     (buf)->p = tmp;\
-    (buf)->alloc = new_alloc;\
+    (buf)->alloc = (unsigned int )new_alloc;\
   }\
 } while (0)
 
 #define BBUF_WRITE(buf,pos,bytes,n) do{\
-  int used = (pos) + (int )(n);\
-  if ((buf)->alloc < (unsigned int )used) BBUF_EXPAND((buf),used);\
+  size_t used = (size_t )(pos) + (size_t )(n);\
+  if (used > ONIG_MAX_BBUF_SIZE) return(ONIGERR_MEMORY);\
+  if ((size_t )(buf)->alloc < used) BBUF_EXPAND((buf),used);\
   xmemcpy((buf)->p + (pos), (bytes), (n));\
-  if ((buf)->used < (unsigned int )used) (buf)->used = used;\
+  if ((size_t )(buf)->used < used) (buf)->used = (unsigned int )used;\
 } while (0)
 
 #define BBUF_WRITE1(buf,pos,byte) do{\
-  int used = (pos) + 1;\
-  if ((buf)->alloc < (unsigned int )used) BBUF_EXPAND((buf),used);\
+  size_t used = (size_t )(pos) + 1;\
+  if (used > ONIG_MAX_BBUF_SIZE) return(ONIGERR_MEMORY);\
+  if ((size_t )(buf)->alloc < used) BBUF_EXPAND((buf),used);\
   (buf)->p[(pos)] = (UChar )(byte);\
-  if ((buf)->used < (unsigned int )used) (buf)->used = used;\
+  if ((size_t )(buf)->used < used) (buf)->used = (unsigned int )used;\
 } while (0)
 
 #define BBUF_ADD(buf,bytes,n)       BBUF_WRITE((buf),(buf)->used,(bytes),(n))
@@ -520,9 +551,11 @@ typedef struct _BBuf {
 
 /* from < to */
 #define BBUF_MOVE_RIGHT(buf,from,to,n) do {\
-  if ((unsigned int )((to)+(n)) > (buf)->alloc) BBUF_EXPAND((buf),(to) + (n));\
+  size_t move_end = (size_t )(to) + (size_t )(n);\
+  if (move_end > ONIG_MAX_BBUF_SIZE) return(ONIGERR_MEMORY);\
+  if (move_end > (size_t )(buf)->alloc) BBUF_EXPAND((buf),move_end);\
   xmemmove((buf)->p + (to), (buf)->p + (from), (n));\
-  if ((unsigned int )((to)+(n)) > (buf)->used) (buf)->used = (to) + (n);\
+  if (move_end > (size_t )(buf)->used) (buf)->used = (unsigned int )move_end;\
 } while (0)
 
 /* from > to */

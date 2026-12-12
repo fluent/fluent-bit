@@ -391,7 +391,10 @@ static ssize_t parse_payload_json(struct nginx_ctx *nginx, void *ctx, uint64_t t
     struct flb_pack_state pack_state;
 
     /* Initialize packer */
-    flb_pack_state_init(&pack_state);
+    ret = flb_pack_state_init(&pack_state);
+    if (ret != 0) {
+        return -1;
+    }
 
     /* Pack JSON as msgpack */
     ret = flb_pack_json_state(payload, size,
@@ -1211,7 +1214,10 @@ static ssize_t parse_payload_json_table(struct nginx_ctx *ctx, int64_t ts,
     char *zone;
 
     /* Initialize packer */
-    flb_pack_state_init(&pack_state);
+    ret = flb_pack_state_init(&pack_state);
+    if (ret != 0) {
+        return -1;
+    }
 
     /* Pack JSON as msgpack */
     ret = flb_pack_json_state(payload, size, &pack, &out_size, &pack_state);
@@ -1634,7 +1640,10 @@ static int nginx_plus_get_version(struct flb_input_instance *ins,
     }
 
     /* Initialize packer */
-    flb_pack_state_init(&pack_state);
+    rc = flb_pack_state_init(&pack_state);
+    if (rc != 0) {
+        goto http_error;
+    }
 
     /* Pack JSON as msgpack */
     rc = flb_pack_json_state(client->resp.payload, client->resp.payload_size,

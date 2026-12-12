@@ -366,8 +366,8 @@ int cm_utils_variant_convert(struct cfl_variant *input_value,
         if (output_type == CFL_VARIANT_STRING ||
             output_type == CFL_VARIANT_BYTES) {
 
-            ret = snprintf(buf, sizeof(buf), "%.17g", input_value->data.as_double);
-            if (ret < 0 || ret >= sizeof(buf)) {
+            ret = flb_pack_double_to_text(input_value->data.as_double, buf, sizeof(buf));
+            if (ret < 0) {
                 return CFL_FALSE;
             }
             tmp = cfl_variant_create_from_string_s(buf, ret, CFL_FALSE);

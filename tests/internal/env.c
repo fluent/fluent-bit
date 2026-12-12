@@ -463,6 +463,158 @@ void test_expand_default_hyphen()
 }
 
 
+/* nested defaults: ${name:-${other}} must expand the inner variable */
+void test_expand_nested_default()
+{
+    struct flb_env *env;
+    flb_sds_t buf = NULL;
+    int ret;
+
+    env = flb_env_create();
+    if (!TEST_CHECK(env != NULL)) {
+        TEST_MSG("flb_env_create failed");
+        return;
+    }
+
+    ret = flb_env_set(env, "FLB_IT_NESTED_B", "nested-value");
+    if (!TEST_CHECK(ret >= 0)) {
+        TEST_MSG("flb_env_set failed");
+        flb_env_destroy(env);
+        return;
+    }
+
+    /* unset variable with a nested variable as default */
+    buf = flb_env_var_translate(env,
+                                "${FLB_IT_NESTED_A:-${FLB_IT_NESTED_B}}");
+    if (!TEST_CHECK(buf != NULL)) {
+        TEST_MSG("translate failed");
+        flb_env_destroy(env);
+        return;
+    }
+    if (!TEST_CHECK(strcmp(buf, "nested-value") == 0)) {
+        TEST_MSG("expected nested-value, got=%s", buf);
+    }
+    flb_sds_destroy(buf);
+
+    /* nested default carrying its own literal fallback */
+    buf = flb_env_var_translate(env,
+                                "${FLB_IT_NESTED_A:-"
+                                "${FLB_IT_NESTED_Z:-literal}}");
+    if (!TEST_CHECK(buf != NULL)) {
+        TEST_MSG("translate failed");
+        flb_env_destroy(env);
+        return;
+    }
+    if (!TEST_CHECK(strcmp(buf, "literal") == 0)) {
+        TEST_MSG("expected literal, got=%s", buf);
+    }
+    flb_sds_destroy(buf);
+
+    /* surrounding content must be preserved around the nested expansion */
+    buf = flb_env_var_translate(env,
+                                "pre-${FLB_IT_NESTED_A:-"
+                                "${FLB_IT_NESTED_B}}-post");
+    if (!TEST_CHECK(buf != NULL)) {
+        TEST_MSG("translate failed");
+        flb_env_destroy(env);
+        return;
+    }
+    if (!TEST_CHECK(strcmp(buf, "pre-nested-value-post") == 0)) {
+        TEST_MSG("expected pre-nested-value-post, got=%s", buf);
+    }
+    flb_sds_destroy(buf);
+
+    /* variable and nested default both unset: expands to empty string */
+    buf = flb_env_var_translate(env,
+                                "${FLB_IT_NESTED_A:-${FLB_IT_NESTED_Z}}");
+    if (!TEST_CHECK(buf != NULL)) {
+        TEST_MSG("translate failed");
+        flb_env_destroy(env);
+        return;
+    }
+    if (!TEST_CHECK(strlen(buf) == 0)) {
+        TEST_MSG("expected empty string, got=%s", buf);
+    }
+    flb_sds_destroy(buf);
+
+    /* a set variable takes precedence over the nested default */
+    ret = flb_env_set(env, "FLB_IT_NESTED_A", "primary");
+    if (!TEST_CHECK(ret >= 0)) {
+        TEST_MSG("flb_env_set failed");
+        flb_env_destroy(env);
+        return;
+    }
+    buf = flb_env_var_translate(env,
+                                "${FLB_IT_NESTED_A:-${FLB_IT_NESTED_B}}");
+    if (!TEST_CHECK(buf != NULL)) {
+        TEST_MSG("translate failed");
+        flb_env_destroy(env);
+        return;
+    }
+    if (!TEST_CHECK(strcmp(buf, "primary") == 0)) {
+        TEST_MSG("expected primary, got=%s", buf);
+    }
+    flb_sds_destroy(buf);
+
+    flb_env_destroy(env);
+}
+
+
+/* nesting depth of default expansion must be bounded */
+void test_expand_nested_default_depth_limit()
+{
+    struct flb_env *env;
+    flb_sds_t buf = NULL;
+    char value[1024];
+    int i;
+    int shallow = 4;
+    int excessive = 24;
+
+    env = flb_env_create();
+    if (!TEST_CHECK(env != NULL)) {
+        TEST_MSG("flb_env_create failed");
+        return;
+    }
+
+    /* a few nested levels keep expanding to the literal fallback */
+    value[0] = '\0';
+    for (i = 0; i < shallow; i++) {
+        strcat(value, "${FLB_IT_DEPTH_X:-");
+    }
+    strcat(value, "deep");
+    for (i = 0; i < shallow; i++) {
+        strcat(value, "}");
+    }
+    buf = flb_env_var_translate(env, value);
+    if (!TEST_CHECK(buf != NULL)) {
+        TEST_MSG("translate failed");
+        flb_env_destroy(env);
+        return;
+    }
+    if (!TEST_CHECK(strcmp(buf, "deep") == 0)) {
+        TEST_MSG("expected deep, got=%s", buf);
+    }
+    flb_sds_destroy(buf);
+
+    /* excessive nesting must fail instead of exhausting the stack */
+    value[0] = '\0';
+    for (i = 0; i < excessive; i++) {
+        strcat(value, "${FLB_IT_DEPTH_X:-");
+    }
+    strcat(value, "deep");
+    for (i = 0; i < excessive; i++) {
+        strcat(value, "}");
+    }
+    buf = flb_env_var_translate(env, value);
+    if (!TEST_CHECK(buf == NULL)) {
+        TEST_MSG("expected NULL for excessive nesting, got=%s", buf);
+        flb_sds_destroy(buf);
+    }
+
+    flb_env_destroy(env);
+}
+
+
 /* ${name:-} should return an empty string if name is unset or empty */
 void test_expand_empty_default()
 {
@@ -631,6 +783,8 @@ TEST_LIST = {
     { "mixed_env_vars"               , test_mixed_env_vars},
     { "file_env_var_missing"         , test_file_env_var_missing},
     { "expand_default_hyphen"        , test_expand_default_hyphen},
+    { "expand_nested_default"        , test_expand_nested_default},
+    { "expand_nested_default_depth_limit", test_expand_nested_default_depth_limit},
     { "expand_empty_default", test_expand_empty_default},
     { "expand_default_hyphen_from_os", test_expand_default_hyphen_from_os},
     { NULL, NULL }

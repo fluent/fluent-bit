@@ -9,6 +9,11 @@ import requests
 
 from server.http_server import data_storage, http_server_run
 from utils.fluent_bit_manager import fluent_bit_input_supports_config_property
+from utils.sustained_stream import (
+    SECOND_CLIENT_MESSAGE,
+    assert_sustained_stream_is_fair,
+    observe_sustained_stream,
+)
 from utils.test_service import FluentBitTestService
 
 
@@ -256,3 +261,84 @@ def test_in_tcp_tls_workers_drop_bad_handshakes_and_continue():
 
     values = sorted(record["value"] for record in records)
     assert values == list(range(valid_records))
+
+
+@pytest.mark.parametrize("stream_tls", [False, True], ids=["plain", "tls"])
+def test_in_tcp_sustained_stream_keeps_other_inputs_flowing(monkeypatch, stream_tls):
+    stream_seconds = 5
+    monkeypatch.setenv("STREAM_TLS", "on" if stream_tls else "off")
+    service = Service("in_tcp_sustained_stream.yaml")
+    second_port = service.service.allocate_port_env("SECOND_LISTENER_PORT")
+    service.start()
+
+    try:
+        # the heartbeat input is collected and flushed before the stream starts
+        service.wait_for_record_count(1, timeout=20)
+
+        observed = observe_sustained_stream(
+            data_storage["payloads"],
+            stream_port=service.flb_listener_port,
+            stream_block=(("x" * 199) + "\n").encode("utf-8") * 320,
+            stream_seconds=stream_seconds,
+            second_port=second_port,
+            second_payload=f"{SECOND_CLIENT_MESSAGE}\n".encode("utf-8"),
+            cafile=service.tls_crt_file,
+            stream_tls=stream_tls,
+        )
+    finally:
+        service.stop()
+
+    # the dummy input emits 10 records per second
+    assert_sustained_stream_is_fair(observed, stream_seconds, heartbeat_rate=10)
+
+
+def test_in_tcp_tls_record_larger_than_reads_is_ingested_without_more_data():
+    total_records = 120
+    service = Service("in_tcp_tls_small_chunk.yaml")
+    service.start()
+
+    try:
+        # a single write of 12 KB is one TLS record, the input reads it 1 KB
+        # at a time and the client sends nothing else
+        payload = "".join(
+            f"{i:03d}{'x' * 96}\n" for i in range(total_records)
+        ).encode("utf-8")
+        context = ssl.create_default_context(cafile=service.tls_crt_file)
+        with socket.create_connection(("127.0.0.1", service.flb_listener_port),
+                                      timeout=20) as raw_sock:
+            with context.wrap_socket(raw_sock, server_hostname="localhost") as tls_sock:
+                tls_sock.sendall(payload)
+                records = service.wait_for_record_count(total_records, timeout=20)
+    finally:
+        service.stop()
+
+    sequence = [int(record["log"][:3]) for record in records]
+    assert sequence == list(range(total_records))
+
+
+def test_in_tcp_single_connection_burst_keeps_record_order():
+    total_records = 30000
+    service = Service("in_tcp_parser_json.yaml")
+    service.start()
+
+    try:
+        payload = "".join(
+            f'{{"seq":{i},"pad":"{"p" * 64}"}}\n' for i in range(total_records)
+        ).encode("utf-8")
+        with socket.create_connection(("127.0.0.1", service.flb_listener_port),
+                                      timeout=30) as sock:
+            sock.sendall(payload)
+            sock.shutdown(socket.SHUT_WR)
+        service.wait_for_record_count(total_records, timeout=60)
+        payloads = [p for p in data_storage["payloads"] if isinstance(p, list)]
+    finally:
+        service.stop()
+
+    received = []
+    for chunk in payloads:
+        sequence = [record["seq"] for record in chunk]
+        # the records of a chunk keep the order they had on the connection
+        assert sequence == sorted(sequence)
+        received.extend(sequence)
+
+    assert sorted(received) == list(range(total_records))

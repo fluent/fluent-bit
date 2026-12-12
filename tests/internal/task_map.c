@@ -225,8 +225,45 @@ void test_task_route_data_preserved_across_retry()
     test_ctx_destroy(ctx);
 }
 
+/*
+ * The task event packs the flush result, the task id and the output id in
+ * 32 bits. A value that does not fit in its field must not alter the others.
+ */
+void test_task_event_packing()
+{
+    int ret;
+    int task_id;
+    int out_id;
+    uint32_t set;
+
+    ret = FLB_RETRY;
+    task_id = 0x3fff;
+    out_id = 0x3fff;
+    set = FLB_TASK_SET(ret, task_id, out_id);
+    TEST_CHECK(FLB_TASK_RET(set) == FLB_RETRY);
+    TEST_CHECK(FLB_TASK_ID(set) == 0x3fff);
+    TEST_CHECK(FLB_TASK_OUT(set) == 0x3fff);
+
+    ret = -1;
+    task_id = 1;
+    out_id = 2;
+    set = FLB_TASK_SET(ret, task_id, out_id);
+    TEST_CHECK(FLB_TASK_RET(set) == 0xf);
+    TEST_CHECK(FLB_TASK_ID(set) == 1);
+    TEST_CHECK(FLB_TASK_OUT(set) == 2);
+
+    ret = FLB_OK;
+    task_id = -1;
+    out_id = 0x4001;
+    set = FLB_TASK_SET(ret, task_id, out_id);
+    TEST_CHECK(FLB_TASK_RET(set) == FLB_OK);
+    TEST_CHECK(FLB_TASK_ID(set) == 0x3fff);
+    TEST_CHECK(FLB_TASK_OUT(set) == 1);
+}
+
 TEST_LIST = {
     { "task_map_limit" , test_task_map_limit},
+    { "task_event_packing", test_task_event_packing},
     { "task_route_data_preserved_across_retry", test_task_route_data_preserved_across_retry},
     { 0 }
 };

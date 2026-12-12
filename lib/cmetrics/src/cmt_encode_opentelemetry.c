@@ -1286,6 +1286,11 @@ static inline Opentelemetry__Proto__Common__V1__KeyValue **cfl_kvlist_to_otlp_kv
     struct cfl_kvpair                           *kvpair;
     size_t                                       index;
 
+    /* a missing list is encoded as an empty one */
+    if (kvlist == NULL) {
+        return otlp_kvpair_list_initialize(1);
+    }
+
     entry_count = cfl_kvlist_count(kvlist);
 
     result = otlp_kvpair_list_initialize(entry_count + 1);

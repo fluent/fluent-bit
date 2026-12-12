@@ -1619,6 +1619,66 @@ void flb_test_float_value()
     flb_destroy(ctx);
 }
 
+static void cb_check_float_value_shortest(void *ctx, int ffd,
+                                          int res_ret, void *res_data,
+                                          size_t res_size, void *data)
+{
+    char *p;
+    flb_sds_t out_js = res_data;
+    char *index_line = "\"noise=0.072 exact=0.30000000000000004 whole=5.0\"";
+
+    p = strstr(out_js, index_line);
+    if (!TEST_CHECK(p != NULL)) {
+        TEST_MSG("Given:%s", out_js);
+    }
+
+    flb_sds_destroy(out_js);
+}
+
+#define JSON_FLOAT_SHORTEST \
+    "[12345678, {\"noise\":0.072,\"exact\":0.30000000000000004,\"whole\":5.0}]"
+void flb_test_float_value_shortest()
+{
+    int ret;
+    size_t size = sizeof(JSON_FLOAT_SHORTEST) - 1;
+    flb_ctx_t *ctx;
+    int in_ffd;
+    int out_ffd;
+
+    ctx = flb_create();
+    flb_service_set(ctx, "flush", "1", "grace", "1",
+                    "log_level", "error",
+                    NULL);
+
+    /* Lib input mode */
+    in_ffd = flb_input(ctx, (char *) "lib", NULL);
+    flb_input_set(ctx, in_ffd, "tag", "test", NULL);
+
+    /* Loki output */
+    out_ffd = flb_output(ctx, (char *) "loki", NULL);
+    flb_output_set(ctx, out_ffd,
+                   "match", "test",
+                   "line_format", "key_value",
+                   NULL);
+
+    /* Enable test mode */
+    ret = flb_output_set_test(ctx, out_ffd, "formatter",
+                              cb_check_float_value_shortest,
+                              NULL, NULL);
+
+    /* Start */
+    ret = flb_start(ctx);
+    TEST_CHECK(ret == 0);
+
+    /* Ingest data sample */
+    ret = flb_lib_push(ctx, in_ffd, (char *) JSON_FLOAT_SHORTEST, size);
+    TEST_CHECK(ret >= 0);
+
+    sleep(2);
+    flb_stop(ctx);
+    flb_destroy(ctx);
+}
+
 static void cb_check_structured_metadata_value(void *ctx, int ffd,
                                  int res_ret, void *res_data, size_t res_size,
                                  void *data)
@@ -1823,6 +1883,7 @@ TEST_LIST = {
     {"drop_single_key_raw"    , flb_test_drop_single_key_raw },
     {"label_map_path"         , flb_test_label_map_path},
     {"float_value"            , flb_test_float_value},
+    {"float_value_shortest"   , flb_test_float_value_shortest},
     {"structured_metadata_map_single_map",
         flb_test_structured_metadata_map_single_map},
     {"structured_metadata_map_two_maps",

@@ -106,6 +106,7 @@ static int in_elasticsearch_bulk_init(struct flb_input_instance *ins,
             in_elasticsearch_bulk_prot_handle_ng,
             ctx);
     if (ret == 0) {
+        http_server_options.authorization_callback = in_elasticsearch_bulk_prot_check_headers;
         if (http_server_options.workers > 1) {
             ret = flb_input_ingress_enable(ins);
         }
@@ -203,7 +204,7 @@ static struct flb_config_map config_map[] = {
 
     {
      FLB_CONFIG_MAP_STR, "hostname", "localhost",
-     0, FLB_TRUE, offsetof(struct flb_in_elasticsearch, hostname),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_in_elasticsearch, hostname),
      "Specify hostname or FQDN. This parameter is effective for sniffering node information."
     },
 

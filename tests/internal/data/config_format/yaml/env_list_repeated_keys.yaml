@@ -1,0 +1,7 @@
+env:
+  - name: first
+    name: second
+    value: a
+    value: b
+  - other: c
+    name: third

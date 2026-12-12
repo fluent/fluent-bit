@@ -216,7 +216,7 @@ static int in_exec_collect(struct flb_input_instance *ins,
     if (ctx->parser) {
         while (fgets(ctx->buf, ctx->buf_size, cmdp) != NULL) {
             str_len = strnlen(ctx->buf, ctx->buf_size);
-            if (ctx->buf[str_len - 1] == '\n') {
+            if (str_len > 0 && ctx->buf[str_len - 1] == '\n') {
                 ctx->buf[--str_len] = '\0'; /* chomp */
             }
 
@@ -271,7 +271,7 @@ static int in_exec_collect(struct flb_input_instance *ins,
     else {
         while (fgets(ctx->buf, ctx->buf_size, cmdp) != NULL) {
             str_len = strnlen(ctx->buf, ctx->buf_size);
-            if (ctx->buf[str_len - 1] == '\n') {
+            if (str_len > 0 && ctx->buf[str_len - 1] == '\n') {
                 ctx->buf[--str_len] = '\0'; /* chomp */
             }
 

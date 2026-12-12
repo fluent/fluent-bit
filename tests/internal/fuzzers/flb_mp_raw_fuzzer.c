@@ -44,6 +44,14 @@
 /* nesting accepted by msgpack-c is 32 levels, stay below it */
 #define FUZZ_MSGPACK_MAX_DEPTH  30
 
+/*
+ * msgpack-c allocates what a map or array header announces, the walker
+ * allocates nothing. A fuzzing build can refuse a large allocation (OSS-Fuzz
+ * caps the size of a msgpack-c zone chunk), which is not a disagreement. An
+ * input under this size cannot ask for a large one.
+ */
+#define FUZZ_MSGPACK_NOMEM_SIZE 32768
+
 static void fuzz_check(int condition)
 {
     if (!condition) {
@@ -129,6 +137,12 @@ static void fuzz_walker(const unsigned char *data, size_t size)
 
     msgpack_unpacked_init(&result);
     ret_msgpack = msgpack_unpack_next(&result, (const char *) data, size, &off);
+
+    if (ret_msgpack == MSGPACK_UNPACK_NOMEM_ERROR && size >= FUZZ_MSGPACK_NOMEM_SIZE) {
+        msgpack_unpacked_destroy(&result);
+        return;
+    }
+
     fuzz_check(ret_msgpack == MSGPACK_UNPACK_SUCCESS && off == consumed);
 
     if (ret_minimal == 0) {

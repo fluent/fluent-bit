@@ -372,6 +372,72 @@ static void processor_grouped_filter_counters()
     flb_sds_destroy(regex_prop_key);
 }
 
+/*
+ * A filter running as a processor unit that fails to initialize releases its
+ * own context: the unit must not keep a reference to it and the teardown
+ * must not invoke the exit callback of the filter.
+ */
+static void processor_filter_unit_init_failure()
+{
+    int ret;
+    struct flb_processor *proc;
+    struct flb_processor_unit *pu;
+    struct flb_config *config;
+    struct flb_filter_instance *f_ins;
+    flb_sds_t mode;
+    struct cfl_variant var = {
+        .type = CFL_VARIANT_STRING,
+        .data.as_string = NULL,
+    };
+
+    flb_init_env();
+
+    mode = flb_sds_create("partial_message");
+    TEST_CHECK(mode != NULL);
+    if (mode == NULL) {
+        return;
+    }
+    var.data.as_string = mode;
+
+    config = flb_config_init();
+    TEST_CHECK(config != NULL);
+    if (config == NULL) {
+        flb_sds_destroy(mode);
+        return;
+    }
+
+    proc = flb_processor_create(config, "unit_test", NULL, 0);
+    TEST_CHECK(proc != NULL);
+    if (proc == NULL) {
+        flb_config_exit(config);
+        flb_sds_destroy(mode);
+        return;
+    }
+
+    pu = flb_processor_unit_create(proc, FLB_PROCESSOR_LOGS, "multiline");
+    TEST_CHECK(pu != NULL);
+    if (pu == NULL) {
+        flb_processor_destroy(proc);
+        flb_config_exit(config);
+        flb_sds_destroy(mode);
+        return;
+    }
+
+    /* 'partial_message' mode requires 'multiline.key_content', not set here */
+    ret = flb_processor_unit_set_property(pu, "mode", &var);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_processor_init(proc);
+    TEST_CHECK(ret == -1);
+
+    f_ins = pu->ctx;
+    TEST_CHECK(f_ins->context == NULL);
+
+    flb_processor_destroy(proc);
+    flb_config_exit(config);
+    flb_sds_destroy(mode);
+}
+
 static void processor_private_inputs_use_main_loop()
 {
     int ret;
@@ -2086,6 +2152,7 @@ TEST_LIST = {
     { "processor_private_inputs_use_main_loop", processor_private_inputs_use_main_loop },
     { "processor", processor },
     { "processor_grouped_filter_counters", processor_grouped_filter_counters },
+    { "processor_filter_unit_init_failure", processor_filter_unit_init_failure },
     { "processor_metrics_counters", processor_metrics_counters },
     { "processor_log_windows_match_single_chunk", processor_log_windows_match_single_chunk },
     { "processor_log_windows_drop_all", processor_log_windows_drop_all },

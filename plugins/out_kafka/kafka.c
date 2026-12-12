@@ -1559,32 +1559,32 @@ static struct flb_config_map config_map[] = {
    },
    {
     FLB_CONFIG_MAP_STR, "schema_registry_http_user", (char *)NULL,
-    0, FLB_TRUE, offsetof(struct flb_out_kafka, schema_registry_http_user),
+    FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_out_kafka, schema_registry_http_user),
     "Set the Confluent Schema Registry HTTP basic authentication user."
    },
    {
     FLB_CONFIG_MAP_STR, "schema.registry.http.user", (char *)NULL,
-    0, FLB_TRUE, offsetof(struct flb_out_kafka, schema_registry_http_user),
+    FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_out_kafka, schema_registry_http_user),
     "Set the Confluent Schema Registry HTTP basic authentication user."
    },
    {
     FLB_CONFIG_MAP_STR, "schema_registry_http_passwd", (char *)NULL,
-    0, FLB_TRUE, offsetof(struct flb_out_kafka, schema_registry_http_passwd),
+    FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_out_kafka, schema_registry_http_passwd),
     "Set the Confluent Schema Registry HTTP basic authentication password."
    },
    {
     FLB_CONFIG_MAP_STR, "schema.registry.http.password", (char *)NULL,
-    0, FLB_TRUE, offsetof(struct flb_out_kafka, schema_registry_http_passwd),
+    FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_out_kafka, schema_registry_http_passwd),
     "Set the Confluent Schema Registry HTTP basic authentication password."
    },
    {
     FLB_CONFIG_MAP_STR, "schema_registry_bearer_token", (char *)NULL,
-    0, FLB_TRUE, offsetof(struct flb_out_kafka, schema_registry_bearer_token),
+    FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_out_kafka, schema_registry_bearer_token),
     "Set the Confluent Schema Registry bearer token."
    },
    {
     FLB_CONFIG_MAP_STR, "schema.registry.bearer.token", (char *)NULL,
-    0, FLB_TRUE, offsetof(struct flb_out_kafka, schema_registry_bearer_token),
+    FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_out_kafka, schema_registry_bearer_token),
     "Set the Confluent Schema Registry bearer token."
    },
    {
@@ -1620,8 +1620,7 @@ static struct flb_config_map config_map[] = {
    },
    {
     FLB_CONFIG_MAP_STR_PREFIX, "rdkafka.", NULL,
-    //FLB_CONFIG_MAP_MULT, FLB_TRUE, offsetof(struct flb_out_kafka, rdkafka_opts),
-    0,  FLB_FALSE, 0,
+    FLB_CONFIG_MAP_SENSITIVE, FLB_FALSE, 0,
     "Set the kafka group_id."
    },
    {

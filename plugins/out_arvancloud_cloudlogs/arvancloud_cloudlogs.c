@@ -450,7 +450,7 @@ static int cb_arvancloud_exit(void *data, struct flb_config *config)
 static struct flb_config_map config_map[] = {
     {
         FLB_CONFIG_MAP_STR, "apikey", NULL,
-        0, FLB_TRUE, offsetof(struct flb_out_arvancloud_cloudlogs, api_key),
+        FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_out_arvancloud_cloudlogs, api_key),
         "API key for authorization (will be sent as 'apikey <value>')"
     },
     {

@@ -2921,7 +2921,7 @@ def build_direct_cfl_sentinel_payload(keep="yes"):
 
 def direct_cfl_service(tmp_path, direct, processors, *, body_key=None, workers=1,
                        logs_max_size=None, threaded=False, conditional_routes=False,
-                       protobuf_decode_max_size=None):
+                       protobuf_decode_max_size=None, grpc_max_frames=None):
     name = f"direct-cfl-{'on' if direct else 'off'}.yaml"
     if not direct:
         processors = [MSGPACK_REFERENCE_FILTER] + (processors or [])
@@ -2930,6 +2930,8 @@ def direct_cfl_service(tmp_path, direct, processors, *, body_key=None, workers=1
         options.append(f"logs_body_key: {body_key}")
     if logs_max_size:
         options.append(f"logs_max_size: {logs_max_size}")
+    if grpc_max_frames is not None:
+        options.append(f"grpc_max_frames: {json.dumps(grpc_max_frames)}")
     if protobuf_decode_max_size is not None:
         options.append(f"protobuf_decode_max_size: {protobuf_decode_max_size}")
     if threaded:
@@ -3547,6 +3549,40 @@ def test_in_opentelemetry_protobuf_decode_budget(signal_type, transport, shape):
             compressed = transport == "grpc-gzip"
             assert send_grpc_limit_frames(service, [(payload, compressed)], signal_type) == 8
             assert send_grpc_limit_frames(service, [(small, compressed)], signal_type) == 0
+    finally:
+        service.stop()
+
+
+@pytest.mark.parametrize("limit", [None, 2, 1025])
+def test_in_opentelemetry_grpc_frame_count_limit(tmp_path, limit):
+    service = direct_cfl_service(tmp_path, True, None, grpc_max_frames=limit)
+    expected_count = 1024 if limit is None else limit
+    export = ExportLogsServiceRequest()
+    record = export.resource_logs.add().scope_logs.add().log_records.add()
+    record.body.string_value = "frame count boundary"
+    payload = export.SerializeToString()
+    frames = [(payload, True)] + [(payload, False)] * (expected_count - 1)
+    try:
+        service.start()
+        assert send_grpc_limit_frames(service, frames + [(payload, False)]) == 8
+        assert send_grpc_limit_frames(service, frames) == 0
+        service.service.wait_for_condition(
+            lambda: len(received_grpc_log_records()) >= expected_count,
+            timeout=30, description="records from the accepted request",
+        )
+    finally:
+        service.stop()
+    assert len(received_grpc_log_records()) == expected_count
+
+
+@pytest.mark.parametrize("limit", [pytest.param("", id="empty"), "0", "-1", "2frames", "4294967297"])
+def test_in_opentelemetry_grpc_frame_count_limit_invalid(tmp_path, limit):
+    service = direct_cfl_service(tmp_path, True, None, grpc_max_frames=limit)
+    try:
+        with pytest.raises(FluentBitStartupError):
+            service.start()
+        with open(service.service.flb.log_file, encoding="utf-8") as log:
+            assert "grpc_max_frames must be a positive integer" in log.read()
     finally:
         service.stop()
 

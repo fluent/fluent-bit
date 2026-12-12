@@ -955,6 +955,15 @@ int flb_config_set_property(struct flb_config *config,
             else {
                 ret = 0;
                 tmp = flb_env_var_translate(config->env, v);
+                if (tmp == NULL) {
+                    /*
+                     * Translation can fail, e.g. on excessive nested
+                     * default expansion: report a configuration error
+                     * instead of dereferencing NULL below.
+                     */
+                    flb_error("[config] could not translate value of '%s'", k);
+                    return -1;
+                }
                 switch(service_configs[i].type) {
                 case FLB_CONF_TYPE_INT:
                     i_val  = (int*)((char*)config + service_configs[i].offset);
@@ -1450,6 +1459,9 @@ static int configure_plugins_type(struct flb_config *config, struct flb_cf *cf, 
                     for (i = 0; i < kv->val->data.as_array->entry_count; i++) {
                         val = kv->val->data.as_array->entries[i];
                         ret = flb_custom_set_property(ins, kv->key, val->data.as_string);
+                        if (ret == -1) {
+                            break;
+                        }
                     }
                 }
             }
@@ -1460,6 +1472,9 @@ static int configure_plugins_type(struct flb_config *config, struct flb_cf *cf, 
                     for (i = 0; i < kv->val->data.as_array->entry_count; i++) {
                         val = kv->val->data.as_array->entries[i];
                         ret = flb_input_set_property(ins, kv->key, val->data.as_string);
+                        if (ret == -1) {
+                            break;
+                        }
                     }
                 } else if (kv->val->type == CFL_VARIANT_KVLIST) {
                     /* nested map blocks: only 'telemetry' is recognized */
@@ -1475,6 +1490,9 @@ static int configure_plugins_type(struct flb_config *config, struct flb_cf *cf, 
                     for (i = 0; i < kv->val->data.as_array->entry_count; i++) {
                         val = kv->val->data.as_array->entries[i];
                         ret = flb_filter_set_property(ins, kv->key, val->data.as_string);
+                        if (ret == -1) {
+                            break;
+                        }
                     }
                 }
             }
@@ -1485,6 +1503,9 @@ static int configure_plugins_type(struct flb_config *config, struct flb_cf *cf, 
                     for (i = 0; i < kv->val->data.as_array->entry_count; i++) {
                         val = kv->val->data.as_array->entries[i];
                         ret = flb_output_set_property(ins, kv->key, val->data.as_string);
+                        if (ret == -1) {
+                            break;
+                        }
                     }
                 }
             }

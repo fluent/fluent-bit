@@ -319,6 +319,7 @@ typedef struct {
   int has_recursion;
 #endif
   unsigned int parse_depth;
+  unsigned int max_parse_depth;  /* deepest level below the current node */
   int warnings_flag;
 #ifdef RUBY
   const char* sourcefile;

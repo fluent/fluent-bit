@@ -213,6 +213,7 @@ enum state {
 /* parser state allocation flags */
 #define HAS_KEY     (1 << 0)
 #define HAS_KEYVALS (1 << 1)
+#define HAS_VALUES  (1 << 2)
 
 struct parser_state {
     /* tokens state */
@@ -260,9 +261,7 @@ static struct parser_state *state_push_variant(struct local_ctx *,
 static struct parser_state *state_push_withvals(struct local_ctx *,
                                                 struct parser_state *,
                                                 enum state);
-static struct parser_state *state_push_witharr(struct local_ctx *,
-                                               struct parser_state *,
-                                               enum state);
+static struct parser_state *state_push_list(struct local_ctx *);
 static struct parser_state *state_push_section(struct local_ctx *, enum state,
                                                enum section);
 static struct parser_state *state_push_key(struct local_ctx *, enum state,
@@ -538,8 +537,10 @@ static int read_glob(struct flb_cf *conf, struct local_ctx *ctx,
                      struct parser_state *state, const char *path)
 {
     int ret = -1;
+    int relative = FLB_FALSE;
     glob_t glb;
     char tmp[PATH_MAX+1];
+    char pattern[PATH_MAX];
 
     const char *glb_path;
     size_t idx;
@@ -552,10 +553,19 @@ static int read_glob(struct flb_cf *conf, struct local_ctx *ctx,
             return -1;
         }
         glb_path = tmp;
+        relative = FLB_TRUE;
     }
     else {
         glb_path = path;
     }
+
+    /* Bound the work that the pattern can request from glob(3) */
+    ret = flb_cf_include_pattern_normalize(glb_path, pattern, sizeof(pattern));
+    if (ret != 0) {
+        return -1;
+    }
+    glb_path = pattern;
+    ret = -1;
 
     memset(&glb, 0, sizeof(glb));
     ret_glb = glob(glb_path, GLOB_NOSORT, glob_directory_error, &glb);
@@ -576,7 +586,7 @@ static int read_glob(struct flb_cf *conf, struct local_ctx *ctx,
         }
         globfree(&glb);
         /* Preserve optional relative globs, but never hide allocation/I/O errors. */
-        if (ret_glb == GLOB_NOMATCH && glb_path == tmp) {
+        if (ret_glb == GLOB_NOMATCH && relative == FLB_TRUE) {
             return 0;
         }
         return -1;
@@ -625,6 +635,11 @@ static int read_glob(struct flb_cf *conf, struct local_ctx *ctx,
     struct stat st;
     HANDLE hnd;
     WIN32_FIND_DATA data;
+
+    /* Bound the number of directory levels that the pattern can expand */
+    if (flb_cf_include_pattern_normalize(path, NULL, 0) != 0) {
+        return -1;
+    }
 
     if (state->file->path && path[0] != '/' && path[0] != '\\' &&
         !(path[0] != '\0' && path[1] == ':')) {
@@ -953,6 +968,38 @@ static enum status state_copy_into_properties(struct parser_state *state, struct
     return YAML_SUCCESS;
 }
 
+static void env_var_destroy(struct flb_cf_env_var *env_var)
+{
+    if (env_var->name) {
+        flb_sds_destroy(env_var->name);
+    }
+    if (env_var->value) {
+        flb_sds_destroy(env_var->value);
+    }
+    if (env_var->uri) {
+        flb_sds_destroy(env_var->uri);
+    }
+    flb_free(env_var);
+}
+
+/* Set a property of an env list entry, a repeated key replaces the value */
+static int env_var_set(flb_sds_t *property, const char *value)
+{
+    flb_sds_t tmp;
+
+    tmp = flb_sds_create(value);
+    if (tmp == NULL) {
+        return -1;
+    }
+
+    if (*property != NULL) {
+        flb_sds_destroy(*property);
+    }
+    *property = tmp;
+
+    return 0;
+}
+
 static int consume_event(struct flb_cf *conf, struct local_ctx *ctx,
                          yaml_event_t *event)
 {
@@ -1052,17 +1099,11 @@ static int consume_event(struct flb_cf *conf, struct local_ctx *ctx,
                 mk_list_add(&state->env_var->_head, &conf->env);
             }
             else if (state->env_var) {
-                if (state->env_var->name) {
-                    flb_sds_destroy(state->env_var->name);
-                }
-                if (state->env_var->value) {
-                    flb_sds_destroy(state->env_var->value);
-                }
-                if (state->env_var->uri) {
-                    flb_sds_destroy(state->env_var->uri);
-                }
-                flb_free(state->env_var);
+                env_var_destroy(state->env_var);
             }
+            /* The entry is owned by the configuration or released by now */
+            state->env_var = NULL;
+
             state = state_pop(ctx);
             if (state == NULL) {
                 flb_error("no state left");
@@ -1078,23 +1119,32 @@ static int consume_event(struct flb_cf *conf, struct local_ctx *ctx,
     case STATE_ENV_LIST_VAL:
         if (event->type == YAML_SCALAR_EVENT) {
             value = (char *) event->data.scalar.value;
+            ret = 0;
+
             if (strcasecmp(state->key, "name") == 0) {
-                state->env_var->name = flb_sds_create(value);
+                ret = env_var_set(&state->env_var->name, value);
             }
             else if (strcasecmp(state->key, "value") == 0) {
-                state->env_var->value = flb_sds_create(value);
+                ret = env_var_set(&state->env_var->value, value);
             }
             else if (strcasecmp(state->key, "uri") == 0) {
-                state->env_var->uri = flb_sds_create(value);
+                ret = env_var_set(&state->env_var->uri, value);
             }
             else if (strcasecmp(state->key, "refresh_interval") == 0) {
                 state->env_var->refresh_interval = flb_utils_time_to_seconds(value);
             }
             else {
                 if (!state->env_var->name) {
-                    state->env_var->name = flb_sds_create(state->key);
-                    state->env_var->value = flb_sds_create(value);
+                    ret = env_var_set(&state->env_var->name, state->key);
+                    if (ret == 0) {
+                        ret = env_var_set(&state->env_var->value, value);
+                    }
                 }
+            }
+
+            if (ret != 0) {
+                flb_error("unable to allocate env var property");
+                return YAML_FAILURE;
             }
 
             state = state_pop(ctx);
@@ -1545,6 +1595,12 @@ static int consume_event(struct flb_cf *conf, struct local_ctx *ctx,
             break;
 
         case YAML_SCALAR_EVENT:
+            /* The section exists only once the list of paths has started */
+            if (state->cf_section == NULL) {
+                yaml_error_event(ctx, state, event);
+                return YAML_FAILURE;
+            }
+
             /* Store the path as an entry in the plugins section */
             value = (char *) event->data.scalar.value;
 
@@ -2226,7 +2282,7 @@ static int consume_event(struct flb_cf *conf, struct local_ctx *ctx,
                 return YAML_FAILURE;
             }
 
-            state = state_push_witharr(ctx, state, STATE_PLUGIN_VAL_LIST);
+            state = state_push_list(ctx);
 
             if (state == NULL) {
                 flb_error("unable to allocate state");
@@ -2326,7 +2382,7 @@ static int consume_event(struct flb_cf *conf, struct local_ctx *ctx,
                 state = state_push_variant(ctx, state, 0);
             }
             else {
-                state = state_push_witharr(ctx, state, STATE_PLUGIN_VAL_LIST);
+                state = state_push_list(ctx);
             }
 
             if (state == NULL) {
@@ -2481,6 +2537,10 @@ static int consume_event(struct flb_cf *conf, struct local_ctx *ctx,
                 return YAML_FAILURE;
             }
 
+            /* The key/value list now owns the array. */
+            state->allocation_flags &= ~HAS_VALUES;
+            state->values = NULL;
+
             state = state_pop(ctx);
 
             if (state == NULL) {
@@ -2519,6 +2579,10 @@ static int consume_event(struct flb_cf *conf, struct local_ctx *ctx,
             if (state->variant->type == CFL_VARIANT_KVLIST && state->variant_kvlist_key == NULL) {
                 /* save the key for later */
                 state->variant_kvlist_key = cfl_sds_create((const char *)event->data.scalar.value);
+                if (state->variant_kvlist_key == NULL) {
+                    flb_error("unable to allocate variant key");
+                    return YAML_FAILURE;
+                }
                 break;
             }
 
@@ -3051,22 +3115,25 @@ static struct parser_state *state_push_withvals(struct local_ctx *ctx,
     return state;
 }
 
-static struct parser_state *state_push_witharr(struct local_ctx *ctx,
-                                               struct parser_state *parent,
-                                               enum state state_num)
+static struct parser_state *state_push_list(struct local_ctx *ctx)
 {
+    struct cfl_array *values;
     struct parser_state *state;
 
-    parent->values = cfl_array_create(4);
-
-    if (parent->values == NULL) {
-        flb_error("parent has no values");
+    values = cfl_array_create(4);
+    if (values == NULL) {
         return NULL;
     }
 
-    cfl_array_resizable(parent->values, CFL_TRUE);
+    state = state_push(ctx, STATE_PLUGIN_VAL_LIST);
+    if (state == NULL) {
+        cfl_array_destroy(values);
+        return NULL;
+    }
 
-    state = state_push(ctx, state_num);
+    cfl_array_resizable(values, CFL_TRUE);
+    state->values = values;
+    state->allocation_flags |= HAS_VALUES;
 
     return state;
 }
@@ -3125,6 +3192,10 @@ static struct parser_state *state_pop_with_cleanup(struct local_ctx *ctx, int de
         cfl_kvlist_destroy(last->keyvals);
     }
 
+    if (last->allocation_flags & HAS_VALUES) {
+        cfl_array_destroy(last->values);
+    }
+
     if (destroy_variants == FLB_TRUE) {
         /* Teardown associated variant stuffs */
         if (last->variant_kvlist_key != NULL) {
@@ -3134,6 +3205,14 @@ static struct parser_state *state_pop_with_cleanup(struct local_ctx *ctx, int de
         if (last->variant != NULL) {
             cfl_variant_destroy(last->variant);
         }
+    }
+
+    /*
+     * An env list entry belongs to the state of its mapping until the mapping
+     * ends. If that state still has it, parsing stopped inside the entry.
+     */
+    if (last->state == STATE_ENV_LIST_KEY && last->env_var != NULL) {
+        env_var_destroy(last->env_var);
     }
 
     state_destroy(last);

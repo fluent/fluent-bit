@@ -5,6 +5,27 @@
 #include "flb_tests_runtime.h"
 #include <sys/stat.h>
 #include <sys/types.h>
+/*
+ * The template key type test ingests its record through in_forward on a unix
+ * socket. FLB_RT_OUT_FILE_IN_FORWARD is set by the build when that plugin
+ * is enabled.
+ */
+#if defined(FLB_HAVE_UNIX_SOCKET) && defined(FLB_RT_OUT_FILE_IN_FORWARD)
+#define FLB_RT_OUT_FILE_FORWARD_TESTS
+#endif
+
+#ifdef FLB_RT_OUT_FILE_FORWARD_TESTS
+#include <fluent-bit/flb_time.h>
+#include <fluent-bit/flb_socket.h>
+#include <msgpack.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#endif
+
+/* MSVC does not provide the POSIX S_ISDIR() macro */
+#ifndef S_ISDIR
+#define S_ISDIR(mode) (((mode) & S_IFMT) == S_IFDIR)
+#endif
 
 /* Test data */
 #include "data/common/json_invalid.h" /* JSON_INVALID */
@@ -25,8 +46,12 @@ void flb_test_file_delim_csv(void);
 void flb_test_file_delim_ltsv(void);
 void flb_test_file_label_delim(void);
 void flb_test_file_template(void);
+#ifdef FLB_RT_OUT_FILE_FORWARD_TESTS
+void flb_test_file_template_key_types(void);
+#endif
 void flb_test_file_mkdir(void);
 void flb_test_file_mkdir_hardened(void);
+void flb_test_file_mkdir_nested(void);
 void flb_test_file_literal_percent(void);
 void flb_test_file_dynamic_path_file(void);
 void flb_test_file_dynamic_path_file_hardened(void);
@@ -52,6 +77,7 @@ TEST_LIST = {
     {"path_file",       flb_test_file_path_file},
     {"mkdir",           flb_test_file_mkdir},
     {"mkdir_hardened", flb_test_file_mkdir_hardened},
+    {"mkdir_nested",    flb_test_file_mkdir_nested},
     {"literal_percent", flb_test_file_literal_percent},
     {"dynamic_path_file", flb_test_file_dynamic_path_file},
     {"dynamic_path_file_hardened", flb_test_file_dynamic_path_file_hardened},
@@ -68,6 +94,9 @@ TEST_LIST = {
     {"dynamic_limit_fallback", flb_test_file_dynamic_limit_fallback},
     {"tag_limit_fallback", flb_test_file_tag_limit_fallback},
     {"template",        flb_test_file_template},
+#ifdef FLB_RT_OUT_FILE_FORWARD_TESTS
+    {"template_key_types", flb_test_file_template_key_types},
+#endif
     {"delimiter_ltsv",  flb_test_file_delim_ltsv},
     {"delimiter_csv",   flb_test_file_delim_csv},
     {"label_delimiter", flb_test_file_label_delim},
@@ -1468,6 +1497,142 @@ void flb_test_file_template(void)
     }
 }
 
+#ifdef FLB_RT_OUT_FILE_FORWARD_TESTS
+#define TEST_TEMPLATE_SOCKET "flb_test_file_template.sock"
+
+static void pack_str(msgpack_packer *pck, const char *str)
+{
+    size_t len = strlen(str);
+
+    msgpack_pack_str(pck, len);
+    msgpack_pack_str_body(pck, str, len);
+}
+
+/*
+ * A record map is not restricted to string keys. Use the Forward protocol to
+ * ingest a map that mixes integer, float, boolean, nil, array and map keys
+ * with a binary and a string one, and check the template only resolves the
+ * placeholders that match a string or binary key: '{key3}' has no such key
+ * and must be left as is.
+ */
+void flb_test_file_template_key_types(void)
+{
+    int ret;
+    int bytes;
+    ssize_t sent;
+    char output[256] = {0};
+    char *expect = "1448403340.000000 KEY1=val1 KEY2=val2 KEY3={key3}";
+    flb_ctx_t *ctx;
+    int in_ffd;
+    int out_ffd;
+    FILE *fp;
+    flb_sockfd_t fd;
+    struct sockaddr_un sun;
+    msgpack_sbuffer sbuf;
+    msgpack_packer pck;
+
+    remove(TEST_LOGFILE);
+    unlink(TEST_TEMPLATE_SOCKET);
+
+    /* [tag, time, record] */
+    msgpack_sbuffer_init(&sbuf);
+    msgpack_packer_init(&pck, &sbuf, msgpack_sbuffer_write);
+
+    msgpack_pack_array(&pck, 3);
+    pack_str(&pck, "test");
+    msgpack_pack_uint32(&pck, 1448403340);
+    msgpack_pack_map(&pck, 9);
+
+    pack_str(&pck, "other");
+    pack_str(&pck, "key3");
+
+    msgpack_pack_int(&pck, 4);
+    pack_str(&pck, "int4");
+
+    msgpack_pack_double(&pck, 0.0);
+    pack_str(&pck, "float");
+
+    msgpack_pack_false(&pck);
+    pack_str(&pck, "bool");
+
+    msgpack_pack_nil(&pck);
+    pack_str(&pck, "nil");
+
+    msgpack_pack_array(&pck, 0);
+    pack_str(&pck, "array");
+
+    msgpack_pack_map(&pck, 0);
+    pack_str(&pck, "map");
+
+    msgpack_pack_bin(&pck, 4);
+    msgpack_pack_bin_body(&pck, "key1", 4);
+    pack_str(&pck, "val1");
+
+    pack_str(&pck, "key2");
+    pack_str(&pck, "val2");
+
+    ctx = flb_create();
+    flb_service_set(ctx, "Flush", "0.5", "Grace", "1", "Log_Level", "error", NULL);
+
+    in_ffd = flb_input(ctx, (char *) "forward", NULL);
+    TEST_CHECK(in_ffd >= 0);
+    flb_input_set(ctx, in_ffd, "unix_path", TEST_TEMPLATE_SOCKET, NULL);
+
+    out_ffd = flb_output(ctx, (char *) "file", NULL);
+    TEST_CHECK(out_ffd >= 0);
+    flb_output_set(ctx, out_ffd, "match", "test", NULL);
+    flb_output_set(ctx, out_ffd, "file", TEST_LOGFILE, NULL);
+    flb_output_set(ctx, out_ffd, "format", "template", NULL);
+    flb_output_set(ctx, out_ffd, "template",
+                   "{time} KEY1={key1} KEY2={key2} KEY3={key3}", NULL);
+
+    ret = flb_start(ctx);
+    TEST_CHECK(ret == 0);
+
+    /* wait for the listener socket */
+    flb_time_msleep(200);
+
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    TEST_CHECK(fd >= 0);
+
+    memset(&sun, 0, sizeof(sun));
+    sun.sun_family = AF_UNIX;
+    strncpy(sun.sun_path, TEST_TEMPLATE_SOCKET, sizeof(sun.sun_path) - 1);
+
+    ret = connect(fd, (const struct sockaddr *) &sun, sizeof(sun));
+    TEST_CHECK(ret == 0);
+
+    sent = send(fd, sbuf.data, sbuf.size, 0);
+    TEST_CHECK(sent == sbuf.size);
+    msgpack_sbuffer_destroy(&sbuf);
+
+    ret = wait_for_file(TEST_LOGFILE, 1, TEST_TIMEOUT);
+    TEST_CHECK(ret == 0);
+
+    flb_socket_close(fd);
+    flb_stop(ctx);
+    flb_destroy(ctx);
+    unlink(TEST_TEMPLATE_SOCKET);
+
+    fp = fopen(TEST_LOGFILE, "r");
+    TEST_CHECK(fp != NULL);
+    if (fp != NULL) {
+        bytes = fread(&output[0], sizeof(output) - 1, 1, fp);
+        if (!TEST_CHECK(bytes > 0 || feof(fp))) {
+            TEST_MSG("fread error bytes=%d", bytes);
+        }
+        if (!TEST_CHECK(strncmp(expect, &output[0], strlen(expect)) == 0)) {
+            TEST_MSG("format error\n");
+            TEST_MSG("expect: %s\n", expect);
+            TEST_MSG("got   : %s", output);
+        }
+
+        fclose(fp);
+        remove(TEST_LOGFILE);
+    }
+}
+#endif /* FLB_RT_OUT_FILE_FORWARD_TESTS */
+
 static void test_file_mkdir_policy(const char *follow_symlinks)
 {
     int i;
@@ -1545,6 +1710,69 @@ void flb_test_file_mkdir(void)
 void flb_test_file_mkdir_hardened(void)
 {
     test_file_mkdir_policy("false");
+}
+
+/* Several missing levels, one existing parent and a trailing separator */
+void flb_test_file_mkdir_nested(void)
+{
+    int ret;
+    int in_ffd;
+    int out_ffd;
+    flb_ctx_t *ctx;
+    FILE *fp;
+    struct stat st;
+    char *record = "[1700000000, {\"name\":\"nested\"}]";
+    char *base = TEST_LOGPATH "/nested";
+    char *level1 = TEST_LOGPATH "/nested/a";
+    char *level2 = TEST_LOGPATH "/nested/a/b";
+    char *level3 = TEST_LOGPATH "/nested/a/b/c";
+    char *file = TEST_LOGPATH "/nested/a/b/c/test";
+
+    remove(file);
+    flb_test_rmdir(level3);
+    flb_test_rmdir(level2);
+    flb_test_rmdir(level1);
+    flb_test_rmdir(base);
+    flb_test_rmdir(TEST_LOGPATH);
+
+    ctx = flb_create();
+    flb_service_set(ctx, "Flush", "0.1", "Grace", "1", "Log_Level", "error", NULL);
+
+    in_ffd = flb_input(ctx, (char *) "lib", NULL);
+    TEST_CHECK(in_ffd >= 0);
+    flb_input_set(ctx, in_ffd, "tag", "test", NULL);
+
+    out_ffd = flb_output(ctx, (char *) "file", NULL);
+    TEST_CHECK(out_ffd >= 0);
+    flb_output_set(ctx, out_ffd, "match", "test", "mkdir", "true",
+                   "path", TEST_LOGPATH "/nested/a/b/c/", NULL);
+
+    ret = flb_start(ctx);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_lib_push(ctx, in_ffd, record, strlen(record));
+    TEST_CHECK(ret == strlen(record));
+
+    ret = wait_for_file(file, 1, TEST_TIMEOUT);
+    TEST_CHECK(ret == 0);
+
+    flb_stop(ctx);
+    flb_destroy(ctx);
+
+    TEST_CHECK(stat(level3, &st) == 0 && S_ISDIR(st.st_mode));
+
+    fp = fopen(file, "r");
+    TEST_CHECK(fp != NULL);
+    if (fp != NULL) {
+        fclose(fp);
+    }
+
+    remove(file);
+    flb_test_rmdir(level3);
+    flb_test_rmdir(level2);
+    flb_test_rmdir(level1);
+    flb_test_rmdir(base);
+    flb_test_rmdir(TEST_LOGPATH);
 }
 
 void flb_test_file_tag_escape(void)

@@ -231,19 +231,19 @@ static struct flb_config_map config_map[] = {
 
     {
      FLB_CONFIG_MAP_STR, "http_user", NULL,
-     0, FLB_TRUE, offsetof(struct prom_scrape, http_user),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct prom_scrape, http_user),
      "Set HTTP auth user"
     },
 
     {
      FLB_CONFIG_MAP_STR, "http_passwd", "",
-     0, FLB_TRUE, offsetof(struct prom_scrape, http_passwd),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct prom_scrape, http_passwd),
      "Set HTTP auth password"
     },
 
     {
      FLB_CONFIG_MAP_STR, "bearer_token", NULL,
-     0, FLB_TRUE, offsetof(struct prom_scrape, bearer_token),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct prom_scrape, bearer_token),
      "Set bearer token auth"
     },
 

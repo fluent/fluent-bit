@@ -629,7 +629,7 @@ static int cb_logdna_exit(void *data, struct flb_config *config)
 static struct flb_config_map config_map[] = {
     {
      FLB_CONFIG_MAP_STR, "logdna_host", FLB_LOGDNA_HOST,
-     0, FLB_TRUE, offsetof(struct flb_logdna, logdna_host),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_logdna, logdna_host),
      "LogDNA Host address"
     },
 
@@ -647,13 +647,13 @@ static struct flb_config_map config_map[] = {
 
     {
      FLB_CONFIG_MAP_STR, "api_key", NULL,
-     0, FLB_TRUE, offsetof(struct flb_logdna, api_key),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_logdna, api_key),
      "Logdna API key"
     },
 
     {
      FLB_CONFIG_MAP_STR, "hostname", NULL,
-     0, FLB_TRUE, offsetof(struct flb_logdna, hostname),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_logdna, hostname),
      "Local Server or device host name"
     },
 

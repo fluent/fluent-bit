@@ -483,6 +483,8 @@ static struct cmt_metric *get_otlp_sample(struct cmt_map *map, int count, char *
 
 static int object_to_sds(msgpack_object *obj, flb_sds_t *out)
 {
+    int len;
+    char tmp[64];
     flb_sds_t value;
 
     value = NULL;
@@ -512,9 +514,9 @@ static int object_to_sds(msgpack_object *obj, flb_sds_t *out)
     }
     else if (obj->type == MSGPACK_OBJECT_FLOAT32 ||
              obj->type == MSGPACK_OBJECT_FLOAT64) {
-        value = flb_sds_create_size(64);
-        if (value != NULL) {
-            flb_sds_printf(&value, "%.17g", obj->via.f64);
+        len = flb_pack_double_to_text(obj->via.f64, tmp, sizeof(tmp));
+        if (len >= 0) {
+            value = flb_sds_create_len(tmp, len);
         }
     }
     else if (obj->type == MSGPACK_OBJECT_NIL) {
@@ -674,13 +676,16 @@ static int check_label_layout(int expected_count,
     int       *used_indexes;
     flb_sds_t *ordered_values;
 
+    /* The point keys are consumed on every return path */
     if (expected_count != point_label_count) {
+        destroy_label_arrays(point_label_count, point_keys, NULL);
         return -1;
     }
 
     used_indexes = flb_calloc(point_label_count, sizeof(int));
     if (used_indexes == NULL) {
         flb_errno();
+        destroy_label_arrays(point_label_count, point_keys, NULL);
         return -1;
     }
 
@@ -688,6 +693,7 @@ static int check_label_layout(int expected_count,
     if (ordered_values == NULL) {
         flb_errno();
         flb_free(used_indexes);
+        destroy_label_arrays(point_label_count, point_keys, NULL);
         return -1;
     }
 
@@ -708,7 +714,8 @@ static int check_label_layout(int expected_count,
         }
 
         if (point_index >= point_label_count) {
-            flb_free(ordered_values);
+            /* release the values already moved out of the point array */
+            destroy_label_arrays(point_label_count, point_keys, ordered_values);
             flb_free(used_indexes);
             return -1;
         }

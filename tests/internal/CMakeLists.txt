@@ -42,6 +42,7 @@ set(UNIT_TESTS_FILES
   typecast.c
   base64.c
   bucket_queue.c
+  downstream.c
   downstream_worker.c
   flb_event_loop.c
   ring_buffer.c
@@ -75,6 +76,7 @@ set(UNIT_TESTS_FILES
   output_thread.c
   output_throttle.c
   search_bulk.c
+  upstream_node.c
 )
 
 if(FLB_OUT_AZURE_BLOB)
@@ -199,6 +201,9 @@ if(FLB_AWS)
       aws_credentials_process.c
       )
   endif()
+  if(FLB_HAVE_AWS_MSK_IAM)
+    list(APPEND UNIT_TESTS_FILES aws_credentials_msk_iam.c)
+  endif()
 endif()
 
 if(FLB_AWS_ERROR_REPORTER)
@@ -269,6 +274,10 @@ endmacro()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
   list(APPEND UNIT_TESTS_FILES input_ingest_alloc.c)
+endif()
+
+if(FLB_AWS AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  list(APPEND UNIT_TESTS_FILES aws_credentials_managed.c)
 endif()
 
 foreach(test_data ${UNIT_TESTS_DATA})
@@ -412,6 +421,11 @@ if(FLB_METRICS AND FLB_PROCESSOR_METRICS_SELECTOR AND
   target_link_options(flb-it-metrics_selector PRIVATE "-Wl,--wrap=cmt_cat")
 endif()
 
+if(TARGET flb-it-aws_credentials_msk_iam AND DEFINED KAFKA_INCLUDEDIR)
+  target_include_directories(flb-it-aws_credentials_msk_iam PRIVATE
+    ${KAFKA_INCLUDEDIR}/librdkafka)
+endif()
+
 if(FLB_AVRO_ENCODER OR FLB_PROTOBUF_ENCODER)
   target_link_libraries(flb-it-kafka_schema_registry jansson)
   target_sources(flb-it-kafka_schema_registry PRIVATE
@@ -435,6 +449,14 @@ if(FLB_PROTOBUF_ENCODER)
     target_compile_features(${test_target} PRIVATE cxx_std_11)
     target_link_libraries(${test_target} protobuf::libprotobuf protobuf::libprotoc)
   endforeach()
+endif()
+
+if(TARGET flb-it-aws_credentials_managed)
+  # Private copy lets the test fail the STS session name step of the managed chain.
+  target_sources(flb-it-aws_credentials_managed PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/aws/flb_aws_credentials.c)
+  target_link_options(flb-it-aws_credentials_managed PRIVATE
+    "-Wl,--wrap=flb_sts_session_name")
 endif()
 
 if(TARGET flb-it-input_ingest_alloc)

@@ -2549,13 +2549,13 @@ static struct flb_config_map config_map[] = {
 
     {
      FLB_CONFIG_MAP_STR, "shared_key", NULL,
-     0, FLB_TRUE, offsetof(struct flb_azure_blob, shared_key),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_azure_blob, shared_key),
      "Azure shared key"
     },
 
     {
      FLB_CONFIG_MAP_STR, "endpoint", NULL,
-     0, FLB_TRUE, offsetof(struct flb_azure_blob, endpoint),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_azure_blob, endpoint),
      "Custom full URL endpoint to use an emulator"
     },
 
@@ -2579,7 +2579,7 @@ static struct flb_config_map config_map[] = {
 
     {
      FLB_CONFIG_MAP_STR, "sas_token", NULL,
-     0, FLB_TRUE, offsetof(struct flb_azure_blob, sas_token),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_azure_blob, sas_token),
      "Azure Blob SAS token"
     },
 
@@ -2629,19 +2629,19 @@ static struct flb_config_map config_map[] = {
 
     {
      FLB_CONFIG_MAP_STR, "configuration_endpoint_username", NULL,
-     0, FLB_TRUE, offsetof(struct flb_azure_blob, configuration_endpoint_username),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_azure_blob, configuration_endpoint_username),
      "Configuration endpoint basic authentication username"
     },
 
     {
      FLB_CONFIG_MAP_STR, "configuration_endpoint_password", NULL,
-     0, FLB_TRUE, offsetof(struct flb_azure_blob, configuration_endpoint_password),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_azure_blob, configuration_endpoint_password),
      "Configuration endpoint basic authentication password"
     },
 
     {
      FLB_CONFIG_MAP_STR, "configuration_endpoint_bearer_token", NULL,
-     0, FLB_TRUE, offsetof(struct flb_azure_blob, configuration_endpoint_bearer_token),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_azure_blob, configuration_endpoint_bearer_token),
      "Configuration endpoint bearer token"
     },
 

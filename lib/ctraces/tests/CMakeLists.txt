@@ -40,4 +40,7 @@ endforeach()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_definitions(ctr-test-status PRIVATE CTR_TEST_ALLOC_WRAP)
   target_link_options(ctr-test-status PRIVATE "-Wl,--wrap=malloc" "-Wl,--wrap=calloc")
+  target_compile_definitions(ctr-test-decoding PRIVATE CTR_TEST_ALLOC_WRAP)
+  target_link_options(ctr-test-decoding PRIVATE
+    "-Wl,--wrap=malloc" "-Wl,--wrap=calloc" "-Wl,--wrap=realloc")
 endif()

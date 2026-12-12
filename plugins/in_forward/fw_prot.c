@@ -596,7 +596,7 @@ static int check_ping(struct flb_input_instance *ins,
         return -1;
     }
 
-    if (strncmp(o.via.str.ptr, "PING", 4) != 0 || o.via.str.size != 4) {
+    if (o.via.str.size != 4 || strncmp(o.via.str.ptr, "PING", 4) != 0) {
         flb_free(serverside);
         msgpack_unpacked_destroy(&result);
         return -1;
@@ -632,6 +632,17 @@ static int check_ping(struct flb_input_instance *ins,
         flb_plg_error(ins, "Invalid shared_key_digest type message");
         flb_free(serverside);
         flb_sds_destroy(hostname);
+        flb_sds_destroy(shared_key_salt);
+        msgpack_unpacked_destroy(&result);
+        return -1;
+    }
+
+    /* The digest is a SHA-512 hex string, any other length cannot match */
+    if (o.via.str.size != 128) {
+        flb_plg_error(ins, "Invalid shared_key_digest length");
+        flb_free(serverside);
+        flb_sds_destroy(hostname);
+        flb_sds_destroy(shared_key_salt);
         msgpack_unpacked_destroy(&result);
         return -1;
     }

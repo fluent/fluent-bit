@@ -40,6 +40,8 @@
 #define FLB_008 FLB_TESTS_CONF_PATH "/other_with_nested_map.yaml"
 #define FLB_009 FLB_TESTS_CONF_PATH "/extensions.yaml"
 
+#define INCLUDE_PATTERN_YAML "fluentbit_yaml_include_pattern.yaml"
+
 #define FLB_000_WIN FLB_TESTS_CONF_PATH "\\fluent-bit-windows.yaml"
 #define FLB_BROKEN_PLUGIN_VARIANT FLB_TESTS_CONF_PATH "/broken_plugin_variant.yaml"
 #define FLB_CLUSTERFUZZ_VARIANT_MISSING_KEY FLB_TESTS_CONF_PATH "/clusterfuzz_variant_missing_key.yaml"
@@ -620,6 +622,49 @@ static void test_parsers_and_multiline_parsers()
     flb_cf_destroy(cf);
 }
 
+static void test_env_list()
+{
+    int count = 0;
+    struct mk_list *head;
+    struct flb_cf *cf;
+    struct flb_cf_env_var *ev;
+
+    /* an entry that fails in the middle of its mapping */
+    cf = flb_cf_yaml_create(NULL, FLB_TESTS_CONF_PATH "/env_list_nested_value.yaml",
+                            NULL, 0);
+    TEST_CHECK(cf == NULL);
+    if (cf != NULL) {
+        flb_cf_destroy(cf);
+    }
+
+    /* a repeated key replaces the previous value */
+    cf = flb_cf_yaml_create(NULL, FLB_TESTS_CONF_PATH "/env_list_repeated_keys.yaml",
+                            NULL, 0);
+    if (!TEST_CHECK(cf != NULL)) {
+        return;
+    }
+
+    mk_list_foreach(head, &cf->env) {
+        ev = mk_list_entry(head, struct flb_cf_env_var, _head);
+        if (!TEST_CHECK(ev->name != NULL && ev->value != NULL)) {
+            continue;
+        }
+
+        if (count == 0) {
+            TEST_CHECK(strcmp(ev->name, "second") == 0);
+            TEST_CHECK(strcmp(ev->value, "b") == 0);
+        }
+        else {
+            TEST_CHECK(strcmp(ev->name, "third") == 0);
+            TEST_CHECK(strcmp(ev->value, "c") == 0);
+        }
+        count++;
+    }
+    TEST_CHECK(count == 2);
+
+    flb_cf_destroy(cf);
+}
+
 static void test_stream_processor()
 {
     int idx = 0;
@@ -730,6 +775,27 @@ static void test_plugins()
     }
 
     flb_cf_destroy(cf);
+}
+
+/* The value of the plugins section must be a list of paths */
+static void test_plugins_not_a_list()
+{
+    char *test_cases[] = {
+        FLB_TESTS_CONF_PATH "/plugins_empty.yaml",
+        FLB_TESTS_CONF_PATH "/plugins_scalar.yaml",
+        NULL,
+    };
+    struct flb_cf *cf;
+    int i;
+
+    for (i = 0; test_cases[i] != NULL; i++) {
+        cf = flb_cf_yaml_create(NULL, test_cases[i], NULL, 0);
+        TEST_CHECK_(cf == NULL, "config_format created from %s", test_cases[i]);
+
+        if (cf != NULL) {
+            flb_cf_destroy(cf);
+        }
+    }
 }
 
 static void test_upstream_servers()
@@ -953,6 +1019,59 @@ static void test_extensions_section()
     flb_cf_destroy(cf);
 }
 
+static void test_include_glob()
+{
+    int i;
+    FILE *fp;
+    struct flb_cf *cf;
+
+    /* the pattern has repeated separators */
+    cf = flb_cf_yaml_create(NULL, FLB_TESTS_CONF_PATH "/include_glob.yaml", NULL, 0);
+    if (TEST_CHECK(cf != NULL)) {
+        TEST_CHECK(mk_list_size(&cf->inputs) == 1);
+        TEST_CHECK(mk_list_size(&cf->outputs) == 1);
+        flb_cf_destroy(cf);
+    }
+
+    /* a relative pattern within the limits that matches nothing is optional */
+    cf = flb_cf_yaml_create(NULL, FLB_TESTS_CONF_PATH "/include_glob_optional.yaml",
+                            NULL, 0);
+    TEST_CHECK(cf != NULL);
+    if (cf != NULL) {
+        flb_cf_destroy(cf);
+    }
+
+    /* too many path components with wildcards */
+    cf = flb_cf_yaml_create(NULL, FLB_TESTS_CONF_PATH "/include_glob_wildcards.yaml",
+                            NULL, 0);
+    TEST_CHECK(cf == NULL);
+    if (cf != NULL) {
+        flb_cf_destroy(cf);
+    }
+
+    /* a long run of separators must not reach the pattern expansion */
+    fp = fopen(INCLUDE_PATTERN_YAML, "w");
+    if (!TEST_CHECK(fp != NULL)) {
+        return;
+    }
+    fprintf(fp, "includes:\n  - '%s/include_glob/*.yaml", FLB_TESTS_CONF_PATH);
+    for (i = 0; i < 8192; i++) {
+        fputc('/', fp);
+    }
+    fprintf(fp, "'\n");
+    fclose(fp);
+
+    cf = flb_cf_yaml_create(NULL, INCLUDE_PATTERN_YAML, NULL, 0);
+#ifndef FLB_SYSTEM_WINDOWS
+    /* the collapsed pattern has a trailing separator and matches no file */
+    TEST_CHECK(cf == NULL);
+#endif
+    if (cf != NULL) {
+        flb_cf_destroy(cf);
+    }
+    remove(INCLUDE_PATTERN_YAML);
+}
+
 static void test_other_nested_map_rejected()
 {
     struct flb_cf *cf;
@@ -962,6 +1081,32 @@ static void test_other_nested_map_rejected()
     if (cf != NULL) {
         flb_cf_destroy(cf);
     }
+}
+
+/*
+ * A plugin path that cannot be loaded must fail the configuration load and
+ * leave the config format context to the caller, who releases it.
+ */
+static void test_plugins_load_error()
+{
+    int ret;
+    struct flb_cf *cf;
+    struct flb_config *config;
+
+    cf = flb_cf_yaml_create(NULL, FLB_005, NULL, 0);
+    TEST_ASSERT(cf != NULL);
+
+    config = flb_config_init();
+    TEST_ASSERT(config != NULL);
+
+    ret = flb_config_load_config_format(config, cf);
+    TEST_CHECK(ret == -1);
+
+    /* the context must remain valid after the failure */
+    TEST_CHECK(mk_list_size(&cf->plugins) == 1);
+
+    flb_config_exit(config);
+    flb_cf_destroy(cf);
 }
 
 static void test_invalid_property()
@@ -1280,11 +1425,13 @@ TEST_LIST = {
     { "composition_entry_stream", test_composition_entry_stream},
     { "composition_include_order", test_composition_include_order},
     { "composition_errors", test_composition_errors},
+    { "include_glob", test_include_glob},
 #ifdef FLB_SYSTEM_WINDOWS
     { "include_hardlink_cycle", test_include_hardlink_cycle},
 #endif
     { "basic"    , test_basic},
     { "customs section", test_customs_section},
+    { "env_list", test_env_list},
     { "broken_plugin_variant_yaml", test_broken_plugin_variant_yaml},
     { "slist odd", test_slist_odd},
     { "slist even", test_slist_even},
@@ -1294,6 +1441,8 @@ TEST_LIST = {
     { "parsers_and_multiline_parsers", test_parsers_and_multiline_parsers},
     { "stream_processor", test_stream_processor},
     { "plugins", test_plugins},
+    { "plugins_not_a_list", test_plugins_not_a_list},
+    { "plugins_load_error", test_plugins_load_error},
     { "upstream_servers", test_upstream_servers},
     { "extensions_section", test_extensions_section},
     { "other_nested_map_rejected", test_other_nested_map_rejected},

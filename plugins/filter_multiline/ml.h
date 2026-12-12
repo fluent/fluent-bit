@@ -66,6 +66,8 @@ struct ml_ctx {
     struct mk_list ml_streams;
 
     struct mk_list split_message_packers;
+    size_t partial_buffer_limit;            /* max buffered bytes per message */
+    int partial_max_pending;                /* max number of pending messages */
 
     struct flb_filter_instance *ins;
 

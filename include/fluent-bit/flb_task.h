@@ -51,7 +51,9 @@
 #define FLB_TASK_ID(val)   (uint32_t) (val & 0xfffc000) >> 14
 #define FLB_TASK_OUT(val)  (val & 0x3fff)
 #define FLB_TASK_SET(ret, task_id, out_id)              \
-    (uint32_t) ((ret << 28) | (task_id << 14) | out_id)
+    ((((uint32_t) (ret) & 0xf) << 28) |                 \
+     (((uint32_t) (task_id) & 0x3fff) << 14) |          \
+     ((uint32_t) (out_id) & 0x3fff))
 
 /* Route status */
 #define FLB_TASK_ROUTE_INACTIVE 0

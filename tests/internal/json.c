@@ -18,8 +18,11 @@
  */
 
 #include <fluent-bit/flb_info.h>
+#include <fluent-bit/flb_json.h>
 #include <fluent-bit/flb_json_tree.h>
+#include <fluent-bit/flb_mem.h>
 
+#include <math.h>
 #include <string.h>
 
 #include "flb_tests_internal.h"
@@ -211,6 +214,75 @@ static void test_tree_unavailable()
 }
 #endif
 
+/* reals are written with the shortest token that keeps their value */
+static void test_write_reals()
+{
+    size_t length;
+    char *output;
+    struct flb_json_doc *document;
+    const char *json = "{\"a\":0.1,\"b\":5.0,\"c\":0.072,"
+                       "\"d\":0.30000000000000004}";
+
+    document = flb_json_read(json, strlen(json));
+    TEST_CHECK(document != NULL);
+    if (document == NULL) {
+        return;
+    }
+
+    length = 0;
+    output = flb_json_write(document, &length);
+    TEST_CHECK(output != NULL);
+    if (output != NULL) {
+        TEST_CHECK(length == strlen(json));
+        if (!TEST_CHECK(strncmp(output, json, length) == 0)) {
+            TEST_MSG("expected %s, got %.*s", json, (int) length, output);
+        }
+        flb_free(output);
+    }
+
+    flb_json_doc_destroy(document);
+}
+
+/* NaN and Infinity have no JSON token: the document carries null instead */
+static void test_mut_write_non_finite_reals()
+{
+    size_t length;
+    char *output;
+    struct flb_json_mut_doc *document;
+    struct flb_json_mut_val *root;
+    const char *expected = "{\"nan\":null,\"inf\":null,\"neg_inf\":null,"
+                           "\"noise\":0.1,\"whole\":5.0}";
+
+    document = flb_json_mut_doc_create();
+    TEST_CHECK(document != NULL);
+    if (document == NULL) {
+        return;
+    }
+
+    root = flb_json_mut_obj(document);
+    TEST_CHECK(root != NULL);
+    flb_json_mut_doc_set_root(document, root);
+
+    TEST_CHECK(flb_json_mut_obj_add_real(document, root, "nan", NAN));
+    TEST_CHECK(flb_json_mut_obj_add_real(document, root, "inf", INFINITY));
+    TEST_CHECK(flb_json_mut_obj_add_real(document, root, "neg_inf", -INFINITY));
+    TEST_CHECK(flb_json_mut_obj_add_real(document, root, "noise", 0.1));
+    TEST_CHECK(flb_json_mut_obj_add_real(document, root, "whole", 5.0));
+
+    length = 0;
+    output = flb_json_mut_write(document, &length);
+    TEST_CHECK(output != NULL);
+    if (output != NULL) {
+        TEST_CHECK(length == strlen(expected));
+        if (!TEST_CHECK(strncmp(output, expected, length) == 0)) {
+            TEST_MSG("expected %s, got %.*s", expected, (int) length, output);
+        }
+        flb_free(output);
+    }
+
+    flb_json_mut_doc_destroy(document);
+}
+
 TEST_LIST = {
 #ifdef FLB_HAVE_YYJSON
     { "tree_types", test_tree_types },
@@ -221,5 +293,7 @@ TEST_LIST = {
     { "tree_unavailable", test_tree_unavailable },
 #endif
     { "tree_null_nodes", test_tree_null_nodes },
+    { "write_reals", test_write_reals },
+    { "mut_write_non_finite_reals", test_mut_write_non_finite_reals },
     { 0 }
 };

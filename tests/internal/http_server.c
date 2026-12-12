@@ -1019,6 +1019,7 @@ void test_http1_header_limit_binary_units(void)
 
     memset(&config, 0, sizeof(config));
     memset(&input, 0, sizeof(input));
+    mk_list_init(&input.net_properties);
     flb_http_server_config_init(&server_config);
     input.config = &config;
     input.http_server_config = &server_config;

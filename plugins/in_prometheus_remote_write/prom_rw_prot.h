@@ -22,6 +22,8 @@
 
 #include <fluent-bit/flb_http_common.h>
 
+int prom_rw_prot_check_headers(struct flb_http_request *request,
+                               struct flb_http_response *response);
 int prom_rw_prot_handle_ng(struct flb_http_request *request,
                            struct flb_http_response *response);
 

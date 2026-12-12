@@ -402,7 +402,7 @@ static int cb_sw_exit(void *data, struct flb_config *config)
 static struct flb_config_map config_map[] = {
     {
         FLB_CONFIG_MAP_STR, "auth_token", NULL,
-        0, FLB_TRUE, offsetof(struct flb_output_sw, auth_token),
+        FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_output_sw, auth_token),
         "Auth token for SkyWalking OAP"
     },
     {

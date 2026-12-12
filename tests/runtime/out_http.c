@@ -31,6 +31,9 @@
 #include <fluent-bit/flb_sds.h>
 #include <fluent-bit/flb_time.h>
 #include <fluent-bit/flb_network.h>
+#include <fluent-bit/flb_output.h>
+#include <cmetrics/cmetrics.h>
+#include <cmetrics/cmt_counter.h>
 #include <float.h>
 #include <math.h>
 #include <msgpack.h>
@@ -1541,6 +1544,61 @@ void flb_test_http_method_invalid(void)
 }
 #endif
 
+/*
+ * When the body and headers cannot be extracted from the records, the flush
+ * callback finishes with a result that is not a valid flush status. The
+ * engine must handle it as an error: account it and release the task.
+ */
+void flb_test_body_key_missing_fields(void)
+{
+    int ret;
+    int elapsed;
+    double errors = 0;
+    char *labels[1];
+    char *record = "[1, {\"key\":\"value\"}]";
+    struct test_ctx *ctx;
+    struct flb_output_instance *ins;
+
+    ctx = test_ctx_create();
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("test_ctx_create failed");
+        return;
+    }
+
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "match", "*",
+                         "host", "127.0.0.1",
+                         "port", "1",
+                         "body_key", "$body",
+                         "headers_key", "$headers",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(ctx->flb);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_lib_push(ctx->flb, ctx->i_ffd, record, strlen(record));
+    TEST_CHECK(ret >= 0);
+
+    ins = mk_list_entry_first(&ctx->flb->config->outputs,
+                              struct flb_output_instance, _head);
+    labels[0] = (char *) flb_output_name(ins);
+
+    for (elapsed = 0; elapsed < 5000; elapsed += 100) {
+        ret = cmt_counter_get_val(ins->cmt_errors, 1, labels, &errors);
+        if (ret == 0 && errors >= 1) {
+            break;
+        }
+        flb_time_msleep(100);
+    }
+
+    if (!TEST_CHECK(errors == 1)) {
+        TEST_MSG("output errors: expected 1, got %f", errors);
+    }
+
+    test_ctx_destroy(ctx);
+}
+
 /* Test list */
 TEST_LIST = {
     {"format_msgpack" , flb_test_format_msgpack},
@@ -1558,6 +1616,7 @@ TEST_LIST = {
     {"json_date_format_iso8601" , flb_test_json_date_format_iso8601},
     {"json_date_format_java_sql_timestamp" , flb_test_json_date_format_java_sql_timestamp},
     {"in_http", flb_test_in_http},
+    {"body_key_missing_fields", flb_test_body_key_missing_fields},
 #ifndef _WIN32
     {"http_method_patch", flb_test_http_method_patch},
     {"http_method_invalid", flb_test_http_method_invalid},

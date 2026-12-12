@@ -27,6 +27,8 @@
     "\"nodes\":{\"%s\":{\"name\":\"%s\",\"version\":\"8.0.0\"," \
     "\"http\":{\"publish_address\":\"%s:%s\",\"max_content_length_in_bytes\":%ld}}}}"
 
+int in_elasticsearch_bulk_prot_check_headers(struct flb_http_request *request,
+                                             struct flb_http_response *response);
 int in_elasticsearch_bulk_prot_handle_ng(struct flb_http_request *request,
                                          struct flb_http_response *response);
 

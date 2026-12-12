@@ -105,6 +105,57 @@ def send_request(conn, method, path, headers=None, body=None):
     }
 
 
+def test_in_elasticsearch_checks_headers_before_decode():
+    service = Service("in_elasticsearch_http1_cleartext.yaml")
+    service.start()
+    conn = create_connection("127.0.0.1", service.flb_listener_port)
+    try:
+        cases = [
+            ("GET", "/", "application/json", 200, '"version"'),
+            ("POST", "/unknown", "application/json", 400, "invalid HTTP endpoint"),
+            ("DELETE", "/_bulk", "application/json", 400, "invalid HTTP method"),
+            ("POST", "/_bulk", "text/plain", 400, "invalid 'Content-Type'"),
+            ("POST", "/_bulk", "application/json", 400, ""),
+        ]
+        for method, path, content_type, status, message in cases:
+            headers = {"Content-Type": content_type, "Content-Encoding": "gzip"}
+            response = send_request(conn, method, path, headers, b"not gzip")
+            assert response["status"] == status
+            if message:
+                assert message in response["data"]
+            else:
+                assert response["data"] == ""
+    finally:
+        conn.close()
+        service.stop()
+
+
+@pytest.mark.parametrize("http_mode", ["http1.1", "http2-prior-knowledge"])
+def test_in_elasticsearch_checks_headers_before_decoding_any_encoding(http_mode):
+    service = Service("in_elasticsearch_http2_cleartext.yaml")
+    service.start()
+    base_url = f"http://127.0.0.1:{service.flb_listener_port}"
+    expected_version = "2" if http_mode == "http2-prior-knowledge" else "1.1"
+    cases = [
+        ("POST", "/unknown", "application/x-ndjson", "error: invalid HTTP endpoint\n"),
+        ("DELETE", "/_bulk", "application/x-ndjson", "error: invalid HTTP method\n"),
+        ("POST", "/_bulk", "text/plain", "error: invalid 'Content-Type'\n"),
+        ("POST", "/_bulk", "application/x-ndjson", ""),
+    ]
+    try:
+        for encoding in ("gzip", "zstd", "snappy"):
+            for method, path, content_type, message in cases:
+                headers = [f"Content-Type: {content_type}", f"Content-Encoding: {encoding}"]
+                result = run_curl_request(base_url + path, b"this body is not encoded", method=method,
+                                          headers=headers, http_mode=http_mode)
+                assert result["http_version"] == expected_version
+                # A request that passes the header checks is answered by the decoder
+                assert result["status_code"] in ((400,) if message else (400, 413)), (encoding, method, path)
+                assert result["body"] == message
+    finally:
+        service.stop()
+
+
 def test_in_elasticsearch_root_info():
     service = Service("in_elasticsearch")
     service.start()

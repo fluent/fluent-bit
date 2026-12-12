@@ -20,6 +20,9 @@ TEST_TAG = "test"
 TEST_TS = 1234567890
 SECURE_SHARED_KEY = "integration-secret"
 
+# One output worker: every flush shares the same keepalive connection pool
+SINGLE_WORKER_CONFIG = "out_forward_secure_sender_single_worker.yaml"
+
 
 def _pack_uint(value):
     if value < 0x80:
@@ -71,10 +74,12 @@ class SecureForwardChain:
     receiver.
     """
 
-    def __init__(self, *, corrupt_pong_digest=False):
+    def __init__(self, *, corrupt_pong_digest=False, corrupt_ack=False,
+                 config_file="out_forward_secure_sender.yaml"):
         config_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "../config"))
-        self.sender_config_file = os.path.join(config_dir, "out_forward_secure_sender.yaml")
+        self.sender_config_file = os.path.join(config_dir, config_file)
         self.corrupt_pong_digest = corrupt_pong_digest
+        self.corrupt_ack = corrupt_ack
         self.sender = None
         self.previous_env = {}
 
@@ -101,6 +106,7 @@ class SecureForwardChain:
             self.receiver_port,
             shared_key=SECURE_SHARED_KEY,
             corrupt_pong_digest=self.corrupt_pong_digest,
+            corrupt_ack=self.corrupt_ack,
         )
 
         self.sender = FluentBitManager(self.sender_config_file)
@@ -192,3 +198,49 @@ def test_out_forward_secure_handshake_rejects_wrong_server_digest():
             chain.wait_for_forward_messages(1, timeout=3)
     finally:
         chain.stop()
+
+
+def test_out_forward_secure_failed_handshake_closes_connection():
+    chain = SecureForwardChain(corrupt_pong_digest=True,
+                               config_file=SINGLE_WORKER_CONFIG)
+    chain.start()
+    wait = 20 if memory_check_enabled() else 10
+
+    try:
+        _send_message(chain.sender_port, "secure-forward-first")
+        chain.wait_for_handshakes(1, timeout=wait)
+        chain.wait_for_sender_log("digest mismatch", timeout=15)
+
+        # A later flush must not find the rejected connection in the
+        # keepalive pool: nothing can be delivered through it
+        _send_message(chain.sender_port, "secure-forward-second")
+        with pytest.raises(TimeoutError):
+            chain.wait_for_forward_messages(1, timeout=4)
+
+        # Every new attempt connects again and repeats the handshake
+        chain.wait_for_handshakes(2, timeout=wait)
+        assert forward_data_storage["messages"] == []
+    finally:
+        chain.stop()
+
+
+def test_out_forward_secure_failed_ack_closes_connection():
+    chain = SecureForwardChain(corrupt_ack=True,
+                               config_file=SINGLE_WORKER_CONFIG)
+    chain.start()
+    wait = 20 if memory_check_enabled() else 10
+
+    try:
+        _send_message(chain.sender_port, "secure-forward-first")
+        chain.wait_for_forward_messages(1, timeout=wait)
+        chain.wait_for_sender_log("ACK: mismatch", timeout=15)
+
+        # The connection that got the unexpected ACK is closed, so the
+        # next flush opens a new one and handshakes again
+        _send_message(chain.sender_port, "secure-forward-second")
+        chain.wait_for_forward_messages(2, timeout=wait)
+        handshakes = chain.wait_for_handshakes(2, timeout=wait)
+    finally:
+        chain.stop()
+
+    assert all(item["client_digest_valid"] for item in handshakes)

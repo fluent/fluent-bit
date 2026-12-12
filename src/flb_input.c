@@ -425,6 +425,8 @@ struct flb_input_instance *flb_input_new(struct flb_config *config,
 
         instance->ch_events[0] = FLB_UNINITIALIZED_SOCKET;
         instance->ch_events[1] = FLB_UNINITIALIZED_SOCKET;
+        instance->channel[0] = FLB_UNINITIALIZED_SOCKET;
+        instance->channel[1] = FLB_UNINITIALIZED_SOCKET;
 
         instance->http_server_config = flb_calloc(1, sizeof(struct flb_http_server_config));
         if (!instance->http_server_config) {
@@ -822,6 +824,27 @@ struct mk_event_loop *flb_input_event_loop_get(struct flb_input_instance *ins)
     return ins->config->evl;
 }
 
+/*
+ * A property with an empty value is only stored when it belongs to the plugin:
+ * the plugin decides what an unset value means. Core properties and the ones
+ * owned by shared components (net, oauth2, HTTP server, etc) need a value.
+ */
+static int property_allows_empty_value(struct flb_input_instance *ins,
+                                       const char *k)
+{
+    if ((ins->p->flags & FLB_INPUT_HTTP_SERVER) != 0 &&
+        flb_http_server_property_is_allowed(k) == FLB_TRUE) {
+        return FLB_FALSE;
+    }
+
+    /* plugins without a config map validate their own properties */
+    if (ins->p->config_map == NULL) {
+        return FLB_TRUE;
+    }
+
+    return flb_config_map_property_exists(ins->p->config_map, k);
+}
+
 /* Override a configuration property for the given input_instance plugin */
 int flb_input_set_property(struct flb_input_instance *ins,
                            const char *k, const char *v)
@@ -1029,6 +1052,17 @@ int flb_input_set_property(struct flb_input_instance *ins,
             return -1;
         }
 
+        /*
+         * The threading model is resolved when the instance is initialized:
+         * the plugin context, the collectors and the exit path depend on
+         * it, so it cannot be changed afterwards.
+         */
+        if (ins->initialized == FLB_TRUE && enabled != ins->is_threaded) {
+            flb_error("[input] 'threaded' cannot be changed after %s has been "
+                      "initialized", flb_input_name(ins));
+            return -1;
+        }
+
         ins->is_threaded = enabled;
     }
     else if (prop_key_check("thread.ring_buffer.capacity", k, len) == 0 && tmp) {
@@ -1129,6 +1163,12 @@ int flb_input_set_property(struct flb_input_instance *ins,
         ins->storage_pause_on_chunks_overlimit = ret;
     }
     else {
+        if (tmp == NULL && property_allows_empty_value(ins, k) == FLB_FALSE) {
+            flb_error("[config] %s: configuration property '%s' has an empty value",
+                      ins->p->name, k);
+            return -1;
+        }
+
         /*
          * Create the property, we don't pass the value since we will
          * map it directly to avoid an extra memory allocation.
@@ -1184,6 +1224,22 @@ void flb_input_instance_destroy(struct flb_input_instance *ins)
     struct mk_list *tmp;
     struct mk_list *head;
     struct flb_input_collector *collector;
+    struct flb_input_coro *input_coro;
+
+    /*
+     * A collector can still be suspended at this point, e.g. waiting for
+     * data on a long lived connection. Nothing will resume it anymore:
+     * release it together with the ones that already finished.
+     */
+    mk_list_foreach_safe(head, tmp, &ins->input_coro_list) {
+        input_coro = mk_list_entry(head, struct flb_input_coro, _head);
+        flb_input_coro_destroy(input_coro);
+    }
+
+    mk_list_foreach_safe(head, tmp, &ins->input_coro_list_destroy) {
+        input_coro = mk_list_entry(head, struct flb_input_coro, _head);
+        flb_input_coro_destroy(input_coro);
+    }
 
     /* Threaded owners already stopped their processors before joining. */
     if (!flb_input_is_threaded(ins)) {
@@ -1369,6 +1425,12 @@ void flb_input_instance_destroy(struct flb_input_instance *ins)
         flb_input_collector_destroy(collector);
     }
 
+    /*
+     * Data channel: released once its collector is out of the event loop.
+     * The instance is unlinked below, so no later lookup can reach it.
+     */
+    flb_input_channel_destroy(ins);
+
     pthread_mutex_destroy(&ins->ingress_queue_lock);
     pthread_cond_destroy(&ins->ingress_queue_space_available);
 
@@ -1506,7 +1568,6 @@ int flb_input_plugin_property_check(struct flb_input_instance *ins,
 
             moved->val = kv->val;
             kv->val = NULL;
-            mk_list_del(&kv->_head);
             flb_kv_item_destroy(kv);
         }
     }
@@ -2288,9 +2349,42 @@ void flb_input_set_context(struct flb_input_instance *in, void *context)
     in->context = context;
 }
 
+/*
+ * Create the data channel of an instance. The channel belongs to the instance:
+ * it is released by flb_input_instance_destroy(), which covers both a normal
+ * exit and an instance that is discarded because its initialization failed.
+ */
 int flb_input_channel_init(struct flb_input_instance *in)
 {
-    return flb_pipe_create(in->channel);
+    int ret;
+
+    if (in->channel[0] != FLB_UNINITIALIZED_SOCKET ||
+        in->channel[1] != FLB_UNINITIALIZED_SOCKET) {
+        return -1;
+    }
+
+    ret = flb_pipe_create(in->channel);
+    if (ret == -1) {
+        in->channel[0] = FLB_UNINITIALIZED_SOCKET;
+        in->channel[1] = FLB_UNINITIALIZED_SOCKET;
+        return -1;
+    }
+
+    return 0;
+}
+
+/* Close both ends of the data channel, it is safe to call it more than once */
+void flb_input_channel_destroy(struct flb_input_instance *in)
+{
+    if (in->channel[0] != FLB_UNINITIALIZED_SOCKET) {
+        flb_pipe_close(in->channel[0]);
+        in->channel[0] = FLB_UNINITIALIZED_SOCKET;
+    }
+
+    if (in->channel[1] != FLB_UNINITIALIZED_SOCKET) {
+        flb_pipe_close(in->channel[1]);
+        in->channel[1] = FLB_UNINITIALIZED_SOCKET;
+    }
 }
 
 static struct flb_input_collector *collector_create(int type,
@@ -2439,7 +2533,14 @@ static int collector_start(struct flb_input_collector *coll,
                            MK_EVENT_READ, event);
         if (ret == -1) {
             flb_error("[input collector] COLLECT_EVENT registration failed");
-            mk_event_closesocket(coll->fd_event);
+
+            /*
+             * The read end of the instance data channel belongs to the
+             * instance, which closes it on destroy: do not close it here.
+             */
+            if (coll->fd_event != coll->instance->channel[0]) {
+                mk_event_closesocket(coll->fd_event);
+            }
             coll->running = FLB_FALSE;
             return -1;
         }

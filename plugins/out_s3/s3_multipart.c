@@ -448,6 +448,7 @@ int complete_multipart_upload(struct flb_s3 *ctx,
     flb_sds_t tmp;
     int ret;
     struct flb_http_client *c = NULL;
+    s3_request_fn *request;
     flb_sds_t error;
     int deferred = FLB_FALSE;
     struct s3_retry_state rejected = {0};
@@ -489,9 +490,8 @@ int complete_multipart_upload(struct flb_s3 *ctx,
         c = mock_s3_call("TEST_COMPLETE_MULTIPART_UPLOAD_ERROR", "CompleteMultipartUpload");
     }
     else {
-        c = m_upload->request(ctx, FLB_HTTP_POST,
-                                              uri, body, size,
-                                              NULL, 0, &deferred);
+        request = pre_signed_url != NULL ? s3_presigned_request : m_upload->request;
+        c = request(ctx, FLB_HTTP_POST, uri, body, size, NULL, 0, &deferred);
     }
     flb_sds_destroy(uri);
     flb_free(body);
@@ -558,6 +558,7 @@ int abort_multipart_upload(struct flb_s3 *ctx,
     flb_sds_t uri = NULL;
     flb_sds_t tmp;
     struct flb_http_client *c = NULL;
+    s3_request_fn *request;
     int deferred = FLB_FALSE;
     int gone = FLB_FALSE;
     flb_sds_t error;
@@ -593,9 +594,8 @@ int abort_multipart_upload(struct flb_s3 *ctx,
         c = mock_s3_call("TEST_ABORT_MULTIPART_UPLOAD_ERROR", "AbortMultipartUpload");
     }
     else {
-        c = m_upload->request(ctx, FLB_HTTP_DELETE,
-                                              uri, NULL, 0,
-                                              NULL, 0, &deferred);
+        request = pre_signed_url != NULL ? s3_presigned_request : m_upload->request;
+        c = request(ctx, FLB_HTTP_DELETE, uri, NULL, 0, NULL, 0, &deferred);
     }
     flb_sds_destroy(uri);
 
@@ -639,6 +639,7 @@ int create_multipart_upload(struct flb_s3 *ctx,
     flb_sds_t uri = NULL;
     flb_sds_t tmp;
     struct flb_http_client *c = NULL;
+    s3_request_fn *request;
     int deferred = FLB_FALSE;
     struct flb_aws_header *headers = NULL;
     int num_headers = 0;
@@ -673,8 +674,8 @@ int create_multipart_upload(struct flb_s3 *ctx,
             flb_sds_destroy(uri);
             return -1;
         }
-        c = m_upload->request(ctx, FLB_HTTP_POST,
-                                              uri, NULL, 0, headers, num_headers, &deferred);
+        request = pre_signed_url != NULL ? s3_presigned_request : m_upload->request;
+        c = request(ctx, FLB_HTTP_POST, uri, NULL, 0, headers, num_headers, &deferred);
         if (headers) {
            flb_free(headers);
         }
@@ -768,6 +769,7 @@ int upload_part(struct flb_s3 *ctx, struct multipart_upload *m_upload,
     flb_sds_t tmp;
     int ret;
     struct flb_http_client *c = NULL;
+    s3_request_fn *request;
     int deferred = FLB_FALSE;
     struct flb_aws_header *headers = NULL;
     int num_headers = 0;
@@ -822,9 +824,8 @@ int upload_part(struct flb_s3 *ctx, struct multipart_upload *m_upload,
         c = mock_s3_call("TEST_UPLOAD_PART_ERROR", "UploadPart");
     }
     else {
-        c = m_upload->request(ctx, FLB_HTTP_PUT,
-                                              uri, body, body_size,
-                                              headers, num_headers, &deferred);
+        request = pre_signed_url != NULL ? s3_presigned_request : m_upload->request;
+        c = request(ctx, FLB_HTTP_PUT, uri, body, body_size, headers, num_headers, &deferred);
     }
     flb_free(headers);
     flb_sds_destroy(uri);

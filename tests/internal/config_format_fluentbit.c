@@ -3,6 +3,7 @@
 #include <fluent-bit/flb_info.h>
 #include <fluent-bit/flb_mem.h>
 #include <fluent-bit/flb_kv.h>
+#include <fluent-bit/flb_config.h>
 #include <fluent-bit/flb_config_format.h>
 #include <fluent-bit/flb_sds.h>
 #include <sys/stat.h>
@@ -20,7 +21,13 @@
 #define FLB_005 FLB_TESTS_DATA_PATH "/data/config_format/classic/nolimitline.conf"
 #define FLB_006 FLB_TESTS_DATA_PATH "/data/config_format/classic/missing_include.conf"
 
+#define FLB_007 FLB_TESTS_DATA_PATH "/data/config_format/classic/include_glob.conf"
+#define FLB_008 FLB_TESTS_DATA_PATH "/data/config_format/classic/include_glob_wildcards.conf"
+#define FLB_009 FLB_TESTS_DATA_PATH "/data/config_format/classic/plugins_missing_path.conf"
+#define FLB_010 FLB_TESTS_DATA_PATH "/data/config_format/classic/plugins_unknown_key.conf"
+
 #define ERROR_LOG "fluentbit_conf_error.log"
+#define INCLUDE_PATTERN_CONF "fluentbit_conf_include_pattern.conf"
 
 /* data/config_format/fluent-bit.conf */
 void test_basic()
@@ -281,6 +288,139 @@ void not_current_dir_files()
     }
 }
 
+void test_include_pattern()
+{
+    int i;
+    int ret;
+    size_t len;
+    char out[256];
+    char pattern[512];
+
+    /* nothing to change */
+    ret = flb_cf_include_pattern_normalize("conf.d/*.conf", out, sizeof(out));
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(strcmp(out, "conf.d/*.conf") == 0);
+
+    /* repeated separators are collapsed */
+    ret = flb_cf_include_pattern_normalize("a//b///*.conf", out, sizeof(out));
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(strcmp(out, "a/b/*.conf") == 0);
+
+    ret = flb_cf_include_pattern_normalize("a/*.conf////", out, sizeof(out));
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(strcmp(out, "a/*.conf/") == 0);
+
+    /* the output buffer bounds the pattern length */
+    ret = flb_cf_include_pattern_normalize("conf.d/*.conf", out, 13);
+    TEST_CHECK(ret == -1);
+    ret = flb_cf_include_pattern_normalize("conf.d/*.conf", out, 14);
+    TEST_CHECK(ret == 0);
+    ret = flb_cf_include_pattern_normalize("conf.d////*.conf", out, 14);
+    TEST_CHECK(ret == 0);
+
+    /* validation only */
+    ret = flb_cf_include_pattern_normalize("conf.d/*.conf", NULL, 0);
+    TEST_CHECK(ret == 0);
+
+    /* path components with wildcards */
+    ret = flb_cf_include_pattern_normalize("a/*/b*/?/**.conf", out, sizeof(out));
+    TEST_CHECK(ret == 0);
+    ret = flb_cf_include_pattern_normalize("a/*/b*/?/c/*/*.conf", out, sizeof(out));
+    TEST_CHECK(ret == -1);
+    ret = flb_cf_include_pattern_normalize("a/*/b*/?/c/*/*.conf", NULL, 0);
+    TEST_CHECK(ret == -1);
+
+    /* an opening bracket that is not closed in the component is a literal */
+    ret = flb_cf_include_pattern_normalize("[/[/[/[/*.conf", out, sizeof(out));
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(strcmp(out, "[/[/[/[/*.conf") == 0);
+    ret = flb_cf_include_pattern_normalize("a]/b]/c]/d]/*.conf", NULL, 0);
+    TEST_CHECK(ret == 0);
+
+#ifndef FLB_SYSTEM_WINDOWS
+    /* bracket expressions */
+    ret = flb_cf_include_pattern_normalize("[a]/[b]/[c]/[d-e]", NULL, 0);
+    TEST_CHECK(ret == 0);
+    ret = flb_cf_include_pattern_normalize("[a]/[b]/[c]/[d-e]/[f]", NULL, 0);
+    TEST_CHECK(ret == -1);
+
+    /* quoted characters are literals */
+    ret = flb_cf_include_pattern_normalize("\\*/\\?/\\[a]/a\\*b/*/*/*/*.conf",
+                                           out, sizeof(out));
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(strcmp(out, "\\*/\\?/\\[a]/a\\*b/*/*/*/*.conf") == 0);
+    ret = flb_cf_include_pattern_normalize("\\\\*/*/*/*/*.conf", NULL, 0);
+    TEST_CHECK(ret == -1);
+#endif
+
+    /* path components to expand: the first wildcard and what follows */
+    len = snprintf(pattern, sizeof(pattern), "*");
+    for (i = 1; i < FLB_CF_INCLUDE_MAX_COMPONENTS; i++) {
+        len += snprintf(pattern + len, sizeof(pattern) - len, "/d");
+    }
+    ret = flb_cf_include_pattern_normalize(pattern, out, sizeof(out));
+    TEST_CHECK(ret == 0);
+
+    snprintf(pattern + len, sizeof(pattern) - len, "/d");
+    ret = flb_cf_include_pattern_normalize(pattern, out, sizeof(out));
+    TEST_CHECK(ret == -1);
+
+    /* components before the first wildcard are not expanded */
+    len = snprintf(pattern, sizeof(pattern), "d");
+    for (i = 0; i < FLB_CF_INCLUDE_MAX_COMPONENTS * 2; i++) {
+        len += snprintf(pattern + len, sizeof(pattern) - len, "/d");
+    }
+    snprintf(pattern + len, sizeof(pattern) - len, "/*.conf");
+    ret = flb_cf_include_pattern_normalize(pattern, NULL, 0);
+    TEST_CHECK(ret == 0);
+}
+
+/* data/config_format/classic/include_glob.conf */
+void test_include_glob()
+{
+    int i;
+    FILE *fp;
+    struct flb_cf *cf;
+
+    /* the pattern has repeated separators */
+    cf = flb_cf_fluentbit_create(NULL, FLB_007, NULL, 0);
+    if (TEST_CHECK(cf != NULL)) {
+        TEST_CHECK(mk_list_size(&cf->inputs) == 1);
+        TEST_CHECK(mk_list_size(&cf->outputs) == 1);
+        flb_cf_destroy(cf);
+    }
+
+    /* too many path components with wildcards */
+    cf = flb_cf_fluentbit_create(NULL, FLB_008, NULL, 0);
+    TEST_CHECK(cf == NULL);
+    if (cf != NULL) {
+        flb_cf_destroy(cf);
+    }
+
+    /* a long run of separators must not reach the pattern expansion */
+    fp = fopen(INCLUDE_PATTERN_CONF, "w");
+    if (!TEST_CHECK(fp != NULL)) {
+        return;
+    }
+    fprintf(fp, "@INCLUDE %s/data/config_format/classic/include_glob/*.conf",
+            FLB_TESTS_DATA_PATH);
+    for (i = 0; i < 8192; i++) {
+        fputc('/', fp);
+    }
+    fputc('\n', fp);
+    fclose(fp);
+
+    cf = flb_cf_fluentbit_create(NULL, INCLUDE_PATTERN_CONF, NULL, 0);
+#ifndef FLB_SYSTEM_WINDOWS
+    /* the collapsed pattern has a trailing separator and matches no file */
+    TEST_CHECK(cf == NULL);
+#endif
+    if (cf != NULL) {
+        flb_cf_destroy(cf);
+    }
+    unlink(INCLUDE_PATTERN_CONF);
+}
+
 /* data/config_format/nolimitline.conf */
 void test_nolimit_line()
 {
@@ -382,6 +522,58 @@ static void test_entry_stream(void)
     flb_cf_destroy(cf);
 }
 
+static int load_plugins_section(char *file)
+{
+    int ret;
+    int count = 0;
+    struct mk_list *head;
+    struct flb_cf *cf;
+    struct flb_cf_section *s;
+    struct flb_config *config;
+
+    cf = flb_cf_fluentbit_create(NULL, file, NULL, 0);
+    TEST_ASSERT(cf != NULL);
+
+    /* the section is registered as a 'plugins' one with a single entry */
+    TEST_CHECK(mk_list_size(&cf->plugins) == 1);
+    mk_list_foreach(head, &cf->plugins) {
+        s = mk_list_entry(head, struct flb_cf_section, _head_section);
+        count += cfl_list_size(&s->properties->list);
+    }
+    TEST_CHECK(count == 1);
+
+    config = flb_config_init();
+    TEST_ASSERT(config != NULL);
+
+    ret = flb_config_load_config_format(config, cf);
+
+    /* the context is owned by the caller, also on failure */
+    TEST_CHECK(mk_list_size(&cf->plugins) == 1);
+
+    flb_config_exit(config);
+    flb_cf_destroy(cf);
+
+    return ret;
+}
+
+/*
+ * In classic mode the plugin location is the value of the 'Path' entry: a
+ * location that cannot be loaded must fail the configuration load.
+ */
+static void test_plugins_section_path()
+{
+    TEST_CHECK(load_plugins_section(FLB_009) == -1);
+}
+
+/*
+ * Only 'Path' entries are plugin locations: any other key in the section is
+ * skipped and it is not used as a location.
+ */
+static void test_plugins_section_unknown_key()
+{
+    TEST_CHECK(load_plugins_section(FLB_010) == 0);
+}
+
 TEST_LIST = {
     {"entry_stream", test_entry_stream},
     { "basic"    , test_basic},
@@ -390,7 +582,11 @@ TEST_LIST = {
     { "recursion" , recursion},
     { "caller_owned_error" , test_caller_owned_error},
     { "not_current_dir_files", not_current_dir_files},
+    { "include_pattern", test_include_pattern},
+    { "include_glob", test_include_glob},
     { "no_limit_line", test_nolimit_line},
     { "snake_case_key", test_snake_case_key},
+    { "plugins_section_path", test_plugins_section_path},
+    { "plugins_section_unknown_key", test_plugins_section_unknown_key},
     { 0 }
 };

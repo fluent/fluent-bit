@@ -4,12 +4,16 @@
 #include <fluent-bit/flb_aws_credentials.h>
 #include <fluent-bit/flb_mem.h>
 #include <fluent-bit/flb_info.h>
+#include <fluent-bit/flb_config.h>
+#include <fluent-bit/flb_output.h>
 
 #include "flb_tests_internal.h"
 
 #define ACCESS_KEY "akid"
 #define SECRET_KEY "skid"
 #define TOKEN      "token"
+
+#define MANAGED_KEY_PREFIX "aws_"
 
 /* Credentials Environment Variables */
 #define AWS_ACCESS_KEY_ID              "AWS_ACCESS_KEY_ID"
@@ -369,6 +373,70 @@ static void test_standard_chain_provider()
     flb_config_exit(config);
 }
 
+/*
+ * The key prefix is passed in a buffer that holds exactly the prefix and its
+ * terminator, so memory checkers flag any read past it.
+ */
+static void test_managed_chain_provider_key_prefix()
+{
+    int ret;
+    char *prefix;
+    struct flb_aws_provider *provider;
+    struct flb_aws_credentials *creds;
+    struct flb_output_instance *ins;
+    struct flb_config *config;
+
+    config = flb_config_init();
+    if (!TEST_CHECK(config != NULL)) {
+        return;
+    }
+
+    ins = flb_output_new(config, "null", NULL, FLB_FALSE);
+    prefix = flb_malloc(sizeof(MANAGED_KEY_PREFIX));
+    if (!TEST_CHECK(ins != NULL) || !TEST_CHECK(prefix != NULL)) {
+        flb_free(prefix);
+        if (ins) {
+            flb_output_instance_destroy(ins);
+        }
+        flb_config_exit(config);
+        return;
+    }
+    memcpy(prefix, MANAGED_KEY_PREFIX, sizeof(MANAGED_KEY_PREFIX));
+
+    setenv(AWS_ACCESS_KEY_ID, ACCESS_KEY, 1);
+    setenv(AWS_SECRET_ACCESS_KEY, SECRET_KEY, 1);
+    setenv(AWS_SESSION_TOKEN, TOKEN, 1);
+
+    /* the region key is mandatory: no provider without it */
+    provider = flb_managed_chain_provider_create(ins, config, prefix, NULL,
+                                                 flb_aws_client_generator());
+    TEST_CHECK(provider == NULL);
+    if (provider) {
+        flb_aws_provider_destroy(provider);
+    }
+
+    /* a property named "<prefix>region" is found through the composed key */
+    ret = flb_output_set_property(ins, MANAGED_KEY_PREFIX "region", "us-west-2");
+    TEST_CHECK(ret == 0);
+
+    provider = flb_managed_chain_provider_create(ins, config, prefix, NULL,
+                                                 flb_aws_client_generator());
+    if (TEST_CHECK(provider != NULL)) {
+        creds = provider->provider_vtable->get_credentials(provider);
+        if (TEST_CHECK(creds != NULL)) {
+            TEST_CHECK(strcmp(ACCESS_KEY, creds->access_key_id) == 0);
+            TEST_CHECK(strcmp(SECRET_KEY, creds->secret_access_key) == 0);
+            flb_aws_credentials_destroy(creds);
+        }
+        flb_aws_provider_destroy(provider);
+    }
+
+    unsetenv_credentials();
+    flb_free(prefix);
+    flb_output_instance_destroy(ins);
+    flb_config_exit(config);
+}
+
 TEST_LIST = {
     { "test_credential_expiration" , test_credential_expiration},
     { "environment_credential_provider" , test_environment_provider},
@@ -378,5 +446,7 @@ TEST_LIST = {
     { "environment_credential_provider_unset" ,
       test_environment_provider_unset},
     { "test_standard_chain_provider" , test_standard_chain_provider},
+    { "managed_chain_provider_key_prefix" ,
+      test_managed_chain_provider_key_prefix},
     { 0 }
 };

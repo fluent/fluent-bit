@@ -530,19 +530,19 @@ static int cb_newrelic_exit(void *data, struct flb_config *config)
 static struct flb_config_map config_map[] = {
     {
      FLB_CONFIG_MAP_STR, "base_uri", FLB_NEWRELIC_BASE_URI,
-     0, FLB_TRUE, offsetof(struct flb_newrelic, base_uri),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_newrelic, base_uri),
      "New Relic Host address"
     },
 
     {
      FLB_CONFIG_MAP_STR, "api_key", NULL,
-     0, FLB_TRUE, offsetof(struct flb_newrelic, api_key),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_newrelic, api_key),
      "New Relic API Key"
     },
 
     {
      FLB_CONFIG_MAP_STR, "license_key", NULL,
-     0, FLB_TRUE, offsetof(struct flb_newrelic, license_key),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_newrelic, license_key),
      "New Relic License Key"
     },
 

@@ -65,7 +65,7 @@ struct flb_config_map oauth2_config_map[] = {
     },
     {
      FLB_CONFIG_MAP_STR, "oauth2.client_secret", NULL,
-     0, FLB_TRUE, offsetof(struct flb_oauth2_config, client_secret),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_oauth2_config, client_secret),
      "OAuth2 client_secret"
     },
     {
@@ -544,6 +544,13 @@ int flb_oauth2_parse_json_response(const char *json_data, size_t json_size,
             }
         }
         else if (key_cmp(key, key_len, "expires_in") == 0) {
+            /*
+             * Invalidate any value parsed from an earlier duplicate key
+             * first: an invalid duplicate must reject the response
+             * instead of silently keeping the earlier value.
+             */
+            new_expires_in = 0;
+
             if (val_len <= 0 || val_len >= sizeof(tmp_num)) {
                 break;
             }
@@ -560,6 +567,16 @@ int flb_oauth2_parse_json_response(const char *json_data, size_t json_size,
             parsed_expires_in = strtoull(tmp_num, &end, 10);
 
             if (errno != 0 || end == tmp_num || *end != '\0') {
+                break;
+            }
+
+            /*
+             * Reject intervals that cannot be represented safely by the
+             * time_t expiration calculation: an attacker-controlled huge
+             * value would wrap 'expires_at' and make the token look
+             * immediately expired, causing constant refreshes.
+             */
+            if (parsed_expires_in > FLB_OAUTH2_MAX_EXPIRES_IN) {
                 break;
             }
 

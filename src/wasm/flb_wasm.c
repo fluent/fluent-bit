@@ -168,6 +168,9 @@ struct flb_wasm *flb_wasm_instantiate(struct flb_config *config, const char *was
 
     if (!wasm_runtime_full_init(&wasm_args)) {
         flb_error("Init runtime environment failed.");
+#if WASM_ENABLE_LIBC_WASI != 0
+        flb_free(wasi_dir_list);
+#endif
         flb_free(fw);
 
         return NULL;

@@ -23,6 +23,7 @@ set(src
   cmt_opts.c
   cmt_time.c
   cmt_label.c
+  cmt_label_index.c
   cmt_cat.c
   cmt_filter.c
   cmetrics.c

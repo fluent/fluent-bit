@@ -45,8 +45,6 @@
 static int k8s_events_sql_insert_event(struct k8s_events *ctx, msgpack_object *item);
 #endif
 
-#define JSON_ARRAY_DELIM "\r\n"
-
 static int file_to_buffer(const char *path,
                           char **out_buf, size_t *out_size)
 {
@@ -523,12 +521,15 @@ static int process_watched_event(struct k8s_events *ctx, char *buf_data, size_t 
     ret = msgpack_unpack_next(&result, buf_data, buf_size, &off);
     if (ret != MSGPACK_UNPACK_SUCCESS) {
         flb_plg_error(ctx->ins, "Cannot unpack response");
-        return -1;
+        ret = -1;
+        goto msg_error;
     }
 
     root = result.data;
     if (root.type != MSGPACK_OBJECT_MAP) {
-        return -1;
+        flb_plg_warn(ctx->ins, "Streamed Event is not a JSON object");
+        ret = -1;
+        goto msg_error;
     }
 
     ret = record_get_field_sds(&root, "type", &event_type);
@@ -818,33 +819,53 @@ static int process_http_chunk(struct k8s_events* ctx, struct flb_http_client *c,
     size_t token_size = 0;
     char *token_start = 0;
     char *token_end = NULL;
+    char *decoded_end = NULL;
 
+    /*
+     * Only scan bytes the chunked decoder has already de-framed. Past
+     * chunk_processed_end the buffer still holds raw chunk framing
+     * ("<hex>\r\n"), and splitting on it yields corrupt JSON lines.
+     */
     token_start = c->resp.payload;
-    token_end = strpbrk(token_start, JSON_ARRAY_DELIM);
-    while ( token_end != NULL && ret == 0 ) {
+    decoded_end = c->resp.payload + c->resp.payload_size;
+    if (c->resp.chunked_encoding == FLB_TRUE && c->resp.chunk_processed_end != NULL &&
+        c->resp.chunk_processed_end < decoded_end) {
+        decoded_end = c->resp.chunk_processed_end;
+    }
+
+    token_end = memchr(token_start, '\n', decoded_end - token_start);
+    while (token_end != NULL) {
         token_size = token_end - token_start;
-        ret = flb_pack_json(token_start, token_size, &buf_data, &buf_size, &root_type, &consumed);
-        if (ret == -1) {
-            flb_plg_debug(ctx->ins, "could not process payload, incomplete or bad formed JSON: %s",
-                          c->resp.payload);
-        }
-        else {
-            *bytes_consumed += token_size + 1;
-            ret = process_watched_event(ctx, buf_data, buf_size);
+        /* every complete line is consumed, parsed or not */
+        *bytes_consumed += token_size + 1;
+        /* a line may end in "\r\n", keep the '\r' out of the JSON */
+        if (token_size > 0 && token_start[token_size - 1] == '\r') {
+            token_size--;
         }
 
-        flb_free(buf_data);
-        if (buf_data) {
+        if (token_size > 0) {
+            ret = flb_pack_json(token_start, token_size, &buf_data, &buf_size,
+                                &root_type, &consumed);
+            if (ret == -1) {
+                /* the event is lost: make it visible at the default log level */
+                flb_plg_warn(ctx->ins, "skipping malformed watch line of %zu bytes",
+                             token_size);
+                flb_plg_debug(ctx->ins,
+                              "could not process payload, incomplete or bad formed JSON: %.*s",
+                              (int) token_size, token_start);
+            }
+            else {
+                process_watched_event(ctx, buf_data, buf_size);
+            }
+            flb_free(buf_data);
             buf_data = NULL;
         }
-        token_start = token_end+1;
-        token_end = strpbrk(token_start, JSON_ARRAY_DELIM);
+        token_start = token_end + 1;
+        token_end = memchr(token_start, '\n', decoded_end - token_start);
     }
 
-    if (buf_data) {
-        flb_free(buf_data);
-    }
-    return ret;
+    /* never stall the stream on a bad line: the caller keeps reading */
+    return 0;
 }
 
 static void initialize_http_client(struct flb_http_client* c, struct k8s_events* ctx)
@@ -994,7 +1015,19 @@ static int k8s_events_collect(struct flb_input_instance *ins,
             chunk_proc_ret = process_http_chunk(ctx, ctx->streaming_client, &bytes_consumed);
         }
     }
-    /* NOTE: skipping any processing after streaming socket closes */
+
+    /*
+     * The server can end the watch in the same read that carries the last
+     * events: the decoder then reports the end of the response and not an
+     * available chunk. Process what is left before dropping the stream, a
+     * relist does not return events that were deleted in the meantime.
+     */
+    if (ret == FLB_HTTP_OK && ctx->streaming_client->resp.status == 200 &&
+        ctx->streaming_client->resp.payload != NULL &&
+        ctx->streaming_client->resp.payload_size > 0) {
+        bytes_consumed = 0;
+        process_http_chunk(ctx, ctx->streaming_client, &bytes_consumed);
+    }
 
     if (ctx->streaming_client->resp.status != 200 || ret == FLB_HTTP_ERROR || ret == FLB_HTTP_OK) {
         if (ret == FLB_HTTP_ERROR) {

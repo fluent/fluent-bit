@@ -507,6 +507,31 @@ static flb_sds_t syslog_apply_framing(struct flb_syslog *ctx, flb_sds_t *s)
     return *s;
 }
 
+/*
+ * Format a float in fixed notation, as usual. A large value may need up to
+ * 300+ characters in that notation: when it does not fit in the caller
+ * buffer, fall back to the shortest exponent notation that keeps the value.
+ *
+ * Returns the number of characters written, or -1 if the value could not be
+ * formatted in the given buffer.
+ */
+static int syslog_format_double(char *buf, size_t size, double val)
+{
+    int len;
+
+    len = snprintf(buf, size, "%f", val);
+    if (len > 0 && (size_t) len < size) {
+        return len;
+    }
+
+    len = snprintf(buf, size, "%.17g", val);
+    if (len > 0 && (size_t) len < size) {
+        return len;
+    }
+
+    return -1;
+}
+
 static flb_sds_t msgpack_to_sd(struct flb_syslog *ctx,
                                flb_sds_t *s, const char *sd, int sd_len,
                                msgpack_object *o)
@@ -594,9 +619,10 @@ static flb_sds_t msgpack_to_sd(struct flb_syslog *ctx,
                                    "%" PRId64, v->via.i64);
             }
             else if (v->type == MSGPACK_OBJECT_FLOAT) {
-                val = temp;
-                val_len = snprintf(temp, sizeof(temp) - 1,
-                                   "%f", v->via.f64);
+                val_len = syslog_format_double(temp, sizeof(temp), v->via.f64);
+                if (val_len > 0) {
+                    val = temp;
+                }
             }
             else if (v->type == MSGPACK_OBJECT_STR) {
                 /* String value */
@@ -739,9 +765,10 @@ static int msgpack_to_syslog(struct flb_syslog *ctx, msgpack_object *o,
                                    "%" PRId64, v->via.i64);
             }
             else if (v->type == MSGPACK_OBJECT_FLOAT) {
-                val = temp;
-                val_len = snprintf(temp, sizeof(temp) - 1,
-                                   "%f", v->via.f64);
+                val_len = syslog_format_double(temp, sizeof(temp), v->via.f64);
+                if (val_len > 0) {
+                    val = temp;
+                }
             }
             else if (v->type == MSGPACK_OBJECT_STR) {
                 /* String value */

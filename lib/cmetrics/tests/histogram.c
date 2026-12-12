@@ -112,7 +112,11 @@ static void prometheus_encode_test(struct cmt *cmt)
 
 void test_histogram_non_finite_bucket_labels()
 {
-    /* Cover non-finite %g outputs like inf/nan. */
+    /*
+     * Cover non-finite bucket bounds: the exposition format spells them
+     * -Inf/NaN/+Inf, exactly like the implicit top bucket, and never with the
+     * "inf"/"nan" that snprintf() produces nor with a ".0" suffix.
+     */
     uint64_t ts;
     cfl_sds_t buf;
     struct cmt *cmt;
@@ -141,14 +145,17 @@ void test_histogram_non_finite_bucket_labels()
     TEST_CHECK(buf != NULL);
     if (buf != NULL) {
         TEST_CHECK(strstr(buf,
-                          "cm_encoding_non_finite_bucket_bucket{le=\"-inf\"} 0 0") != NULL);
+                          "cm_encoding_non_finite_bucket_bucket{le=\"-Inf\"} 0 0") != NULL);
         TEST_CHECK(strstr(buf,
-                          "cm_encoding_non_finite_bucket_bucket{le=\"nan\"} 1 0") != NULL);
+                          "cm_encoding_non_finite_bucket_bucket{le=\"NaN\"} 1 0") != NULL);
         TEST_CHECK(strstr(buf,
-                          "cm_encoding_non_finite_bucket_bucket{le=\"inf\"} 1 0") != NULL);
-        TEST_CHECK(strstr(buf, "le=\"-inf.0\"") == NULL);
-        TEST_CHECK(strstr(buf, "le=\"nan.0\"") == NULL);
-        TEST_CHECK(strstr(buf, "le=\"inf.0\"") == NULL);
+                          "cm_encoding_non_finite_bucket_bucket{le=\"+Inf\"} 1 0") != NULL);
+        TEST_CHECK(strstr(buf, "le=\"-inf\"") == NULL);
+        TEST_CHECK(strstr(buf, "le=\"nan\"") == NULL);
+        TEST_CHECK(strstr(buf, "le=\"inf\"") == NULL);
+        TEST_CHECK(strstr(buf, "le=\"-Inf.0\"") == NULL);
+        TEST_CHECK(strstr(buf, "le=\"NaN.0\"") == NULL);
+        TEST_CHECK(strstr(buf, "le=\"+Inf.0\"") == NULL);
         cmt_encode_prometheus_destroy(buf);
     }
 

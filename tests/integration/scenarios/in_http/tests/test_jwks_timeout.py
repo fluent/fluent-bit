@@ -149,6 +149,7 @@ def test_jwks_timeout_releases_validation(tmp_path, request, plugin, path, stall
             "inputs": [{
                 "name": plugin, "port": "${FLUENT_BIT_TEST_LISTENER_PORT}",
                 "oauth2.validate": True, "oauth2.issuer": "issuer",
+                "oauth2.allowed_audience": "audience",
                 "oauth2.jwks_url": (
                     f"{'https' if https else 'http'}://127.0.0.1:{listener.getsockname()[1]}/keys"
                 ),

@@ -45,6 +45,7 @@
 #include <msgpack.h>
 #include <msgpack/unpack_define.h>
 #include <math.h>
+#include <float.h>
 #include <jsmn/jsmn.h>
 #ifdef FLB_HAVE_YYJSON
 #include <yyjson.h>
@@ -58,6 +59,10 @@
  */
 #define FLB_PACK_JSON_MAX_DEPTH  512
 
+/*
+ * Kept for the 'json.convert_nan_to_null' service option. The JSON writer
+ * always emits null for NaN and Infinity, since JSON cannot represent them.
+ */
 static int convert_nan_to_null = FLB_FALSE;
 
 static int flb_pack_set_null_as_nan(int b) {
@@ -124,20 +129,54 @@ int flb_json_tokenise(const char *js, size_t len,
                       struct flb_pack_state *state)
 {
     int ret;
-    int new_tokens = 256;
-    size_t old_size;
+    int capacity;
+    int max_tokens;
+    int new_tokens;
     size_t new_size;
     void *tmp;
 
-    ret = jsmn_parse(&state->parser, js, len,
-                     state->tokens, state->tokens_size);
+    max_tokens = state->tokens_max;
+    if (max_tokens <= 0 || max_tokens > FLB_PACK_JSON_TOKENS_MAX) {
+        max_tokens = FLB_PACK_JSON_TOKENS_MAX;
+    }
+
+    /* The parser never gets more tokens than the limit allows */
+    capacity = state->tokens_size;
+    if (capacity > max_tokens) {
+        capacity = max_tokens;
+    }
+
+    ret = jsmn_parse(&state->parser, js, len, state->tokens, capacity);
 
     while (ret == JSMN_ERROR_NOMEM) {
-        /* Get current size of the array in bytes */
-        old_size = state->tokens_size * sizeof(jsmntok_t);
+        if (state->tokens_size >= max_tokens) {
+            /*
+             * More data can not make this document fit, report it as a
+             * document that can not be converted so the callers discard it.
+             */
+            flb_warn("[json tokenise] the limit of %i tokens was reached",
+                     max_tokens);
+            return FLB_ERR_JSON_INVAL;
+        }
 
-        /* New size: add capacity for new 256 entries */
-        new_size = old_size + (sizeof(jsmntok_t) * new_tokens);
+        /*
+         * Double the capacity so the number of reallocations stays
+         * logarithmic on the number of tokens, never above the limit.
+         */
+        if (state->tokens_size > max_tokens / 2) {
+            new_tokens = max_tokens;
+        }
+        else if (state->tokens_size > 0) {
+            new_tokens = state->tokens_size * 2;
+        }
+        else {
+            new_tokens = 256;
+        }
+
+        if ((size_t) new_tokens > SIZE_MAX / sizeof(jsmntok_t)) {
+            return -1;
+        }
+        new_size = (size_t) new_tokens * sizeof(jsmntok_t);
 
         tmp = flb_realloc(state->tokens, new_size);
         if (!tmp) {
@@ -145,7 +184,7 @@ int flb_json_tokenise(const char *js, size_t len,
             return -1;
         }
         state->tokens = tmp;
-        state->tokens_size += new_tokens;
+        state->tokens_size = new_tokens;
 
         ret = jsmn_parse(&state->parser, js, len,
                          state->tokens, state->tokens_size);
@@ -735,6 +774,7 @@ int flb_pack_state_init(struct flb_pack_state *s)
         return -1;
     }
     s->tokens_size   = tokens;
+    s->tokens_max    = FLB_PACK_JSON_TOKENS_MAX;
     s->tokens_count  = 0;
     s->last_byte     = 0;
     s->multiple      = FLB_FALSE;
@@ -1014,6 +1054,141 @@ static void msgpack2json_depth_warn(int *warned)
     }
 }
 
+/*
+ * Shortest "%g" representation that parses back to the same double, used when
+ * the yyjson number writer is not available. Integer-valued doubles keep a
+ * trailing ".0" so the float type survives, as the yyjson writer does.
+ */
+static int double_to_str_printf(double val, char *buf, size_t size)
+{
+    int len;
+    int precision;
+
+    if (val == floor(val) && fabs(val) < 1e15) {
+        return snprintf(buf, size, "%.1f", val);
+    }
+
+    /*
+     * 15 digits always describe a normal double without noise. A subnormal
+     * holds fewer, so its shortest form is searched from a single digit
+     * (4.9e-324 is "5e-324", not "4.94065645841247e-324").
+     */
+    precision = 15;
+    if (fabs(val) < DBL_MIN) {
+        precision = 1;
+    }
+
+    len = -1;
+    for (; precision <= 17; precision++) {
+        len = snprintf(buf, size, "%.*g", precision, val);
+        if (len < 0 || (size_t) len >= size) {
+            return -1;
+        }
+
+        if (strtod(buf, NULL) == val) {
+            break;
+        }
+    }
+
+    /*
+     * A large integer-valued double can be printed with digits only, which
+     * is read back as an integer: mark it as a float.
+     */
+    if (strpbrk(buf, ".eE") == NULL) {
+        if ((size_t) len + 2 >= size) {
+            return -1;
+        }
+
+        buf[len++] = '.';
+        buf[len++] = '0';
+        buf[len] = '\0';
+    }
+
+    return len;
+}
+
+int flb_pack_double_to_str(double val, char *out_buf, size_t buf_size)
+{
+    int len;
+    char tmp[64];
+#ifdef FLB_HAVE_YYJSON
+    char *end;
+    yyjson_val num;
+#endif
+
+    if (out_buf == NULL || buf_size == 0) {
+        return -1;
+    }
+
+    len = -1;
+
+    if (isnan(val)) {
+        /* the sign of a NaN carries no meaning, never print "-nan" */
+        len = snprintf(tmp, sizeof(tmp), "nan");
+    }
+    else if (isinf(val)) {
+        len = snprintf(tmp, sizeof(tmp), "%s", val < 0 ? "-inf" : "inf");
+    }
+    else {
+#ifdef FLB_HAVE_YYJSON
+        /*
+         * Let the yyjson number writer produce the shortest representation
+         * that round-trips (e.g. 0.072 -> "0.072"), it needs up to 40 bytes.
+         * The value is zeroed first because yyjson_set_real() inspects the
+         * existing tag before overwriting it.
+         */
+        memset(&num, 0, sizeof(num));
+        yyjson_set_real(&num, val);
+
+        end = yyjson_write_number(&num, tmp);
+        if (end != NULL) {
+            len = (int) (end - tmp);
+        }
+#endif
+
+        if (len < 0) {
+            len = double_to_str_printf(val, tmp, sizeof(tmp));
+        }
+    }
+
+    /* a cut number is a different number: fail instead of truncating */
+    if (len < 0 || (size_t) len >= buf_size) {
+        return -1;
+    }
+
+    memcpy(out_buf, tmp, len);
+    out_buf[len] = '\0';
+
+    return len;
+}
+
+int flb_pack_double_to_text(double val, char *out_buf, size_t buf_size)
+{
+    int len;
+    char tmp[64];
+
+    if (out_buf == NULL || buf_size == 0) {
+        return -1;
+    }
+
+    len = flb_pack_double_to_str(val, tmp, sizeof(tmp));
+
+    /* only an integer-valued double ends with ".0" */
+    if (len > 2 && tmp[len - 2] == '.' && tmp[len - 1] == '0') {
+        len -= 2;
+    }
+
+    /* the size is checked on the final text, without the marker */
+    if (len < 0 || (size_t) len >= buf_size) {
+        return -1;
+    }
+
+    memcpy(out_buf, tmp, len);
+    out_buf[len] = '\0';
+
+    return len;
+}
+
 static int msgpack2json_scalar(char *buf, int *off, size_t left,
                               const msgpack_object *o, int escape_unicode)
 {
@@ -1050,15 +1225,16 @@ static int msgpack2json_scalar(char *buf, int *off, size_t left,
     case MSGPACK_OBJECT_FLOAT32:
     case MSGPACK_OBJECT_FLOAT64:
         {
-            char temp[512] = {0};
-            if (o->via.f64 == (double)(long long int)o->via.f64) {
-                i = snprintf(temp, sizeof(temp)-1, "%.1f", o->via.f64);
-            }
-            else if (convert_nan_to_null && isnan(o->via.f64) ) {
+            char temp[64] = {0};
+            if (!isfinite(o->via.f64)) {
+                /* JSON has no token for NaN or Infinity */
                 i = snprintf(temp, sizeof(temp)-1, "null");
             }
             else {
-                i = snprintf(temp, sizeof(temp)-1, "%.16g", o->via.f64);
+                i = flb_pack_double_to_str(o->via.f64, temp, sizeof(temp));
+                if (i < 0) {
+                    goto msg2json_end;
+                }
             }
             ret = try_to_write(buf, off, left, temp, i);
         }

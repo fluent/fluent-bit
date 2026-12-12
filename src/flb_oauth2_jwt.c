@@ -1319,6 +1319,25 @@ struct flb_oauth2_jwt_ctx *flb_oauth2_jwt_context_create(struct flb_config *conf
         ctx->cfg.jwks_response_timeout = OAUTH2_JWKS_TIMEOUT_DEFAULT;
     }
 
+    if (ctx->cfg.validate) {
+        if (ctx->cfg.allow_any_audience && ctx->cfg.allowed_audience) {
+            flb_error("[oauth2_jwt] configure only one of oauth2.allowed_audience "
+                      "and oauth2.allow_any_audience");
+            flb_free(ctx);
+            return NULL;
+        }
+
+        if (ctx->cfg.allow_any_audience) {
+            flb_warn("[oauth2_jwt] oauth2.allow_any_audience is enabled; "
+                     "tokens for other audiences may be accepted");
+        }
+        else if (!ctx->cfg.allowed_audience || ctx->cfg.allowed_audience[0] == '\0') {
+            flb_error("[oauth2_jwt] oauth2.validate requires a non-empty oauth2.allowed_audience");
+            flb_free(ctx);
+            return NULL;
+        }
+    }
+
     if (ctx->cfg.jwks_buffer_max_size < FLB_HTTP_DATA_SIZE_MAX ||
         ctx->cfg.jwks_buffer_max_size > OAUTH2_JWKS_BUFFER_LIMIT_SIZE) {
         flb_error("[oauth2_jwt] oauth2.jwks_buffer_max_size must be between "
@@ -1507,7 +1526,7 @@ int flb_oauth2_jwt_validate(struct flb_oauth2_jwt_ctx *ctx,
     }
 
     /* Check audience */
-    if (ctx->cfg.allowed_audience) {
+    if (!ctx->cfg.allow_any_audience) {
         /* Check audience by re-parsing the payload to handle both string and array formats.
          * Per JWT spec (RFC 7519), when aud is an array, the token is valid if ANY element
          * in the array matches the expected audience. */
@@ -1582,7 +1601,12 @@ static struct flb_config_map oauth2_jwt_config_map[] = {
     {
      FLB_CONFIG_MAP_STR, "oauth2.allowed_audience", NULL,
      0, FLB_TRUE, offsetof(struct flb_oauth2_jwt_cfg, allowed_audience),
-     "Audience claim to enforce for OAuth2 JWT validation"
+     "Expected JWT audience, required when validation is enabled unless allow_any_audience is set"
+    },
+    {
+     FLB_CONFIG_MAP_BOOL, "oauth2.allow_any_audience", "false",
+     0, FLB_TRUE, offsetof(struct flb_oauth2_jwt_cfg, allow_any_audience),
+     "Accept any JWT audience instead of requiring a match with oauth2.allowed_audience"
     },
     {
      FLB_CONFIG_MAP_SLIST_1, "oauth2.allowed_clients", NULL,
