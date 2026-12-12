@@ -378,12 +378,189 @@ cleanup:
     rmdir(procfs_path);
 }
 
+#define NETSTAT_TCPEXT_FILLER_FIELDS 220
+
+static int tcpext_timeouts_observed;
+
+static int write_text_file(const char *path, const char *content)
+{
+    int ret;
+    FILE *stream;
+
+    stream = fopen(path, "w");
+    if (stream == NULL) {
+        return -1;
+    }
+
+    ret = fputs(content, stream);
+
+    if (fclose(stream) != 0) {
+        return -1;
+    }
+
+    return ret < 0 ? -1 : 0;
+}
+
+/*
+ * Write a /proc/net/netstat whose TcpExt header is longer than 2048
+ * characters and ends with TCPTimeouts, as on Linux 6.8.
+ */
+static int write_netstat_file(const char *path)
+{
+    int i;
+    int ret;
+    FILE *stream;
+
+    stream = fopen(path, "w");
+    if (stream == NULL) {
+        return -1;
+    }
+
+    ret = fprintf(stream, "TcpExt:");
+    for (i = 0; ret >= 0 && i < NETSTAT_TCPEXT_FILLER_FIELDS; i++) {
+        ret = fprintf(stream, " Filler%04d", i);
+    }
+    if (ret >= 0) {
+        ret = fprintf(stream, " TCPTimeouts\nTcpExt:");
+    }
+    for (i = 0; ret >= 0 && i < NETSTAT_TCPEXT_FILLER_FIELDS; i++) {
+        ret = fprintf(stream, " 0");
+    }
+    if (ret >= 0) {
+        ret = fprintf(stream, " 42\nIpExt: InOctets\nIpExt: 7\n");
+    }
+
+    if (fclose(stream) != 0) {
+        return -1;
+    }
+
+    return ret < 0 ? -1 : 0;
+}
+
+static int cb_check_tcpext(void *record, size_t size, void *data)
+{
+    int ret;
+    size_t offset;
+    cfl_sds_t text;
+    struct cmt *cmt;
+
+    (void) data;
+
+    offset = 0;
+    cmt = NULL;
+    ret = cmt_decode_msgpack_create(&cmt, (char *) record, size, &offset);
+    if (ret == 0) {
+        text = cmt_encode_text_create(cmt);
+        if (text != NULL) {
+            if (strstr(text, "node_netstat_TcpExt_TCPTimeouts = 42") != NULL) {
+                pthread_mutex_lock(&result_mutex);
+                tcpext_timeouts_observed = FLB_TRUE;
+                pthread_mutex_unlock(&result_mutex);
+            }
+            cmt_encode_text_destroy(text);
+        }
+        cmt_destroy(cmt);
+    }
+
+    flb_free(record);
+    return 0;
+}
+
+static void test_netstat_long_tcpext_header(void)
+{
+    int ret;
+    int input_fd;
+    int output_fd;
+    char procfs_template[] = "/tmp/flb-node-exporter-XXXXXX";
+    char net_path[sizeof(procfs_template) + 5];
+    char snmp_path[sizeof(procfs_template) + 10];
+    char snmp6_path[sizeof(procfs_template) + 11];
+    char netstat_path[sizeof(procfs_template) + 13];
+    char *procfs_path;
+    flb_ctx_t *flb;
+    struct flb_lib_out_cb callback;
+
+    procfs_path = mkdtemp(procfs_template);
+    TEST_CHECK(procfs_path != NULL);
+    if (procfs_path == NULL) {
+        return;
+    }
+
+    snprintf(net_path, sizeof(net_path), "%s/net", procfs_path);
+    snprintf(snmp_path, sizeof(snmp_path), "%s/net/snmp", procfs_path);
+    snprintf(snmp6_path, sizeof(snmp6_path), "%s/net/snmp6", procfs_path);
+    snprintf(netstat_path, sizeof(netstat_path), "%s/net/netstat", procfs_path);
+    ret = mkdir(net_path, 0700);
+    TEST_CHECK(ret == 0);
+    ret = write_text_file(snmp_path, "Tcp: RetransSegs\nTcp: 5\n");
+    TEST_CHECK(ret == 0);
+    ret = write_text_file(snmp6_path, "Ip6InReceives 1\n");
+    TEST_CHECK(ret == 0);
+    ret = write_netstat_file(netstat_path);
+    TEST_CHECK(ret == 0);
+
+    pthread_mutex_lock(&result_mutex);
+    tcpext_timeouts_observed = FLB_FALSE;
+    pthread_mutex_unlock(&result_mutex);
+
+    memset(&callback, 0, sizeof(callback));
+    callback.cb = cb_check_tcpext;
+
+    flb = flb_create();
+    TEST_CHECK(flb != NULL);
+    if (flb == NULL) {
+        goto cleanup;
+    }
+
+    ret = flb_service_set(flb,
+                          "Flush", "0.2",
+                          "Grace", "1",
+                          "Log_Level", "error",
+                          NULL);
+    TEST_CHECK(ret == 0);
+
+    input_fd = flb_input(flb, (char *) "node_exporter_metrics", NULL);
+    TEST_CHECK(input_fd >= 0);
+    ret = flb_input_set(flb, input_fd,
+                        "metrics", "netstat",
+                        "path.procfs", procfs_path,
+                        "scrape_interval", "1",
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    output_fd = flb_output(flb, (char *) "lib", &callback);
+    TEST_CHECK(output_fd >= 0);
+    ret = flb_output_set(flb, output_fd, "match", "*", NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(flb);
+    TEST_CHECK(ret == 0);
+    if (ret != 0) {
+        flb_destroy(flb);
+        goto cleanup;
+    }
+
+    ret = wait_for_flag(&tcpext_timeouts_observed, 5000);
+    TEST_CHECK(ret == 0);
+
+    flb_stop(flb);
+    flb_destroy(flb);
+
+cleanup:
+    unlink(netstat_path);
+    unlink(snmp6_path);
+    unlink(snmp_path);
+    rmdir(net_path);
+    rmdir(procfs_path);
+}
+
 #endif
 
 TEST_LIST = {
     {"diskstats", test_diskstats},
 #ifdef FLB_SYSTEM_LINUX
     {"netdev_removes_stale_devices", test_netdev_removes_stale_devices},
+    {"netstat_long_tcpext_header", test_netstat_long_tcpext_header},
     {"scrape_on_start", test_scrape_on_start},
     {"no_scrape_on_start", test_no_scrape_on_start},
 #endif
