@@ -1224,6 +1224,22 @@ void flb_input_instance_destroy(struct flb_input_instance *ins)
     struct mk_list *tmp;
     struct mk_list *head;
     struct flb_input_collector *collector;
+    struct flb_input_coro *input_coro;
+
+    /*
+     * A collector can still be suspended at this point, e.g. waiting for
+     * data on a long lived connection. Nothing will resume it anymore:
+     * release it together with the ones that already finished.
+     */
+    mk_list_foreach_safe(head, tmp, &ins->input_coro_list) {
+        input_coro = mk_list_entry(head, struct flb_input_coro, _head);
+        flb_input_coro_destroy(input_coro);
+    }
+
+    mk_list_foreach_safe(head, tmp, &ins->input_coro_list_destroy) {
+        input_coro = mk_list_entry(head, struct flb_input_coro, _head);
+        flb_input_coro_destroy(input_coro);
+    }
 
     /* Threaded owners already stopped their processors before joining. */
     if (!flb_input_is_threaded(ins)) {
