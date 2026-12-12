@@ -1,0 +1,10 @@
+---
+
+upstream_servers:
+  - name: test-upstream
+    nodes:
+      - name: node-1
+        host: 127.0.0.1
+        port: 43000
+        Short_Key: short-value
+        Shared_Key_Property_Name_That_Is_Longer_Than_Thirty_Two_Characters: long-value
