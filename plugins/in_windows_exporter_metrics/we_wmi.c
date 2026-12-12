@@ -59,7 +59,10 @@ static int wmi_coinitialize(struct flb_we *ctx, char* wmi_namespace)
                               EOAC_NONE,
                               NULL);
 
-    if (FAILED(hr)) {
+    /* COM security may already be initialized by another input thread. */
+    if (FAILED(hr) && hr != RPC_E_TOO_LATE) {
+        flb_plg_error(ctx->ins, "Failed to initialize COM security. Error code = %x", hr);
+        CoUninitialize();
         return hr;
     }
 

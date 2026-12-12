@@ -1,0 +1,22 @@
+service:
+  flush: 1
+  grace: 1
+  http_server: on
+  http_port: ${FLUENT_BIT_HTTP_MONITORING_PORT}
+
+pipeline:
+  inputs:
+    - name: windows_exporter_metrics
+      metrics: memory
+      scrape_interval: 1
+      threaded: true
+      tag: metrics
+    - name: windows_exporter_metrics
+      metrics: process
+      we.process.allow_process_regex: fluent-bit
+      scrape_interval: 2
+      threaded: true
+      tag: metrics
+  outputs:
+    - name: stdout
+      match: metrics
