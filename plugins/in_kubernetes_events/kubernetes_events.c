@@ -1015,7 +1015,19 @@ static int k8s_events_collect(struct flb_input_instance *ins,
             chunk_proc_ret = process_http_chunk(ctx, ctx->streaming_client, &bytes_consumed);
         }
     }
-    /* NOTE: skipping any processing after streaming socket closes */
+
+    /*
+     * The server can end the watch in the same read that carries the last
+     * events: the decoder then reports the end of the response and not an
+     * available chunk. Process what is left before dropping the stream, a
+     * relist does not return events that were deleted in the meantime.
+     */
+    if (ret == FLB_HTTP_OK && ctx->streaming_client->resp.status == 200 &&
+        ctx->streaming_client->resp.payload != NULL &&
+        ctx->streaming_client->resp.payload_size > 0) {
+        bytes_consumed = 0;
+        process_http_chunk(ctx, ctx->streaming_client, &bytes_consumed);
+    }
 
     if (ctx->streaming_client->resp.status != 200 || ret == FLB_HTTP_ERROR || ret == FLB_HTTP_OK) {
         if (ret == FLB_HTTP_ERROR) {
