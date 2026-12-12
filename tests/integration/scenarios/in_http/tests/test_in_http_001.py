@@ -766,6 +766,31 @@ def test_oauth2_audience_startup(tmp_path, plugin, policy, error):
     assert error in Path(service.flb.log_file).read_text()
 
 
+@pytest.mark.parametrize("plugin", ["http", "opentelemetry"])
+@pytest.mark.parametrize("settings", [
+    {"oauth2.issuer": "issuer"},
+    {"oauth2.jwks_url": "http://127.0.0.1/keys"},
+    {"oauth2.allowed_audience": "audience"},
+    {"oauth2.issuer": "issuer", "oauth2.jwks_url": "http://127.0.0.1/keys",
+     "oauth2.allowed_audience": "audience"},
+])
+def test_oauth2_settings_need_validate(tmp_path, plugin, settings):
+    config = {
+        "pipeline": {
+            "inputs": [{"name": plugin, **settings}],
+            "outputs": [{"name": "null", "match": "*"}],
+        },
+    }
+    path = tmp_path / "oauth.yaml"
+    path.write_text(yaml.safe_dump(config))
+    service = FluentBitTestService(str(path))
+    with pytest.raises(FluentBitStartupError, match=r"exited early with code [1-9][0-9]*\."):
+        service.start()
+    log = Path(service.flb.log_file).read_text()
+    assert "is set but oauth2.validate is not enabled" in log
+    assert any(f"'{key}' is set" in log for key in settings)
+
+
 @pytest.mark.parametrize("policy,expected_status", [
     ({"oauth2.allowed_audience": "different-service"}, 401),
     ({"oauth2.allow_any_audience": True}, 201),
