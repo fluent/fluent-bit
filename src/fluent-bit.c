@@ -528,6 +528,7 @@ static void flb_help_plugin(int rc, int format,
                             struct flb_cf *cf,
                             struct flb_cf_section *s)
 {
+    int ret;
     struct flb_config_map *opt = NULL;
     void *help_buf;
     size_t help_size;
@@ -562,8 +563,12 @@ static void flb_help_plugin(int rc, int format,
             return;
         }
         opt = i->p->config_map;
-        flb_help_input(i, &help_buf, &help_size);
+        ret = flb_help_input(i, &help_buf, &help_size);
         flb_input_instance_destroy(i);
+        if (ret != 0) {
+            fprintf(stderr, "could not build the help of input plugin '%s'", name);
+            exit(EXIT_FAILURE);
+        }
     }
     else if (type == PLUGIN_PROCESSOR) {
         p = flb_processor_instance_create(config, NULL, 0, name, NULL);
