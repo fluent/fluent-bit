@@ -1629,6 +1629,13 @@ int flb_input_oauth2_jwt_property_check(struct flb_input_instance *ins,
             }
             return -1;
         }
+
+        /* the settings only apply when the validation is enabled */
+        ret = flb_oauth2_jwt_properties_check(flb_input_name(ins),
+                                              &ins->oauth2_jwt_properties);
+        if (ret == -1) {
+            return -1;
+        }
     }
 
     return 0;
