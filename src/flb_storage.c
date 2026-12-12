@@ -18,6 +18,7 @@
  */
 
 #include <fluent-bit/flb_info.h>
+#include <fluent-bit/flb_compat.h>
 #include <fluent-bit/flb_input.h>
 #include <fluent-bit/flb_log.h>
 #include <fluent-bit/flb_storage.h>
@@ -25,6 +26,10 @@
 #include <fluent-bit/flb_utils.h>
 #include <fluent-bit/flb_http_server.h>
 #include <inttypes.h>
+#include <limits.h>
+#include <stdio.h>
+
+#include <chunkio/cio_file_st.h>
 
 static struct cmt *metrics_context_create(struct flb_storage_metrics *sm)
 {
@@ -797,6 +802,10 @@ static inline void sanitize_name_component(const char *in, char *out, size_t out
     out[i] = '\0';
 }
 
+#ifdef CIO_HAVE_BACKEND_FILESYSTEM
+static int64_t dlq_stream_total_size(struct cio_stream *st);
+#endif
+
 static struct cio_stream *get_or_create_rejected_stream(struct flb_config *ctx)
 {
 #ifdef CIO_HAVE_BACKEND_FILESYSTEM
@@ -825,6 +834,10 @@ static struct cio_stream *get_or_create_rejected_stream(struct flb_config *ctx)
         return NULL;
     }
 
+    /* Only recovered chunks remain in the stream after a copy is closed. */
+    if (ctx->storage_rejected_limit) {
+        ctx->storage_rejected_size = dlq_stream_total_size(st);
+    }
     ctx->storage_rejected_stream = st;
     return st;
 #else
@@ -844,10 +857,64 @@ static inline int flb_storage_chunk_restore_state(struct cio_chunk *src, int was
     return ret_val;
 }
 
-static ssize_t dlq_stream_total_size(struct cio_stream *st)
+#ifdef CIO_HAVE_BACKEND_FILESYSTEM
+/*
+ * ChunkIO only tracks the content size of mapped chunks: a chunk that is down
+ * reports zero bytes. Rejected chunks recovered from disk are kept down, so
+ * read the content length persisted in the chunk file header instead.
+ */
+static ssize_t dlq_chunk_content_size(struct cio_chunk *ch)
+{
+    int ret;
+    FILE *fp;
+    size_t read_bytes;
+    ssize_t size;
+    char path[PATH_MAX];
+    char header[CIO_FILE_HEADER_MIN];
+
+    if (cio_chunk_is_up(ch) == CIO_TRUE) {
+        return cio_chunk_get_content_size(ch);
+    }
+
+#ifdef _WIN32
+    ret = snprintf(path, sizeof(path), "%s\\%s\\%s",
+                   ch->ctx->options.root_path, ch->st->name, ch->name);
+#else
+    ret = snprintf(path, sizeof(path), "%s/%s/%s",
+                   ch->ctx->options.root_path, ch->st->name, ch->name);
+#endif
+    if (ret < 0 || (size_t) ret >= sizeof(path)) {
+        return cio_chunk_get_real_size(ch);
+    }
+
+    fp = fopen(path, "rb");
+    if (!fp) {
+        return cio_chunk_get_real_size(ch);
+    }
+
+    read_bytes = fread(header, 1, sizeof(header), fp);
+    fclose(fp);
+
+    if (read_bytes != sizeof(header) ||
+        (unsigned char) header[0] != CIO_FILE_ID_00 ||
+        (unsigned char) header[1] != CIO_FILE_ID_01) {
+        /* Unknown layout: count the whole file so the limit stays enforced */
+        return cio_chunk_get_real_size(ch);
+    }
+
+    /*
+     * Only the header was read, so skip the inference ChunkIO applies to
+     * legacy files without a stored length: it inspects content bytes.
+     */
+    size = cio_file_st_get_content_len(header, sizeof(header), 0, CIO_TRUE);
+
+    return size;
+}
+
+static int64_t dlq_stream_total_size(struct cio_stream *st)
 {
     ssize_t chunk_size;
-    ssize_t total = 0;
+    int64_t total = 0;
     struct cio_chunk *ch;
     struct mk_list *head;
 
@@ -855,7 +922,7 @@ static ssize_t dlq_stream_total_size(struct cio_stream *st)
         ch = mk_list_entry(head, struct cio_chunk, _head);
 
         /* Total content bytes, to match write-path size checks */
-        chunk_size = cio_chunk_get_content_size(ch);
+        chunk_size = dlq_chunk_content_size(ch);
         if (chunk_size > 0) {
             total += chunk_size;
         }
@@ -863,6 +930,7 @@ static ssize_t dlq_stream_total_size(struct cio_stream *st)
 
     return total;
 }
+#endif
 
 int flb_storage_quarantine_chunk(struct flb_config *ctx,
                                  struct cio_chunk *src,
@@ -880,8 +948,7 @@ int flb_storage_quarantine_chunk(struct flb_config *ctx,
     struct cio_chunk *dst;
     char safe_tag[128];
     char safe_out[64];
-    ssize_t current_size;
-    ssize_t next_size;
+    int64_t current_size;
     int64_t max_size;
 
     if (!ctx || !src) {
@@ -900,9 +967,9 @@ int flb_storage_quarantine_chunk(struct flb_config *ctx,
             return -1;
         }
 
-        current_size = dlq_stream_total_size(dlq);
+        current_size = ctx->storage_rejected_size;
         if (current_size >= max_size) {
-            flb_warn("[storage] DLQ size limit reached (%zd/%" PRId64 " bytes), "
+            flb_warn("[storage] DLQ size limit reached (%" PRId64 "/%" PRId64 " bytes), "
                      "rejected chunk copy skipped", current_size, max_size);
             return -1;
         }
@@ -930,20 +997,12 @@ int flb_storage_quarantine_chunk(struct flb_config *ctx,
         return flb_storage_chunk_restore_state(src, was_up, -1);
     }
 
-    if (ctx->storage_rejected_limit && current_size + (ssize_t) size > max_size) {
-        flb_warn("[storage] DLQ size limit exceeded (%zd + %zu > %" PRId64
+    if (ctx->storage_rejected_limit && size > (uint64_t) (max_size - current_size)) {
+        flb_warn("[storage] DLQ size limit exceeded (%" PRId64 " + %zu > %" PRId64
                  " bytes), rejected chunk copy skipped",
                  current_size, size, max_size);
         flb_free(buf);
         return flb_storage_chunk_restore_state(src, was_up, -1);
-    }
-
-    if (ctx->storage_rejected_limit) {
-        next_size = current_size + (ssize_t) size;
-        if (next_size >= (max_size * 9) / 10) {
-            flb_warn("[storage] DLQ content size is at %zd/%" PRId64
-                     " bytes (>=90%% of limit)", next_size, max_size);
-        }
     }
 
     /* Create + write the DLQ copy */
@@ -953,6 +1012,15 @@ int flb_storage_quarantine_chunk(struct flb_config *ctx,
         flb_free(buf);
         return flb_storage_chunk_restore_state(src, was_up, -1);
     }
+
+    /* The source may hold the last up slot. Only map dst for this copy. */
+    if (cio_chunk_is_up(dst) == CIO_FALSE && cio_chunk_up_force(dst) != CIO_OK) {
+        flb_warn("[storage] cannot bring DLQ destination up");
+        cio_chunk_close(dst, CIO_FALSE);
+        flb_free(buf);
+        return flb_storage_chunk_restore_state(src, was_up, -1);
+    }
+
     if (cio_chunk_write(dst, buf, size) != CIO_OK ||
         cio_chunk_sync(dst) != CIO_OK) {
         flb_warn("[storage] DLQ write/sync failed");
@@ -963,6 +1031,14 @@ int flb_storage_quarantine_chunk(struct flb_config *ctx,
 
     cio_chunk_close(dst, CIO_FALSE);
     flb_free(buf);
+
+    if (ctx->storage_rejected_limit) {
+        ctx->storage_rejected_size += (int64_t) size;
+        if (ctx->storage_rejected_size >= max_size - max_size / 10) {
+            flb_warn("[storage] DLQ content size is at %" PRId64 "/%" PRId64
+                     " bytes (>=90%% of limit)", ctx->storage_rejected_size, max_size);
+        }
+    }
 
     flb_info("[storage] quarantined rejected chunk into DLQ stream (bytes=%zu)", size);
 
@@ -998,5 +1074,7 @@ void flb_storage_destroy(struct flb_config *ctx)
     }
 
     cio_destroy(cio);
+    ctx->storage_rejected_stream = NULL;
+    ctx->storage_rejected_size = 0;
     ctx->cio = NULL;
 }

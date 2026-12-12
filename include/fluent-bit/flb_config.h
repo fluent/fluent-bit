@@ -317,6 +317,7 @@ struct flb_config {
     char *storage_rejected_path;     /* relative to storage_path, default "rejected" */
     char *storage_rejected_limit;    /* maximum total bytes in DLQ stream */
     void *storage_rejected_stream;  /* NULL until first use */
+    int64_t storage_rejected_size;  /* recovered and newly copied content bytes */
 
     /* Embedded SQL Database support (SQLite3) */
 #ifdef FLB_HAVE_SQLDB

@@ -399,8 +399,14 @@ int sb_segregate_chunks(struct flb_config *config)
     mk_list_foreach(stream_iterator, &context->cio->streams) {
         stream = mk_list_entry(stream_iterator, struct cio_stream, _head);
 
-        /* DLQ stream is not part of backlog. Just skip. */
+        /* Keep rejected files on disk without occupying active chunk slots. */
         if (sb_is_rejected_stream(config, stream)) {
+            mk_list_foreach(chunk_iterator, &stream->chunks) {
+                chunk = mk_list_entry(chunk_iterator, struct cio_chunk, _head);
+                if (cio_chunk_is_up(chunk) == CIO_TRUE) {
+                    cio_chunk_down(chunk);
+                }
+            }
             flb_debug("[storage backlog] skipping DLQ stream '%s'", stream->name);
             continue;
         }
