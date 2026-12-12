@@ -507,42 +507,20 @@ static void test_host_header_format(const char *host, int port, const char *expe
 /* Helper to test TLS host header formatting */
 static void test_tls_host_header_format(const char *host, int port, const char *expected)
 {
-    struct test_ctx *ctx = test_ctx_create();
-    if (!TEST_CHECK(ctx != NULL)) {
-        exit(EXIT_FAILURE);
-    }
+    struct flb_upstream upstream = {0};
+    struct flb_connection connection = {0};
+    struct flb_http_client *c;
 
-    struct flb_upstream *u_tls = flb_upstream_create(ctx->config, host, port, FLB_IO_TLS, NULL);
-    if (!TEST_CHECK(u_tls != NULL)) {
-        TEST_MSG("flb_upstream_create failed");
-        test_ctx_destroy(ctx);
-        exit(EXIT_FAILURE);
-    }
-
-    struct flb_connection *u_conn_tls = flb_calloc(1, sizeof(struct flb_connection));
-    if (!TEST_CHECK(u_conn_tls != NULL)) {
-        TEST_MSG("flb_calloc failed");
-        flb_upstream_destroy(u_tls);
-        test_ctx_destroy(ctx);
-        exit(EXIT_FAILURE);
-    }
-    u_conn_tls->upstream = u_tls;
-
-    struct flb_http_client *c = flb_http_client(u_conn_tls, FLB_HTTP_GET, "/",
-                                                 NULL, 0, host, port, NULL, 0);
+    /* Header formatting only inspects the transport flags. */
+    flb_stream_enable_flags(&upstream.base, FLB_IO_TLS);
+    connection.upstream = &upstream;
+    c = flb_http_client(&connection, FLB_HTTP_GET, "/", NULL, 0, host, port, NULL, 0);
     if (!TEST_CHECK(c != NULL)) {
-        TEST_MSG("flb_http_client failed");
-        flb_free(u_conn_tls);
-        flb_upstream_destroy(u_tls);
-        test_ctx_destroy(ctx);
-        exit(EXIT_FAILURE);
+        return;
     }
 
     check_host_header(c, expected);
     flb_http_client_destroy(c);
-    flb_free(u_conn_tls);
-    flb_upstream_destroy(u_tls);
-    test_ctx_destroy(ctx);
 }
 
 void test_http_ipv6_host_header()
