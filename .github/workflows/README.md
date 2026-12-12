@@ -8,6 +8,7 @@
 | [staging-build](./staging-build.yaml)            | Builds the distro packages and docker images from a tagged release into staging (S3 and GHCR) | on any new tag / manual |
 | [staging-test](./staging-test.yaml)            | Test the staging distro packages and docker images| manually or when `staging-build` completes successfully |
 | [staging-release](./staging-release.yaml)        | Publishes the docker images/manifest on hub.docker.io/fluent/ and the distro packages | manual approval |
+| [lib-sync](./lib-sync.yaml)         | Imports a bundled library release into `lib/` and opens the upgrade PRs | manual |
 | [release-rebuild-images](./release-rebuild-images.yaml) | Rebuilds the container images of a released version on updated base images and refreshes the wiki image index and status pages | manually |
 | [pr-closed-docker](./pr-closed-docker.yaml)      | Removes docker images for PR on hub.docker.io/fluentbitdev/| on pr closed|
 | [pr-compile-check](./pr-compile-check.yaml)      | Runs some compilation sanity checks on a PR |
@@ -537,3 +538,43 @@ rebuild does not reduce the fixable findings; use `mode=always` to publish it re
 The planning, gating and page rendering live in
 [release_image_rebuild.py](../scripts/release_image_rebuild.py) and are covered by
 `.github/scripts/tests/test_release_image_rebuild.py`.
+
+## Upgrading bundled libraries
+
+Libraries maintained in their own repository (`cfl`, `chunkio`, `cmetrics`, `cprofiles`,
+`ctraces`, `monkey`, `onigmo`) are imported into `lib/` as a plain copy of an upstream tag
+or commit. Only maintainers do this, and only after the change is merged upstream.
+
+From the [Bundled library upgrade](https://github.com/fluent/fluent-bit/actions/workflows/lib-sync.yaml)
+workflow, choose the library, the upstream tag or commit id, and the branches (default
+`master,5.2`). Each branch gets one pull request with a single commit:
+
+```text
+lib: cmetrics: upgrade to v2.3.2
+
+Sync with fluent/cmetrics at
+8d9977b9ccc752878985847f001610aa801322eb.
+```
+
+The commit is authored and signed off as the maintainer who started the run. Pull requests
+for release branches are titled `... [Backport to <branch>]`. A branch that already matches
+the requested state is skipped.
+
+The same import can be done locally with [lib_sync.py](../scripts/lib_sync.py), which is
+what the workflow runs:
+
+```shell
+git checkout -b lib-cmetrics-v2.3.2 origin/master
+python3 .github/scripts/lib_sync.py --library cmetrics --ref v2.3.2
+python3 -m unittest discover -s .github/scripts/tests -p test_lib_sync.py -v
+```
+
+The content of `lib/<name>` is replaced by the upstream tree as `git archive` produces it:
+submodules of the library are not included and files removed upstream are removed here. A
+change that was made only in this repository is lost, so review the diff of the pull
+request for unexpected deletions. `--repository <owner>/<name>` imports a library that is
+not in the list.
+
+The workflow uses the optional `BACKPORT_TOKEN` secret, a token with contents, pull
+requests and workflows write access. Without it the workflow token is used and GitHub does
+not start CI by itself on the pull requests it opens; closing and reopening them does.
