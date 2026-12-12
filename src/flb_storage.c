@@ -802,6 +802,10 @@ static inline void sanitize_name_component(const char *in, char *out, size_t out
     out[i] = '\0';
 }
 
+#ifdef CIO_HAVE_BACKEND_FILESYSTEM
+static int64_t dlq_stream_total_size(struct cio_stream *st);
+#endif
+
 static struct cio_stream *get_or_create_rejected_stream(struct flb_config *ctx)
 {
 #ifdef CIO_HAVE_BACKEND_FILESYSTEM
@@ -830,6 +834,10 @@ static struct cio_stream *get_or_create_rejected_stream(struct flb_config *ctx)
         return NULL;
     }
 
+    /* Only recovered chunks remain in the stream after a copy is closed. */
+    if (ctx->storage_rejected_limit) {
+        ctx->storage_rejected_size = dlq_stream_total_size(st);
+    }
     ctx->storage_rejected_stream = st;
     return st;
 #else
@@ -903,10 +911,10 @@ static ssize_t dlq_chunk_content_size(struct cio_chunk *ch)
     return size;
 }
 
-static ssize_t dlq_stream_total_size(struct cio_stream *st)
+static int64_t dlq_stream_total_size(struct cio_stream *st)
 {
     ssize_t chunk_size;
-    ssize_t total = 0;
+    int64_t total = 0;
     struct cio_chunk *ch;
     struct mk_list *head;
 
@@ -940,8 +948,7 @@ int flb_storage_quarantine_chunk(struct flb_config *ctx,
     struct cio_chunk *dst;
     char safe_tag[128];
     char safe_out[64];
-    ssize_t current_size;
-    ssize_t next_size;
+    int64_t current_size;
     int64_t max_size;
 
     if (!ctx || !src) {
@@ -960,9 +967,9 @@ int flb_storage_quarantine_chunk(struct flb_config *ctx,
             return -1;
         }
 
-        current_size = dlq_stream_total_size(dlq);
+        current_size = ctx->storage_rejected_size;
         if (current_size >= max_size) {
-            flb_warn("[storage] DLQ size limit reached (%zd/%" PRId64 " bytes), "
+            flb_warn("[storage] DLQ size limit reached (%" PRId64 "/%" PRId64 " bytes), "
                      "rejected chunk copy skipped", current_size, max_size);
             return -1;
         }
@@ -990,20 +997,12 @@ int flb_storage_quarantine_chunk(struct flb_config *ctx,
         return flb_storage_chunk_restore_state(src, was_up, -1);
     }
 
-    if (ctx->storage_rejected_limit && current_size + (ssize_t) size > max_size) {
-        flb_warn("[storage] DLQ size limit exceeded (%zd + %zu > %" PRId64
+    if (ctx->storage_rejected_limit && size > (uint64_t) (max_size - current_size)) {
+        flb_warn("[storage] DLQ size limit exceeded (%" PRId64 " + %zu > %" PRId64
                  " bytes), rejected chunk copy skipped",
                  current_size, size, max_size);
         flb_free(buf);
         return flb_storage_chunk_restore_state(src, was_up, -1);
-    }
-
-    if (ctx->storage_rejected_limit) {
-        next_size = current_size + (ssize_t) size;
-        if (next_size >= (max_size * 9) / 10) {
-            flb_warn("[storage] DLQ content size is at %zd/%" PRId64
-                     " bytes (>=90%% of limit)", next_size, max_size);
-        }
     }
 
     /* Create + write the DLQ copy */
@@ -1013,6 +1012,15 @@ int flb_storage_quarantine_chunk(struct flb_config *ctx,
         flb_free(buf);
         return flb_storage_chunk_restore_state(src, was_up, -1);
     }
+
+    /* The source may hold the last up slot. Only map dst for this copy. */
+    if (cio_chunk_is_up(dst) == CIO_FALSE && cio_chunk_up_force(dst) != CIO_OK) {
+        flb_warn("[storage] cannot bring DLQ destination up");
+        cio_chunk_close(dst, CIO_FALSE);
+        flb_free(buf);
+        return flb_storage_chunk_restore_state(src, was_up, -1);
+    }
+
     if (cio_chunk_write(dst, buf, size) != CIO_OK ||
         cio_chunk_sync(dst) != CIO_OK) {
         flb_warn("[storage] DLQ write/sync failed");
@@ -1023,6 +1031,14 @@ int flb_storage_quarantine_chunk(struct flb_config *ctx,
 
     cio_chunk_close(dst, CIO_FALSE);
     flb_free(buf);
+
+    if (ctx->storage_rejected_limit) {
+        ctx->storage_rejected_size += (int64_t) size;
+        if (ctx->storage_rejected_size >= max_size - max_size / 10) {
+            flb_warn("[storage] DLQ content size is at %" PRId64 "/%" PRId64
+                     " bytes (>=90%% of limit)", ctx->storage_rejected_size, max_size);
+        }
+    }
 
     flb_info("[storage] quarantined rejected chunk into DLQ stream (bytes=%zu)", size);
 
@@ -1058,5 +1074,7 @@ void flb_storage_destroy(struct flb_config *ctx)
     }
 
     cio_destroy(cio);
+    ctx->storage_rejected_stream = NULL;
+    ctx->storage_rejected_size = 0;
     ctx->cio = NULL;
 }
