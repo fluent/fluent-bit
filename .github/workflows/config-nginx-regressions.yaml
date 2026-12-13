@@ -42,7 +42,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bison build-essential cmake flex \
-            libbpf-dev libssl-dev libsystemd-dev libyaml-dev nginx python3-venv valgrind
+            libbpf-dev libssl-dev libsystemd-dev libyaml-dev nginx python3-venv \
+            systemd-journal-remote valgrind
       - name: Configure and build
         run: |
           tests/integration/setup-venv.sh
