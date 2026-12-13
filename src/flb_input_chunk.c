@@ -2962,6 +2962,7 @@ size_t flb_input_chunk_total_size(struct flb_input_instance *in)
  */
 size_t flb_input_chunk_set_limits(struct flb_input_instance *in)
 {
+    int can_resume;
     int mem_limit_cleared;
 #ifdef FLB_HAVE_METRICS
     int rate_gate_was_paused;
@@ -2981,20 +2982,18 @@ size_t flb_input_chunk_set_limits(struct flb_input_instance *in)
 #endif
     storage_limit_cleared = FLB_FALSE;
 
+    can_resume = flb_input_can_resume(in);
+
     /*
      * After the adjustments, validate if the plugin is overlimit or paused
      * and perform further adjustments.
      */
-    if (flb_input_chunk_is_mem_overlimit(in) == FLB_FALSE &&
-        in->config->is_running == FLB_TRUE &&
-        in->config->is_ingestion_active == FLB_TRUE &&
+    if (can_resume && flb_input_chunk_is_mem_overlimit(in) == FLB_FALSE &&
         in->mem_buf_status == FLB_INPUT_PAUSED) {
         in->mem_buf_status = FLB_INPUT_RUNNING;
         mem_limit_cleared = FLB_TRUE;
     }
-    if (flb_input_chunk_is_storage_overlimit(in) == FLB_FALSE &&
-        in->config->is_running == FLB_TRUE &&
-        in->config->is_ingestion_active == FLB_TRUE &&
+    if (can_resume && flb_input_chunk_is_storage_overlimit(in) == FLB_FALSE &&
         in->storage_buf_status == FLB_INPUT_PAUSED) {
         in->storage_buf_status = FLB_INPUT_RUNNING;
         storage_limit_cleared = FLB_TRUE;
@@ -3011,9 +3010,7 @@ size_t flb_input_chunk_set_limits(struct flb_input_instance *in)
         in->rate_gate_status == FLB_INPUT_RUNNING &&
 #endif
         in->mem_buf_status == FLB_INPUT_RUNNING &&
-        in->storage_buf_status == FLB_INPUT_RUNNING &&
-        in->config->is_running == FLB_TRUE &&
-        in->config->is_ingestion_active == FLB_TRUE) {
+        in->storage_buf_status == FLB_INPUT_RUNNING) {
         flb_input_resume(in);
 
         if (mem_limit_cleared == FLB_TRUE) {
@@ -3046,7 +3043,7 @@ static inline int flb_input_chunk_protect(struct flb_input_instance *i, size_t j
                  flb_input_name(i),
                  storage->cio->total_chunks_up,
                  storage->cio->max_chunks_up);
-        flb_input_pause(i);
+        flb_input_pause_for_limit(i);
         i->storage_buf_status = FLB_INPUT_PAUSED;
         return FLB_TRUE;
     }
@@ -3081,7 +3078,7 @@ static inline int flb_input_chunk_protect(struct flb_input_instance *i, size_t j
                  i->mem_buf_limit,
                  i->mem_chunks_size
                 );
-        flb_input_pause(i);
+        flb_input_pause_for_limit(i);
         i->mem_buf_status = FLB_INPUT_PAUSED;
         return FLB_TRUE;
     }
@@ -3565,6 +3562,11 @@ static int input_chunk_append_raw(struct flb_input_instance *in,
     }
 #endif /* FLB_HAVE_CHUNK_TRACE */
 
+    /* A late handoff can enter and leave the ring between two engine checks. */
+    if (in->config->is_shutting_down && in->ingress_queue_enabled) {
+        in->config->shutdown_ingress_pending = FLB_TRUE;
+    }
+
     flb_input_chunk_protect(in, final_data_size);
     return 0;
 }
@@ -3715,6 +3717,13 @@ void flb_input_chunk_ring_buffer_collector(struct flb_config *ctx, void *data)
     mk_list_foreach(head, &ctx->inputs) {
         ins = mk_list_entry(head, struct flb_input_instance, _head);
         cr = NULL;
+
+        /* Another input can release the last occupied filesystem slot. */
+        if (ctx->is_shutting_down && ins->ingress_queue_enabled &&
+            ins->storage_buf_status == FLB_INPUT_PAUSED &&
+            !flb_input_chunk_is_storage_overlimit(ins)) {
+            flb_input_chunk_set_limits(ins);
+        }
 
         for (count = 0; count < FLB_INPUT_CHUNK_RING_BUFFER_BATCH; count++) {
             if (flb_input_paused(ins) == FLB_TRUE) {
