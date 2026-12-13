@@ -302,9 +302,8 @@ struct cmt *flb_me_get_cmetrics(struct flb_config *ctx)
     }
 
     if (ctx->mem_monitor != NULL) {
-        flb_mem_monitor_metrics_update(ctx->mem_monitor);
-        ret = cmt_cat(cmt, ctx->mem_monitor->cmt);
-        if (ret == -1) {
+        ret = flb_mem_monitor_metrics_add(ctx->mem_monitor, cmt);
+        if (ret != 0) {
             flb_error("[metrics exporter] could not append memory monitor metrics");
             cmt_destroy(cmt);
             return NULL;
