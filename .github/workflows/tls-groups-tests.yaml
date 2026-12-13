@@ -11,9 +11,12 @@ on:
     paths:
       - '.github/workflows/tls-groups-tests.yaml'
       - 'include/fluent-bit/tls/**'
+      - 'include/fluent-bit/flb_input.h'
+      - 'include/fluent-bit/flb_output.h'
       - 'src/tls/**'
       - 'src/flb_input.c'
       - 'src/flb_output.c'
+      - 'plugins/out_syslog/syslog.c'
       - 'tests/integration/scenarios/tls_groups/**'
       - 'tests/integration/src/**'
       - 'tests/integration/requirements.txt'
@@ -23,10 +26,14 @@ on:
       - master
       - '5.2'
     paths:
+      - '.github/workflows/tls-groups-tests.yaml'
       - 'include/fluent-bit/tls/**'
+      - 'include/fluent-bit/flb_input.h'
+      - 'include/fluent-bit/flb_output.h'
       - 'src/tls/**'
       - 'src/flb_input.c'
       - 'src/flb_output.c'
+      - 'plugins/out_syslog/syslog.c'
       - 'tests/integration/scenarios/tls_groups/**'
       - 'tests/integration/src/**'
       - 'tests/integration/requirements.txt'
@@ -46,6 +53,8 @@ jobs:
     runs-on: ubuntu-24.04
     container: debian:13
     timeout-minutes: 30
+    env:
+      TLS_GROUPS_REQUIRE_PQC: 1
 
     steps:
       - name: Install build and test dependencies
@@ -81,17 +90,26 @@ jobs:
           build/bin/flb-it-upstream_tls groups
 
       - name: Run TLS groups integration tests
-        env:
-          TLS_GROUPS_REQUIRE_PQC: 1
         run: |
-          tests/integration/.venv/bin/python -m pytest -q \
+          tests/integration/.venv/bin/python -m pytest -q --junitxml=build/groups.xml \
             tests/integration/scenarios/tls_groups
 
       - name: Run TLS groups integration tests with strict Valgrind
         env:
-          TLS_GROUPS_REQUIRE_PQC: 1
           VALGRIND: 1
           VALGRIND_STRICT: 1
         run: |
-          tests/integration/.venv/bin/python -m pytest -q \
+          tests/integration/.venv/bin/python -m pytest -q --junitxml=build/groups-valgrind.xml \
             tests/integration/scenarios/tls_groups
+
+      - name: Require every TLS groups case to run
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          for report in ("build/groups.xml", "build/groups-valgrind.xml"):
+              cases = ET.parse(report).findall(".//testcase")
+              skipped = [case.get("name") for case in cases if case.find("skipped") is not None]
+              if not cases or skipped:
+                  raise SystemExit(f"{report} ran no tests or skipped cases: {skipped}")
+          PY
