@@ -57,6 +57,8 @@
 #define FLB_INPUT_CHUNK_RELEASE_SCOPE_GLOBAL 1
 
 #define FLB_INPUT_CHUNK_RAW_LOG_ROUTING      (1 << 0)
+#define FLB_INPUT_CHUNK_RAW_LOG_PROCESSORS   (1 << 1)
+#define FLB_INPUT_CHUNK_RAW_EXACT_RECORDS    (1 << 2)
 
 /* Return to the engine even when a threaded producer keeps the queue full. */
 #define FLB_INPUT_CHUNK_RING_BUFFER_BATCH   32
@@ -255,6 +257,7 @@ struct input_chunk_raw {
     struct flb_input_instance *ins;
     int event_type;
     int flags;
+    size_t processor_stage;
     size_t records;
     flb_sds_t tag;
     void *buf_data;
@@ -3582,6 +3585,7 @@ static void destroy_chunk_raw(struct input_chunk_raw *cr)
 static int append_to_ring_buffer(struct flb_input_instance *ins,
                                  int event_type,
                                  int flags,
+                                 size_t processor_stage,
                                  size_t records,
                                  const char *tag,
                                  size_t tag_len,
@@ -3607,6 +3611,7 @@ static int append_to_ring_buffer(struct flb_input_instance *ins,
     cr->ins = ins;
     cr->event_type = event_type;
     cr->flags = flags;
+    cr->processor_stage = processor_stage;
 
     if (tag && tag_len > 0) {
         cr->tag = flb_sds_create_len(tag, tag_len);
@@ -3701,6 +3706,7 @@ void flb_input_chunk_ring_buffer_collector(struct flb_config *ctx, void *data)
 {
     int ret;
     int count;
+    int exact_records;
     int tag_len = 0;
     struct mk_list *head;
     struct flb_input_instance *ins;
@@ -3730,8 +3736,14 @@ void flb_input_chunk_ring_buffer_collector(struct flb_config *ctx, void *data)
                     tag_len = 0;
                 }
 
-                if (cr->event_type == FLB_INPUT_LOGS &&
-                    (cr->flags & FLB_INPUT_CHUNK_RAW_LOG_ROUTING) != 0) {
+                if (cr->flags & FLB_INPUT_CHUNK_RAW_LOG_PROCESSORS) {
+                    exact_records = (cr->flags & FLB_INPUT_CHUNK_RAW_EXACT_RECORDS) != 0;
+                    flb_input_log_append_from_ring(cr->ins, cr->processor_stage, cr->records,
+                                                   exact_records, cr->tag, tag_len,
+                                                   cr->buf_data, cr->buf_size);
+                }
+                else if (cr->event_type == FLB_INPUT_LOGS &&
+                         (cr->flags & FLB_INPUT_CHUNK_RAW_LOG_ROUTING) != 0) {
                     flb_input_log_append_processed(cr->ins, cr->records,
                                                    cr->tag, tag_len,
                                                    cr->buf_data, cr->buf_size);
@@ -3766,7 +3778,7 @@ int flb_input_chunk_append_raw(struct flb_input_instance *in,
      * add the data reference to the ring buffer.
      */
     if (flb_input_is_threaded(in)) {
-        ret = append_to_ring_buffer(in, event_type, 0, records,
+        ret = append_to_ring_buffer(in, event_type, 0, 0, records,
                                     tag, tag_len,
                                     buf, buf_size);
     }
@@ -3794,7 +3806,7 @@ int flb_input_chunk_ring_buffer_enqueue(struct flb_input_instance *in,
                                         const char *tag, size_t tag_len,
                                         const void *buf, size_t buf_size)
 {
-    return append_to_ring_buffer(in, event_type, 0, records,
+    return append_to_ring_buffer(in, event_type, 0, 0, records,
                                  tag, tag_len,
                                  buf, buf_size);
 }
@@ -3805,8 +3817,22 @@ int flb_input_chunk_ring_buffer_enqueue_log_routing(struct flb_input_instance *i
                                                     const char *tag, size_t tag_len,
                                                     const void *buf, size_t buf_size)
 {
-    return append_to_ring_buffer(in, event_type, FLB_INPUT_CHUNK_RAW_LOG_ROUTING,
+    return append_to_ring_buffer(in, event_type, FLB_INPUT_CHUNK_RAW_LOG_ROUTING, 0,
                                  records, tag, tag_len, buf, buf_size);
+}
+
+int flb_input_chunk_enqueue_log_processors(struct flb_input_instance *in, size_t stage,
+                                           size_t records, int exact_records,
+                                           const char *tag, size_t tag_len,
+                                           const void *buf, size_t buf_size)
+{
+    int flags = FLB_INPUT_CHUNK_RAW_LOG_PROCESSORS;
+
+    if (exact_records) {
+        flags |= FLB_INPUT_CHUNK_RAW_EXACT_RECORDS;
+    }
+    return append_to_ring_buffer(in, FLB_INPUT_LOGS, flags, stage, records,
+                                 tag, tag_len, buf, buf_size);
 }
 
 /* Retrieve a raw buffer from a dyntag node */
