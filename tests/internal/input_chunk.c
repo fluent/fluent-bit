@@ -7,6 +7,9 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <fluent-bit/flb_input_chunk.h>
+#include <fluent-bit/flb_filter.h>
+#include <fluent-bit/flb_processor.h>
+#include <fluent-bit/flb_log_event_decoder.h>
 #include <fluent-bit/flb_engine.h>
 #include <fluent-bit/flb_storage.h>
 #include <fluent-bit/flb_router.h>
@@ -765,6 +768,93 @@ void flb_test_input_chunk_correct_total_records(void)
     flb_free(root_path);
 }
 
+static int observe_input_group(const void *data, size_t bytes, const char *tag, int tag_len,
+                               void **out_buf, size_t *out_bytes, struct flb_filter_instance *ins,
+                               struct flb_input_instance *input, void *context,
+                               struct flb_config *config)
+{
+    int *open = ins->data;
+
+    *open = ins->input_log_group_open;
+    return FLB_FILTER_NOTOUCH;
+}
+
+static void check_group_commit(struct flb_input_chunk *ic, char *payload, size_t size)
+{
+    int open = -1;
+    size_t header_size;
+    size_t record_size;
+    size_t end_size;
+    size_t out_size;
+    char *record;
+    char *end;
+    void *output;
+    struct flb_config *config = ic->in->config;
+    struct flb_filter_plugin plugin = {0};
+    struct flb_filter_instance *filter;
+    struct flb_log_event_decoder decoder;
+    struct flb_log_event event;
+
+    TEST_ASSERT(flb_log_event_decoder_init(&decoder, payload, size) == 0);
+    flb_log_event_decoder_read_groups(&decoder, FLB_TRUE);
+    TEST_ASSERT(flb_log_event_decoder_next(&decoder, &event) == 0);
+    header_size = decoder.offset;
+    TEST_ASSERT(flb_log_event_decoder_next(&decoder, &event) == 0);
+    record = payload + header_size;
+    record_size = decoder.record_length;
+    end = payload + decoder.offset;
+    end_size = size - decoder.offset;
+    flb_log_event_decoder_destroy(&decoder);
+
+    plugin.name = "observe_group";
+    plugin.cb_filter = observe_input_group;
+    mk_list_add(&plugin._head, &config->filter_plugins);
+    filter = flb_filter_new(config, plugin.name, &open);
+    TEST_ASSERT(filter != NULL);
+    TEST_ASSERT(flb_filter_set_property(filter, "match", "test") == 0);
+    TEST_ASSERT(flb_filter_init(config, filter) == 0);
+    filter->track_log_groups = FLB_TRUE;
+    ic->in->processor->track_input_log_groups = FLB_TRUE;
+
+    /* Discard the filtered start as if placement rejected this append. */
+    flb_filter_do(ic, payload, header_size, &output, &out_size, "test", 4, config);
+    TEST_CHECK(output == payload && out_size == header_size);
+    TEST_CHECK(flb_input_chunk_log_group_open(ic->in, "test", 4) == FLB_FALSE);
+    TEST_ASSERT(flb_input_chunk_append_raw(ic->in, FLB_INPUT_LOGS, 1, "test", 4,
+                                           record, record_size) == 0);
+    TEST_CHECK(open == FLB_FALSE);
+
+    /* Once a start is stored, discarding its end must leave the group open. */
+    TEST_ASSERT(flb_input_chunk_append_raw(ic->in, FLB_INPUT_LOGS, 0, "test", 4,
+                                           payload, header_size) == 0);
+    TEST_CHECK(flb_input_chunk_log_group_open(ic->in, "test", 4) == FLB_TRUE);
+    TEST_CHECK(flb_input_chunk_log_group_open(ic->in, NULL, 0) == FLB_TRUE);
+    TEST_CHECK(flb_input_chunk_log_group_open(ic->in, "test\0x", 6) == FLB_TRUE);
+    TEST_CHECK(flb_input_chunk_log_group_open(ic->in, "other", 5) == FLB_FALSE);
+    ic->busy = FLB_TRUE;
+    TEST_CHECK(flb_input_chunk_log_group_open(ic->in, "test", 4) == FLB_FALSE);
+    ic->busy = FLB_FALSE;
+    TEST_ASSERT(cio_chunk_lock(ic->chunk) == CIO_OK);
+    TEST_CHECK(flb_input_chunk_log_group_open(ic->in, "test", 4) == FLB_FALSE);
+    TEST_ASSERT(cio_chunk_unlock(ic->chunk) == CIO_OK);
+    flb_filter_do(ic, end, end_size, &output, &out_size, "test", 4, config);
+    TEST_CHECK(output == end && out_size == end_size);
+    TEST_CHECK(flb_input_chunk_log_group_open(ic->in, "test", 4) == FLB_TRUE);
+    TEST_ASSERT(flb_input_chunk_append_raw(ic->in, FLB_INPUT_LOGS, 1, "test", 4,
+                                           record, record_size) == 0);
+    TEST_CHECK(open == FLB_TRUE);
+    TEST_ASSERT(flb_input_chunk_append_raw(ic->in, FLB_INPUT_LOGS, 0, "test", 4, end, end_size) == 0);
+    TEST_CHECK(flb_input_chunk_log_group_open(ic->in, "test", 4) == FLB_FALSE);
+    TEST_ASSERT(flb_input_chunk_append_raw(ic->in, FLB_INPUT_LOGS, 1, "test", 4,
+                                           record, record_size) == 0);
+    TEST_CHECK(open == FLB_FALSE);
+    TEST_CHECK(ic->total_records == 4);
+
+    ic->in->processor->track_input_log_groups = FLB_FALSE;
+    flb_filter_instance_destroy(filter);
+    mk_list_del(&plugin._head);
+}
+
 void flb_test_input_chunk_grouped_auto_records(void)
 {
     int ret;
@@ -818,6 +908,22 @@ void flb_test_input_chunk_grouped_auto_records(void)
     mk_list_foreach_safe(head, tmp, &i_ins->chunks) {
         ic = mk_list_entry(head, struct flb_input_chunk, _head);
         TEST_CHECK(ic->total_records == 1);
+        check_group_commit(ic, payload, payload_size);
+        flb_input_chunk_destroy(ic, FLB_TRUE);
+    }
+
+    /* A worker can finish an append between two empty queue observations. */
+    cfg->is_shutting_down = FLB_TRUE;
+    cfg->is_ingestion_active = FLB_FALSE;
+    i_ins->ingress_queue_enabled = FLB_TRUE;
+    TEST_CHECK(cfg->shutdown_ingress_pending == FLB_FALSE);
+    TEST_ASSERT(flb_input_chunk_append_raw(i_ins, FLB_INPUT_LOGS, 0,
+                                           "test", 4, payload, payload_size) == 0);
+    TEST_CHECK(flb_input_ingress_pending(cfg) == FLB_FALSE);
+    TEST_CHECK(cfg->shutdown_ingress_pending == FLB_TRUE);
+    i_ins->ingress_queue_enabled = FLB_FALSE;
+    mk_list_foreach_safe(head, tmp, &i_ins->chunks) {
+        ic = mk_list_entry(head, struct flb_input_chunk, _head);
         flb_input_chunk_destroy(ic, FLB_TRUE);
     }
 
