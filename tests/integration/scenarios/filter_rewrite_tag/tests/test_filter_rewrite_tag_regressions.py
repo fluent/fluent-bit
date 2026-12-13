@@ -145,7 +145,8 @@ def test_pending_emitter_records_drain_at_eof(tmp_path, chain, storage):
         if chain in ("reverse", "cycle-reverse"):
             filters.reverse()
     config = {
-        "service": {"flush": 0.2, "grace": 1, "log_level": "error",
+        # Shutdown must publish the final batch without a periodic flush.
+        "service": {"flush": 60, "grace": 1, "log_level": "error",
                     "http_server": "on", "http_port": "${FLUENT_BIT_HTTP_MONITORING_PORT}"},
         "pipeline": {
             "inputs": [{"name": "tail", "tag": "source", "path": str(source),
