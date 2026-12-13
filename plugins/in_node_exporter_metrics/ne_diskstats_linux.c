@@ -139,7 +139,7 @@ static void metric_cache_update(struct flb_ne *ctx, int id, flb_sds_t device,
 }
 
 /* Setup metrics contexts */
-static int ne_diskstats_configure(struct flb_ne *ctx)
+static int ne_diskstats_register_metrics(struct flb_ne *ctx)
 {
     int offset = 0;
     struct cmt_counter *c;
@@ -159,8 +159,6 @@ static int ne_diskstats_configure(struct flb_ne *ctx)
                       "could not initialize regex pattern for ignored "
                       "devices: '%s'",
                       IGNORED_DEVICES);
-        flb_free(ctx->dt_metrics);
-        ctx->dt_metrics = NULL;
         return -1;
     }
 
@@ -426,6 +424,22 @@ static int diskstats_update(struct flb_ne *ctx)
 
     flb_slist_destroy(&list);
     return 0;
+}
+
+static int ne_diskstats_configure(struct flb_ne *ctx)
+{
+    int ret;
+
+    ret = ne_diskstats_register_metrics(ctx);
+    if (ret != 0) {
+        flb_free(ctx->dt_metrics);
+        ctx->dt_metrics = NULL;
+        if (ctx->dt_regex_skip_devices) {
+            flb_regex_destroy(ctx->dt_regex_skip_devices);
+            ctx->dt_regex_skip_devices = NULL;
+        }
+    }
+    return ret;
 }
 
 static int ne_diskstats_init(struct flb_ne *ctx)
