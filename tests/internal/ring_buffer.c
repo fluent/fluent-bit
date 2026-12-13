@@ -210,7 +210,6 @@ static void test_collector_bounded_pass(void)
     mk_list_init(&config.inputs);
     first.mem_buf_status = second.mem_buf_status = FLB_INPUT_RUNNING;
     first.storage_buf_status = second.storage_buf_status = FLB_INPUT_RUNNING;
-    first.mem_monitor_status = second.mem_monitor_status = FLB_INPUT_RUNNING;
 #ifdef FLB_HAVE_METRICS
     first.rate_gate_status = second.rate_gate_status = FLB_INPUT_RUNNING;
 #endif
@@ -241,6 +240,14 @@ static void test_collector_bounded_pass(void)
     TEST_CHECK(flb_ring_buffer_read(first.rb, &entry, sizeof(entry)) == 0);
     TEST_CHECK(flb_ring_buffer_write(first.rb, &entry, sizeof(entry)) == 0);
     first.mem_buf_status = FLB_INPUT_RUNNING;
+    flb_input_chunk_ring_buffer_collector(&config, NULL);
+    TEST_CHECK(flb_ring_buffer_read(first.rb, &entry, sizeof(entry)) == -1);
+
+    /* A process memory pause gates intake and still drains queued entries. */
+    cfl_atomic_store(&first.mem_monitor_paused, FLB_TRUE);
+    TEST_CHECK(flb_input_chunk_ring_buffer_enqueue(&first, FLB_INPUT_LOGS, 1,
+                                                   "test", 4, "x", 1) == -1);
+    TEST_CHECK(flb_ring_buffer_write(first.rb, &entry, sizeof(entry)) == 0);
     flb_input_chunk_ring_buffer_collector(&config, NULL);
     TEST_CHECK(flb_ring_buffer_read(first.rb, &entry, sizeof(entry)) == -1);
 
