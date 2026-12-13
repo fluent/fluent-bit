@@ -83,6 +83,12 @@ struct flb_chunk_direct_route {
 /* Max length for Tag */
 #define FLB_INPUT_CHUNK_TAG_MAX        (65535 - FLB_INPUT_CHUNK_META_HEADER)
 
+/* Advance filter input boundaries only when the append succeeds. */
+struct flb_input_chunk_log_group {
+    bool open;
+    bool pending;
+};
+
 struct flb_input_chunk {
     int  event_type;                 /* chunk type: logs, metrics or traces */
     bool fs_counted;
@@ -104,6 +110,11 @@ struct flb_input_chunk {
     double create_time;           /* chunk creation time in seconds with fractional precision) */
     flb_route_mask_element *routes_mask; /* track the output plugins the chunk routes to */
     struct mk_list _head;
+
+    struct flb_input_chunk_log_group processor_group;
+    struct flb_input_chunk_log_group stored_group;
+    int filter_group_count;
+    struct flb_input_chunk_log_group *filter_groups;
 };
 
 struct flb_input_chunk *flb_input_chunk_create(struct flb_input_instance *in, int event_type,
@@ -119,6 +130,8 @@ int flb_input_chunk_write_at(void *data, off_t offset,
 int flb_input_chunk_append_obj(struct flb_input_instance *in,
                                const char *tag, int tag_len,
                                msgpack_object data);
+int flb_input_chunk_log_group_open(struct flb_input_instance *in,
+                                   const char *tag, size_t tag_len);
 int flb_input_chunk_append_raw(struct flb_input_instance *in,
                                int event_type,
                                size_t records,
@@ -139,7 +152,6 @@ int flb_input_chunk_ring_buffer_enqueue_log_routing(struct flb_input_instance *i
                                                     size_t records,
                                                     const char *tag, size_t tag_len,
                                                     const void *buf, size_t buf_size);
-
 const void *flb_input_chunk_flush(struct flb_input_chunk *ic, size_t *size);
 int flb_input_chunk_release_lock(struct flb_input_chunk *ic);
 flb_sds_t flb_input_chunk_get_name(struct flb_input_chunk *ic);

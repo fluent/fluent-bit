@@ -2647,6 +2647,7 @@ int flb_input_chunk_destroy_corrupted(struct flb_input_chunk *ic,
         ic->routes_mask = NULL;
     }
 
+    flb_free(ic->filter_groups);
     flb_free(ic);
 
     return 0;
@@ -2754,9 +2755,57 @@ int flb_input_chunk_destroy(struct flb_input_chunk *ic, int del)
         ic->routes_mask = NULL;
     }
 
+    flb_free(ic->filter_groups);
     flb_free(ic);
 
     return 0;
+}
+
+/* Resolve the same tag for a processor lookup and the following chunk append. */
+static size_t input_chunk_resolve_tag(struct flb_input_instance *in,
+                                      const char **tag, size_t tag_len)
+{
+    /* Chunk metadata ends at the first NUL. Use the same key to register and remove the chunk. */
+    if (*tag && tag_len > 0 && memchr(*tag, '\0', tag_len) != NULL) {
+        flb_plg_debug(in, "tag contains a NUL byte, truncating it");
+        tag_len = strnlen(*tag, tag_len);
+    }
+
+    if (!*tag || tag_len == 0) {
+        if (in->tag && in->tag_len > 0) {
+            *tag = in->tag;
+            tag_len = in->tag_len;
+        }
+        else {
+            *tag = in->name;
+            tag_len = strlen(in->name);
+        }
+    }
+
+    return tag_len;
+}
+
+/* Read the last committed processor boundary without creating or paging in a chunk. */
+int flb_input_chunk_log_group_open(struct flb_input_instance *in,
+                                   const char *tag, size_t tag_len)
+{
+    size_t size;
+    struct flb_input_chunk *ic;
+
+    if (!in || !in->ht_log_chunks) {
+        return FLB_FALSE;
+    }
+
+    tag_len = input_chunk_resolve_tag(in, &tag, tag_len);
+    if (tag_len > FLB_INPUT_CHUNK_TAG_MAX) {
+        tag_len = FLB_INPUT_CHUNK_TAG_MAX;
+    }
+    if (flb_hash_table_get(in->ht_log_chunks, tag, tag_len, (void **) &ic, &size) < 0 ||
+        !ic || ic->busy || cio_chunk_is_locked(ic->chunk)) {
+        return FLB_FALSE;
+    }
+
+    return ic->processor_group.open;
 }
 
 /* Return or create an available chunk to write data */
@@ -3162,6 +3211,7 @@ static int input_chunk_append_raw(struct flb_input_instance *in,
                                   const void *buf, size_t buf_size)
 {
     int ret;
+    int filter_id;
 #ifdef FLB_HAVE_METRICS
     int total_records_start;
 #endif
@@ -3232,32 +3282,7 @@ static int input_chunk_append_raw(struct flb_input_instance *in,
         return -1;
     }
 
-    /*
-     * The tag is used as the key of the chunk hash tables and it's stored in
-     * the chunk metadata, which is read back up to the first NUL byte (see
-     * flb_input_chunk_get_tag()). Cut the tag at the first NUL byte so both
-     * sides match, otherwise the chunk cannot be unregistered from the hash
-     * table when it's destroyed and a dangling reference is left behind.
-     */
-    if (tag && tag_len > 0 && memchr(tag, '\0', tag_len) != NULL) {
-        flb_plg_debug(in, "tag contains a NUL byte, truncating it");
-        tag_len = strnlen(tag, tag_len);
-    }
-
-    /*
-     * Some callers might not set a custom tag (or it became empty above), on
-     * that case just inherit the fixed instance tag or instance name.
-     */
-    if (!tag || tag_len == 0) {
-        if (in->tag && in->tag_len > 0) {
-            tag = in->tag;
-            tag_len = in->tag_len;
-        }
-        else {
-            tag = in->name;
-            tag_len = strlen(in->name);
-        }
-    }
+    tag_len = input_chunk_resolve_tag(in, &tag, tag_len);
 
     /*
      * Get a target input chunk, can be one with remaining space available
@@ -3390,7 +3415,15 @@ static int input_chunk_append_raw(struct flb_input_instance *in,
                                     final_data_size);
     }
     else {
-        ret = 0;
+        ret = CIO_OK;
+    }
+
+    if (ret == CIO_OK && event_type == FLB_INPUT_LOGS) {
+        ic->processor_group.open = ic->processor_group.pending;
+        ic->stored_group.open = ic->stored_group.pending;
+        for (filter_id = 0; filter_id < ic->filter_group_count; filter_id++) {
+            ic->filter_groups[filter_id].open = ic->filter_groups[filter_id].pending;
+        }
     }
 
     if (filtered_data_buffer != NULL &&
