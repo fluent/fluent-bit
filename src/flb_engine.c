@@ -1080,7 +1080,7 @@ static inline int flb_engine_manager(flb_pipefd_t fd, struct flb_config *config)
     }
 #endif
 
-    /* Flush all remaining data */
+    /* The stop handler flushes after the inputs publish their final records. */
     if (type == 1) {                  /* Engine type */
         if (key == FLB_ENGINE_STOP) {
             /*
@@ -1093,8 +1093,6 @@ static inline int flb_engine_manager(flb_pipefd_t fd, struct flb_config *config)
                 flb_debug("[engine] duplicate STOP ignored");
                 return 0;
             }
-            flb_trace("[engine] flush enqueued data");
-            flb_engine_flush(config, NULL);
             return FLB_ENGINE_STOP;
         }
     }
@@ -1620,6 +1618,12 @@ int flb_engine_start(struct flb_config *config)
 
                     /* mark the runtime as the ingestion is not active and that we are in shutting down mode */
                     flb_engine_stop_ingestion(config);
+
+                    /* Pause callbacks can publish final batches, including
+                     * records passed between chained emitters. Dispatch them
+                     * before the grace timer can expire. */
+                    flb_trace("[engine] flush enqueued data");
+                    flb_engine_flush(config, NULL);
 
                     /*
                      * We are preparing to shutdown, we give a graceful time
