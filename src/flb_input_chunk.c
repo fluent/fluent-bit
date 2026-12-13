@@ -3762,6 +3762,9 @@ void flb_input_chunk_ring_buffer_collector(struct flb_config *ctx, void *data)
         if (flb_input_paused(ins) == FLB_FALSE) {
             flb_ring_buffer_mark_flushed(ins->rb);
         }
+        if (count > 0 && ins->ingress_queue_enabled && flb_input_is_threaded(ins)) {
+            flb_input_ingress_ring_drained(ins);
+        }
     }
 }
 
