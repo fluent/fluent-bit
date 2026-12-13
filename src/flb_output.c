@@ -1745,6 +1745,10 @@ int flb_output_set_property(struct flb_output_instance *ins,
         flb_utils_set_plugin_string_property("tls.ciphers", &ins->tls_ciphers, tmp);
     }
     else if (prop_key_check("tls.groups", k, len) == 0) {
+        if (!tmp) {
+            flb_error("[config] %s: tls.groups must not be empty", ins->name);
+            return -1;
+        }
         flb_utils_set_plugin_string_property("tls.groups", &ins->tls_groups, tmp);
     }
     else if (prop_key_check("tls.proxy.verify", k, len) == 0 && tmp) {
