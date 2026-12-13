@@ -308,13 +308,13 @@ struct flb_config {
     struct flb_storage_metrics *storage_metrics_ctx; /* storage metrics context */
     int   storage_trim_files;       /* enable/disable file trimming */
     char *storage_type;             /* global storage type */
+    int   storage_inherit;          /* apply storage type to inputs */
 
     /* Memory monitor */
     char *mem_limit;                /* process memory limit (size or %) */
     char *mem_spike_reserve;        /* headroom kept below the limit */
-    double mem_check_interval;      /* seconds between memory checks */
+    char *mem_check_interval;       /* seconds between memory checks */
     struct flb_mem_monitor *mem_monitor; /* memory monitor context */
-    int   storage_inherit;          /* apply storage type to inputs */
 
     /* DLQ for non-retriable output failures */
     int   storage_keep_rejected;     /* 0/1 */

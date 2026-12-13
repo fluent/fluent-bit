@@ -249,7 +249,7 @@ struct flb_service_config service_configs[] = {
      FLB_CONF_TYPE_STR,
      offsetof(struct flb_config, mem_spike_reserve)},
     {FLB_CONF_MEMORY_CHECK_INTERVAL,
-     FLB_CONF_TYPE_DOUBLE,
+     FLB_CONF_TYPE_STR,
      offsetof(struct flb_config, mem_check_interval)},
 
     /* Coroutines */
@@ -688,6 +688,8 @@ void flb_config_exit(struct flb_config *config)
         flb_free(config->mem_spike_reserve);
         config->mem_spike_reserve = NULL;
     }
+    flb_free(config->mem_check_interval);
+    config->mem_check_interval = NULL;
 
     /* free heap-owned multiline_buffer_limit if set */
     if (config->multiline_buffer_limit) {
