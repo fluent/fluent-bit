@@ -40,9 +40,8 @@
 #include <sys/stat.h>
 
 /* Merge status used by merge_log_handler() */
-#define MERGE_NONE        0 /* merge unescaped string in temporary buffer */
+#define MERGE_NONE        0 /* keep the original log value */
 #define MERGE_PARSED      1 /* merge parsed string (log_buf)             */
-#define MERGE_MAP         2 /* merge direct binary object (v)            */
 #define FLB_KUBE_LOCAL_LOGS_INPUT "fluentbit_logs"
 
 static int wait_for_pod_service_map_refresh(struct flb_kube *ctx)
@@ -109,34 +108,25 @@ static void *update_pod_service_map(void *arg)
     return NULL;
 }
 
-static int get_stream(msgpack_object_map map)
+static int get_stream(msgpack_object *body)
 {
-    int i;
-    msgpack_object k;
-    msgpack_object v;
+    msgpack_object *stream;
 
-    for (i = 0; i < map.size; i++) {
-        k = map.ptr[i].key;
-        v = map.ptr[i].val;
+    stream = flb_kube_meta_field(body, "stream");
+    if (stream == NULL) {
+        return FLB_KUBE_PROP_NO_STREAM;
+    }
 
-        if (k.type == MSGPACK_OBJECT_STR &&
-            strncmp(k.via.str.ptr, "stream", k.via.str.size) == 0) {
-            if (v.type != MSGPACK_OBJECT_STR) {
-                return FLB_KUBE_PROP_STREAM_UNKNOWN;
-            }
-            if (strncmp(v.via.str.ptr, "stdout", v.via.str.size) == 0) {
-                return FLB_KUBE_PROP_STREAM_STDOUT;
-            }
-            else if (strncmp(v.via.str.ptr, "stderr", v.via.str.size) == 0) {
-                return FLB_KUBE_PROP_STREAM_STDERR;
-            }
-            else {
-               return FLB_KUBE_PROP_STREAM_UNKNOWN;
-            }
+    if (stream->type == MSGPACK_OBJECT_STR && stream->via.str.size == 6) {
+        if (memcmp(stream->via.str.ptr, "stdout", 6) == 0) {
+            return FLB_KUBE_PROP_STREAM_STDOUT;
+        }
+        if (memcmp(stream->via.str.ptr, "stderr", 6) == 0) {
+            return FLB_KUBE_PROP_STREAM_STDERR;
         }
     }
 
-    return FLB_KUBE_PROP_NO_STREAM;
+    return FLB_KUBE_PROP_STREAM_UNKNOWN;
 }
 
 static int should_exclude(int pod_property, int namespace_property)
@@ -179,7 +169,7 @@ static int merge_log_handler(msgpack_object o,
                              struct flb_kube *ctx)
 {
     int ret;
-    int new_size;
+    size_t new_size;
     int root_type = FLB_PACK_JSON_UNDEFINED;
     int records = 0;
     char *tmp;
@@ -188,9 +178,9 @@ static int merge_log_handler(msgpack_object o,
     *out_buf = NULL;
     *out_size = 0;
 
-    /* Allocate more space if required */
+    /* Reserve one extra byte for the string terminator. */
     if (o.via.str.size >= ctx->unesc_buf_size) {
-        new_size = o.via.str.size + 1;
+        new_size = (size_t) o.via.str.size + 1;
         tmp = flb_realloc(ctx->unesc_buf, new_size);
         if (tmp) {
             ctx->unesc_buf = tmp;
@@ -198,60 +188,42 @@ static int merge_log_handler(msgpack_object o,
         }
         else {
             flb_errno();
-            return -1;
+            return MERGE_NONE;
         }
     }
 
     /* Copy the string value and append the required NULL byte */
-    ctx->unesc_buf_len = (int) o.via.str.size;
+    ctx->unesc_buf_len = o.via.str.size;
     memcpy(ctx->unesc_buf, o.via.str.ptr, o.via.str.size);
     ctx->unesc_buf[ctx->unesc_buf_len] = '\0';
 
-    ret = -1;
+    /* An annotation takes precedence over the configured merge parser. */
+    if (parser == NULL) {
+        parser = ctx->merge_parser;
+    }
 
-    /* Parser set by Annotation */
     if (parser) {
         ret = flb_parser_do(parser, ctx->unesc_buf, ctx->unesc_buf_len,
                             out_buf, out_size, log_time);
-        if (ret >= 0) {
-            if (flb_time_to_nanosec(log_time) == 0L) {
-                flb_time_get(log_time);
-            }
-            return MERGE_PARSED;
-        }
-    }
-    else if (ctx->merge_parser) { /* Custom parser 'merge_parser' option */
-        ret = flb_parser_do(ctx->merge_parser,
-                            ctx->unesc_buf, ctx->unesc_buf_len,
-                            out_buf, out_size, log_time);
-        if (ret >= 0) {
-            if (flb_time_to_nanosec(log_time) == 0L) {
-                flb_time_get(log_time);
-            }
-            return MERGE_PARSED;
-        }
-    }
-    else { /* Default JSON parser */
-        ret = flb_pack_json_recs(ctx->unesc_buf, ctx->unesc_buf_len,
-                                 (char **) out_buf, out_size, &root_type,
-                                 &records, NULL);
-        if (ret == 0 && root_type != FLB_PACK_JSON_OBJECT) {
-            flb_plg_debug(ctx->ins, "could not merge JSON, root_type=%i",
-                      root_type);
-            flb_free(*out_buf);
+        if (ret < 0) {
             return MERGE_NONE;
         }
-
-        if (ret == 0 && records != 1) {
-            flb_plg_debug(ctx->ins,
-                          "could not merge JSON, invalid number of records: %i",
-                          records);
-            flb_free(*out_buf);
-            return MERGE_NONE;
+        if (flb_time_to_nanosec(log_time) == 0L) {
+            flb_time_get(log_time);
         }
+        return MERGE_PARSED;
     }
 
-    if (ret == -1) {
+    ret = flb_pack_json_recs(ctx->unesc_buf, ctx->unesc_buf_len,
+                             (char **) out_buf, out_size, &root_type, &records, NULL);
+    if (ret != 0) {
+        return MERGE_NONE;
+    }
+
+    if (root_type != FLB_PACK_JSON_OBJECT || records != 1) {
+        flb_plg_debug(ctx->ins, "cannot merge JSON, type=%i records=%i", root_type, records);
+        flb_free(*out_buf);
+        *out_buf = NULL;
         return MERGE_NONE;
     }
 
@@ -327,333 +299,133 @@ static int cb_kube_init(struct flb_filter_instance *f_ins,
     return 0;
 }
 
-static int pack_map_content(struct flb_log_event_encoder *log_encoder,
-                            msgpack_object source_map,
+static int append_merged_log(struct flb_log_event_encoder *encoder,
+                             struct flb_kube *ctx, msgpack_object_map *map, int trim)
+{
+    int ret = FLB_EVENT_ENCODER_SUCCESS;
+    size_t i;
+    msgpack_object_kv *entry;
+
+    if (map->size == 0) {
+        return FLB_EVENT_ENCODER_SUCCESS;
+    }
+
+    if (ctx->merge_log_key) {
+        ret = flb_log_event_encoder_append_body_string(encoder, ctx->merge_log_key,
+                                                       flb_sds_len(ctx->merge_log_key));
+        if (ret == FLB_EVENT_ENCODER_SUCCESS) {
+            ret = flb_log_event_encoder_body_begin_map(encoder);
+        }
+    }
+
+    for (i = 0; i < map->size && ret == FLB_EVENT_ENCODER_SUCCESS; i++) {
+        entry = &map->ptr[i];
+        ret = flb_log_event_encoder_append_body_msgpack_object(encoder, &entry->key);
+        if (ret != FLB_EVENT_ENCODER_SUCCESS) {
+            break;
+        }
+
+        if (trim && entry->val.type == MSGPACK_OBJECT_STR) {
+            ret = flb_log_event_encoder_append_body_string(encoder, (char *) entry->val.via.str.ptr,
+                                                           value_trim_size(entry->val));
+        }
+        else {
+            ret = flb_log_event_encoder_append_body_msgpack_object(encoder, &entry->val);
+        }
+    }
+
+    if (ctx->merge_log_key && ret == FLB_EVENT_ENCODER_SUCCESS) {
+        ret = flb_log_event_encoder_body_commit_map(encoder);
+    }
+
+    return ret;
+}
+
+static int pack_map_content(struct flb_log_event_encoder *encoder,
+                            msgpack_object *body,
                             const char *kube_buf, size_t kube_size,
-                            const char *namespace_kube_buf,
-                            size_t namespace_kube_size,
-                            struct flb_time *time_lookup,
+                            const char *namespace_buf, size_t namespace_size,
+                            struct flb_time *timestamp,
                             struct flb_parser *parser,
                             struct flb_kube *ctx)
 {
-    int append_original_objects;
-    int scope_opened;
     int ret;
-    int i;
-    int map_size = 0;
-    int merge_status = -1;
-    int log_index = -1;
-    int log_buf_entries = 0;
+    size_t i;
     size_t off = 0;
-    void *log_buf = NULL;
     size_t log_size = 0;
+    void *log_buf = NULL;
     msgpack_unpacked result;
-    msgpack_object k;
-    msgpack_object v;
-    msgpack_object root;
+    msgpack_object *log = NULL;
+    msgpack_object_map *merged = NULL;
+    msgpack_object_kv *entry;
     struct flb_time log_time;
 
-    /* Original map size */
-    map_size = source_map.via.map.size;
-
-    /* If merge_log is enabled, we need to lookup the 'log' field */
-    if (ctx->merge_log == FLB_TRUE) {
-        for (i = 0; i < map_size; i++) {
-            k = source_map.via.map.ptr[i].key;
-
-            /* Validate 'log' field */
-            if (k.type == MSGPACK_OBJECT_STR &&
-                k.via.str.size == 3 &&
-                strncmp(k.via.str.ptr, "log", 3) == 0) {
-                log_index = i;
-                break;
-            }
-        }
+    msgpack_unpacked_init(&result);
+    if (ctx->merge_log) {
+        log = flb_kube_meta_field(body, "log");
     }
 
-    /* reset */
-    flb_time_zero(&log_time);
-
-    /*
-     * If a log_index exists, the application log content inside the
-     * Docker JSON map is a escaped string. Proceed to reserve a temporary
-     * buffer and create an unescaped version.
-     */
-    if (log_index != -1) {
-        v = source_map.via.map.ptr[log_index].val;
-        if (v.type == MSGPACK_OBJECT_MAP) {
-            /* This is the easiest way, no extra processing required */
-            merge_status = MERGE_MAP;
-        }
-        else if (v.type == MSGPACK_OBJECT_STR) {
-            merge_status = merge_log_handler(v, parser,
-                                             &log_buf, &log_size,
-                                             &log_time, ctx);
-        }
+    if (log && log->type == MSGPACK_OBJECT_MAP) {
+        merged = &log->via.map;
     }
-
-    /* Append record timestamp */
-    if (merge_status == MERGE_PARSED) {
-        if (flb_time_to_nanosec(&log_time) == 0L) {
-            ret = flb_log_event_encoder_set_timestamp(
-                    log_encoder, time_lookup);
-        }
-        else {
-            ret = flb_log_event_encoder_set_timestamp(
-                    log_encoder, &log_time);
-        }
-    }
-    else {
-        ret = flb_log_event_encoder_set_timestamp(
-                log_encoder, time_lookup);
-    }
-
-    if (ret != FLB_EVENT_ENCODER_SUCCESS) {
-        return -1;
-    }
-
-    /* If a merged status exists, check the number of entries to merge */
-    if (log_index != -1) {
-        if (merge_status == MERGE_PARSED) {
-            off = 0;
-            msgpack_unpacked_init(&result);
-            msgpack_unpack_next(&result, log_buf, log_size, &off);
-            root = result.data;
-            if (root.type == MSGPACK_OBJECT_MAP) {
-                log_buf_entries = root.via.map.size;
-            }
-            msgpack_unpacked_destroy(&result);
-        }
-        else if (merge_status == MERGE_MAP) {
-            /* object 'v' represents the original binary log */
-            log_buf_entries = v.via.map.size;
-        }
-    }
-
-    if ((merge_status == MERGE_PARSED || merge_status == MERGE_MAP) &&
-        ctx->keep_log == FLB_FALSE) {
-    }
-
-    /* Original map */
-    for (i = 0;
-         i < map_size &&
-         ret == FLB_EVENT_ENCODER_SUCCESS;
-         i++) {
-        k = source_map.via.map.ptr[i].key;
-        v = source_map.via.map.ptr[i].val;
-
-        /*
-         * If log_index is set, means a merge log is a requirement but
-         * will depend on merge_status. If the parsing failed we cannot
-         * merge so we keep the 'log' key/value.
-         */
-        append_original_objects = FLB_FALSE;
-
-        if (log_index == i) {
-            if (ctx->keep_log == FLB_TRUE) {
-                if (merge_status == MERGE_NONE || merge_status == MERGE_PARSED){
-                    ret = flb_log_event_encoder_append_body_values(
-                            log_encoder,
-                            FLB_LOG_EVENT_MSGPACK_OBJECT_VALUE(&k),
-                            FLB_LOG_EVENT_STRING_VALUE(ctx->unesc_buf,
-                                                       ctx->unesc_buf_len));
+    else if (log && log->type == MSGPACK_OBJECT_STR) {
+        flb_time_zero(&log_time);
+        ret = merge_log_handler(*log, parser, &log_buf, &log_size, &log_time, ctx);
+        if (ret == MERGE_PARSED) {
+            ret = msgpack_unpack_next(&result, log_buf, log_size, &off);
+            if (ret == MSGPACK_UNPACK_SUCCESS && off == log_size &&
+                result.data.type == MSGPACK_OBJECT_MAP) {
+                merged = &result.data.via.map;
+                if (flb_time_to_nanosec(&log_time) != 0) {
+                    timestamp = &log_time;
                 }
-                else {
-                    append_original_objects = FLB_TRUE;
-                }
-            }
-            else if (merge_status == MERGE_NONE) {
-                append_original_objects = FLB_TRUE;
             }
         }
         else {
-            append_original_objects = FLB_TRUE;
-        }
-
-        if (append_original_objects) {
-            ret = flb_log_event_encoder_append_body_values(
-                    log_encoder,
-                    FLB_LOG_EVENT_MSGPACK_OBJECT_VALUE(&k),
-                    FLB_LOG_EVENT_MSGPACK_OBJECT_VALUE(&v));
+            log_buf = NULL;
         }
     }
+
+    ret = flb_log_event_encoder_set_timestamp(encoder, timestamp);
+    for (i = 0; i < body->via.map.size && ret == FLB_EVENT_ENCODER_SUCCESS; i++) {
+        entry = &body->via.map.ptr[i];
+        /* Keep the original value whenever it could not be merged. */
+        if (&entry->val == log && merged && !ctx->keep_log) {
+            continue;
+        }
+
+        ret = flb_log_event_encoder_append_body_values(encoder,
+                                                       FLB_LOG_EVENT_MSGPACK_OBJECT_VALUE(&entry->key),
+                                                       FLB_LOG_EVENT_MSGPACK_OBJECT_VALUE(&entry->val));
+    }
+
+    if (merged && ret == FLB_EVENT_ENCODER_SUCCESS) {
+        ret = append_merged_log(encoder, ctx, merged, log_buf != NULL && ctx->merge_log_trim);
+    }
+    msgpack_unpacked_destroy(&result);
+    flb_free(log_buf);
 
     if (ret != FLB_EVENT_ENCODER_SUCCESS) {
-        return -2;
+        return ret;
     }
 
-    scope_opened = FLB_FALSE;
-    /* Merge Log */
-    if (log_index != -1) {
-        if (merge_status == MERGE_PARSED) {
-            if (ctx->merge_log_key && log_buf_entries > 0) {
-                ret = flb_log_event_encoder_append_body_string(
-                        log_encoder,
-                        ctx->merge_log_key,
-                        flb_sds_len(ctx->merge_log_key));
-
-                if (ret == FLB_EVENT_ENCODER_SUCCESS) {
-                    ret = flb_log_event_encoder_body_begin_map(log_encoder);
-                }
-
-                if (ret != FLB_EVENT_ENCODER_SUCCESS) {
-                    return -3;
-                }
-
-                scope_opened = FLB_TRUE;
-            }
-
-            off = 0;
-            msgpack_unpacked_init(&result);
-            msgpack_unpack_next(&result, log_buf, log_size, &off);
-            root = result.data;
-
-            for (i = 0;
-                 i < log_buf_entries &&
-                 ret == FLB_EVENT_ENCODER_SUCCESS;
-                 i++) {
-                k = root.via.map.ptr[i].key;
-
-                ret = flb_log_event_encoder_append_body_msgpack_object(
-                        log_encoder, &k);
-
-                if (ret != FLB_EVENT_ENCODER_SUCCESS) {
-                    return -4;
-                }
-
-                v = root.via.map.ptr[i].val;
-
-                /*
-                 * If this is the last string value, trim any remaining
-                 * break line or return carrier character.
-                 */
-                if (v.type == MSGPACK_OBJECT_STR &&
-                    ctx->merge_log_trim == FLB_TRUE) {
-                    ret = flb_log_event_encoder_append_body_string(
-                            log_encoder,
-                            (char *) v.via.str.ptr,
-                            value_trim_size(v));
-                }
-                else {
-                    ret = flb_log_event_encoder_append_body_msgpack_object(
-                            log_encoder, &v);
-                }
-            }
-
-            msgpack_unpacked_destroy(&result);
-
-            flb_free(log_buf);
-
-            if (scope_opened && ret == FLB_EVENT_ENCODER_SUCCESS) {
-                ret = flb_log_event_encoder_body_commit_map(log_encoder);
-            }
-
-            if (ret != FLB_EVENT_ENCODER_SUCCESS) {
-                return -5;
-            }
-        }
-        else if (merge_status == MERGE_MAP) {
-            msgpack_object map;
-
-            if (ctx->merge_log_key && log_buf_entries > 0) {
-                ret = flb_log_event_encoder_append_body_string(
-                        log_encoder,
-                        ctx->merge_log_key,
-                        flb_sds_len(ctx->merge_log_key));
-
-                if (ret == FLB_EVENT_ENCODER_SUCCESS) {
-                    ret = flb_log_event_encoder_body_begin_map(log_encoder);
-                }
-
-                if (ret != FLB_EVENT_ENCODER_SUCCESS) {
-                    return -6;
-                }
-
-                scope_opened = FLB_TRUE;
-            }
-
-            map = source_map.via.map.ptr[log_index].val;
-            for (i = 0;
-                 i < map.via.map.size &&
-                 ret == FLB_EVENT_ENCODER_SUCCESS;
-                 i++) {
-                k = map.via.map.ptr[i].key;
-                v = map.via.map.ptr[i].val;
-
-                ret = flb_log_event_encoder_append_body_values(
-                        log_encoder,
-                        FLB_LOG_EVENT_MSGPACK_OBJECT_VALUE(&k),
-                        FLB_LOG_EVENT_MSGPACK_OBJECT_VALUE(&v));
-            }
-
-            if (scope_opened && ret == FLB_EVENT_ENCODER_SUCCESS) {
-                ret = flb_log_event_encoder_body_commit_map(log_encoder);
-            }
-
-            if (ret != FLB_EVENT_ENCODER_SUCCESS) {
-                return -7;
-            }
-        }
-    }
-
-    /* Kubernetes */
+    /* Each cache lookup already limits its result to the first packed map. */
     if (kube_buf && kube_size > 0) {
-        ret = flb_log_event_encoder_append_body_cstring(
-                log_encoder,
-                "kubernetes");
-
-        off = 0;
-        msgpack_unpacked_init(&result);
-        msgpack_unpack_next(&result, kube_buf, kube_size, &off);
-
-        if (kube_size != off) {
-            /* This buffer should contain a single map and we shouldn't
-             * have to unpack it in order to ensure that we are appending
-             * a single map but considering that the current code only
-             * appends the first entry without taking any actions I think
-             * we should warn the user if there is more than one entry in
-             * it so in the future we can remove the unpack code and just
-             * use flb_log_event_encoder_append_body_raw_msgpack with
-             * kube_size.
-             */
-        }
-
+        ret = flb_log_event_encoder_append_body_cstring(encoder, "kubernetes");
         if (ret == FLB_EVENT_ENCODER_SUCCESS) {
-            ret = flb_log_event_encoder_append_body_raw_msgpack(log_encoder,
-                    (char *) kube_buf, off);
+            ret = flb_log_event_encoder_append_body_raw_msgpack(encoder, (char *) kube_buf, kube_size);
         }
-
-        msgpack_unpacked_destroy(&result);
     }
 
-    if (ret != FLB_EVENT_ENCODER_SUCCESS) {
-        return -8;
-    }
-
-    /* Kubernetes Namespace */
-    if (namespace_kube_buf && namespace_kube_size > 0) {
-        ret = flb_log_event_encoder_append_body_cstring(
-                log_encoder,
-                "kubernetes_namespace");
-
-        off = 0;
-        msgpack_unpacked_init(&result);
-        msgpack_unpack_next(&result, namespace_kube_buf,
-                            namespace_kube_size, &off);
-
+    if (ret == FLB_EVENT_ENCODER_SUCCESS && namespace_buf && namespace_size > 0) {
+        ret = flb_log_event_encoder_append_body_cstring(encoder, "kubernetes_namespace");
         if (ret == FLB_EVENT_ENCODER_SUCCESS) {
-            ret = flb_log_event_encoder_append_body_raw_msgpack(log_encoder,
-                    (char *) namespace_kube_buf, off);
+            ret = flb_log_event_encoder_append_body_raw_msgpack(encoder, (char *) namespace_buf,
+                                                                namespace_size);
         }
-
-        msgpack_unpacked_destroy(&result);
     }
 
-    if (ret != FLB_EVENT_ENCODER_SUCCESS) {
-        return -8;
-    }
-
-    return 0;
+    return ret;
 }
 
 static int cb_kube_filter(const void *data, size_t bytes,
@@ -672,7 +444,6 @@ static int cb_kube_filter(const void *data, size_t bytes,
     size_t cache_size = 0;
     const char *namespace_cache_buf = NULL;
     size_t namespace_cache_size = 0;
-    msgpack_object map;
     struct flb_parser *parser = NULL;
     struct flb_kube *ctx = filter_context;
     struct flb_kube_meta meta = {0};
@@ -774,7 +545,7 @@ static int cb_kube_filter(const void *data, size_t bytes,
 
         parser = NULL;
 
-        switch (get_stream(log_event.body->via.map)) {
+        switch (get_stream(log_event.body)) {
         case FLB_KUBE_PROP_STREAM_STDOUT:
             {
                 if (should_exclude(props.stdout_exclude,
@@ -825,16 +596,13 @@ static int cb_kube_filter(const void *data, size_t bytes,
                     }
                     continue;
                 }
-                if (props.stdout_parser == props.stderr_parser &&
-                    props.stderr_parser != NULL) {
+                if (props.stdout_parser && props.stderr_parser &&
+                    strcmp(props.stdout_parser, props.stderr_parser) == 0) {
                     parser = flb_parser_get(props.stdout_parser, config);
                 }
             }
             break;
         }
-
-        /* get records map */
-        map  = *log_event.body;
 
         ret = flb_log_event_encoder_begin_record(&log_encoder);
 
@@ -842,9 +610,7 @@ static int cb_kube_filter(const void *data, size_t bytes,
             goto record_cleanup;
         }
 
-        ret = pack_map_content(&log_encoder,
-                               map,
-                               cache_buf, cache_size,
+        ret = pack_map_content(&log_encoder, log_event.body, cache_buf, cache_size,
                                namespace_cache_buf, namespace_cache_size,
                                &log_event.timestamp, parser, ctx);
         if (ret != 0) {

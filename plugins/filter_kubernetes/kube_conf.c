@@ -160,6 +160,11 @@ struct flb_kube *flb_kube_conf_create(struct flb_filter_instance *ins,
     /* Merge log buffer */
     if (ctx->merge_log == FLB_TRUE) {
         ctx->unesc_buf = flb_malloc(FLB_MERGE_BUF_SIZE);
+        if (ctx->unesc_buf == NULL) {
+            flb_errno();
+            flb_kube_conf_destroy(ctx);
+            return NULL;
+        }
         ctx->unesc_buf_size = FLB_MERGE_BUF_SIZE;
     }
 
