@@ -179,6 +179,18 @@ static void flb_ring_buffer_remove_event_loop(struct flb_ring_buffer *rb)
     pthread_mutex_unlock(&rb->lock);
 }
 
+/* A snapshot for producers that can defer work before consuming an event. */
+size_t flb_ring_buffer_get_free(struct flb_ring_buffer *rb)
+{
+    size_t available;
+
+    pthread_mutex_lock(&rb->lock);
+    available = lwrb_get_free(rb->ctx);
+    pthread_mutex_unlock(&rb->lock);
+
+    return available;
+}
+
 int flb_ring_buffer_write(struct flb_ring_buffer *rb, void *ptr, size_t size)
 {
     size_t used_size;
