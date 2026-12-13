@@ -67,15 +67,14 @@
 #endif
 
 /*
- * Key exchange groups selection: OpenSSL (1.1.1 and later) exposes it as a
- * macro, LibreSSL and BoringSSL as a function. OpenSSL 1.0.2 only knows the
- * former 'curves' name.
+ * OpenSSL exposes macros. LibreSSL and BoringSSL also expose functions,
+ * which cannot be detected with defined(). The curves spelling works on
+ * OpenSSL 1.0.2, 1.1.0 and BoringSSL releases predating the groups name.
  */
-#if defined(SSL_CTX_set1_groups_list) || defined(LIBRESSL_VERSION_NUMBER) || \
-    defined(OPENSSL_IS_BORINGSSL)
+#if defined(SSL_CTX_set1_groups_list) || defined(LIBRESSL_VERSION_NUMBER)
 #define FLB_TLS_HAVE_GROUPS_LIST
 #define flb_ssl_ctx_set_groups_list(ctx, list) SSL_CTX_set1_groups_list(ctx, list)
-#elif defined(SSL_CTX_set1_curves_list)
+#elif defined(SSL_CTX_set1_curves_list) || defined(OPENSSL_IS_BORINGSSL)
 #define FLB_TLS_HAVE_GROUPS_LIST
 #define flb_ssl_ctx_set_groups_list(ctx, list) SSL_CTX_set1_curves_list(ctx, list)
 #endif
@@ -1448,7 +1447,7 @@ static int tls_set_ciphers(struct flb_tls *tls, const char *ciphers)
 
 static const char *tls_library_version(void)
 {
-#if OPENSSL_VERSION_NUMBER >= OPENSSL_1_1_0
+#ifdef OPENSSL_VERSION
     return OpenSSL_version(OPENSSL_VERSION);
 #else
     return SSLeay_version(SSLEAY_VERSION);
@@ -1457,8 +1456,8 @@ static const char *tls_library_version(void)
 
 /*
  * Set the list of key exchange groups offered (client) or accepted (server).
- * The list is passed as is to the library; a group that the linked library
- * does not know is a configuration error, there is no fallback.
+ * Pass the list unchanged so the library handles its own syntax, including
+ * optional groups on OpenSSL 3.5 and later. Fail if the library rejects it.
  */
 static int tls_set_groups(struct flb_tls *tls, const char *groups)
 {
