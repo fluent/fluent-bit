@@ -923,6 +923,25 @@ int flb_input_pause_all(struct flb_config *config);
 int flb_input_plugin_pause(struct flb_input_instance *ins);
 int flb_input_plugin_resume(struct flb_input_instance *ins);
 int flb_input_resume(struct flb_input_instance *ins);
+
+/* During shutdown the producer is already stopped. Flush to free queue capacity. */
+static inline void flb_input_pause_for_limit(struct flb_input_instance *ins)
+{
+    if (ins->config->is_shutting_down && ins->ingress_queue_enabled) {
+        ins->config->shutdown_flush_pending = FLB_TRUE;
+    }
+    else {
+        flb_input_pause(ins);
+    }
+}
+
+static inline int flb_input_can_resume(struct flb_input_instance *ins)
+{
+    return ins->config->is_running &&
+           (ins->config->is_ingestion_active ||
+            (ins->config->is_shutting_down && ins->ingress_queue_enabled));
+}
+
 #ifdef FLB_HAVE_METRICS
 void flb_input_rate_update(struct flb_input_instance *ins,
                            uint64_t timestamp,

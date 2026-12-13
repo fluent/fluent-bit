@@ -2806,9 +2806,7 @@ static void flb_input_rate_gate_resume(struct flb_input_instance *ins)
     ins->rate_gate_status = FLB_INPUT_RUNNING;
 
     if (ins->mem_buf_status == FLB_INPUT_RUNNING &&
-        ins->storage_buf_status == FLB_INPUT_RUNNING &&
-        ins->config->is_running == FLB_TRUE &&
-        ins->config->is_ingestion_active == FLB_TRUE) {
+        ins->storage_buf_status == FLB_INPUT_RUNNING && flb_input_can_resume(ins)) {
         flb_input_resume(ins);
         flb_info("[input] %s resume (rate gate)", flb_input_name(ins));
     }
@@ -2843,7 +2841,7 @@ int flb_input_rate_gate_protect(struct flb_input_instance *ins)
 
         flb_warn("[input] %s paused (rate gate limit exceeded)",
                  flb_input_name(ins));
-        flb_input_pause(ins);
+        flb_input_pause_for_limit(ins);
         ins->rate_gate_status = FLB_INPUT_PAUSED;
     }
 
@@ -3093,8 +3091,14 @@ int flb_input_test_pause_resume(struct flb_input_instance *ins, int sleep_second
 
 static void flb_input_ingestion_paused(struct flb_input_instance *ins)
 {
-    if (ins->ingress_queue_enabled == FLB_TRUE && ins->ingress_queue_collector_id >= 0) {
-        flb_input_collector_pause(ins->ingress_queue_collector_id, ins);
+    /* Stop producers on shutdown, but keep draining batches already accepted. */
+    if (ins->ingress_queue_enabled && ins->ingress_queue_collector_id >= 0) {
+        if (!ins->config->is_shutting_down) {
+            flb_input_collector_pause(ins->ingress_queue_collector_id, ins);
+        }
+        else if (ins->config->is_running && !flb_input_paused(ins)) {
+            flb_input_collector_start(ins->ingress_queue_collector_id, ins);
+        }
     }
     if (ins->cmt_ingestion_paused != NULL) {
         /* cmetrics */
@@ -3138,6 +3142,14 @@ int flb_input_plugin_pause(struct flb_input_instance *ins)
 int flb_input_plugin_resume(struct flb_input_instance *ins)
 {
     int ret;
+
+    /* The collector belongs to this event loop. Keep the producer stopped. */
+    if (ins->ingress_queue_enabled && ins->config->is_shutting_down) {
+        if (!ins->config->is_running || flb_input_paused(ins)) {
+            return 0;
+        }
+        return flb_input_collector_start(ins->ingress_queue_collector_id, ins);
+    }
 
     ret = 0;
 
@@ -3187,16 +3199,16 @@ int flb_input_pause(struct flb_input_instance *ins)
 
 int flb_input_resume(struct flb_input_instance *ins)
 {
-    if (ins->ingress_queue_enabled == FLB_TRUE && flb_input_is_threaded(ins)) {
-        return flb_input_thread_instance_resume(ins);
-    }
-    if ((ins->p->cb_resume || ins->p->cb_resume_checked) && ins->context) {
+    if (ins->ingress_queue_enabled ||
+        ((ins->p->cb_resume || ins->p->cb_resume_checked) && ins->context)) {
         if (flb_input_is_threaded(ins)) {
             /* signal the thread event loop about the 'resume' operation */
             return flb_input_thread_instance_resume(ins);
         }
         else {
-            flb_info("[input] resume %s", flb_input_name(ins));
+            if (!ins->ingress_queue_enabled || !ins->config->is_shutting_down) {
+                flb_info("[input] resume %s", flb_input_name(ins));
+            }
             return flb_input_plugin_resume(ins);
         }
     }
