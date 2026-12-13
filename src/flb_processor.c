@@ -33,6 +33,7 @@
 #include <fluent-bit/flb_conditionals.h>
 #include <fluent-bit/flb_mp.h>
 #include <fluent-bit/flb_input.h>
+#include <fluent-bit/flb_input_chunk.h>
 #include <fluent-bit/flb_output.h>
 #include <fluent-bit/flb_plugin.h>
 #include <fluent-bit/flb_plugin_alias.h>
@@ -458,7 +459,7 @@ static void processor_metrics_update(struct flb_processor *proc,
 }
 
 static int append_raw_record_to_encoder(struct flb_log_event_encoder *encoder,
-                                        char *record_base,
+                                        const char *record_base,
                                         size_t record_length)
 {
     int ret;
@@ -475,11 +476,16 @@ static int append_raw_record_to_encoder(struct flb_log_event_encoder *encoder,
 
 static int append_buffer_records_to_encoder(struct flb_log_event_encoder *encoder,
                                             void *buf,
-                                            size_t size)
+                                            size_t size, int preserve_groups)
 {
     int ret;
     struct flb_log_event_decoder decoder;
     struct flb_log_event log_event;
+
+    /* Commit the filtered record and its resource markers in a single write. */
+    if (preserve_groups) {
+        return append_raw_record_to_encoder(encoder, buf, size);
+    }
 
     ret = flb_log_event_decoder_init(&decoder, buf, size);
     if (ret != FLB_EVENT_DECODER_SUCCESS) {
@@ -550,6 +556,8 @@ static int run_filter_with_condition(struct flb_filter_instance *f_ins,
     int filter_ret;
     int modified;
     int condition_match;
+    int input_group = f_ins->input_log_group_open;
+    int32_t record_type;
     size_t record_buf_size;
     void *record_buf;
     void *tmp_record_buf;
@@ -565,28 +573,36 @@ static int run_filter_with_condition(struct flb_filter_instance *f_ins,
 
     ret = flb_log_event_decoder_init(&decoder, in_buf, in_size);
     if (ret != FLB_EVENT_DECODER_SUCCESS) {
-        return FLB_FILTER_NOTOUCH;
+        return f_ins->enforce_exclusions ? FLB_FILTER_MODIFIED : FLB_FILTER_NOTOUCH;
     }
+    flb_log_event_decoder_read_groups(&decoder, f_ins->track_log_groups);
 
     ret = flb_log_event_encoder_init(&final_encoder,
                                      FLB_LOG_EVENT_FORMAT_DEFAULT);
     if (ret != FLB_EVENT_ENCODER_SUCCESS) {
         flb_log_event_decoder_destroy(&decoder);
-        return FLB_FILTER_NOTOUCH;
+        return f_ins->enforce_exclusions ? FLB_FILTER_MODIFIED : FLB_FILTER_NOTOUCH;
     }
 
     while ((ret = flb_log_event_decoder_next(&decoder, &log_event)) ==
            FLB_EVENT_DECODER_SUCCESS) {
-        condition_match = evaluate_condition_for_log_event(condition, &log_event);
+        /* Conditions select records. Forward group markers without evaluating them. */
+        if (f_ins->track_log_groups &&
+            flb_log_event_decoder_get_record_type(&log_event, &record_type) == 0 &&
+            record_type != FLB_LOG_EVENT_NORMAL) {
+            input_group = record_type == FLB_LOG_EVENT_GROUP_START;
+            condition_match = FLB_FALSE;
+        }
+        else {
+            condition_match = evaluate_condition_for_log_event(condition, &log_event);
+        }
 
         if (condition_match == FLB_FALSE) {
             ret = append_raw_record_to_encoder(&final_encoder,
                                                decoder.record_base,
                                                decoder.record_length);
             if (ret != 0) {
-                flb_log_event_decoder_destroy(&decoder);
-                flb_log_event_encoder_destroy(&final_encoder);
-                return FLB_FILTER_NOTOUCH;
+                break;
             }
             continue;
         }
@@ -594,9 +610,7 @@ static int run_filter_with_condition(struct flb_filter_instance *f_ins,
         ret = flb_log_event_encoder_init(&record_encoder,
                                          FLB_LOG_EVENT_FORMAT_DEFAULT);
         if (ret != FLB_EVENT_ENCODER_SUCCESS) {
-            flb_log_event_decoder_destroy(&decoder);
-            flb_log_event_encoder_destroy(&final_encoder);
-            return FLB_FILTER_NOTOUCH;
+            break;
         }
 
         ret = append_raw_record_to_encoder(&record_encoder,
@@ -604,9 +618,7 @@ static int run_filter_with_condition(struct flb_filter_instance *f_ins,
                                            decoder.record_length);
         if (ret != 0) {
             flb_log_event_encoder_destroy(&record_encoder);
-            flb_log_event_decoder_destroy(&decoder);
-            flb_log_event_encoder_destroy(&final_encoder);
-            return FLB_FILTER_NOTOUCH;
+            break;
         }
 
         record_buf = record_encoder.output_buffer;
@@ -617,6 +629,7 @@ static int run_filter_with_condition(struct flb_filter_instance *f_ins,
         tmp_record_buf = NULL;
         tmp_record_size = 0;
 
+        f_ins->input_log_group_open = input_group;
         filter_ret = f_ins->p->cb_filter(record_buf, record_buf_size,
                                          tag, tag_len,
                                          &tmp_record_buf, &tmp_record_size,
@@ -624,6 +637,7 @@ static int run_filter_with_condition(struct flb_filter_instance *f_ins,
                                          proc->data,
                                          f_ins->context,
                                          proc->config);
+        f_ins->input_log_group_open = FLB_FALSE;
 
         flb_free(record_buf);
 
@@ -633,14 +647,12 @@ static int run_filter_with_condition(struct flb_filter_instance *f_ins,
             if (tmp_record_size > 0) {
                 ret = append_buffer_records_to_encoder(&final_encoder,
                                                        tmp_record_buf,
-                                                       tmp_record_size);
+                                                       tmp_record_size, f_ins->track_log_groups);
                 if (tmp_record_buf != NULL) {
                     flb_free(tmp_record_buf);
                 }
                 if (ret != 0) {
-                    flb_log_event_decoder_destroy(&decoder);
-                    flb_log_event_encoder_destroy(&final_encoder);
-                    return FLB_FILTER_NOTOUCH;
+                    break;
                 }
             }
             else if (tmp_record_buf != NULL) {
@@ -656,9 +668,7 @@ static int run_filter_with_condition(struct flb_filter_instance *f_ins,
                                                decoder.record_base,
                                                decoder.record_length);
             if (ret != 0) {
-                flb_log_event_decoder_destroy(&decoder);
-                flb_log_event_encoder_destroy(&final_encoder);
-                return FLB_FILTER_NOTOUCH;
+                break;
             }
         }
     }
@@ -671,8 +681,15 @@ static int run_filter_with_condition(struct flb_filter_instance *f_ins,
     flb_log_event_decoder_destroy(&decoder);
 
     if (ret != FLB_EVENT_DECODER_SUCCESS) {
-        flb_log_event_encoder_destroy(&final_encoder);
-        return FLB_FILTER_NOTOUCH;
+        if (!f_ins->enforce_exclusions) {
+            flb_log_event_encoder_destroy(&final_encoder);
+            return FLB_FILTER_NOTOUCH;
+        }
+
+        /* Returning the original input would reintroduce excluded records. */
+        flb_error("[processor] conditional filter '%s' failed, keeping only processed logs",
+                  flb_filter_name(f_ins));
+        modified = FLB_TRUE;
     }
 
     if (modified == FLB_FALSE) {
@@ -1380,7 +1397,7 @@ void flb_processor_unit_destroy(struct flb_processor_unit *pu)
 int flb_processor_unit_init(struct flb_processor_unit *pu)
 {
     int ret = -1;
-    struct flb_config;
+    struct flb_filter_instance *f_ins;
     struct flb_processor *proc = pu->parent;
 
     if (pu->unit_type == FLB_PROCESSOR_UNIT_FILTER) {
@@ -1391,8 +1408,11 @@ int flb_processor_unit_init(struct flb_processor_unit *pu)
             return -1;
         }
 
-        ((struct flb_filter_instance *) pu->ctx)->notification_channel = \
-            proc->notification_channel;
+        f_ins = pu->ctx;
+        f_ins->notification_channel = proc->notification_channel;
+        if (proc->source_plugin_type == FLB_PLUGIN_INPUT && f_ins->track_log_groups) {
+            proc->track_input_log_groups = FLB_TRUE;
+        }
     }
     else {
         ret = flb_processor_instance_init(
@@ -2141,6 +2161,7 @@ static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
     int raw_result;
     int unit_lock_held;
     int log_buffer_normalized = FLB_FALSE;
+    int keep_boundary = FLB_FALSE;
     int group_markers = 0;
     int log_buffer_records = input_records;
     void *cur_buf = NULL;
@@ -2369,6 +2390,11 @@ static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
             /* get the filter context */
             f_ins = pu->ctx;
 
+            if (proc->track_input_log_groups && f_ins->track_log_groups) {
+                f_ins->input_log_group_open = flb_input_chunk_log_group_open(proc->data,
+                                                                             tag, tag_len);
+            }
+
             if (type == FLB_PROCESSOR_LOGS && pu->condition != NULL) {
                 ret = run_filter_with_condition(f_ins,
                                                 pu->condition,
@@ -2390,6 +2416,7 @@ static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
                                           f_ins->context,       /* filter context */
                                           proc->config);
             }
+            f_ins->input_log_group_open = FLB_FALSE;
 #ifdef FLB_HAVE_METRICS
             name = (char *) (flb_filter_name(f_ins));
             if (log_buffer_records >= 0) {
@@ -2813,7 +2840,11 @@ static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
         log_buffer_records = flb_mp_count_log_records(cur_buf, cur_size);
     }
 
-    if (type == FLB_PROCESSOR_LOGS && (cur_buf == NULL || log_buffer_records == 0)) {
+    /* A standalone boundary can open or close a group in a neighbouring append. */
+    if (type == FLB_PROCESSOR_LOGS && proc->track_input_log_groups && log_buffer_records == 0) {
+        keep_boundary = flb_mp_log_group_boundaries(cur_buf, cur_size) != 0;
+    }
+    if (type == FLB_PROCESSOR_LOGS && (!cur_buf || (log_buffer_records == 0 && !keep_boundary))) {
         if (cur_buf != data) {
             flb_free(cur_buf);
         }
