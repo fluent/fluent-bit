@@ -53,6 +53,7 @@
 #include <cmetrics/cmetrics.h>
 #include <monkey/mk_core.h>
 #include <cfl/cfl.h>
+#include <cfl/cfl_atomic.h>
 
 #include <msgpack.h>
 #include <inttypes.h>
@@ -75,6 +76,7 @@
                                      */
 #define FLB_INPUT_HTTP_SERVER 4096  /* input uses the generic HTTP server     */
 #define FLB_INPUT_SHUTDOWN_FLUSH         8192 /* allow publishing while shutdown flushes */
+#define FLB_INPUT_MEMORY_TELEMETRY      65536 /* keep pressure metrics flowing at throttle */
 
 /* Input status */
 #define FLB_INPUT_RUNNING     1
@@ -346,15 +348,11 @@ struct flb_input_instance {
      * - FLB_INPUT_PAUSED  -> cannot append data
      */
     int storage_buf_status;
+    uint64_t emitter_pauses;        /* emitters holding this source paused */
 
-    /*
-     * Status set by the memory monitor when the process memory usage is
-     * over the configured 'memory.limit':
-     *
-     * - FLB_INPUT_RUNNING -> can append more data
-     * - FLB_INPUT_PAUSED  -> cannot append data
-     */
-    int mem_monitor_status;
+    /* Atomic intake gate and callback acknowledgement for the memory monitor. */
+    uint64_t mem_monitor_paused;
+    uint64_t mem_monitor_transition;
 
     /*
      * Optional data passed to the plugin, this info is useful when
@@ -572,6 +570,7 @@ struct flb_input_collector {
     int id;                              /* collector id               */
     int type;                            /* collector type             */
     int running;                         /* is running ? (True/False)  */
+    int paused_by_memory;                /* monitor stopped a callback-less input */
 
     /* FLB_COLLECT_FD_EVENT */
     flb_pipefd_t fd_event;               /* fd being watched           */
@@ -787,34 +786,41 @@ static FLB_INLINE void flb_input_return_do(int ret) {
     flb_input_return_do(x); \
     return x;
 
-static inline int flb_input_buf_paused(struct flb_input_instance *i)
+static inline int flb_input_memory_paused(struct flb_input_instance *i)
 {
-    if (i->mem_buf_status == FLB_INPUT_PAUSED) {
+    return cfl_atomic_load(&i->mem_monitor_paused) == FLB_TRUE;
+}
+
+static inline int flb_input_buffer_limit_paused(struct flb_input_instance *i)
+{
+    if (i->mem_buf_status == FLB_INPUT_PAUSED || cfl_atomic_load(&i->emitter_pauses) > 0) {
         return FLB_TRUE;
     }
     if (i->storage_buf_status == FLB_INPUT_PAUSED) {
         return FLB_TRUE;
     }
-    if (i->mem_monitor_status == FLB_INPUT_PAUSED) {
-        return FLB_TRUE;
-    }
-
     return FLB_FALSE;
 }
 
-static inline int flb_input_paused(struct flb_input_instance *i)
+static inline int flb_input_buf_paused(struct flb_input_instance *i)
 {
-    if (flb_input_buf_paused(i) == FLB_TRUE) {
-        return FLB_TRUE;
-    }
+    return flb_input_buffer_limit_paused(i) || flb_input_memory_paused(i);
+}
 
+/* Previously accepted data can drain while memory gates new input. */
+static inline int flb_input_queue_drain_paused(struct flb_input_instance *i)
+{
 #ifdef FLB_HAVE_METRICS
     if (i->rate_gate_status == FLB_INPUT_PAUSED) {
         return FLB_TRUE;
     }
 #endif
+    return flb_input_buffer_limit_paused(i);
+}
 
-    return FLB_FALSE;
+static inline int flb_input_paused(struct flb_input_instance *i)
+{
+    return flb_input_memory_paused(i) || flb_input_queue_drain_paused(i);
 }
 
 static inline int flb_input_config_map_set(struct flb_input_instance *ins,
@@ -927,6 +933,7 @@ void *flb_input_flush(struct flb_input_instance *ins, size_t *size);
 
 int flb_input_test_pause_resume(struct flb_input_instance *ins, int sleep_seconds);
 int flb_input_pause(struct flb_input_instance *ins);
+int flb_input_set_memory_pause(struct flb_input_instance *ins, int paused);
 int flb_input_pause_all(struct flb_config *config);
 int flb_input_plugin_pause(struct flb_input_instance *ins);
 int flb_input_plugin_resume(struct flb_input_instance *ins);

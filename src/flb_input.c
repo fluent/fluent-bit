@@ -702,7 +702,6 @@ struct flb_input_instance *flb_input_new(struct flb_config *config,
         instance->rate_gate_timer = NULL;
 #endif
         instance->storage_buf_status = FLB_INPUT_RUNNING;
-        instance->mem_monitor_status = FLB_INPUT_RUNNING;
         mk_list_add(&instance->_head, &config->inputs);
 
         /* processor instance */
@@ -2764,13 +2763,13 @@ static void flb_input_rate_gate_resume(struct flb_input_instance *ins)
     flb_input_rate_gate_timer_cancel(ins);
     ins->rate_gate_status = FLB_INPUT_RUNNING;
 
-    if (ins->mem_buf_status == FLB_INPUT_RUNNING &&
-        ins->storage_buf_status == FLB_INPUT_RUNNING &&
-        ins->mem_monitor_status == FLB_INPUT_RUNNING &&
+    if (!flb_input_buffer_limit_paused(ins) &&
         ins->config->is_running == FLB_TRUE &&
         ins->config->is_ingestion_active == FLB_TRUE) {
         flb_input_resume(ins);
-        flb_info("[input] %s resume (rate gate)", flb_input_name(ins));
+        if (!flb_input_memory_paused(ins)) {
+            flb_info("[input] %s resume (rate gate)", flb_input_name(ins));
+        }
     }
 }
 
@@ -3004,6 +3003,12 @@ int flb_input_collectors_start(struct flb_config *config)
                           flb_input_name(ins));
             }
         }
+
+        /* A threaded input expects START as the first message on its pipe. */
+        if (ret == 0 && flb_input_memory_paused(ins) &&
+            flb_input_set_memory_pause(ins, FLB_TRUE) != 0) {
+            flb_warn("[input] could not pause %s at startup", flb_input_name(ins));
+        }
     }
 
     return 0;
@@ -3077,9 +3082,11 @@ int flb_input_test_pause_resume(struct flb_input_instance *ins, int sleep_second
     return 0;
 }
 
-static void flb_input_ingestion_paused(struct flb_input_instance *ins)
+static void flb_input_ingestion_paused(struct flb_input_instance *ins, int memory_pause)
 {
-    if (ins->ingress_queue_enabled == FLB_TRUE && ins->ingress_queue_collector_id >= 0) {
+    /* A process pause blocks new worker submissions at enqueue time. */
+    if (ins->ingress_queue_enabled && ins->ingress_queue_collector_id >= 0 &&
+        !memory_pause) {
         flb_input_collector_pause(ins->ingress_queue_collector_id, ins);
     }
     if (ins->cmt_ingestion_paused != NULL) {
@@ -3089,11 +3096,17 @@ static void flb_input_ingestion_paused(struct flb_input_instance *ins)
     }
 }
 
+static int resume_ingress_queue(struct flb_input_instance *ins)
+{
+    if (ins->ingress_queue_enabled && ins->ingress_queue_collector_id >= 0 &&
+        !flb_input_collector_running(ins->ingress_queue_collector_id, ins)) {
+        return flb_input_collector_resume(ins->ingress_queue_collector_id, ins);
+    }
+    return 0;
+}
+
 static void flb_input_ingestion_resumed(struct flb_input_instance *ins)
 {
-    if (ins->ingress_queue_enabled == FLB_TRUE && ins->ingress_queue_collector_id >= 0) {
-        flb_input_collector_resume(ins->ingress_queue_collector_id, ins);
-    }
     if (ins->cmt_ingestion_paused != NULL) {
         /* cmetrics */
         cmt_gauge_set(ins->cmt_ingestion_paused, cfl_time_now(), 0,
@@ -3101,7 +3114,43 @@ static void flb_input_ingestion_resumed(struct flb_input_instance *ins)
     }
 }
 
-int flb_input_plugin_pause(struct flb_input_instance *ins)
+/*
+ * Inputs such as stdin have no pause callbacks. Stop their live collectors
+ * on the owning loop so they do not consume and discard records. Remember
+ * exactly which collectors to restore, including after a partial failure.
+ */
+static int memory_collectors_set(struct flb_input_instance *ins, int paused)
+{
+    struct mk_list *head;
+    struct flb_input_collector *coll;
+    int ret = 0;
+
+    mk_list_foreach(head, &ins->collectors) {
+        coll = mk_list_entry(head, struct flb_input_collector, _head);
+        if (ins->ingress_queue_enabled && coll->id == ins->ingress_queue_collector_id) {
+            continue;
+        }
+        if (paused && coll->running) {
+            if (flb_input_collector_pause(coll->id, ins) == 0) {
+                coll->paused_by_memory = FLB_TRUE;
+            }
+            else {
+                ret = -1;
+            }
+        }
+        else if (!paused && coll->paused_by_memory) {
+            if (coll->running || flb_input_collector_resume(coll->id, ins) == 0) {
+                coll->paused_by_memory = FLB_FALSE;
+            }
+            else {
+                ret = -1;
+            }
+        }
+    }
+    return ret;
+}
+
+static int input_plugin_pause(struct flb_input_instance *ins, int memory_pause)
 {
     int ret;
 
@@ -3113,19 +3162,25 @@ int flb_input_plugin_pause(struct flb_input_instance *ins)
     else if (ins->context != NULL && ins->p->cb_pause != NULL) {
         ins->p->cb_pause(ins->context, ins->config);
     }
+    else if (memory_pause) {
+        ret = memory_collectors_set(ins, FLB_TRUE);
+    }
 
     if (ret == 0) {
-        flb_input_ingestion_paused(ins);
+        flb_input_ingestion_paused(ins, memory_pause);
     }
 
     return ret;
 }
 
-int flb_input_plugin_resume(struct flb_input_instance *ins)
+int flb_input_plugin_pause(struct flb_input_instance *ins)
 {
-    int ret;
+    return input_plugin_pause(ins, flb_input_memory_paused(ins));
+}
 
-    ret = 0;
+static int input_plugin_resume(struct flb_input_instance *ins)
+{
+    int ret = 0;
 
     if (ins->context != NULL && ins->p->cb_resume_checked != NULL) {
         ret = ins->p->cb_resume_checked(ins->context, ins->config);
@@ -3133,12 +3188,27 @@ int flb_input_plugin_resume(struct flb_input_instance *ins)
     else if (ins->context != NULL && ins->p->cb_resume != NULL) {
         ins->p->cb_resume(ins->context, ins->config);
     }
+    else if (ins->config && ins->config->mem_limit) {
+        ret = memory_collectors_set(ins, FLB_FALSE);
+    }
 
+    if (ret == 0) {
+        ret = resume_ingress_queue(ins);
+    }
     if (ret == 0) {
         flb_input_ingestion_resumed(ins);
     }
 
     return ret;
+}
+
+int flb_input_plugin_resume(struct flb_input_instance *ins)
+{
+    /* A buffer or rate gate may have cleared during a process pause. */
+    if (flb_input_memory_paused(ins)) {
+        return resume_ingress_queue(ins);
+    }
+    return input_plugin_resume(ins);
 }
 
 int flb_input_pause(struct flb_input_instance *ins)
@@ -3166,30 +3236,94 @@ int flb_input_pause(struct flb_input_instance *ins)
         }
     }
 
-    flb_input_ingestion_paused(ins);
+    flb_input_ingestion_paused(ins, FLB_FALSE);
 
     return 0;
 }
 
 int flb_input_resume(struct flb_input_instance *ins)
 {
-    if (ins->ingress_queue_enabled == FLB_TRUE && flb_input_is_threaded(ins)) {
+    if (flb_input_memory_paused(ins) && !ins->ingress_queue_enabled) {
+        return 0;
+    }
+
+    if (flb_input_is_threaded(ins) &&
+        (ins->ingress_queue_enabled || (ins->config && ins->config->mem_limit) ||
+         ((ins->p->cb_resume || ins->p->cb_resume_checked) && ins->context))) {
         return flb_input_thread_instance_resume(ins);
     }
-    if ((ins->p->cb_resume || ins->p->cb_resume_checked) && ins->context) {
-        if (flb_input_is_threaded(ins)) {
-            /* signal the thread event loop about the 'resume' operation */
-            return flb_input_thread_instance_resume(ins);
-        }
-        else {
-            flb_info("[input] resume %s", flb_input_name(ins));
-            return flb_input_plugin_resume(ins);
-        }
+
+    if ((ins->p->cb_resume || ins->p->cb_resume_checked) && ins->context &&
+        !flb_input_memory_paused(ins)) {
+        flb_info("[input] resume %s", flb_input_name(ins));
+    }
+    return flb_input_plugin_resume(ins);
+}
+
+/* Only the input's owning loop can acknowledge a plugin callback. */
+int flb_input_apply_memory_pause(struct flb_input_instance *ins, int paused)
+{
+    int ret;
+    uint64_t state;
+
+    if (paused) {
+        ret = input_plugin_pause(ins, FLB_TRUE);
+        state = FLB_INPUT_MEMORY_PAUSED;
+    }
+    else if (flb_input_memory_paused(ins)) {
+        /* Pressure returned before the resume ran. No callback took place.
+         * Preserve the last acknowledgement, including a failed pause. */
+        state = cfl_atomic_load(&ins->mem_monitor_transition) & ~FLB_INPUT_MEMORY_PENDING;
+        ret = 0;
+    }
+    else {
+        ret = input_plugin_resume(ins);
+        state = FLB_INPUT_MEMORY_RUNNING;
     }
 
-    flb_input_ingestion_resumed(ins);
+    cfl_atomic_store(&ins->mem_monitor_transition,
+                     ret == 0 ? state : FLB_INPUT_MEMORY_FAILED);
+    return ret;
+}
 
-    return 0;
+int flb_input_set_memory_pause(struct flb_input_instance *ins, int paused)
+{
+    int ret;
+    uint64_t transition;
+    uint64_t target;
+
+    /*
+     * Admission follows the latest sample even while a previous callback is
+     * in flight. Keep at most one command outstanding and reconcile its
+     * acknowledgement on the next check.
+     */
+    if (flb_input_memory_paused(ins) != paused) {
+        cfl_atomic_store(&ins->mem_monitor_paused, paused);
+    }
+    target = paused ? FLB_INPUT_MEMORY_PAUSED : FLB_INPUT_MEMORY_RUNNING;
+    transition = cfl_atomic_load(&ins->mem_monitor_transition);
+    if ((transition & FLB_INPUT_MEMORY_PENDING) || transition == target) {
+        return 0;
+    }
+
+    /* Another gate owns the pause and will resume when its limit clears. */
+    if (flb_input_queue_drain_paused(ins) &&
+        (!paused || (transition != FLB_INPUT_MEMORY_FAILED &&
+                     (ins->p->cb_pause || ins->p->cb_pause_checked)))) {
+        cfl_atomic_store(&ins->mem_monitor_transition, target);
+        return 0;
+    }
+
+    if (!flb_input_is_threaded(ins)) {
+        return flb_input_apply_memory_pause(ins, paused);
+    }
+
+    cfl_atomic_store(&ins->mem_monitor_transition, transition | FLB_INPUT_MEMORY_PENDING);
+    ret = flb_input_thread_memory_transition(ins, paused);
+    if (ret != 0) {
+        cfl_atomic_store(&ins->mem_monitor_transition, FLB_INPUT_MEMORY_FAILED);
+    }
+    return ret;
 }
 
 int flb_input_pause_all(struct flb_config *config)
