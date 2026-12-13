@@ -22,6 +22,7 @@
 
 #include <fluent-bit/flb_info.h>
 #include <fluent-bit/flb_config.h>
+#include <fluent-bit/flb_pthread.h>
 
 #include <stdint.h>
 
@@ -34,9 +35,9 @@
  *
  *  - NORMAL  : usage is below every threshold, nothing to do.
  *  - RECLAIM : ask the memory allocator to return unused pages to the system.
- *  - THROTTLE: pause the inputs that can wait without losing data (inputs
- *              that are not network servers, e.g: tail).
- *  - REFUSE  : pause every input, network servers included.
+ *  - THROTTLE: pause local producers, keeping network servers and the
+ *              internal metrics input active.
+ *  - REFUSE  : pause all external producers. Internal relays can still drain.
  *
  * The limit is a soft one: usage is sampled on a timer, so a burst between
  * two samples can overshoot. The 'memory.spike_reserve' property defines the
@@ -50,8 +51,7 @@
 #define FLB_MEM_MONITOR_REFUSE     3
 
 /* Default values */
-#define FLB_MEM_MONITOR_SPIKE_RESERVE_PERCENT   20.0
-#define FLB_MEM_MONITOR_SPIKE_RESERVE_MAX       50.0
+#define FLB_MEM_MONITOR_SPIKE_RESERVE_MAX       50
 #define FLB_MEM_MONITOR_CHECK_INTERVAL          0.5     /* seconds */
 #define FLB_MEM_MONITOR_CHECK_INTERVAL_MIN      0.05    /* seconds */
 
@@ -59,7 +59,23 @@
 #define FLB_MEM_MONITOR_RECLAIM_INTERVAL_MIN    5000000000ULL
 #define FLB_MEM_MONITOR_RECLAIM_INTERVAL_MAX    60000000000ULL
 
+/* Time below an entry threshold that also permits recovery (nanoseconds). */
+#define FLB_MEM_MONITOR_RECOVERY_INTERVAL       5000000000ULL
+
 struct flb_mem_monitor;
+
+#ifdef FLB_HAVE_METRICS
+struct cmt;
+
+/* A scrape may run on another thread while the engine is sampling. */
+struct flb_mem_monitor_snapshot {
+    uint64_t usage;
+    uint64_t reclaims;
+    uint64_t sample_errors;
+    int state;
+    int paused_inputs;
+};
+#endif
 
 /* Returns 0 and sets the number of bytes in use, or -1 on error */
 typedef int (*flb_mem_monitor_usage_cb)(struct flb_mem_monitor *mm,
@@ -77,12 +93,19 @@ struct flb_mem_monitor {
     uint64_t limit;                 /* memory budget in bytes             */
     uint64_t spike_reserve;         /* headroom kept below the limit      */
     uint64_t usage;                 /* last sampled usage in bytes        */
+    uint64_t sample_errors;
+    int sample_failed;
+#ifdef __linux__
+    int statm_fd;
+    long page_size;
+#endif
 
     /* state thresholds, derived from limit and spike_reserve */
     uint64_t threshold_reclaim;
     uint64_t threshold_throttle;
     uint64_t threshold_refuse;
     uint64_t hysteresis;
+    uint64_t recovery_since;        /* first sample below entry threshold */
 
     /* reclaim pacing */
     uint64_t reclaim_last;          /* timestamp of last attempt (ns)     */
@@ -98,20 +121,18 @@ struct flb_mem_monitor {
     struct flb_config *config;
 
 #ifdef FLB_HAVE_METRICS
-    struct cmt *cmt;
-    struct cmt_gauge *cmt_usage_bytes;
-    struct cmt_gauge *cmt_limit_bytes;
-    struct cmt_gauge *cmt_pressure;
-    struct cmt_gauge *cmt_state;
-    struct cmt_gauge *cmt_paused_inputs;
-    struct cmt_counter *cmt_reclaims_total;
+    char *cgroup_usage_path;
+    uint64_t cgroup_limit;
+    pthread_mutex_t snapshot_lock;
+    struct flb_mem_monitor_snapshot snapshot;
 #endif
 };
 
 struct flb_mem_monitor *flb_mem_monitor_create(struct flb_config *config);
+int flb_mem_monitor_config_validate(struct flb_config *config);
 void flb_mem_monitor_destroy(struct flb_mem_monitor *mm);
 
-/* Register the periodic check in the engine scheduler (if enabled) */
+/* Sample and set admission before flb_input_collectors_start, then check periodically. */
 int flb_mem_monitor_start(struct flb_mem_monitor *mm);
 
 /* Take one sample, update the state and apply it to the inputs */
@@ -141,15 +162,15 @@ int flb_mem_monitor_system_limit(uint64_t *limit);
 
 /*
  * Resolve the control group memory limit using the given process cgroup
- * file (e.g: /proc/self/cgroup) and cgroup filesystem root
- * (e.g: /sys/fs/cgroup). Returns 0 if a limit was found, -1 if there is none.
+ * file (e.g: /proc/self/cgroup) and mount metadata (/proc/self/mountinfo).
+ * Returns 0 if a limit was found, -1 if there is none.
  */
 int flb_mem_monitor_cgroup_limit(const char *proc_cgroup_path,
-                                 const char *cgroup_root, uint64_t *limit);
+                                 const char *mountinfo_path, uint64_t *limit);
 
 #ifdef FLB_HAVE_METRICS
-/* Refresh the metrics context before it gets exported */
-int flb_mem_monitor_metrics_update(struct flb_mem_monitor *mm);
+/* Append a consistent sample to the caller's metrics context. */
+int flb_mem_monitor_metrics_add(struct flb_mem_monitor *mm, struct cmt *cmt);
 #endif
 
 #endif
