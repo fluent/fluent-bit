@@ -123,10 +123,10 @@ struct flb_config_map tls_configmap[] = {
     {
      FLB_CONFIG_MAP_STR, "tls.groups", NULL,
      0, FLB_FALSE, 0,
-     "Colon separated list of TLS key exchange groups in preference order, "
-     "passed as is to the TLS library, e.g: 'X25519MLKEM768:X25519'. "
-     "Post-quantum groups such as X25519MLKEM768 or MLKEM1024 require "
-     "OpenSSL 3.5 or later. If not set, the TLS library defaults are used"
+     "Nonempty list of key exchange groups passed directly to the TLS library. "
+     "Omit to use library defaults. OpenSSL 3.5 or later supports ML-KEM. "
+     "Use 'X25519MLKEM768:X25519' to allow classical fallback or set "
+     "tls.min_version to TLSv1.3 and list only post-quantum groups to require them."
     },
 
     {
@@ -549,28 +549,32 @@ int flb_tls_set_ciphers(struct flb_tls *tls, const char *ciphers)
 int flb_tls_set_groups(struct flb_tls *tls, const char *groups)
 {
     int ret;
+    char *copy;
 
-    if (!tls || !groups) {
+    if (!tls || !tls->ctx || !tls->api || !groups || groups[0] == '\0') {
         return -1;
     }
 
-    if (tls->ctx) {
-        if (!tls->api->set_groups) {
-            flb_error("[tls] the TLS backend does not support tls.groups");
-            return -1;
-        }
+    if (!tls->api->set_groups) {
+        flb_error("[tls] the TLS backend does not support tls.groups");
+        return -1;
+    }
 
-        ret = tls->api->set_groups(tls, groups);
-        if (ret != 0) {
-            return ret;
-        }
+    /* Reserve the reload copy before changing the active context. */
+    copy = flb_strdup(groups);
+    if (!copy) {
+        flb_errno();
+        return -1;
+    }
 
-        if (tls_store_string(&tls->groups, groups) != 0) {
-            return -1;
-        }
-
+    ret = tls->api->set_groups(tls, groups);
+    if (ret != 0) {
+        flb_free(copy);
         return ret;
     }
+
+    flb_free(tls->groups);
+    tls->groups = copy;
 
     return 0;
 }
