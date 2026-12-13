@@ -113,6 +113,8 @@ struct flb_config {
     int grace;
     int grace_count;          /* Count of grace shutdown tries              */
     int grace_input;          /* Shutdown grace to keep inputs ingesting    */
+    int shutdown_ingress_pending; /* A worker batch is queued or was just appended */
+    int shutdown_flush_pending;   /* An accepted batch reached a buffer limit     */
     flb_pipefd_t flush_fd;    /* Timer FD associated to flush               */
     int convert_nan_to_null;  /* Convert null to nan ?                      */
 
