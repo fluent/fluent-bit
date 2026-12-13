@@ -1659,7 +1659,7 @@ static int input_log_append(struct flb_input_instance *ins,
                             size_t processor_starting_stage,
                             size_t records, int exact_records,
                             const char *tag, size_t tag_len,
-                            const void *buf, size_t buf_size)
+                            const void *buf, size_t buf_size, int local_append)
 {
     int ret;
     int known_records = -1;
@@ -1704,13 +1704,28 @@ static int input_log_append(struct flb_input_instance *ins,
         }
     }
 
-    ret = input_log_append_output(ins, records, tag, tag_len, out_buf, out_size);
+    if (local_append) {
+        ret = input_log_append_processed_internal(ins, records, tag, tag_len,
+                                                  out_buf, out_size, FLB_TRUE);
+    }
+    else {
+        ret = input_log_append_output(ins, records, tag, tag_len, out_buf, out_size);
+    }
 
     if (processor_is_active && buf != out_buf) {
         flb_free(out_buf);
     }
 
     return ret;
+}
+
+int flb_input_log_append_from_ring(struct flb_input_instance *ins, size_t stage,
+                                   size_t records, int exact_records,
+                                   const char *tag, size_t tag_len,
+                                   const void *buf, size_t buf_size)
+{
+    return input_log_append(ins, stage, records, exact_records, tag, tag_len,
+                            buf, buf_size, FLB_TRUE);
 }
 
 /* Take a msgpack serialized record and enqueue it as a chunk */
@@ -1722,7 +1737,7 @@ int flb_input_log_append(struct flb_input_instance *ins,
     size_t records;
 
     records = flb_mp_count_log_records(buf, buf_size);
-    ret = input_log_append(ins, 0, records, FLB_TRUE, tag, tag_len, buf, buf_size);
+    ret = input_log_append(ins, 0, records, FLB_TRUE, tag, tag_len, buf, buf_size, FLB_FALSE);
     return ret;
 }
 
@@ -1777,7 +1792,8 @@ int flb_input_log_append_skip_processor_stages(struct flb_input_instance *ins,
                             tag,
                             tag_len,
                             buf,
-                            buf_size);
+                            buf_size,
+                            FLB_FALSE);
 }
 
 /* Take a msgpack serialized record and enqueue it as a chunk */
@@ -1788,7 +1804,7 @@ int flb_input_log_append_records(struct flb_input_instance *ins,
 {
     int ret;
 
-    ret = input_log_append(ins, 0, records, FLB_FALSE, tag, tag_len, buf, buf_size);
+    ret = input_log_append(ins, 0, records, FLB_FALSE, tag, tag_len, buf, buf_size, FLB_FALSE);
     return ret;
 }
 
