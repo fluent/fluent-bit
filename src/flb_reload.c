@@ -22,6 +22,7 @@
 #include <fluent-bit/flb_info.h>
 #include <fluent-bit/flb_lib.h>
 #include <fluent-bit/flb_mem.h>
+#include <fluent-bit/flb_mem_monitor.h>
 #include <fluent-bit/flb_input.h>
 #include <fluent-bit/flb_filter.h>
 #include <fluent-bit/flb_output.h>
@@ -230,6 +231,10 @@ static int processor_property_check_all(struct flb_config *config)
 int flb_reload_property_check_all(struct flb_config *config)
 {
     int ret = 0;
+
+    if (flb_mem_monitor_config_validate(config) != 0) {
+        return -1;
+    }
 
     /* Check properties of custom plugins */
     ret = flb_custom_propery_check_all(config);
