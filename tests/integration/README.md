@@ -547,24 +547,25 @@ Covers:
 
 Path: [`scenarios/tls_groups`](scenarios/tls_groups)
 
-Entry point: [`scenarios/tls_groups/tests/test_tls_groups_001.py`](scenarios/tls_groups/tests/test_tls_groups_001.py)
+The [TLS groups tests](scenarios/tls_groups/tests/test_tls_groups_001.py) cover
 
-Covers:
-
-- `tls.groups` on a TLS listener (`in_http`) and on TLS clients (`out_http`, `out_tcp`)
-- enforcement of the configured groups, and startup failure for an unknown group
+- `tls.groups` on `in_http`, `out_http`, `out_tcp` and the TLS context created by `out_syslog`
+- startup failure for an empty value or a list containing an unknown required group
 - unchanged defaults when `tls.groups` is not set
-- post-quantum key exchange: `X25519MLKEM768`, a hybrid list falling back to `X25519`,
-  and pure `MLKEM1024`
-- `openssl s_client` / `openssl s_server` and a second Fluent Bit as TLS peers
+- matching and disjoint groups, hybrid `X25519MLKEM768`, fallback to `X25519` and pure `MLKEM1024`
+- the effect of `tls.min_version` on a TLS 1.2 client using RSA key exchange
 
-Certificates are generated when the tests start; none are stored in the repository.
+See [TLS key exchange groups](../../docs/configuration/tls-groups.md) for configuration
+examples and the scope of the setting.
 
-The post-quantum cases need OpenSSL 3.5 or later and are skipped otherwise. The
-version that matters is the one Fluent Bit is linked against, which the tests read
-from Fluent Bit itself. Cases that use the `openssl` command as peer also need that
-command to be 3.5 or later; `OPENSSL_BINARY` selects one that is not first in `PATH`.
-Set `TLS_GROUPS_REQUIRE_PQC=1` to fail instead of skipping.
+The tests generate a temporary certificate and key using the OpenSSL CLI (1.1.1 or later).
+Set `OPENSSL_BINARY` to select a different CLI. The ML-KEM cases check the library reported
+by **Fluent Bit** and require OpenSSL 3.5 or later. Only peers that need to negotiate
+ML-KEM with `s_client` or `s_server` also require a 3.5 or later CLI. The tests check
+negotiated group logs when the linked OpenSSL is 3.0 or later.
+
+Set `TLS_GROUPS_REQUIRE_PQC=1` to fail on missing prerequisites. CI also checks both
+the normal and strict Valgrind reports for skipped tests.
 
 ## Running
 
