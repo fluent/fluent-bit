@@ -219,6 +219,12 @@ static int flb_input_ingress_enqueue(struct flb_input_instance *ins,
     }
 
     while (ins->ingress_queue_enabled == FLB_TRUE) {
+        /* The memory gate can close while a worker is waiting for space. */
+        if (flb_input_memory_paused(ins)) {
+            pthread_mutex_unlock(&ins->ingress_queue_lock);
+            return flb_input_ingress_busy(ins, event);
+        }
+
         queue_is_full = FLB_FALSE;
 
         if (ins->ingress_queue_event_limit > 0 &&
@@ -452,6 +458,7 @@ static int flb_input_ingress_collector(struct flb_input_instance *ins,
 {
     int result;
     struct flb_input_ingress_event *event;
+    struct flb_input_instance *previous;
     struct cmt *metrics_context;
 
     (void) config;
@@ -467,7 +474,7 @@ static int flb_input_ingress_collector(struct flb_input_instance *ins,
         }
         /* Pause before invoking downstream processors: a generic append error
          * can follow partial publication and must never be blindly retried. */
-        if (flb_input_paused(ins) == FLB_TRUE &&
+        if (flb_input_queue_drain_paused(ins) &&
             (ins->config->is_shutting_down == FLB_FALSE ||
              (ins->flags & FLB_INPUT_SHUTDOWN_FLUSH) == 0)) {
             ins->ingress_queue_signal_pending = FLB_TRUE;
@@ -483,6 +490,9 @@ static int flb_input_ingress_collector(struct flb_input_instance *ins,
          * append settles, so concurrent producers cannot overfill a paused queue. */
         pthread_mutex_unlock(&ins->ingress_queue_lock);
 
+        /* This input's owner may publish an already accepted event through
+         * processors, conditional routes and a second (threaded) queue. */
+        previous = flb_input_batch_set(ins);
         if (event->type == FLB_INPUT_INGRESS_LOG) {
             if (event->data.log.resume == FLB_TRUE) {
                 result = flb_input_log_append_skip_processor_stages(
@@ -554,7 +564,7 @@ static int flb_input_ingress_collector(struct flb_input_instance *ins,
         else {
             result = -1;
         }
-
+        flb_input_batch_set(previous);
 
         pthread_mutex_lock(&ins->ingress_queue_lock);
         ins->ingress_queue_pending_events--;
@@ -668,8 +678,12 @@ int flb_input_ingress_queue_log(struct flb_input_instance *ins,
 {
     struct flb_input_ingress_event *event;
 
-    if (buf == NULL || buf_size == 0) {
+    if (ins == NULL || buf == NULL || buf_size == 0) {
         return -1;
+    }
+    /* Avoid copying a potentially large payload when admission is closed. */
+    if (flb_input_memory_paused(ins)) {
+        return flb_input_ingress_busy(ins, NULL);
     }
 
     event = flb_input_ingress_event_create(FLB_INPUT_INGRESS_LOG, tag, tag_len);
