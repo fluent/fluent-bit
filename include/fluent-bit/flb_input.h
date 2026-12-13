@@ -570,7 +570,7 @@ struct flb_input_collector {
     int id;                              /* collector id               */
     int type;                            /* collector type             */
     int running;                         /* is running ? (True/False)  */
-    int paused_by_memory;                /* monitor stopped a callback-less input */
+    int paused_by_core;                  /* core stopped a collector without plugin callbacks */
 
     /* FLB_COLLECT_FD_EVENT */
     flb_pipefd_t fd_event;               /* fd being watched           */

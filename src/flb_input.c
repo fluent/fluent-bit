@@ -3115,11 +3115,11 @@ static void flb_input_ingestion_resumed(struct flb_input_instance *ins)
 }
 
 /*
- * Inputs such as stdin have no pause callbacks. Stop their live collectors
- * on the owning loop so they do not consume and discard records. Remember
- * exactly which collectors to restore, including after a partial failure.
+ * Inputs such as lib and stdin have no pause callbacks. Stop their live
+ * collectors on the owning loop before they can read records the chunk
+ * layer would reject. Only restore collectors stopped by this fallback.
  */
-static int memory_collectors_set(struct flb_input_instance *ins, int paused)
+static int input_collectors_set_paused(struct flb_input_instance *ins, int paused)
 {
     struct mk_list *head;
     struct flb_input_collector *coll;
@@ -3132,15 +3132,15 @@ static int memory_collectors_set(struct flb_input_instance *ins, int paused)
         }
         if (paused && coll->running) {
             if (flb_input_collector_pause(coll->id, ins) == 0) {
-                coll->paused_by_memory = FLB_TRUE;
+                coll->paused_by_core = FLB_TRUE;
             }
             else {
                 ret = -1;
             }
         }
-        else if (!paused && coll->paused_by_memory) {
+        else if (!paused && coll->paused_by_core) {
             if (coll->running || flb_input_collector_resume(coll->id, ins) == 0) {
-                coll->paused_by_memory = FLB_FALSE;
+                coll->paused_by_core = FLB_FALSE;
             }
             else {
                 ret = -1;
@@ -3162,8 +3162,8 @@ static int input_plugin_pause(struct flb_input_instance *ins, int memory_pause)
     else if (ins->context != NULL && ins->p->cb_pause != NULL) {
         ins->p->cb_pause(ins->context, ins->config);
     }
-    else if (memory_pause) {
-        ret = memory_collectors_set(ins, FLB_TRUE);
+    else {
+        ret = input_collectors_set_paused(ins, FLB_TRUE);
     }
 
     if (ret == 0) {
@@ -3188,8 +3188,8 @@ static int input_plugin_resume(struct flb_input_instance *ins)
     else if (ins->context != NULL && ins->p->cb_resume != NULL) {
         ins->p->cb_resume(ins->context, ins->config);
     }
-    else if (ins->config && ins->config->mem_limit) {
-        ret = memory_collectors_set(ins, FLB_FALSE);
+    else {
+        ret = input_collectors_set_paused(ins, FLB_FALSE);
     }
 
     if (ret == 0) {
@@ -3220,25 +3220,14 @@ int flb_input_pause(struct flb_input_instance *ins)
         return -1;
     }
 
-    if (ins->ingress_queue_enabled == FLB_TRUE && flb_input_is_threaded(ins)) {
+    if (flb_input_is_threaded(ins)) {
         return flb_input_thread_instance_pause(ins);
     }
 
-    /* Pause only if a callback is set and a local context exists */
     if ((ins->p->cb_pause || ins->p->cb_pause_checked) && ins->context) {
-        if (flb_input_is_threaded(ins)) {
-            /* signal the thread event loop about the 'pause' operation */
-            return flb_input_thread_instance_pause(ins);
-        }
-        else {
-            flb_info("[input] pausing %s", flb_input_name(ins));
-            return flb_input_plugin_pause(ins);
-        }
+        flb_info("[input] pausing %s", flb_input_name(ins));
     }
-
-    flb_input_ingestion_paused(ins, FLB_FALSE);
-
-    return 0;
+    return flb_input_plugin_pause(ins);
 }
 
 int flb_input_resume(struct flb_input_instance *ins)
@@ -3247,9 +3236,7 @@ int flb_input_resume(struct flb_input_instance *ins)
         return 0;
     }
 
-    if (flb_input_is_threaded(ins) &&
-        (ins->ingress_queue_enabled || (ins->config && ins->config->mem_limit) ||
-         ((ins->p->cb_resume || ins->p->cb_resume_checked) && ins->context))) {
+    if (flb_input_is_threaded(ins)) {
         return flb_input_thread_instance_resume(ins);
     }
 
