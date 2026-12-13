@@ -38,6 +38,7 @@
 #include <fluent-bit/flb_metrics.h>
 #include <fluent-bit/stream_processor/flb_sp.h>
 #include <fluent-bit/flb_ring_buffer.h>
+#include <fluent-bit/flb_thread_storage.h>
 #include <chunkio/chunkio.h>
 #include <monkey/mk_core.h>
 #include <string.h>
@@ -66,6 +67,29 @@
  * 2 header bytes + 4 CRC32 + 16 padding + 2 metadata length bytes.
  */
 #define FLB_INPUT_CHUNK_FILE_HEADER_SIZE 24
+
+/*
+ * A collector that owns an accepted batch must finish all its routes, even
+ * when a pause starts partway through. Other threads submitting to the same
+ * input must still obey admission. Save and restore for nested collectors.
+ */
+FLB_TLS_DEFINE(struct flb_input_instance, flb_input_active_batch);
+
+struct flb_input_instance *flb_input_batch_set(struct flb_input_instance *ins)
+{
+    struct flb_input_instance *previous;
+
+    FLB_TLS_INIT(flb_input_active_batch);
+    previous = FLB_TLS_GET(flb_input_active_batch);
+    FLB_TLS_SET(flb_input_active_batch, ins);
+    return previous;
+}
+
+static inline int batch_admitted(struct flb_input_instance *ins)
+{
+    FLB_TLS_INIT(flb_input_active_batch);
+    return FLB_TLS_GET(flb_input_active_batch) == ins;
+}
 
 void flb_input_chunk_output_size_subtract(struct flb_output_instance *o_ins,
                                           size_t bytes)
@@ -2958,12 +2982,13 @@ size_t flb_input_chunk_set_limits(struct flb_input_instance *in)
         rate_gate_was_paused == FLB_FALSE &&
         in->rate_gate_status == FLB_INPUT_RUNNING &&
 #endif
-        in->mem_buf_status == FLB_INPUT_RUNNING &&
-        in->storage_buf_status == FLB_INPUT_RUNNING &&
-        in->mem_monitor_status == FLB_INPUT_RUNNING &&
+        !flb_input_buffer_limit_paused(in) &&
         in->config->is_running == FLB_TRUE &&
         in->config->is_ingestion_active == FLB_TRUE) {
         flb_input_resume(in);
+        if (flb_input_memory_paused(in)) {
+            return total;
+        }
 
         if (mem_limit_cleared == FLB_TRUE) {
             flb_info("[input] %s resume (mem buf overlimit - buf size %zuB now below limit %zuB)",
@@ -3185,6 +3210,13 @@ static int input_chunk_append_raw(struct flb_input_instance *in,
     void  *final_data_buffer;
     size_t final_data_size;
 
+    if (flb_input_paused(in) && !batch_admitted(in) &&
+        (in->config->is_shutting_down == FLB_FALSE ||
+         (in->flags & FLB_INPUT_SHUTDOWN_FLUSH) == 0)) {
+        flb_debug("[input chunk] %s is paused, cannot append records", flb_input_name(in));
+        return -1;
+    }
+
     /* memory ring-buffer checker */
     if (in->storage_type == FLB_STORAGE_MEMRB) {
         /* check if we are overlimit */
@@ -3217,15 +3249,6 @@ static int input_chunk_append_raw(struct flb_input_instance *in,
                 return -1;
             }
         }
-    }
-
-    /* Check if the input plugin has been paused */
-    if (flb_input_paused(in) == FLB_TRUE &&
-        (in->config->is_shutting_down == FLB_FALSE ||
-         (in->flags & FLB_INPUT_SHUTDOWN_FLUSH) == 0)) {
-        flb_debug("[input chunk] %s is paused, cannot append records",
-                  flb_input_name(in));
-        return -1;
     }
 
     if (buf_size == 0) {
@@ -3562,6 +3585,9 @@ static int append_to_ring_buffer(struct flb_input_instance *ins,
     int retry_limit = 10;
     struct input_chunk_raw *cr;
 
+    if (flb_input_memory_paused(ins) && !batch_admitted(ins)) {
+        return -1;
+    }
     if (buf_size == 0) {
         flb_plg_debug(ins, "skip ingesting data with 0 bytes");
         return -1;
@@ -3672,6 +3698,7 @@ void flb_input_chunk_ring_buffer_collector(struct flb_config *ctx, void *data)
     int tag_len = 0;
     struct mk_list *head;
     struct flb_input_instance *ins;
+    struct flb_input_instance *previous;
     struct input_chunk_raw *cr;
 
     mk_list_foreach(head, &ctx->inputs) {
@@ -3679,7 +3706,7 @@ void flb_input_chunk_ring_buffer_collector(struct flb_config *ctx, void *data)
         cr = NULL;
 
         for (count = 0; count < FLB_INPUT_CHUNK_RING_BUFFER_BATCH; count++) {
-            if (flb_input_paused(ins) == FLB_TRUE) {
+            if (flb_input_queue_drain_paused(ins)) {
                 break;
             }
 
@@ -3698,6 +3725,7 @@ void flb_input_chunk_ring_buffer_collector(struct flb_config *ctx, void *data)
                     tag_len = 0;
                 }
 
+                previous = flb_input_batch_set(ins);
                 if (cr->event_type == FLB_INPUT_LOGS &&
                     (cr->flags & FLB_INPUT_CHUNK_RAW_LOG_ROUTING) != 0) {
                     flb_input_log_append_processed(cr->ins, cr->records,
@@ -3709,13 +3737,14 @@ void flb_input_chunk_ring_buffer_collector(struct flb_config *ctx, void *data)
                                            cr->tag, tag_len,
                                            cr->buf_data, cr->buf_size);
                 }
+                flb_input_batch_set(previous);
                 destroy_chunk_raw(cr);
             }
             cr = NULL;
         }
 
         /* Paused inputs are revisited by the periodic collector after resume. */
-        if (flb_input_paused(ins) == FLB_FALSE) {
+        if (flb_input_queue_drain_paused(ins) == FLB_FALSE) {
             flb_ring_buffer_mark_flushed(ins->rb);
         }
     }
