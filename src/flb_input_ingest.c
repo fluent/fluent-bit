@@ -509,6 +509,20 @@ static int flb_input_ingress_collector(struct flb_input_instance *ins,
             pthread_mutex_unlock(&ins->ingress_queue_lock);
             break;
         }
+
+        /*
+         * The input thread hands one pointer per batch to the engine.
+         * Keep accepted work on the bounded queue while the ring is full.
+         * Check space and arm the wakeup under the same lock used by the
+         * drain notification so a concurrent read cannot miss the waiter.
+         */
+        if (flb_input_is_threaded(ins) && ins->rb &&
+            flb_ring_buffer_get_free(ins->rb) < sizeof(void *)) {
+            ins->ingress_queue_waiting_for_ring = FLB_TRUE;
+            pthread_mutex_unlock(&ins->ingress_queue_lock);
+            return 0;
+        }
+
         /* Pause before invoking downstream processors: a generic append error
          * can follow partial publication and must never be blindly retried. */
         if (flb_input_paused(ins) == FLB_TRUE &&
