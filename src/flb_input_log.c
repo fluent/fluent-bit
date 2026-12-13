@@ -1672,6 +1672,13 @@ static int input_log_append(struct flb_input_instance *ins,
     if (processor_is_active) {
         input_log_processor_tag(ins, &tag, &tag_len);
 
+        /* Only the engine thread can check the writable chunk for this tag. */
+        if (!local_append && flb_input_is_threaded(ins) && ins->processor->track_input_log_groups) {
+            return flb_input_chunk_enqueue_log_processors(ins, processor_starting_stage,
+                                                          records, exact_records, tag, tag_len,
+                                                          buf, buf_size);
+        }
+
         if (exact_records && records <= INT_MAX) {
             known_records = (int) records;
         }
