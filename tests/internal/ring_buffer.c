@@ -40,6 +40,7 @@ static void test_basic()
         exit(EXIT_FAILURE);
     }
 
+    TEST_CHECK(flb_ring_buffer_get_free(rb) == elements * sizeof(c));
     for (i = 0; i < elements; i++) {
         c = &checks[i];
         ret = flb_ring_buffer_write(rb, (void *) &c, sizeof(c));
@@ -47,6 +48,7 @@ static void test_basic()
     }
 
     /* try to write another record, it must fail */
+    TEST_CHECK(flb_ring_buffer_get_free(rb) == 0);
     tmp = c;
     ret = flb_ring_buffer_write(rb, (void *) &tmp, sizeof(tmp));
     TEST_CHECK(ret == -1);
@@ -56,6 +58,7 @@ static void test_basic()
     /* consume one entry */
     ret = flb_ring_buffer_read(rb, (void *) &c, sizeof(c));
     TEST_CHECK(ret == 0);
+    TEST_CHECK(flb_ring_buffer_get_free(rb) == sizeof(c));
 
     /* the consumed entry must be equal to the first one */
     c = &checks[0];
@@ -247,7 +250,74 @@ static void test_collector_bounded_pass(void)
     flb_ring_buffer_destroy(second.rb);
 }
 
+static void test_ingress_ring_wakeup(void)
+{
+    char signal;
+    void *entry = NULL;
+    struct mk_event event = {0};
+    struct mk_event_loop *evl;
+    struct flb_config config = {0};
+    struct flb_input_instance ins = {0};
+#ifdef _WIN32
+    WSADATA wsa_data;
+
+    TEST_ASSERT(WSAStartup(0x0201, &wsa_data) == 0);
+#endif
+
+    mk_list_init(&config.inputs);
+    mk_list_add(&ins._head, &config.inputs);
+    ins.mem_buf_status = FLB_INPUT_RUNNING;
+    ins.storage_buf_status = FLB_INPUT_RUNNING;
+#ifdef FLB_HAVE_METRICS
+    ins.rate_gate_status = FLB_INPUT_RUNNING;
+#endif
+    ins.is_threaded = FLB_TRUE;
+    ins.ingress_queue_enabled = FLB_TRUE;
+    ins.rb = flb_ring_buffer_create(sizeof(entry));
+    TEST_ASSERT(ins.rb != NULL);
+    TEST_ASSERT(pthread_mutex_init(&ins.ingress_queue_lock, NULL) == 0);
+    TEST_ASSERT(flb_pipe_create(ins.ingress_queue_channels) == 0);
+    evl = mk_event_loop_create(8);
+    TEST_ASSERT(evl != NULL);
+    MK_EVENT_ZERO(&event);
+    TEST_ASSERT(mk_event_add(evl, ins.ingress_queue_channels[0], FLB_ENGINE_EV_CORE,
+                             MK_EVENT_READ, &event) == 0);
+
+    TEST_CHECK(flb_input_ingress_pending(&config) == FLB_FALSE);
+    TEST_ASSERT(flb_ring_buffer_write(ins.rb, &entry, sizeof(entry)) == 0);
+    ins.mem_buf_status = FLB_INPUT_PAUSED;
+    flb_input_chunk_ring_buffer_collector(&config, NULL);
+    TEST_CHECK(flb_input_ingress_pending(&config) == FLB_TRUE);
+    ins.mem_buf_status = FLB_INPUT_RUNNING;
+    ins.ingress_queue_waiting_for_ring = FLB_TRUE;
+    ins.ingress_queue_pending_events = 1;
+    flb_input_chunk_ring_buffer_collector(&config, NULL);
+    TEST_CHECK(ins.ingress_queue_waiting_for_ring == FLB_FALSE);
+    ins.storage_buf_status = FLB_INPUT_PAUSED;
+    TEST_CHECK(flb_input_ingress_pending(&config) == FLB_TRUE);
+    ins.storage_buf_status = FLB_INPUT_RUNNING;
+    TEST_ASSERT(mk_event_wait_2(evl, 1000) == 1);
+    TEST_CHECK(flb_pipe_r(ins.ingress_queue_channels[0], &signal, 1) == 1);
+
+    /* Once unblocked, ordinary reads must not keep waking the input thread. */
+    ins.ingress_queue_pending_events = 0;
+    TEST_ASSERT(flb_ring_buffer_write(ins.rb, &entry, sizeof(entry)) == 0);
+    flb_input_chunk_ring_buffer_collector(&config, NULL);
+    TEST_CHECK(flb_input_ingress_pending(&config) == FLB_FALSE);
+    TEST_CHECK(mk_event_wait_2(evl, 0) == 0);
+
+    mk_event_del(evl, &event);
+    mk_event_loop_destroy(evl);
+    flb_pipe_destroy(ins.ingress_queue_channels);
+    pthread_mutex_destroy(&ins.ingress_queue_lock);
+    flb_ring_buffer_destroy(ins.rb);
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
 TEST_LIST = {
+    { "ingress_ring_wakeup", test_ingress_ring_wakeup},
     { "basic",       test_basic},
     { "smart_flush", test_smart_flush},
     { "collector_bounded_pass", test_collector_bounded_pass},
