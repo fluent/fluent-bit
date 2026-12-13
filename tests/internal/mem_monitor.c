@@ -778,6 +778,43 @@ static void test_collectors_without_callbacks(void)
     test_context_destroy(&ctx);
 }
 
+static void test_emitter_pause_keeps_unread_records(void)
+{
+    const char record[] = "[1,{\"log\":\"held\"}]";
+    struct test_context ctx;
+    struct flb_input_instance *ins;
+    struct flb_input_chunk *chunk;
+
+    if (!TEST_CHECK(test_context_init(&ctx, NULL) == 0)) {
+        return;
+    }
+    ins = flb_input_new(ctx.config, "lib", NULL, FLB_FALSE);
+    if (!TEST_CHECK(ins != NULL) || !TEST_CHECK(flb_storage_create(ctx.config) == 0) ||
+        !TEST_CHECK(flb_input_instance_init(ins, ctx.config) == 0) ||
+        !TEST_CHECK(flb_input_collectors_start(ctx.config) == 0)) {
+        test_context_destroy(&ctx);
+        return;
+    }
+    ins->routable = FLB_TRUE;
+
+    /* An emitter pauses its sender even when no process limit is configured. */
+    TEST_CHECK(flb_input_pause(ins) == 0);
+    cfl_atomic_store(&ins->emitter_pauses, 1);
+    TEST_CHECK(flb_pipe_w(ins->channel[1], record, sizeof(record) - 1) == sizeof(record) - 1);
+    /* A read event may already be queued when the collector is stopped. */
+    TEST_CHECK(flb_input_collector_fd(ins->channel[0], ctx.config) == -1);
+    TEST_CHECK(mk_list_size(&ins->chunks) == 0);
+
+    cfl_atomic_store(&ins->emitter_pauses, 0);
+    TEST_CHECK(flb_input_resume(ins) == 0);
+    TEST_CHECK(flb_input_collector_fd(ins->channel[0], ctx.config) == 0);
+    if (TEST_CHECK(mk_list_size(&ins->chunks) == 1)) {
+        chunk = mk_list_entry_first(&ins->chunks, struct flb_input_chunk, _head);
+        TEST_CHECK(cio_chunk_get_content_size(chunk->chunk) > 0);
+    }
+    test_context_destroy(&ctx);
+}
+
 static void test_worker_queue_drain(void)
 {
     const char record[] = "\x92\x01\x81\xa1x\x01";
@@ -1127,6 +1164,7 @@ TEST_LIST = {
     {"sustained_recovery", test_sustained_recovery},
     {"threaded_gate_reversal", test_threaded_gate_reversal},
     {"collectors_without_callbacks", test_collectors_without_callbacks},
+    {"emitter_pause_keeps_unread_records", test_emitter_pause_keeps_unread_records},
     {"worker_queue_drain", test_worker_queue_drain},
     {"reclaim_pacing", test_reclaim_pacing},
 #ifdef __linux__
