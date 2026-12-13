@@ -23,4 +23,3 @@ pipeline:
       tls: on
       tls.verify: on
       tls.ca_file: ${TLS_GROUPS_CERTIFICATE}
-

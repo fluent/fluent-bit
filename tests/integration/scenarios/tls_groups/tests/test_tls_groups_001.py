@@ -28,9 +28,9 @@ Two different OpenSSL builds matter and they are detected separately:
 - the 'openssl' command is the TLS peer (s_client, s_server). Set
   OPENSSL_BINARY to use one that is not first in PATH.
 
-The post-quantum cases (ML-KEM) need OpenSSL 3.5 or later on the side that
-has to know the group, and are skipped with the reason otherwise. The cases
-built on classic groups run with any supported OpenSSL.
+The post-quantum cases (ML-KEM) need OpenSSL 3.5 or later on each side
+that has to know the group. The CLI needs at least OpenSSL 1.1.1 for
+certificate generation and the TLS 1.3 peer options.
 
 Set TLS_GROUPS_REQUIRE_PQC=1 to fail instead of skipping, for a job that is
 expected to provide OpenSSL 3.5 and must not lose that coverage silently.
@@ -52,7 +52,8 @@ from utils.fluent_bit_manager import (
     ENV_FLB_BINARY_PATH,
     FluentBitStartupError,
     _resolve_binary_path,
-    fluent_bit_binary_supports_config_property,
+    fluent_bit_input_supports_config_property,
+    fluent_bit_output_supports_config_property,
 )
 from utils.memory_check import memory_check_enabled
 from utils.test_service import FluentBitTestService
@@ -63,6 +64,7 @@ GROUP_HYBRID = "X25519MLKEM768"
 GROUP_PURE = "MLKEM1024"
 GROUP_CLASSIC = "X25519"
 GROUP_UNKNOWN = "flb-not-a-group"
+ECDHE_ONLY = ("-tls1_2", "-cipher", "ECDHE-RSA-AES128-GCM-SHA256")
 
 PQC_MIN_VERSION = (3, 5, 0)
 
@@ -111,27 +113,35 @@ def _fluent_bit_tls_library():
     if binary in _linked_library_cache:
         return _linked_library_cache[binary]
 
-    library = None
-    try:
-        result = subprocess.run(
-            [binary, "-i", "dummy", "-o", "tcp://127.0.0.1:1",
-             "-p", "tls=on", "-p", f"tls.groups={GROUP_UNKNOWN}"],
-            capture_output=True, text=True, check=False, timeout=60,
-        )
-        match = LINKED_LIBRARY_PATTERN.search(f"{result.stdout}\n{result.stderr}")
-        if match:
-            library = match.group(1)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+    result = subprocess.run(
+        [binary, "-i", "dummy", "-o", "tcp://127.0.0.1:1",
+         "-p", "tls=on", "-p", f"tls.groups={GROUP_UNKNOWN}"],
+        capture_output=True, text=True, check=False, timeout=60,
+    )
+    output = f"{result.stdout}\n{result.stderr}"
+    match = LINKED_LIBRARY_PATTERN.search(output)
+    assert result.returncode != 0 and match, output
+    library = match.group(1)
 
     _linked_library_cache[binary] = library
     return library
 
 
-def _pqc_unavailable(reason):
-    if os.environ.get("TLS_GROUPS_REQUIRE_PQC"):
-        pytest.fail(f"TLS_GROUPS_REQUIRE_PQC is set: {reason}")
+def _unavailable(reason):
+    if os.environ.get("TLS_GROUPS_REQUIRE_PQC") == "1":
+        pytest.fail(f"TLS_GROUPS_REQUIRE_PQC=1: {reason}")
     pytest.skip(reason)
+
+
+def _logs_negotiated_group():
+    version = _parse_openssl_version(_fluent_bit_tls_library())
+    return version is not None and version >= (3, 0, 0)
+
+
+def _require_listener_ecdhe():
+    version = _parse_openssl_version(_fluent_bit_tls_library())
+    if version is not None and version < (1, 1, 0):
+        _unavailable("Fluent Bit listeners on OpenSSL 1.0.2 do not enable ECDHE")
 
 
 def _require_fluent_bit_pqc():
@@ -139,7 +149,7 @@ def _require_fluent_bit_pqc():
     version = _parse_openssl_version(library)
 
     if version is None or version < PQC_MIN_VERSION:
-        _pqc_unavailable(
+        _unavailable(
             "ML-KEM groups need Fluent Bit linked against OpenSSL 3.5 or later; "
             f"this binary reports '{library}'"
         )
@@ -149,7 +159,7 @@ def _require_openssl_command_pqc():
     version = _openssl_command_version()
 
     if version is None or version < PQC_MIN_VERSION:
-        _pqc_unavailable(
+        _unavailable(
             "ML-KEM groups need an 'openssl' command from OpenSSL 3.5 or later as the "
             f"TLS peer; found {version} at '{_openssl_binary()}' (set OPENSSL_BINARY)"
         )
@@ -157,10 +167,14 @@ def _require_openssl_command_pqc():
 
 @pytest.fixture(scope="module", autouse=True)
 def require_tls_groups_support():
-    if not fluent_bit_binary_supports_config_property("tls.groups"):
-        pytest.skip("this Fluent Bit binary does not support tls.groups")
+    if not (fluent_bit_input_supports_config_property("http", "tls.groups") and
+            fluent_bit_output_supports_config_property("http", "tls.groups")):
+        _unavailable("this binary does not advertise tls.groups on HTTP input and output")
     if not _openssl_binary():
-        pytest.skip("the openssl command is required to generate certificates and as TLS peer")
+        _unavailable("the openssl command is required to generate certificates and as TLS peer")
+    version = _openssl_command_version()
+    if version is None or version < (1, 1, 1):
+        _unavailable("set OPENSSL_BINARY to an OpenSSL 1.1.1 or later CLI")
 
 
 @pytest.fixture(scope="module")
@@ -200,6 +214,9 @@ def _negotiated_groups(service):
 
 
 def _wait_for_negotiated_group(service, group):
+    if not _logs_negotiated_group():
+        return
+
     return service.wait_for_condition(
         lambda: group.lower() in _negotiated_groups(service),
         timeout=_timeout(10),
@@ -229,10 +246,10 @@ def _wait_for_output_records(service, expected=1, name="http.0"):
     )
 
 
-def _wait_for_output_failure(service):
+def _wait_for_output_failure(service, name="http.0"):
     def failed():
         try:
-            output = _metrics(service)["output"]["http.0"]
+            output = _metrics(service)["output"][name]
         except (requests.RequestException, KeyError, ValueError):
             return None
         if output.get("errors", 0) > 0 or output.get("retries", 0) > 0:
@@ -243,7 +260,7 @@ def _wait_for_output_failure(service):
         failed,
         timeout=_timeout(15),
         interval=0.5,
-        description="a delivery failure reported by the http output",
+        description=f"a delivery failure reported by the {name} output",
     )
 
 
@@ -260,7 +277,7 @@ def _s_client(port, *, groups=None, extra=()):
     output = (result.stdout + result.stderr).decode("utf-8", errors="replace")
 
     # Without a session there is no cipher; "(NONE)" is what s_client prints.
-    handshake_ok = result.returncode == 0 and "Cipher is (NONE)" not in output
+    handshake_ok = result.returncode == 0 and re.search(r"Cipher is [\w-]+", output) is not None
 
     return handshake_ok, output
 
@@ -268,7 +285,7 @@ def _s_client(port, *, groups=None, extra=()):
 class OpenSSLServer:
     """'openssl s_server' printing the decrypted data it receives to its log."""
 
-    def __init__(self, port, certificate, groups, log_path):
+    def __init__(self, port, certificate, groups, log_path, extra):
         self.port = port
         self.log_path = log_path
         self.command = [
@@ -280,6 +297,7 @@ class OpenSSLServer:
         ]
         if groups:
             self.command += ["-groups", groups]
+        self.command += list(extra)
         self.process = None
         self.log_handle = None
 
@@ -332,20 +350,22 @@ def _port_is_listening(port):
     return False
 
 
-def _start_tcp_output_with_openssl_server(certificate, peer_groups, tmp_path, groups):
-    """Start s_server on a free port, then a Fluent Bit tcp output pointing at it."""
+def _start_output_with_openssl_server(certificate, peer_groups, tmp_path, groups,
+                                      *, plugin="tcp", extra=()):
+    """Start s_server on a free port, then a Fluent Bit output pointing at it."""
     peer = {}
 
     def start_peer(service):
         port = service.allocate_port_env("TLS_GROUPS_PEER_PORT")
-        peer["server"] = OpenSSLServer(port, certificate, peer_groups, tmp_path / "s_server.log")
+        peer["server"] = OpenSSLServer(port, certificate, peer_groups, tmp_path / "s_server.log",
+                                       extra)
         peer["server"].start()
 
     def stop_peer(service):
         if "server" in peer:
             peer["server"].stop()
 
-    service = _service("out_tcp_tls_groups.yaml", certificate, TLS_GROUPS=groups)
+    service = _service(f"out_{plugin}_tls_groups.yaml", certificate, TLS_GROUPS=groups)
     service.pre_start = start_peer
     service.post_stop = stop_peer
     service.start()
@@ -410,6 +430,26 @@ def _assert_delivered(sender, receiver, group):
     _wait_for_negotiated_group(receiver, group)
 
 
+def _assert_http_group_mismatch(sender, receiver):
+    output = _wait_for_output_failure(sender)
+    assert output["proc_records"] == 0
+    assert _metrics(receiver)["input"]["http.0"]["records"] == 0
+    assert _negotiated_groups(sender) == []
+    assert _negotiated_groups(receiver) == []
+    log = _read_log(receiver)
+    assert re.search(r"no suitable key share|no shared cipher|no shared group", log, re.I), log
+
+
+def _assert_decrypted_payload(service, server, group, plugin="tcp"):
+    output = _wait_for_output_records(service, name=f"{plugin}.0")
+    assert output["errors"] == 0
+    _wait_for_negotiated_group(service, group)
+    service.wait_for_condition(
+        lambda: "hello from tls_groups" in server.received(),
+        timeout=_timeout(10), interval=0.2, description="payload decrypted by s_server",
+    )
+
+
 # ---------------------------------------------------------------------------
 # No tls.groups: the library defaults stay in place
 # ---------------------------------------------------------------------------
@@ -462,17 +502,19 @@ def test_out_http_unset_groups_keeps_defaults(certificate):
 # ---------------------------------------------------------------------------
 
 def test_in_http_group_is_enforced(certificate):
+    _require_listener_ecdhe()
     service = _service("in_http_tls_groups.yaml", certificate, TLS_GROUPS="P-384")
     service.start()
 
-    ok, output = _s_client(service.flb_listener_port, groups="P-384")
+    # Prevent a TLS 1.2 RSA cipher from making disjoint groups appear compatible.
+    ok, output = _s_client(service.flb_listener_port, groups="P-384", extra=ECDHE_ONLY)
     assert ok, output
     _wait_for_negotiated_group(service, "secp384r1")
 
-    # no group in common: the listener must refuse instead of falling back
-    ok, output = _s_client(service.flb_listener_port, groups=GROUP_CLASSIC)
-    assert not ok, output
-    assert _negotiated_groups(service) == ["secp384r1"]
+    ok, output = _s_client(service.flb_listener_port, groups="P-256", extra=ECDHE_ONLY)
+    assert not ok and "alert handshake failure" in output.lower(), output
+    if _logs_negotiated_group():
+        assert _negotiated_groups(service) == ["secp384r1"]
 
 
 def test_out_http_group_is_enforced(certificate):
@@ -482,13 +524,31 @@ def test_out_http_group_is_enforced(certificate):
 
 
 def test_out_http_group_mismatch_is_not_delivered(certificate):
+    _require_listener_ecdhe()
     with _http_output_to_http_input(
-            certificate, sender_groups="P-384",
-            receiver_groups=GROUP_CLASSIC) as (sender, receiver):
-        output = _wait_for_output_failure(sender)
-        assert output["proc_records"] == 0
-        assert _negotiated_groups(sender) == []
-        assert _negotiated_groups(receiver) == []
+            certificate, sender_groups="P-384", receiver_groups="P-256",
+            receiver_config="in_http_tls_groups_ecdhe.yaml") as (sender, receiver):
+        _assert_http_group_mismatch(sender, receiver)
+
+
+@pytest.mark.parametrize("plugin", ["tcp", "syslog"])
+def test_out_group_matches_ecdhe_server(certificate, tmp_path, plugin):
+    service, server = _start_output_with_openssl_server(
+        certificate, "P-384", tmp_path, "P-384", plugin=plugin, extra=ECDHE_ONLY
+    )
+    _assert_decrypted_payload(service, server, "secp384r1", plugin)
+
+
+@pytest.mark.parametrize("plugin", ["http", "tcp", "syslog"])
+def test_out_group_mismatch_with_ecdhe_server(certificate, tmp_path, plugin):
+    # This also checks the TLS context created by syslog when only mode=tls is set.
+    service, server = _start_output_with_openssl_server(
+        certificate, "P-384", tmp_path, "P-256", plugin=plugin, extra=ECDHE_ONLY
+    )
+    output = _wait_for_output_failure(service, name=f"{plugin}.0")
+    assert output["proc_records"] == 0
+    assert "no shared cipher" in server.received().lower(), server.received()
+    assert "hello from tls_groups" not in server.received()
 
 
 # ---------------------------------------------------------------------------
@@ -499,32 +559,34 @@ def test_out_http_group_mismatch_is_not_delivered(certificate):
     "in_http_tls_groups.yaml",
     "out_http_tls_groups.yaml",
 ])
-def test_unknown_group_fails_startup(certificate, config_name):
+@pytest.mark.parametrize("groups", [GROUP_UNKNOWN, f"P-256:{GROUP_UNKNOWN}"])
+def test_unknown_group_fails_startup(certificate, config_name, groups):
     service = _service(
-        config_name, certificate, TLS_GROUPS=GROUP_UNKNOWN, TLS_GROUPS_PEER_PORT="1"
+        config_name, certificate, TLS_GROUPS=groups, TLS_GROUPS_PEER_PORT="1"
     )
 
     with pytest.raises(FluentBitStartupError, match="exited early"):
         service.start()
 
-    log = Path(service.flb.log_file).read_text(encoding="utf-8", errors="replace")
-    match = LINKED_LIBRARY_PATTERN.search(log)
-    assert match, log
-    # the message names the group and the library that rejected it
-    assert match.group(1) == _fluent_bit_tls_library()
-    assert f"error setting up TLS groups '{GROUP_UNKNOWN}'" in log
+    log = _read_log(service)
+    assert f"could not set tls.groups '{groups}' with {_fluent_bit_tls_library()}:" in log
+    assert f"error setting up TLS groups '{groups}'" in log
 
 
-def test_unknown_group_in_list_fails_startup(certificate):
-    service = _service(
-        "in_http_tls_groups.yaml", certificate, TLS_GROUPS=f"{GROUP_CLASSIC}:{GROUP_UNKNOWN}"
-    )
+@pytest.mark.parametrize("config_name", [
+    "in_http_tls_groups.yaml",
+    "out_http_tls_groups.yaml",
+])
+@pytest.mark.parametrize("groups", ["", None], ids=["empty", "unset"])
+def test_empty_groups_fail_startup(certificate, config_name, groups, monkeypatch):
+    monkeypatch.delenv("TLS_GROUPS", raising=False)
+    env = {"TLS_GROUPS": groups} if groups is not None else {}
+    service = _service(config_name, certificate, TLS_GROUPS_PEER_PORT="1", **env)
 
     with pytest.raises(FluentBitStartupError, match="exited early"):
         service.start()
 
-    log = Path(service.flb.log_file).read_text(encoding="utf-8", errors="replace")
-    assert f"could not set tls.groups '{GROUP_CLASSIC}:{GROUP_UNKNOWN}'" in log
+    assert "tls.groups must not be empty" in _read_log(service)
 
 
 # ---------------------------------------------------------------------------
@@ -553,7 +615,7 @@ def test_in_http_hybrid_only_rejects_classic_client(certificate):
     ok, output = _s_client(
         service.flb_listener_port, groups=GROUP_CLASSIC, extra=("-tls1_3",)
     )
-    assert not ok, output
+    assert not ok and "alert handshake failure" in output.lower(), output
     assert _negotiated_groups(service) == []
 
 
@@ -565,12 +627,23 @@ def test_in_http_hybrid_only_with_tls13_rejects_tls12_client(certificate):
     """
     _require_fluent_bit_pqc()
 
-    service = _service("in_http_tls_groups_tls13.yaml", certificate, TLS_GROUPS=GROUP_HYBRID)
-    service.start()
+    rsa = ("-tls1_2", "-cipher", "AES256-GCM-SHA384")
+    default = _service("in_http_tls_groups.yaml", certificate, TLS_GROUPS=GROUP_HYBRID)
+    default.start()
+    try:
+        ok, output = _s_client(default.flb_listener_port, extra=rsa)
+        assert ok and "Cipher is AES256-GCM-SHA384" in output, output
+        assert _negotiated_groups(default) == []
+    finally:
+        default.stop()
 
-    ok, output = _s_client(service.flb_listener_port, extra=("-tls1_2",))
-    assert not ok, output
-    assert _negotiated_groups(service) == []
+    # Use Fluent Bit for the positive control so the CLI need only speak TLS 1.2.
+    with _http_output_to_http_input(
+            certificate, sender_groups=GROUP_HYBRID, receiver_groups=GROUP_HYBRID,
+            receiver_config="in_http_tls_groups_tls13.yaml") as (sender, receiver):
+        _assert_delivered(sender, receiver, GROUP_HYBRID)
+        ok, output = _s_client(receiver.flb_listener_port, extra=rsa)
+        assert not ok and "alert protocol version" in output.lower(), output
 
 
 def test_out_http_hybrid_group_delivers_records(certificate):
@@ -586,28 +659,30 @@ def test_out_http_hybrid_only_is_not_delivered_to_classic_peer(certificate):
     _require_fluent_bit_pqc()
 
     with _http_output_to_http_input(
-            certificate, sender_groups=GROUP_HYBRID,
-            receiver_groups=GROUP_CLASSIC) as (sender, receiver):
-        output = _wait_for_output_failure(sender)
-        assert output["proc_records"] == 0
-        assert _negotiated_groups(receiver) == []
+            certificate, sender_groups=GROUP_HYBRID, receiver_groups=GROUP_CLASSIC,
+            receiver_config="in_http_tls_groups_tls13.yaml") as (sender, receiver):
+        _assert_http_group_mismatch(sender, receiver)
+
+
+def test_out_tcp_hybrid_only_rejects_classic_server(certificate, tmp_path):
+    _require_fluent_bit_pqc()
+    service, server = _start_output_with_openssl_server(
+        certificate, GROUP_CLASSIC, tmp_path, GROUP_HYBRID, extra=("-tls1_3",)
+    )
+    output = _wait_for_output_failure(service, name="tcp.0")
+    assert output["proc_records"] == 0
+    assert "no suitable key share" in server.received().lower(), server.received()
+    assert "hello from tls_groups" not in server.received()
 
 
 def test_out_tcp_hybrid_group_with_openssl_server(certificate, tmp_path):
     _require_fluent_bit_pqc()
     _require_openssl_command_pqc()
 
-    service, server = _start_tcp_output_with_openssl_server(
+    service, server = _start_output_with_openssl_server(
         certificate, GROUP_HYBRID, tmp_path, GROUP_HYBRID
     )
-
-    output = _wait_for_output_records(service, name="tcp.0")
-    assert output["errors"] == 0
-    _wait_for_negotiated_group(service, GROUP_HYBRID)
-    service.wait_for_condition(
-        lambda: "hello from tls_groups" in server.received(),
-        timeout=_timeout(10), interval=0.2, description="payload decrypted by s_server",
-    )
+    _assert_decrypted_payload(service, server, GROUP_HYBRID)
 
 
 def test_in_http_hybrid_list_falls_back_for_classic_client(certificate):
@@ -636,17 +711,10 @@ def test_out_http_hybrid_list_falls_back_for_classic_peer(certificate):
 def test_out_tcp_hybrid_list_falls_back_for_classic_openssl_server(certificate, tmp_path):
     _require_fluent_bit_pqc()
 
-    service, server = _start_tcp_output_with_openssl_server(
+    service, server = _start_output_with_openssl_server(
         certificate, GROUP_CLASSIC, tmp_path, f"{GROUP_HYBRID}:{GROUP_CLASSIC}"
     )
-
-    output = _wait_for_output_records(service, name="tcp.0")
-    assert output["errors"] == 0
-    _wait_for_negotiated_group(service, GROUP_CLASSIC)
-    service.wait_for_condition(
-        lambda: "hello from tls_groups" in server.received(),
-        timeout=_timeout(10), interval=0.2, description="payload decrypted by s_server",
-    )
+    _assert_decrypted_payload(service, server, GROUP_CLASSIC)
 
 
 def test_pure_mlkem_between_fluent_bit_instances(certificate):
@@ -671,4 +739,4 @@ def test_in_http_pure_mlkem_with_openssl_client(certificate):
     _wait_for_negotiated_group(service, GROUP_PURE)
 
     ok, output = _s_client(service.flb_listener_port, groups=GROUP_HYBRID)
-    assert not ok, output
+    assert not ok and "alert handshake failure" in output.lower(), output
