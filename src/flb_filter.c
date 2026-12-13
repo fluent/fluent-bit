@@ -19,6 +19,7 @@
 
 #include <fluent-bit/flb_config.h>
 #include <fluent-bit/flb_filter.h>
+#include <fluent-bit/flb_processor.h>
 #include <fluent-bit/flb_str.h>
 #include <fluent-bit/flb_env.h>
 #include <fluent-bit/wasm/flb_wasm_inspect.h>
@@ -239,8 +240,15 @@ void flb_filter_do(struct flb_input_chunk *ic,
     *out_bytes = 0;
 
     /* A rejected write must leave the previous append's boundaries intact. */
+    ic->processor_group.pending = ic->processor_group.open;
     ic->stored_group.pending = ic->stored_group.open;
-    preserve_end = ic->stored_group.open;
+    preserve_end = ic->stored_group.open || ic->processor_group.open;
+    if (i_ins && i_ins->processor && i_ins->processor->track_input_log_groups) {
+        /* The processor output is the input to the first pipeline filter. */
+        track_groups = FLB_TRUE;
+        group_flags = flb_mp_log_group_boundaries(data, bytes);
+        stage_log_group(&ic->processor_group, group_flags);
+    }
     for (filter_id = 0; filter_id < ic->filter_group_count; filter_id++) {
         ic->filter_groups[filter_id].pending = ic->filter_groups[filter_id].open;
         if (ic->filter_groups[filter_id].open) {
