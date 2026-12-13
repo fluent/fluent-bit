@@ -80,6 +80,7 @@ static int cb_metrics_collect_start(struct flb_input_instance *ins,
 
     /* pause collector */
     flb_input_collector_pause(ctx->coll_fd_start, ctx->ins);
+    ctx->coll_fd_start = -1;
 
     return scrape_metrics(config, ctx);
 }
@@ -97,6 +98,7 @@ static int in_metrics_init(struct flb_input_instance *in,
         return -1;
     }
     ctx->ins = in;
+    ctx->coll_fd_start = -1;
 
     /* Load the config map */
     ret = flb_input_config_map_set(in, (void *) ctx);
@@ -161,6 +163,9 @@ static void in_metrics_pause(void *data, struct flb_config *config)
 {
     struct flb_in_metrics *ctx = data;
 
+    if (ctx->coll_fd_start >= 0) {
+        flb_input_collector_pause(ctx->coll_fd_start, ctx->ins);
+    }
     flb_input_collector_pause(ctx->coll_fd_runtime, ctx->ins);
 }
 
@@ -168,6 +173,9 @@ static void in_metrics_resume(void *data, struct flb_config *config)
 {
     struct flb_in_metrics *ctx = data;
 
+    if (ctx->coll_fd_start >= 0) {
+        flb_input_collector_resume(ctx->coll_fd_start, ctx->ins);
+    }
     flb_input_collector_resume(ctx->coll_fd_runtime, ctx->ins);
 }
 
@@ -200,4 +208,5 @@ struct flb_input_plugin in_fluentbit_metrics_plugin = {
     .cb_pause     = in_metrics_pause,
     .cb_resume    = in_metrics_resume,
     .cb_exit      = in_metrics_exit,
+    .flags        = FLB_INPUT_MEMORY_TELEMETRY,
 };
