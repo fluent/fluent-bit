@@ -545,6 +545,7 @@ struct flb_input_instance {
     int ingress_queue_enabled;
     int ingress_queue_collector_id;
     int ingress_queue_signal_pending;
+    int ingress_queue_waiting_for_ring;
     size_t ingress_queue_pending_events;
     size_t ingress_queue_pending_bytes;
     size_t ingress_queue_event_limit;
@@ -945,6 +946,8 @@ int flb_input_downstream_set(struct flb_downstream *stream,
                              struct flb_input_instance *ins);
 void flb_input_ingress_destroy(struct flb_input_instance *ins);
 int flb_input_ingress_enable(struct flb_input_instance *ins);
+void flb_input_ingress_ring_drained(struct flb_input_instance *ins);
+int flb_input_ingress_pending(struct flb_config *config);
 /* Nonblocking resume: success transfers *buf and clears it. Every failure
  * preserves caller ownership. Call only while the input instance is alive. */
 int flb_input_ingress_try_resume_log(struct flb_input_instance *ins,

@@ -135,12 +135,56 @@ static size_t flb_input_ingress_signal_size(size_t payload_size)
 static void flb_input_ingress_signal(struct flb_input_instance *ins)
 {
     int result;
+    int interrupted;
     char signal = '.';
 
-    result = flb_pipe_w(ins->ingress_queue_channels[1], &signal, sizeof(signal));
-    if (result == -1 && errno != EAGAIN && errno != EWOULDBLOCK) {
-        flb_errno();
+    do {
+        result = flb_pipe_w(ins->ingress_queue_channels[1], &signal, sizeof(signal));
+#ifdef _WIN32
+        interrupted = result == -1 && WSAGetLastError() == WSAEINTR;
+#else
+        interrupted = result == -1 && errno == EINTR;
+#endif
+    } while (interrupted);
+
+    if (result == -1 && !FLB_PIPE_WOULDBLOCK()) {
+        flb_pipe_error();
     }
+}
+
+/* Wake the input thread once after the engine makes room for a deferred batch. */
+void flb_input_ingress_ring_drained(struct flb_input_instance *ins)
+{
+    pthread_mutex_lock(&ins->ingress_queue_lock);
+    if (ins->ingress_queue_waiting_for_ring) {
+        ins->ingress_queue_waiting_for_ring = FLB_FALSE;
+        flb_input_ingress_signal(ins);
+    }
+    pthread_mutex_unlock(&ins->ingress_queue_lock);
+}
+
+/* Check both sides of the handoff before the engine ends its grace period. */
+int flb_input_ingress_pending(struct flb_config *config)
+{
+    int pending;
+    struct mk_list *head;
+    struct flb_input_instance *ins;
+
+    mk_list_foreach(head, &config->inputs) {
+        ins = mk_list_entry(head, struct flb_input_instance, _head);
+        if (!ins->ingress_queue_enabled) {
+            continue;
+        }
+
+        pthread_mutex_lock(&ins->ingress_queue_lock);
+        pending = ins->ingress_queue_pending_events > 0;
+        pthread_mutex_unlock(&ins->ingress_queue_lock);
+        if (pending || (ins->rb && flb_ring_buffer_get_free(ins->rb) < ins->rb->data_size)) {
+            return FLB_TRUE;
+        }
+    }
+
+    return FLB_FALSE;
 }
 
 static void flb_input_ingress_update_metrics(struct flb_input_instance *ins)
@@ -649,6 +693,7 @@ void flb_input_ingress_destroy(struct flb_input_instance *ins)
     pthread_mutex_lock(&ins->ingress_queue_lock);
     ins->ingress_queue_enabled = FLB_FALSE;
     ins->ingress_queue_signal_pending = FLB_FALSE;
+    ins->ingress_queue_waiting_for_ring = FLB_FALSE;
     pthread_cond_broadcast(&ins->ingress_queue_space_available);
     mk_list_foreach_safe(head, tmp, &ins->ingress_queue) {
         event = mk_list_entry(head, struct flb_input_ingress_event, _head);
