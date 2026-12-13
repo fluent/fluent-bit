@@ -159,6 +159,8 @@ static int ne_diskstats_configure(struct flb_ne *ctx)
                       "could not initialize regex pattern for ignored "
                       "devices: '%s'",
                       IGNORED_DEVICES);
+        flb_free(ctx->dt_metrics);
+        ctx->dt_metrics = NULL;
         return -1;
     }
 
@@ -428,8 +430,7 @@ static int diskstats_update(struct flb_ne *ctx)
 
 static int ne_diskstats_init(struct flb_ne *ctx)
 {
-    ne_diskstats_configure(ctx);
-    return 0;
+    return ne_diskstats_configure(ctx);
 }
 
 static int ne_diskstats_update(struct flb_input_instance *ins, struct flb_config *config, void *in_context)
@@ -442,8 +443,10 @@ static int ne_diskstats_update(struct flb_input_instance *ins, struct flb_config
 static int ne_diskstats_exit(struct flb_ne *ctx)
 {
     flb_free(ctx->dt_metrics);
+    ctx->dt_metrics = NULL;
     if (ctx->dt_regex_skip_devices) {
         flb_regex_destroy(ctx->dt_regex_skip_devices);
+        ctx->dt_regex_skip_devices = NULL;
     }
     return 0;
 }
