@@ -22,15 +22,16 @@
 #include <fluent-bit/flb_str.h>
 #include <fluent-bit/flb_env.h>
 #include <fluent-bit/wasm/flb_wasm_inspect.h>
+#include <chunkio/chunkio.h>
 #include <fluent-bit/flb_router.h>
 #include <fluent-bit/flb_mp.h>
+#include <fluent-bit/flb_log_event_encoder.h>
 #include <fluent-bit/flb_kv.h>
 #include <fluent-bit/flb_pack.h>
 #include <fluent-bit/flb_metrics.h>
 #include <fluent-bit/flb_utils.h>
 #include <fluent-bit/flb_plugin.h>
 #include <fluent-bit/flb_plugin_alias.h>
-#include <chunkio/chunkio.h>
 
 #ifdef FLB_HAVE_CHUNK_TRACE
 #include <fluent-bit/flb_chunk_trace.h>
@@ -119,6 +120,86 @@ static inline int prop_key_check(const char *key, const char *kv, int k_len)
     return -1;
 }
 
+static void stage_log_group(struct flb_input_chunk_log_group *group, int flags)
+{
+    if (flags & FLB_MP_GROUPS_KEEP_TRAILING_OPEN) {
+        group->pending = true;
+    }
+    else if (flags & FLB_MP_GROUPS_KEEP_LEADING_END) {
+        group->pending = false;
+    }
+}
+
+static int track_log_group(struct flb_input_chunk *ic, struct flb_filter_instance *ins, int flags)
+{
+    int count;
+    struct flb_input_chunk_log_group *groups;
+
+    ins->input_log_group_open = FLB_FALSE;
+    if (ins->id >= ic->filter_group_count) {
+        if (!(flags & FLB_MP_GROUPS_KEEP_TRAILING_OPEN)) {
+            return 0;
+        }
+
+        /* Only a group that spans appends needs per-filter state. */
+        count = ins->id + 1;
+        groups = flb_realloc(ic->filter_groups, count * sizeof(*groups));
+        if (groups == NULL) {
+            flb_errno();
+            return -1;
+        }
+        memset(groups + ic->filter_group_count, 0,
+               (count - ic->filter_group_count) * sizeof(*groups));
+        ic->filter_groups = groups;
+        ic->filter_group_count = count;
+    }
+
+    ins->input_log_group_open = ic->filter_groups[ins->id].open;
+    stage_log_group(&ic->filter_groups[ins->id], flags);
+
+    return 0;
+}
+
+/* A rewrite can remove the end of a group that started in an earlier append. */
+static int restore_log_group_end(int flags, void **output, size_t *size)
+{
+    int ret;
+    int at_tail;
+    struct flb_log_event_encoder encoder;
+
+    if (!(flags & FLB_MP_GROUPS_KEEP_LEADING_END) ||
+        (flb_mp_log_group_boundaries(*output, *size) & FLB_MP_GROUPS_KEEP_LEADING_END)) {
+        return 0;
+    }
+
+    /* Never extend an old resource over a new group or an ambiguous mixed rewrite. */
+    at_tail = (flags & FLB_MP_GROUPS_LEADING_END_AT_TAIL) &&
+              flb_mp_log_group_starts(*output, *size) == 0;
+    ret = flb_log_event_encoder_init(&encoder, FLB_LOG_EVENT_FORMAT_DEFAULT);
+    if (ret != FLB_EVENT_ENCODER_SUCCESS) {
+        return -1;
+    }
+
+    if (!at_tail) {
+        ret = flb_log_event_encoder_group_end(&encoder);
+    }
+    if (ret == FLB_EVENT_ENCODER_SUCCESS && *size > 0) {
+        ret = flb_log_event_encoder_emit_raw_record(&encoder, *output, *size);
+    }
+    if (ret == FLB_EVENT_ENCODER_SUCCESS && at_tail) {
+        ret = flb_log_event_encoder_group_end(&encoder);
+    }
+    if (ret == FLB_EVENT_ENCODER_SUCCESS) {
+        flb_free(*output);
+        *output = encoder.output_buffer;
+        *size = encoder.output_length;
+        flb_log_event_encoder_claim_internal_buffer_ownership(&encoder);
+    }
+    flb_log_event_encoder_destroy(&encoder);
+
+    return ret;
+}
+
 void flb_filter_do(struct flb_input_chunk *ic,
                    const void *data, size_t bytes,
                    void **out_data, size_t *out_bytes,
@@ -126,6 +207,10 @@ void flb_filter_do(struct flb_input_chunk *ic,
                    struct flb_config *config)
 {
     int ret;
+    int filter_id;
+    int group_flags = -1;
+    int preserve_end;
+    int track_groups = FLB_FALSE;
 #ifdef FLB_HAVE_METRICS
     int in_records = 0;
     int out_records = 0;
@@ -152,6 +237,16 @@ void flb_filter_do(struct flb_input_chunk *ic,
 
     *out_data = NULL;
     *out_bytes = 0;
+
+    /* A rejected write must leave the previous append's boundaries intact. */
+    ic->stored_group.pending = ic->stored_group.open;
+    preserve_end = ic->stored_group.open;
+    for (filter_id = 0; filter_id < ic->filter_group_count; filter_id++) {
+        ic->filter_groups[filter_id].pending = ic->filter_groups[filter_id].open;
+        if (ic->filter_groups[filter_id].open) {
+            preserve_end = FLB_TRUE;
+        }
+    }
 
     /* For the incoming Tag make sure to create a NULL terminated reference */
     ntag = flb_malloc(tag_len + 1);
@@ -201,6 +296,23 @@ void flb_filter_do(struct flb_input_chunk *ic,
             }
 #endif /* FLB_HAVE_CHUNK_TRACE */
 
+            if (f_ins->track_log_groups) {
+                track_groups = FLB_TRUE;
+                if (group_flags < 0) {
+                    group_flags = flb_mp_log_group_boundaries(work_data, work_size);
+                }
+                if (track_log_group(ic, f_ins, group_flags) != 0) {
+                    flb_error("[filter] could not track log group across appends");
+                    cio_chunk_lock(ic->chunk);
+                    if (work_data != data) {
+                        flb_free(work_data);
+                    }
+                    ic->total_records = pre_records;
+                    flb_free(ntag);
+                    return;
+                }
+            }
+
             /* Invoke the filter callback */
             ret = f_ins->p->cb_filter(work_data,      /* msgpack buffer   */
                                       work_size,      /* msgpack size     */
@@ -211,6 +323,7 @@ void flb_filter_do(struct flb_input_chunk *ic,
                                       i_ins,          /* input instance   */
                                       f_ins->context, /* filter priv data */
                                       config);
+            f_ins->input_log_group_open = FLB_FALSE;
 
 #ifdef FLB_HAVE_CHUNK_TRACE
             if (ic->trace) {
@@ -232,6 +345,24 @@ void flb_filter_do(struct flb_input_chunk *ic,
 
             /* Override buffer just if it was modified */
             if (ret == FLB_FILTER_MODIFIED) {
+                /*
+                 * Repair a lost end before the next filter sees the rewrite.
+                 * A drop of all records can still close an earlier group.
+                 */
+                if (preserve_end) {
+                    if (group_flags < 0) {
+                        group_flags = flb_mp_log_group_boundaries(work_data, work_size);
+                    }
+                    if (restore_log_group_end(group_flags, &out_buf, &out_size) != 0) {
+                        flb_error("[filter] could not restore a log group end");
+                        cio_chunk_lock(ic->chunk);
+                        flb_free(out_buf);
+                        out_buf = NULL;
+                        out_size = 0;
+                    }
+                }
+                group_flags = -1;
+
                 /* release intermediate buffer */
                 if (work_data != data) {
                     flb_free(work_data);
@@ -272,7 +403,12 @@ void flb_filter_do(struct flb_input_chunk *ic,
                     break;
                 }
                 else {
-                    out_records = flb_mp_count_log_records(out_buf, out_size);
+                    if (track_groups) {
+                        group_flags = flb_mp_log_group_boundaries_ex(out_buf, out_size, &out_records);
+                    }
+                    else {
+                        out_records = flb_mp_count_log_records(out_buf, out_size);
+                    }
                     FLB_WASM_TRACE(flb_wasm_trace_filter(f_ins, i_ins, ntag, tag_len,
                                                          in_records, out_records,
                                                          FLB_TRUE));
@@ -327,6 +463,10 @@ void flb_filter_do(struct flb_input_chunk *ic,
                                                      FLB_FALSE));
             }
         }
+    }
+
+    if (track_groups && group_flags >= 0) {
+        stage_log_group(&ic->stored_group, group_flags);
     }
 
     *out_data = work_data;
