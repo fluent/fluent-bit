@@ -2395,12 +2395,33 @@ static void test_group_boundaries_follow_the_input(void)
 {
     struct flb_log_event_encoder *encoder;
     int flags;
+    int records;
+    const char legacy[] = "\x92\x01\x80";
 
     encoder = flb_log_event_encoder_create(FLB_LOG_EVENT_FORMAT_DEFAULT);
     TEST_ASSERT(encoder != NULL);
     encode_group_layout(encoder, "r0 E S r1 E S r2");
     flags = flb_mp_log_group_boundaries(encoder->output_buffer, encoder->output_length);
     TEST_CHECK(flags == (FLB_MP_GROUPS_KEEP_LEADING_END | FLB_MP_GROUPS_KEEP_TRAILING_OPEN));
+    TEST_CHECK(flb_mp_log_group_boundaries_ex(encoder->output_buffer, encoder->output_length,
+                                              &records) == flags);
+    TEST_CHECK(records == 3);
+    TEST_CHECK(flb_mp_log_group_starts(encoder->output_buffer, encoder->output_length) == 2);
+    flb_log_event_encoder_destroy(encoder);
+
+    encoder = flb_log_event_encoder_create(FLB_LOG_EVENT_FORMAT_DEFAULT);
+    TEST_ASSERT(encoder != NULL);
+    encode_group_layout(encoder, "r0 E");
+    flags = flb_mp_log_group_boundaries_ex(encoder->output_buffer, encoder->output_length, &records);
+    TEST_CHECK(flags == (FLB_MP_GROUPS_KEEP_LEADING_END | FLB_MP_GROUPS_LEADING_END_AT_TAIL));
+    TEST_CHECK(records == 1);
+
+    /* A legacy record after the end forces the generic scan to start from scratch. */
+    TEST_ASSERT(flb_log_event_encoder_emit_raw_record(encoder, legacy, sizeof(legacy) - 1) == 0);
+    flags = flb_mp_log_group_boundaries_ex(encoder->output_buffer, encoder->output_length, &records);
+    TEST_CHECK(flags == FLB_MP_GROUPS_KEEP_LEADING_END);
+    TEST_CHECK(records == 2);
+    TEST_CHECK(flb_mp_log_group_starts(encoder->output_buffer, encoder->output_length) == 0);
     flb_log_event_encoder_destroy(encoder);
 
     /* a balanced input keeps nothing, whatever a processor removes later */
@@ -2419,6 +2440,8 @@ static void test_group_boundaries_follow_the_input(void)
 
     TEST_CHECK(flb_mp_log_group_boundaries(NULL, 0) == 0);
     TEST_CHECK(flb_mp_log_group_boundaries("\x92\x01", 2) == 0);
+    TEST_CHECK(flb_mp_log_group_boundaries_ex(NULL, 0, &records) == 0);
+    TEST_CHECK(records == 0);
 }
 
 TEST_LIST = {
