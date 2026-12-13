@@ -1429,6 +1429,13 @@ int flb_engine_start(struct flb_config *config)
     flb_sched_ctx_init();
     flb_sched_ctx_set(sched);
 
+    /* Validate the budget before starting input threads or binding listeners. */
+    config->mem_monitor = flb_mem_monitor_create(config);
+    if (config->mem_monitor == NULL) {
+        flb_error("[engine] could not initialize the memory monitor");
+        return -1;
+    }
+
     /* Initialize input plugins */
     ret = flb_input_init_all(config);
     if (ret == -1) {
@@ -1477,18 +1484,6 @@ int flb_engine_start(struct flb_config *config)
     }
 #endif
 
-    /* Memory monitor: enforces 'memory.limit' if it has been set */
-    config->mem_monitor = flb_mem_monitor_create(config);
-    if (config->mem_monitor == NULL) {
-        flb_error("[engine] could not initialize the memory monitor");
-        return -1;
-    }
-
-    ret = flb_mem_monitor_start(config->mem_monitor);
-    if (ret == -1) {
-        return -1;
-    }
-
     /* Prepare routing paths */
     ret = flb_router_io_set(config);
     if (ret == -1) {
@@ -1532,6 +1527,11 @@ int flb_engine_start(struct flb_config *config)
         flb_error("[engine] could not initialize stream processor");
     }
 #endif
+
+    /* Close admission before any threaded collector can start reading. */
+    if (flb_mem_monitor_start(config->mem_monitor) != 0) {
+        return -1;
+    }
 
     /* Initialize collectors */
     flb_input_collectors_start(config);
