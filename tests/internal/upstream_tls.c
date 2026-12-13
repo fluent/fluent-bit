@@ -8,6 +8,8 @@
 #include <fluent-bit/flb_socket.h>
 #include <fluent-bit/tls/flb_tls.h>
 #include <fluent-bit/flb_config.h>
+#include <fluent-bit/flb_env.h>
+#include <fluent-bit/flb_input.h>
 #include <fluent-bit/flb_http_client.h>
 #include <fluent-bit/flb_kv.h>
 #include <fluent-bit/flb_sds.h>
@@ -1425,7 +1427,43 @@ static int groups_mock_set_groups(struct flb_tls *tls, const char *groups)
     return m->ret;
 }
 
-/* A NULL tls context or a NULL list must be rejected */
+/* A supplied value must survive expansion and be nonempty on both paths. */
+void test_groups_property(void)
+{
+    struct flb_input_plugin input_plugin = {0};
+    struct flb_output_plugin output_plugin = {0};
+    struct flb_input_instance input = {.name = "http.0"};
+    struct flb_output_instance output = {.name = "http.0"};
+    struct flb_config *config;
+    const char *groups = "X25519MLKEM768:X25519";
+
+    config = flb_config_init();
+    if (!TEST_CHECK(config != NULL)) {
+        return;
+    }
+
+    input.config = config;
+    input.p = &input_plugin;
+    output.config = config;
+    output.p = &output_plugin;
+
+    TEST_CHECK(flb_input_set_property(&input, "tls.groups", "") == -1);
+    TEST_CHECK(flb_output_set_property(&output, "tls.groups", "") == -1);
+    TEST_CHECK(input.tls_groups == NULL);
+    TEST_CHECK(output.tls_groups == NULL);
+
+    TEST_CHECK(flb_env_set(config->env, "FLB_TEST_TLS_GROUPS", groups) >= 0);
+    TEST_CHECK(flb_input_set_property(&input, "tls.groups", "${FLB_TEST_TLS_GROUPS}") == 0);
+    TEST_CHECK(flb_output_set_property(&output, "tls.groups", "${FLB_TEST_TLS_GROUPS}") == 0);
+    TEST_CHECK(input.tls_groups && strcmp(input.tls_groups, groups) == 0);
+    TEST_CHECK(output.tls_groups && strcmp(output.tls_groups, groups) == 0);
+
+    flb_sds_destroy(input.tls_groups);
+    flb_sds_destroy(output.tls_groups);
+    flb_config_exit(config);
+}
+
+/* Reject incomplete contexts and missing or empty lists before dispatch. */
 void test_groups_set_null(void)
 {
     struct groups_mock_ctx mock = {0};
@@ -1433,11 +1471,15 @@ void test_groups_set_null(void)
     struct flb_tls tls = {0};
 
     api.set_groups = groups_mock_set_groups;
-    tls.api = &api;
     tls.ctx = &mock;
 
     TEST_CHECK(flb_tls_set_groups(NULL, "X25519") == -1);
+    TEST_CHECK(flb_tls_set_groups(&tls, "X25519") == -1);
+    tls.api = &api;
     TEST_CHECK(flb_tls_set_groups(&tls, NULL) == -1);
+    TEST_CHECK(flb_tls_set_groups(&tls, "") == -1);
+    tls.ctx = NULL;
+    TEST_CHECK(flb_tls_set_groups(&tls, "X25519") == -1);
     TEST_CHECK(mock.calls == 0);
     TEST_CHECK(tls.groups == NULL);
 }
@@ -1462,6 +1504,9 @@ void test_groups_dispatch_success(void)
     TEST_CHECK(tls.groups != groups);
     if (tls.groups != NULL) {
         TEST_CHECK(strcmp(tls.groups, groups) == 0);
+        TEST_CHECK(flb_tls_set_groups(&tls, tls.groups) == 0);
+        TEST_CHECK(mock.calls == 2);
+        TEST_CHECK(tls.groups && strcmp(tls.groups, groups) == 0);
     }
 
     flb_free(tls.groups);
@@ -1503,6 +1548,10 @@ void test_groups_dispatch_unsupported(void)
 void test_groups_backend_valid_and_invalid(void)
 {
     struct flb_tls *tls;
+
+    if (!TEST_CHECK(flb_tls_init() == 0)) {
+        return;
+    }
 
     tls = flb_tls_create(FLB_TLS_CLIENT_MODE,
                          FLB_FALSE,
@@ -1546,7 +1595,11 @@ void test_tls_reload_reapplies_groups(void)
     char src_key[4096];
     char *dst_crt;
     char *dst_key;
-    struct flb_tls *tls;
+    struct flb_tls *tls = NULL;
+
+    if (!TEST_CHECK(flb_tls_init() == 0)) {
+        return;
+    }
 
     snprintf(src_crt, sizeof(src_crt), "%sdata/tls/certificate.pem",
              FLB_TESTS_DATA_PATH);
@@ -1555,11 +1608,11 @@ void test_tls_reload_reapplies_groups(void)
 
     dst_crt = flb_test_tmpdir_cat("/flb_tls_groups_reload_certificate.pem");
     dst_key = flb_test_tmpdir_cat("/flb_tls_groups_reload_private_key.pem");
-    TEST_CHECK(dst_crt != NULL);
-    TEST_CHECK(dst_key != NULL);
-
-    TEST_CHECK(copy_file(src_crt, dst_crt) == 0);
-    TEST_CHECK(copy_file(src_key, dst_key) == 0);
+    if (!TEST_CHECK(dst_crt != NULL) || !TEST_CHECK(dst_key != NULL) ||
+        !TEST_CHECK(copy_file(src_crt, dst_crt) == 0) ||
+        !TEST_CHECK(copy_file(src_key, dst_key) == 0)) {
+        goto cleanup;
+    }
 
     tls = flb_tls_create(FLB_TLS_SERVER_MODE,
                          FLB_TRUE,
@@ -1570,12 +1623,16 @@ void test_tls_reload_reapplies_groups(void)
                          dst_crt,
                          dst_key,
                          NULL);
-    TEST_CHECK(tls != NULL);
+    if (!TEST_CHECK(tls != NULL)) {
+        goto cleanup;
+    }
 
-    /* a valid list survives the reload */
-    TEST_CHECK(flb_tls_set_groups(tls, "P-256") == 0);
-    TEST_CHECK(append_file(dst_key, "\n") == 0);
-    TEST_CHECK(flb_tls_reload_if_needed(tls) == 1);
+    /* A valid list survives the reload. */
+    if (!TEST_CHECK(flb_tls_set_groups(tls, "P-256") == 0) ||
+        !TEST_CHECK(append_file(dst_key, "\n") == 0) ||
+        !TEST_CHECK(flb_tls_reload_if_needed(tls) == 1)) {
+        goto cleanup;
+    }
     TEST_CHECK(tls->groups != NULL && strcmp(tls->groups, "P-256") == 0);
 
     /*
@@ -1585,16 +1642,23 @@ void test_tls_reload_reapplies_groups(void)
      */
     flb_free(tls->groups);
     tls->groups = flb_strdup("flb-not-a-group");
-    TEST_CHECK(tls->groups != NULL);
-
-    TEST_CHECK(append_file(dst_key, "\n") == 0);
+    if (!TEST_CHECK(tls->groups != NULL) || !TEST_CHECK(append_file(dst_key, "\n") == 0)) {
+        goto cleanup;
+    }
     TEST_CHECK(flb_tls_reload_if_needed(tls) == -1);
 
-    flb_tls_destroy(tls);
-    remove(dst_crt);
-    remove(dst_key);
-    flb_free(dst_crt);
-    flb_free(dst_key);
+cleanup:
+    if (tls) {
+        flb_tls_destroy(tls);
+    }
+    if (dst_crt) {
+        remove(dst_crt);
+        flb_free(dst_crt);
+    }
+    if (dst_key) {
+        remove(dst_key);
+        flb_free(dst_key);
+    }
 }
 
 struct tls_write_mock_ctx {
@@ -2395,6 +2459,7 @@ TEST_LIST = {
     {"crl_dispatch_success", test_crl_dispatch_success},
     {"crl_dispatch_error", test_crl_dispatch_error},
     {"crl_dispatch_unsupported", test_crl_dispatch_unsupported},
+    {"groups_property", test_groups_property},
     {"groups_set_null", test_groups_set_null},
     {"groups_dispatch_success", test_groups_dispatch_success},
     {"groups_dispatch_error", test_groups_dispatch_error},
