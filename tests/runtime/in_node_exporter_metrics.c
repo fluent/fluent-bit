@@ -378,6 +378,42 @@ cleanup:
     rmdir(procfs_path);
 }
 
+static void test_diskstats_invalid_regex(void)
+{
+    int ret;
+    int input_fd;
+    flb_ctx_t *ctx;
+
+    ctx = flb_create();
+    TEST_CHECK(ctx != NULL);
+
+    ret = flb_service_set(ctx,
+                          "Flush", "0.2",
+                          "Grace", "1",
+                          "Log_Level", "error",
+                          NULL);
+    TEST_CHECK(ret == 0);
+
+    input_fd = flb_input(ctx, (char *) "node_exporter_metrics", NULL);
+    TEST_CHECK(input_fd >= 0);
+
+    ret = flb_input_set(ctx, input_fd,
+                        "metrics", "diskstats",
+                        "scrape_interval", "1",
+                        "diskstats.ignore_device_regex", "(unbalanced",
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(ctx);
+    TEST_CHECK(ret == 0);
+
+    /* The collector must stay disabled instead of matching with a NULL regex. */
+    flb_time_msleep(2000);
+
+    flb_stop(ctx);
+    flb_destroy(ctx);
+}
+
 static void test_filesystem_invalid_regex(void)
 {
     int ret;
@@ -420,6 +456,7 @@ TEST_LIST = {
     {"diskstats", test_diskstats},
 #ifdef FLB_SYSTEM_LINUX
     {"netdev_removes_stale_devices", test_netdev_removes_stale_devices},
+    {"diskstats_invalid_regex", test_diskstats_invalid_regex},
     {"filesystem_invalid_regex", test_filesystem_invalid_regex},
     {"scrape_on_start", test_scrape_on_start},
     {"no_scrape_on_start", test_no_scrape_on_start},
