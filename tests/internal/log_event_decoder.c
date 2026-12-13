@@ -203,6 +203,68 @@ void decode_object()
     msgpack_sbuffer_destroy(&sbuf);
 }
 
+/* A decoded object need not have an associated input buffer. */
+static void decode_object_without_buffer(void)
+{
+    int ret;
+    size_t offset = 0;
+    char data[] = {(char) 0x92, 0x01, (char) 0x80};
+    struct flb_log_event_decoder decoder;
+    struct flb_log_event event;
+    msgpack_unpacked result;
+
+    msgpack_unpacked_init(&result);
+    ret = msgpack_unpack_next(&result, data, sizeof(data), &offset);
+    if (!TEST_CHECK(ret == MSGPACK_UNPACK_SUCCESS)) {
+        msgpack_unpacked_destroy(&result);
+        return;
+    }
+
+    ret = flb_log_event_decoder_init(&decoder, NULL, 0);
+    if (!TEST_CHECK(ret == FLB_EVENT_DECODER_SUCCESS)) {
+        msgpack_unpacked_destroy(&result);
+        return;
+    }
+
+    ret = flb_event_decoder_decode_object(&decoder, &event, &result.data);
+    TEST_CHECK(ret == FLB_EVENT_DECODER_SUCCESS);
+    TEST_CHECK(decoder.record_base == NULL);
+    TEST_CHECK(decoder.record_length == 0);
+
+    flb_log_event_decoder_reset(&decoder, data, sizeof(data));
+    ret = flb_log_event_decoder_next(&decoder, &event);
+    TEST_CHECK(ret == FLB_EVENT_DECODER_SUCCESS);
+    TEST_CHECK(decoder.record_base == data);
+    TEST_CHECK(decoder.record_length == sizeof(data));
+
+    /* An independent object must not inherit the last serialized record. */
+    ret = flb_event_decoder_decode_object(&decoder, &event, &result.data);
+    TEST_CHECK(ret == FLB_EVENT_DECODER_SUCCESS);
+    TEST_CHECK(decoder.record_base == NULL);
+    TEST_CHECK(decoder.record_length == 0);
+
+    flb_log_event_decoder_reset(&decoder, data, sizeof(data));
+    ret = flb_log_event_decoder_next(&decoder, &event);
+    TEST_CHECK(ret == FLB_EVENT_DECODER_SUCCESS);
+    TEST_CHECK(decoder.record_base == data);
+    TEST_CHECK(decoder.record_length == sizeof(data));
+
+    flb_log_event_decoder_reset(&decoder, NULL, sizeof(data));
+    TEST_CHECK(decoder.record_base == NULL);
+    TEST_CHECK(decoder.record_length == 0);
+    ret = flb_log_event_decoder_next(&decoder, &event);
+    TEST_CHECK(ret == FLB_EVENT_DECODER_ERROR_INVALID_ARGUMENT);
+    ret = flb_event_decoder_decode_object(NULL, &event, &result.data);
+    TEST_CHECK(ret == FLB_EVENT_DECODER_ERROR_INVALID_CONTEXT);
+    ret = flb_event_decoder_decode_object(&decoder, NULL, &result.data);
+    TEST_CHECK(ret == FLB_EVENT_DECODER_ERROR_INVALID_ARGUMENT);
+    ret = flb_event_decoder_decode_object(&decoder, &event, NULL);
+    TEST_CHECK(ret == FLB_EVENT_DECODER_ERROR_INVALID_ARGUMENT);
+
+    flb_log_event_decoder_destroy(&decoder);
+    msgpack_unpacked_destroy(&result);
+}
+
 void decoder_next()
 {
     struct flb_log_event_decoder dec;
@@ -1529,6 +1591,7 @@ TEST_LIST = {
     { "init_destroy", init_destroy },
     { "decode_timestamp", decode_timestamp },
     { "decode_object", decode_object },
+    { "decode_object_without_buffer", decode_object_without_buffer },
     { "decoder_next", decoder_next },
     { "decoder_skip_groups", decoder_skip_groups },
     { "decoder_skip_groups_corrupted", decoder_skip_groups_corrupted },
