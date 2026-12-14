@@ -1,10 +1,12 @@
 import gzip
+import json
 import os
 import shutil
 import sqlite3
 import sys
 import tempfile
 import time
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -327,7 +329,7 @@ def test_in_tail_discovers_new_files_from_head(workspace):
         service.stop()
 
 
-def write_windows_utf8_path_config(path, tail_path, db_path, exclude_path, follow_symlinks):
+def write_windows_utf8_path_config(path, tail_path, db_path, exclude_path, follow_symlinks, output):
     path.write_text(
         f"""service:
   flush: 1
@@ -357,13 +359,11 @@ pipeline:
       offset_key: offset
 
   outputs:
-    - name: http
+    - name: file
       match: tail.integration
-      host: 127.0.0.1
-      port: ${{TEST_SUITE_HTTP_PORT}}
-      uri: /data
-      format: json
-      json_date_key: false
+      path: {output.parent.as_posix()}
+      file: {output.name}
+      format: plain
 """,
         encoding="utf-8",
     )
@@ -375,6 +375,7 @@ def test_in_tail_windows_utf8_path_encoding_discovers_unicode_file(workspace, fo
     log_dir = workspace / "utf8-\U0001f600"
     db_path = workspace / "tail.db"
     config_path = workspace / "tail_windows_utf8_path.yaml"
+    output = workspace / "records.jsonl"
     log_dir.mkdir()
 
     log_file = log_dir / "unicode-\U0001f600.log"
@@ -389,46 +390,48 @@ def test_in_tail_windows_utf8_path_encoding_discovers_unicode_file(workspace, fo
         db_path,
         excluded_log_file.name,
         follow_symlinks,
+        output,
     )
 
-    service = Service(
-        config_path,
-        tail_path=log_dir / "*.log",
-        db_path=db_path,
-    )
+    def saved_offsets():
+        with closing(sqlite3.connect(db_path)) as db:
+            return db.execute("SELECT name, offset FROM in_tail_files ORDER BY name").fetchall()
 
-    try:
-        service.start()
-        records = service.wait_for_records(2)
-        service.assert_no_new_records_for(2, quiet_period=3)
-    finally:
-        service.stop()
+    def run_tail(expected_count):
+        # Capture each run independently, including records flushed during shutdown.
+        output.write_bytes(b"")
+        service = FluentBitTestService(str(config_path))
+        try:
+            service.start()
+            service.wait_for_condition(
+                lambda: output.read_bytes().count(b"\n") >= expected_count,
+                timeout=15,
+                description=f"{expected_count} tailed records",
+            )
+            # Allow several refresh cycles to expose any duplicate reads.
+            time.sleep(3)
+        except TimeoutError:
+            print(Path(service.flb.log_file).read_text(encoding="utf-8", errors="replace"))
+            print("Tail offsets:", saved_offsets())
+            raise
+        finally:
+            service.stop()
 
-    assert_log_set(records[:2], ["utf8-path-1", "utf8-path-2"])
-    record_paths = {record["file"] for record in records[:2]}
-    assert record_paths == {str(log_file), str(long_log_file)}
+        assert saved_offsets() == sorted(
+            (str(path), path.stat().st_size) for path in (log_file, long_log_file)
+        )
+        return [json.loads(line) for line in output.read_bytes().splitlines()]
 
-    db = sqlite3.connect(db_path)
-    try:
-        row = db.execute(
-            "SELECT name FROM in_tail_files",
-        ).fetchall()
-    finally:
-        db.close()
+    records = run_tail(2)
+    assert_log_set(records, ["utf8-path-1", "utf8-path-2"])
+    assert {record["file"] for record in records} == {str(log_file), str(long_log_file)}
 
-    assert {item[0] for item in row} == {str(log_file), str(long_log_file)}
-
-
+    resume_offset = log_file.stat().st_size
     write_and_sync(log_file, "utf8-path-after-restart\n")
-    try:
-        service.start()
-        resumed = service.wait_for_records(1)
-        service.assert_no_new_records_for(1)
-    finally:
-        service.stop()
-
+    resumed = run_tail(1)
     assert_log_set(resumed, ["utf8-path-after-restart"])
     assert resumed[0]["file"] == str(log_file)
+    assert resumed[0]["offset"] == resume_offset
 
 
 def test_in_tail_reads_more_than_8192_files(workspace):
