@@ -1358,14 +1358,12 @@ static int value_append(lua_State *l)
 static int new_integer(lua_State *l)
 {
     const char *str;
-    char *end;
     size_t length;
     size_t i;
     int is_unsigned;
     int64_t signed_value;
     uint64_t unsigned_value;
     lua_Number number;
-    struct cfl_variant *v;
     struct fts_value *owner;
 
     owner = fts_push_owned(l, NULL, FLB_FALSE);
@@ -1380,10 +1378,10 @@ static int new_integer(lua_State *l)
         }
 
         if (is_unsigned) {
-            v = cfl_variant_create_from_uint64((uint64_t) number);
+            unsigned_value = (uint64_t) number;
         }
         else {
-            v = cfl_variant_create_from_int64((int64_t) number);
+            signed_value = (int64_t) number;
         }
     }
     else {
@@ -1401,12 +1399,10 @@ static int new_integer(lua_State *l)
 
         errno = 0;
         if (is_unsigned) {
-            unsigned_value = strtoull(str, &end, 10);
-            v = errno == ERANGE ? NULL : cfl_variant_create_from_uint64(unsigned_value);
+            unsigned_value = strtoull(str, NULL, 10);
         }
         else {
-            signed_value = strtoll(str, &end, 10);
-            v = errno == ERANGE ? NULL : cfl_variant_create_from_int64(signed_value);
+            signed_value = strtoll(str, NULL, 10);
         }
 
         if (errno == ERANGE) {
@@ -1414,11 +1410,16 @@ static int new_integer(lua_State *l)
         }
     }
 
-    if (!v) {
+    if (is_unsigned) {
+        owner->owned = cfl_variant_create_from_uint64(unsigned_value);
+    }
+    else {
+        owner->owned = cfl_variant_create_from_int64(signed_value);
+    }
+    if (!owner->owned) {
         return luaL_error(l, "cannot allocate integer");
     }
 
-    owner->owned = v;
     return 1;
 }
 
