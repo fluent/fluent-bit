@@ -524,6 +524,12 @@ int flb_oauth2_parse_json_response(const char *json_data, size_t json_size,
         if (key_cmp(key, key_len, "access_token") == 0) {
             if (new_access_token) {
                 flb_sds_destroy(new_access_token);
+                new_access_token = NULL;
+            }
+
+            /* reject null, numbers, objects and empty strings */
+            if (t->type != JSMN_STRING || val_len <= 0) {
+                break;
             }
 
             new_access_token = flb_sds_create_len(val, val_len);
@@ -535,6 +541,11 @@ int flb_oauth2_parse_json_response(const char *json_data, size_t json_size,
         else if (key_cmp(key, key_len, "token_type") == 0) {
             if (new_token_type) {
                 flb_sds_destroy(new_token_type);
+                new_token_type = NULL;
+            }
+
+            if (t->type != JSMN_STRING || val_len <= 0) {
+                break;
             }
 
             new_token_type = flb_sds_create_len(val, val_len);
