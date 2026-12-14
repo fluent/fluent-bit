@@ -15,7 +15,11 @@ from utils.test_service import FluentBitTestService
 OVERSIZED_ERROR_BODY_BYTES = 5000
 
 
-def test_oversized_400_does_not_retry(tmp_path):
+def test_oversized_400_does_not_retry(tmp_path, monkeypatch):
+    for name in ("GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_SERVICE_CREDENTIALS",
+                 "SERVICE_ACCOUNT_EMAIL", "SERVICE_ACCOUNT_SECRET"):
+        monkeypatch.delenv(name, raising=False)
+
     lock = threading.Lock()
     write_requests = []
 
@@ -105,6 +109,7 @@ def test_oversized_400_does_not_retry(tmp_path):
         # With the old 4192 cap, http_do fails and the chunk retries. Give the
         # scheduler time to retry (base/cap=1s, retry_limit=3) if the bug returns.
         time.sleep(4)
+        assert service.flb.process.poll() is None, "Fluent Bit exited during the retry window"
         with lock:
             assert len(write_requests) == 1, (
                 f"expected one /v2/entries:write after HTTP 400, got {len(write_requests)}"
