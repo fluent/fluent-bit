@@ -570,6 +570,7 @@ int64_t flb_utils_size_to_bytes(const char *size)
     int plen = 0;
     double val;
     char c;
+    char *end;
     char tmp[3] = {0};
     int64_t KB = 1000;
     int64_t MB = 1000 * KB;
@@ -584,22 +585,18 @@ int64_t flb_utils_size_to_bytes(const char *size)
     }
 
     len = strlen(size);
-    val = atof(size);
+    val = strtod(size, &end);
 
-    if (len == 0) {
+    if (len == 0 || end == size || !isfinite(val)) {
         return -1;
     }
 
-    for (i = len - 1; i > 0; i--) {
-        if (isdigit(size[i])) {
-            break;
-        }
-        else {
-            plen++;
-        }
-    }
+    plen = (int) ((size + len) - end);
 
     if (plen == 0) {
+        if (val < -9223372036854775808.0 || val >= 9223372036854775808.0) {
+            return -1;
+        }
         return (int64_t)val;
     }
     else if (plen > 2) {
