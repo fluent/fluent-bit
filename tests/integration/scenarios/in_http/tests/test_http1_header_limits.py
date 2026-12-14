@@ -147,6 +147,7 @@ def test_http1_invalid_request_line_releases_slot(listener, fragment):
     good_request = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
     for malformed in (
         b"ABCDEFGHIJKL", b"GET /bad\r", b"GET /bad\n",
+        b"GET\r", b"GET\n", b"X\r\n\r\nGET /?" + b"a" * 2048,
         b"GET /health XXXXXXX", b"GET /health http/1.", b"GET /health HTTP/2.",
     ):
         for keepalive in (False, True):
@@ -154,12 +155,13 @@ def test_http1_invalid_request_line_releases_slot(listener, fragment):
                 if keepalive:
                     sock.sendall(good_request)
                     assert response(sock) == 200
-                for offset in range(0, len(malformed), fragment):
-                    sock.sendall(malformed[offset:offset + fragment])
-                    time.sleep(0.002)
                 try:
+                    # The listener can close before the last fragment is sent.
+                    for offset in range(0, len(malformed), fragment):
+                        sock.sendall(malformed[offset:offset + fragment])
+                        time.sleep(0.002)
                     assert sock.recv(1024) == b"", "invalid request line retained the slot"
-                except ConnectionResetError:
+                except (BrokenPipeError, ConnectionResetError):
                     pass
             # The only slot must become available without an idle timeout.
             with socket.create_connection(("127.0.0.1", listener), timeout=5) as sock:
