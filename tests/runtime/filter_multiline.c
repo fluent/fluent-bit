@@ -1875,6 +1875,7 @@ static void flb_test_multiline_output_workers_shutdown(void)
 
 #define ML_QUEUE_GROUPS 600
 #define ML_QUEUE_PAD 900
+#define ML_QUEUE_LARGE_PAD 300000
 #define ML_QUEUE_START "Exception in thread main java.lang.IllegalStateException: queued-"
 
 struct queue_limit_result {
@@ -1898,7 +1899,10 @@ static int cb_check_queue_limit(void *record, size_t size, void *data)
     }
 
     pthread_mutex_lock(&result_mutex);
-    if (id >= 0 && id < ML_QUEUE_GROUPS) {
+    if (id == 1 && size < ML_QUEUE_LARGE_PAD) {
+        result->invalid++;
+    }
+    else if (id >= 0 && id < ML_QUEUE_GROUPS) {
         result->seen[id]++;
     }
     else {
@@ -1925,7 +1929,7 @@ static void flb_test_multiline_output_queue_limit_retains_records(void)
     int len;
     size_t off;
     size_t payload_size;
-    char pad[ML_QUEUE_PAD + 1];
+    int padding;
     char *payload;
     flb_ctx_t *flb;
     struct queue_limit_result *expected;
@@ -1936,23 +1940,24 @@ static void flb_test_multiline_output_queue_limit_retains_records(void)
     callback.cb = cb_check_queue_limit;
     callback.data = expected;
 
-    memset(pad, 'x', ML_QUEUE_PAD);
-    pad[ML_QUEUE_PAD] = '\0';
-    payload_size = (size_t) ML_QUEUE_GROUPS * (ML_QUEUE_PAD + 256);
+    payload_size = (size_t) ML_QUEUE_GROUPS * (ML_QUEUE_PAD + 256) +
+                   ML_QUEUE_LARGE_PAD;
     payload = flb_malloc(payload_size);
     TEST_ASSERT(payload != NULL);
 
     off = 0;
     for (i = 0; i < ML_QUEUE_GROUPS; i++) {
+        /* One completed group exceeds the 256 KiB emitter queue on its own. */
+        padding = i == 1 ? ML_QUEUE_LARGE_PAD : ML_QUEUE_PAD;
         len = snprintf(payload + off, payload_size - off,
-                       "[1,{\"log\":\"%s%d %s\"}][2,{\"log\":\"%s\"}]",
-                       ML_QUEUE_START, i, pad, ML_WORKER_FRAME);
+                       "[1,{\"log\":\"%s%d %0*d\"}][2,{\"log\":\"%s\"}]",
+                       ML_QUEUE_START, i, padding, 0, ML_WORKER_FRAME);
         TEST_ASSERT(len > 0 && (size_t) len < payload_size - off);
         off += len;
     }
 
     clear_output_num();
-    /* 1k is raised to the input chunk size, well below the ~600KB emitted. */
+    /* 1k is raised to the input chunk size, below the largest group. */
     flb = create_worker_multiline_pipeline(&callback, "1", "500", "1k");
     input = flb_input(flb, "lib", NULL);
     TEST_ASSERT(input >= 0);
