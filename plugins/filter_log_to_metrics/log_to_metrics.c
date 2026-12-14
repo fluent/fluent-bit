@@ -652,6 +652,16 @@ static void cb_send_metric_chunk(struct flb_config *config, void *data)
     }
 }
 
+/* Publish the last interval before the engine drains the emitter. */
+static void cb_emitter_pause(void *data, struct flb_config *config)
+{
+    struct log_to_metrics_ctx *ctx = data;
+
+    if (config->is_shutting_down && ctx->timer_mode) {
+        cb_send_metric_chunk(config, ctx);
+    }
+}
+
 static int cb_log_to_metrics_init(struct flb_filter_instance *f_ins,
                         struct flb_config *config, void *data)
 {
@@ -963,6 +973,10 @@ static int cb_log_to_metrics_init(struct flb_filter_instance *f_ins,
         flb_plg_error(f_ins, "could not create timer callback");
         return -1;
     }
+    /* The emitter reads its owner callback when shutdown pauses ingestion. */
+    ctx->emitter_callbacks.pause = cb_emitter_pause;
+    ctx->emitter_callbacks.data = ctx;
+    input_ins->data = &ctx->emitter_callbacks;
     ctx->timer_mode = FLB_TRUE;
     return 0;
 }
