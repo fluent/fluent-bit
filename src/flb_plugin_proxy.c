@@ -560,6 +560,7 @@ int flb_plugin_proxy_register(struct flb_plugin_proxy *proxy,
     int ret;
     int (*cb_register)(struct flb_plugin_proxy_def *);
     int (*cb_pre_register)(int);
+    void (*cb_unregister)(struct flb_plugin_proxy_def *);
     struct flb_plugin_proxy_def *def = proxy->def;
 
     /* Lookup the pre registration callback */
@@ -591,7 +592,6 @@ int flb_plugin_proxy_register(struct flb_plugin_proxy *proxy,
     /* Do the registration */
     ret = cb_register(def);
     if (ret == -1) {
-        flb_free(def);
         return -1;
     }
 
@@ -619,14 +619,38 @@ int flb_plugin_proxy_register(struct flb_plugin_proxy *proxy,
          * real link to the 'output' interface
          */
         if (def->type == FLB_PROXY_OUTPUT_PLUGIN) {
-            flb_proxy_register_output(proxy, def, config);
+            ret = flb_proxy_register_output(proxy, def, config);
         }
         else if (def->type == FLB_PROXY_INPUT_PLUGIN) {
-            flb_proxy_register_input(proxy, def, config);
+            ret = flb_proxy_register_input(proxy, def, config);
         }
         else if (def->type == FLB_PROXY_CUSTOM_PLUGIN) {
-            flb_proxy_register_custom(proxy, def, config);
+            ret = flb_proxy_register_custom(proxy, def, config);
         }
+
+        if (ret == -1) {
+            /* release the proxy handler data allocated above */
+#ifdef FLB_HAVE_PROXY_GO
+            if (def->type == FLB_PROXY_OUTPUT_PLUGIN) {
+                proxy_go_output_unregister(proxy->data);
+            }
+            else if (def->type == FLB_PROXY_INPUT_PLUGIN) {
+                proxy_go_input_unregister(proxy->data);
+            }
+            else if (def->type == FLB_PROXY_CUSTOM_PLUGIN) {
+                proxy_go_custom_unregister(proxy->data);
+            }
+#endif
+            proxy->data = NULL;
+        }
+    }
+
+    if (ret == -1) {
+        cb_unregister = flb_plugin_proxy_symbol(proxy, "FLBPluginUnregister");
+        if (cb_unregister != NULL) {
+            cb_unregister(def);
+        }
+        return -1;
     }
 
     return 0;
@@ -718,7 +742,10 @@ struct flb_plugin_proxy *flb_plugin_proxy_create(const char *dso_path, int type,
     mk_list_add(&proxy->_head, &config->proxies);
 
     /* Register plugin */
-    flb_plugin_proxy_register(proxy, config);
+    if (flb_plugin_proxy_register(proxy, config) == -1) {
+        flb_plugin_proxy_destroy(proxy);
+        return NULL;
+    }
 
     return proxy;
 }
