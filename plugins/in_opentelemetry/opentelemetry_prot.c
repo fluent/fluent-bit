@@ -435,10 +435,9 @@ static int process_payload_metrics_ng(struct flb_opentelemetry *ctx,
     }
     else if (opentelemetry_is_protobuf_content_type(request->content_type) ==
              FLB_TRUE) {
-        result = cmt_decode_opentelemetry_create(&decoded_contexts,
-                                                 payload,
-                                                 payload_size,
-                                                 &offset);
+        result = cmt_decode_opentelemetry_create_with_options(&decoded_contexts, payload,
+                                                              payload_size, &offset,
+                                                              &ctx->metrics_decode_options);
     }
     else {
         flb_plg_error(ctx->ins, "Unsupported content type %s", request->content_type);
