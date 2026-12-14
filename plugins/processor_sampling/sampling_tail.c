@@ -844,6 +844,7 @@ static int cb_init(struct flb_config *config, struct sampling *ctx)
     sched = flb_sched_ctx_get();
     if (!sched) {
         flb_plg_error(ctx->ins, "could not get scheduler context");
+        flb_free(settings);
         return -1;
     }
 
@@ -856,19 +857,20 @@ static int cb_init(struct flb_config *config, struct sampling *ctx)
     /* convert decision wait to milliseconds*/
     settings->decision_wait_ms = settings->decision_wait * 1000;
 
-    /* set a timer callback */
+    settings->span_reg = sampling_span_registry_create(settings->max_traces);
+    if (!settings->span_reg) {
+        flb_plg_error(ctx->ins, "could not create span registry");
+        flb_free(settings);
+        return -1;
+    }
+
+    /* Register the timer only after its callback data is ready. */
     ret = flb_sched_timer_cb_create(sched, FLB_SCHED_TIMER_CB_PERM,
                                     settings->decision_wait_ms, cb_timer_flush,
                                     settings, NULL);
     if (ret != 0) {
         flb_plg_error(ctx->ins, "could not create timer");
-        flb_free(settings);
-        return -1;
-    }
-
-    settings->span_reg = sampling_span_registry_create(settings->max_traces);
-    if (!settings->span_reg) {
-        flb_plg_error(ctx->ins, "could not span registry");
+        sampling_span_registry_destroy(settings->span_reg);
         flb_free(settings);
         return -1;
     }
