@@ -301,34 +301,27 @@ static int stmt_add_param_concat(struct flb_tail_config *ctx,
                                  flb_sds_t *stmt_sql, uint64_t count)
 {
     uint64_t idx;
-    flb_sds_t sds_tmp;
+    int ret;
 
-    sds_tmp = flb_sds_cat(*stmt_sql, SQL_STMT_START_PARAM,
-                          SQL_STMT_START_PARAM_LEN);
-    if (sds_tmp == NULL) {
+    ret = flb_sds_cat_safe(stmt_sql, SQL_STMT_START_PARAM, SQL_STMT_START_PARAM_LEN);
+    if (ret != 0) {
         flb_plg_debug(ctx->ins, "error concatenating stmt_sql: param start");
         return -1;
     }
-    *stmt_sql = sds_tmp;
 
     for (idx = 1; idx < count; idx++) {
-        sds_tmp = flb_sds_cat(*stmt_sql, SQL_STMT_ADD_PARAM,
-                              SQL_STMT_ADD_PARAM_LEN);
-        if (sds_tmp == NULL) {
+        ret = flb_sds_cat_safe(stmt_sql, SQL_STMT_ADD_PARAM, SQL_STMT_ADD_PARAM_LEN);
+        if (ret != 0) {
             flb_plg_debug(ctx->ins, "error concatenating stmt_sql: add param");
             return -1;
         }
-
-        *stmt_sql = sds_tmp;
     }
 
-    sds_tmp = flb_sds_cat(*stmt_sql, SQL_STMT_PARAM_END,
-                          SQL_STMT_PARAM_END_LEN);
-    if (sds_tmp == NULL) {
+    ret = flb_sds_cat_safe(stmt_sql, SQL_STMT_PARAM_END, SQL_STMT_PARAM_END_LEN);
+    if (ret != 0) {
         flb_plg_debug(ctx->ins, "error concatenating stmt_sql: param end");
         return -1;
     }
-    *stmt_sql = sds_tmp;
 
     return 0;
 }
