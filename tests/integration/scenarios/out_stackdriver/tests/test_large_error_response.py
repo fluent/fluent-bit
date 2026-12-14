@@ -19,6 +19,10 @@ def test_oversized_400_does_not_retry(tmp_path, monkeypatch):
     for name in ("GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_SERVICE_CREDENTIALS",
                  "SERVICE_ACCOUNT_EMAIL", "SERVICE_ACCOUNT_SECRET"):
         monkeypatch.delenv(name, raising=False)
+    for name in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.setenv(name, "127.0.0.1,localhost")
 
     lock = threading.Lock()
     write_requests = []
