@@ -446,7 +446,7 @@ int flb_tail_fs_inotify_init(struct flb_input_instance *in,
                                        ctx->progress_check_interval_nsec,
                                        config);
     if (ret == -1) {
-        flb_tail_config_destroy(ctx);
+        close(fd);
         return -1;
     }
     ctx->coll_fd_progress_check = ret;
