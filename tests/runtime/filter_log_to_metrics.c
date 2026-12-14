@@ -56,6 +56,9 @@
 
 /* Test functions */
 static void test_timer_shutdown(void);
+#ifdef FLB_RT_LOG_TO_METRICS_MULTILINE
+static void test_timer_shutdown_late_batch(void);
+#endif
 static void test_timer_shutdown_after_flush(void);
 void flb_test_log_to_metrics_counter_k8s(void);
 void flb_test_log_to_metrics_counter(void);
@@ -118,6 +121,9 @@ void flb_test_log_to_metrics_label(void);
 
 /* Test list */
 TEST_LIST = {
+#ifdef FLB_RT_LOG_TO_METRICS_MULTILINE
+    {"timer_shutdown_late_batch", test_timer_shutdown_late_batch},
+#endif
     {"timer_shutdown", test_timer_shutdown},
     {"timer_shutdown_after_flush", test_timer_shutdown_after_flush},
     {"counter_k8s",            flb_test_log_to_metrics_counter_k8s            },
@@ -232,6 +238,80 @@ void wait_with_timeout(uint32_t timeout_ms, char *out_result)
         }
     }
 }
+
+#ifdef FLB_RT_LOG_TO_METRICS_MULTILINE
+/* The multiline emitter is paused after the metric emitter. Only the
+ * reassembled record matches the counter, and it arrives during shutdown.
+ */
+static void test_timer_shutdown_late_batch(void)
+{
+    int i;
+    int input;
+    int filter;
+    int out;
+    size_t size;
+    char result[sizeof(output)];
+    char batch[] =
+        "[1,{\"log\":\"left\",\"partial_message\":\"true\",\"partial_id\":\"id\","
+        "\"partial_ordinal\":\"1\",\"partial_last\":\"false\"}]"
+        "[2,{\"log\":\"right\",\"partial_message\":\"true\",\"partial_id\":\"id\","
+        "\"partial_ordinal\":\"2\",\"partial_last\":\"false\"}]"
+        "[3,{\"log\":\"barrier\"}]";
+    const char *metric = "\"name\":\"late_count\"";
+    char *first;
+    struct flb_lib_out_cb cb = {callback_test, NULL};
+    flb_ctx_t *ctx;
+
+    reset_output_state();
+    ctx = flb_create();
+    TEST_ASSERT(ctx != NULL);
+    TEST_ASSERT(flb_service_set(ctx, "flush", "0.1", "grace", "1", NULL) == 0);
+    input = flb_input(ctx, "lib", NULL);
+    TEST_ASSERT(input >= 0);
+    TEST_ASSERT(flb_input_set(ctx, input, "tag", "source", NULL) == 0);
+    filter = flb_filter(ctx, "log_to_metrics", NULL);
+    TEST_ASSERT(filter >= 0);
+    TEST_ASSERT(flb_filter_set(ctx, filter,
+                               "match", "source",
+                               "tag", "metrics",
+                               "metric_mode", "counter",
+                               "metric_name", "late_count",
+                               "metric_description", "Counts joined messages",
+                               "regex", "log ^leftright$",
+                               "flush_interval_sec", "60", NULL) == 0);
+    filter = flb_filter(ctx, "multiline", NULL);
+    TEST_ASSERT(filter >= 0);
+    TEST_ASSERT(flb_filter_set(ctx, filter,
+                               "match", "source",
+                               "multiline.key_content", "log",
+                               "mode", "partial_message",
+                               "buffer", "on",
+                               "flush_ms", "60000", NULL) == 0);
+    out = flb_output(ctx, "lib", &cb);
+    TEST_ASSERT(out >= 0);
+    TEST_ASSERT(flb_output_set(ctx, out, "match", "*", "format", "json", NULL) == 0);
+    TEST_ASSERT(flb_start(ctx) == 0);
+    TEST_CHECK(flb_lib_push(ctx, input, batch, strlen(batch)) == strlen(batch));
+    for (i = 0; i < 100; i++) {
+        snapshot_output(result, &size);
+        if (buffer_contains(result, size, "barrier")) {
+            break;
+        }
+        flb_time_msleep(50);
+    }
+    TEST_CHECK(buffer_contains(result, size, "barrier"));
+    TEST_CHECK(!buffer_contains(result, size, "leftright"));
+    TEST_CHECK(flb_stop(ctx) == 0);
+    snapshot_output(result, &size);
+    TEST_CHECK(buffer_contains(result, size, "leftright"));
+    first = strstr(result, metric);
+    if (TEST_CHECK(first != NULL)) {
+        TEST_CHECK(strstr(first + strlen(metric), metric) == NULL);
+        TEST_CHECK(strstr(first, "\"value\":1.0") != NULL);
+    }
+    flb_destroy(ctx);
+}
+#endif
 
 static void check_timer_shutdown(int wait_for_flush)
 {

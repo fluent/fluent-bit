@@ -441,6 +441,10 @@ foreach(source_file ${CHECK_PROGRAMS})
   endif()
 endforeach()
 
+if(TARGET flb-rt-filter_log_to_metrics AND FLB_FILTER_MULTILINE)
+  target_compile_definitions(flb-rt-filter_log_to_metrics PRIVATE FLB_RT_LOG_TO_METRICS_MULTILINE)
+endif()
+
 if(TARGET flb-rt-out_file AND FLB_IN_FORWARD)
   target_compile_definitions(flb-rt-out_file PRIVATE FLB_RT_OUT_FILE_IN_FORWARD)
 endif()
