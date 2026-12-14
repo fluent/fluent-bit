@@ -36,14 +36,31 @@ static int cb_exit(struct flb_processor_instance *ins, void *data)
     return FLB_PROCESSOR_SUCCESS;
 }
 
+static int insert_empty_kvlist(struct cfl_kvlist *parent, char *key)
+{
+    int ret;
+    struct cfl_kvlist *child;
+
+    child = cfl_kvlist_create();
+    if (!child) {
+        return -1;
+    }
+
+    ret = cfl_kvlist_insert_kvlist(parent, key, child);
+    if (ret != 0) {
+        cfl_kvlist_destroy(child);
+        return -1;
+    }
+
+    return 0;
+}
+
 /* Create an group start with OTLP style-signature */
 static struct flb_mp_chunk_record *envelop_init(struct cfl_list *list, struct flb_mp_chunk_record *active_record)
 {
     int ret;
     struct cfl_kvlist *kvlist_meta = NULL;
     struct cfl_kvlist *kvlist_record = NULL;
-    struct cfl_kvlist *kvlist_resource = NULL;
-    struct cfl_kvlist *kvlist_scope = NULL;
     struct cfl_object *cobj_meta = NULL;
     struct cfl_object *cobj_record = NULL;
     struct flb_mp_chunk_record *record = NULL;
@@ -55,9 +72,11 @@ static struct flb_mp_chunk_record *envelop_init(struct cfl_list *list, struct fl
         return NULL;
     }
 
-    cfl_kvlist_insert_string(kvlist_meta, "schema", "otlp");
-    cfl_kvlist_insert_int64(kvlist_meta, "resource_id", 0);
-    cfl_kvlist_insert_int64(kvlist_meta, "scope_id", 0);
+    if (cfl_kvlist_insert_string(kvlist_meta, "schema", "otlp") != 0 ||
+        cfl_kvlist_insert_int64(kvlist_meta, "resource_id", 0) != 0 ||
+        cfl_kvlist_insert_int64(kvlist_meta, "scope_id", 0) != 0) {
+        goto failure;
+    }
 
     /* empty content */
     kvlist_record = cfl_kvlist_create();
@@ -65,18 +84,10 @@ static struct flb_mp_chunk_record *envelop_init(struct cfl_list *list, struct fl
         goto failure;
     }
 
-    kvlist_resource = cfl_kvlist_create();
-    if (!kvlist_resource) {
+    if (insert_empty_kvlist(kvlist_record, "resource") != 0 ||
+        insert_empty_kvlist(kvlist_record, "scope") != 0) {
         goto failure;
     }
-
-    kvlist_scope = cfl_kvlist_create();
-    if (!kvlist_scope) {
-        goto failure;
-    }
-
-    cfl_kvlist_insert_kvlist(kvlist_record, "resource", kvlist_resource);
-    cfl_kvlist_insert_kvlist(kvlist_record, "scope", kvlist_scope);
 
     record = flb_mp_chunk_record_create(NULL);
     if (!record) {
@@ -91,6 +102,7 @@ static struct flb_mp_chunk_record *envelop_init(struct cfl_list *list, struct fl
     if (ret != 0) {
         goto failure;
     }
+    kvlist_meta = NULL;
 
     cobj_record = cfl_object_create();
     if (!cobj_record) {
@@ -100,6 +112,7 @@ static struct flb_mp_chunk_record *envelop_init(struct cfl_list *list, struct fl
     if (ret != 0) {
         goto failure;
     }
+    kvlist_record = NULL;
 
     /* set the group flag in the timestamp field */
     flb_time_set(&tm, FLB_LOG_EVENT_GROUP_START, 0);
@@ -120,12 +133,6 @@ failure:
     }
     if (kvlist_record) {
         cfl_kvlist_destroy(kvlist_record);
-    }
-    if (kvlist_resource) {
-        cfl_kvlist_destroy(kvlist_resource);
-    }
-    if (kvlist_scope) {
-        cfl_kvlist_destroy(kvlist_scope);
     }
     if (cobj_meta) {
         cfl_object_destroy(cobj_meta);
@@ -190,7 +197,9 @@ static int cb_process_logs(struct flb_processor_instance *ins,
         }
 
         if (record_type == FLB_LOG_EVENT_NORMAL && grouped == FLB_FALSE) {
-            envelop_init(&chunk_cobj->records, record);
+            if (!envelop_init(&chunk_cobj->records, record)) {
+                return FLB_PROCESSOR_FAILURE;
+            }
             grouped = FLB_TRUE;
         }
         else if (record_type == FLB_LOG_EVENT_GROUP_START && grouped == FLB_TRUE) {
@@ -210,16 +219,10 @@ static int metrics_add_kvlist(struct cfl_kvlist *kvlist, char *kv1, char *sub_kv
 {
     int ret;
     struct cfl_variant *var;
-    struct cfl_kvlist *tmp_kvlist;
 
     var = cfl_kvlist_fetch(kvlist, kv1);
     if (!var) {
-        tmp_kvlist = cfl_kvlist_create();
-        if (!tmp_kvlist) {
-            return -1;
-        }
-        ret = cfl_kvlist_insert_kvlist(kvlist, kv1, tmp_kvlist);
-        if (ret != 0) {
+        if (insert_empty_kvlist(kvlist, kv1) != 0) {
             return -1;
         }
 
