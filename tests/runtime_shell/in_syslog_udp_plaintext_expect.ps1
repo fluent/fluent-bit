@@ -10,9 +10,17 @@ try {
     $signalFile = Join-Path $tempDirectory "signal.log"
     $env:SIGNAL_FILE_PATH = $signalFile
     $env:LISTENER_HOST = "127.0.0.1"
-    $env:LISTENER_PORT = "50003"
-
     $config = Get-RuntimeConfigPath "in_syslog_udp_plaintext_expect.conf"
+
+    # Ask the OS for a free loopback UDP port immediately before startup.
+    $endpoint = [Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0)
+    $probe = [Net.Sockets.UdpClient]::new($endpoint)
+    try {
+        $env:LISTENER_PORT = [string]$probe.Client.LocalEndPoint.Port
+    }
+    finally {
+        $probe.Dispose()
+    }
     $process = Start-FluentBit $config
     Wait-ForFile $signalFile $process
 
