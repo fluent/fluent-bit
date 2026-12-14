@@ -2124,6 +2124,9 @@ def test_in_forward_secure_forward_shared_key_mismatch_logs_peer():
             helo = _recv_msgpack_value(sock)
             assert helo[0] == "HELO"
 
+            peer_host, peer_port = sock.getsockname()[:2]
+            peer_endpoint = f"tcp://{peer_host}:{peer_port}"
+
             hostname = "client-node"
             shared_key_salt = "client-salt-1234"
             shared_key_digest = _sha512_hex(
@@ -2145,8 +2148,8 @@ def test_in_forward_secure_forward_shared_key_mismatch_logs_peer():
     finally:
         service.stop()
 
-    assert re.search(r"shared_key mismatch: tcp://", log_text)
-    assert re.search(r"handshake error checking PING: tcp://", log_text)
+    assert f"shared_key mismatch: {peer_endpoint}" in log_text
+    assert f"handshake error checking PING: {peer_endpoint}" in log_text
 
 
 def test_in_forward_secure_forward_rejects_empty_ping_type():
