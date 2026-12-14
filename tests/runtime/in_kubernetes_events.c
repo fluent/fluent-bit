@@ -631,6 +631,7 @@ static void *watch_server_thread(void *data)
 {
     int i;
     int fd;
+    size_t used = 0;
     ssize_t bytes;
     char buf[4096];
     struct watch_server *server = data;
@@ -643,13 +644,21 @@ static void *watch_server_thread(void *data)
         return NULL;
     }
 
-    /* the plugin sends the LIST and then the watch on the same connection */
-    while (watch_wait_readable(server, fd) == 0) {
-        bytes = recv(fd, buf, sizeof(buf) - 1, 0);
+    /*
+     * LIST and watch are sequential GETs on the same connection. Wait for
+     * each complete header before deciding which response to send.
+     */
+    while (used < sizeof(buf) - 1 && watch_wait_readable(server, fd) == 0) {
+        bytes = recv(fd, buf + used, sizeof(buf) - used - 1, 0);
         if (bytes <= 0) {
             break;
         }
-        buf[bytes] = '\0';
+        used += bytes;
+        buf[used] = '\0';
+        if (strstr(buf, "\r\n\r\n") == NULL) {
+            continue;
+        }
+        used = 0;
 
         if (strstr(buf, "watch=1") == NULL) {
             snprintf(buf, sizeof(buf), "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n\r\n%s",
