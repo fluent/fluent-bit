@@ -381,10 +381,14 @@ function fb._fts_validate_telemetry(root, signal, original)
                 local value = typed_identity(attrs:get(key))
                 identity = identity .. '|' .. #key .. ':' .. key .. #value .. ':' .. value
             end
-            if point_changed('attributes') or point_changed('time_unix_nano') then
-                assert(not identities[identity], 'duplicate series/window; aggregate explicitly')
-            end
-            identities[identity] = true
+            -- Points that share an identity are accepted only when none of
+            -- them was edited: the result must not depend on the point order.
+            local edited = point_changed('attributes') or point_changed('time_unix_nano') or
+                point_changed('start_time_unix_nano')
+            local shared = identities[identity]
+            assert(shared == nil or not (shared or edited),
+                'duplicate series/window; aggregate explicitly')
+            identities[identity] = shared or edited
             if (kind == 'gauge' or kind == 'sum') and
                 (point_changed('as_int') or point_changed('as_double') or
                  (kind == 'sum' and (not previous_data or not
