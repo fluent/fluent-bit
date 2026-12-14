@@ -893,7 +893,7 @@ static struct flb_config_map config_map[] = {
    },
    {
     FLB_CONFIG_MAP_STR, "shared_key", NULL,
-    0, FLB_TRUE, offsetof(struct flb_in_fw_config, shared_key),
+    FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_in_fw_config, shared_key),
     "Shared key for secure forward authentication."
    },
    {
@@ -903,7 +903,7 @@ static struct flb_config_map config_map[] = {
    },
    {
     FLB_CONFIG_MAP_STR, "security.users", NULL,
-    FLB_CONFIG_MAP_MULT, FLB_FALSE, 0,
+    FLB_CONFIG_MAP_MULT | FLB_CONFIG_MAP_SENSITIVE, FLB_FALSE, 0,
     "Specify username and password pairs."
    },
    {

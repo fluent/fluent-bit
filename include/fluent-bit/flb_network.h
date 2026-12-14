@@ -58,6 +58,9 @@ struct flb_net_setup {
     /* max time in seconds to wait for blocking io calls */
     int io_timeout;
 
+    /* maximum number of active downstream stream connections */
+    int max_connections;
+
     /* connect timeout log error (default: true) */
     int connect_timeout_log_error;
 

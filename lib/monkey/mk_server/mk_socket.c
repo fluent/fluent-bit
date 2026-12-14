@@ -336,6 +336,7 @@ int mk_socket_server(char *port, char *listen_addr,
                              MK_SOMAXCONN, server);
         if(ret == -1) {
             mk_err("Cannot listen on %s:%s", listen_addr, port);
+            mk_event_closesocket(socket_fd);
             freeaddrinfo(res);
             return -1;
         }

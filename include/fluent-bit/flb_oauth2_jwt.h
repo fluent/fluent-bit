@@ -71,6 +71,7 @@ struct flb_oauth2_jwt_cfg {
     flb_sds_t   issuer;                   /* expected issuer */
     flb_sds_t   jwks_url;                 /* JWKS endpoint */
     flb_sds_t   allowed_audience;         /* audience claim to enforce */
+    int         allow_any_audience;       /* explicitly skip audience matching */
     struct mk_list *allowed_clients;      /* list of authorized azp/client_id/appid */
     int         jwks_refresh_interval;    /* refresh cadence in seconds */
     size_t      jwks_buffer_max_size;     /* maximum JWKS HTTP response size */
@@ -118,5 +119,11 @@ const char *flb_oauth2_jwt_status_message(int status);
 
 /* Get OAuth2 JWT config map for input plugins */
 struct mk_list *flb_oauth2_jwt_get_config_map(struct flb_config *config);
+
+/*
+ * Check that a set of 'oauth2.*' properties enables the validation it
+ * configures. Returns 0 when the set is consistent and -1 otherwise.
+ */
+int flb_oauth2_jwt_properties_check(const char *name, struct mk_list *properties);
 
 #endif

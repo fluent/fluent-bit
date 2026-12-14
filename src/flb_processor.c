@@ -2059,7 +2059,7 @@ static int run_log_windows(struct flb_processor *proc, struct chunk_codec *codec
         }
         total_records += flb_mp_chunk_cobj_count_log_records(chunk_cobj);
 
-        if (cfl_list_size(&chunk_cobj->records) > 0 &&
+        if (!cfl_list_is_empty(&chunk_cobj->records) &&
             flb_mp_chunk_cobj_encode_append(chunk_cobj) != 0) {
             goto error;
         }
@@ -2546,11 +2546,12 @@ static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
                     finalize = FLB_FALSE;
 
                     /* is this processing_unit the last one from the list ? */
-                    if (head->next == list ) {
+                    if (pu == mk_list_entry_last(list, struct flb_processor_unit, _head)) {
                         finalize = FLB_TRUE;
                     }
                     else {
-                        pu_next = mk_list_entry(head->next, struct flb_processor_unit, _head);
+                        pu_next = mk_list_entry_next(head, struct flb_processor_unit,
+                                                     _head, list);
                         if (pu_next->unit_type == FLB_PROCESSOR_UNIT_FILTER) {
                             /*
                              * The next iterationm requires a raw msgpack buffer, let's do the
@@ -2573,7 +2574,7 @@ static int processor_run(struct flb_processor *proc, struct chunk_codec *codec,
                                 input_group_flags(&group_flags, data, data_size) : 0) == 0;
                         log_buffer_records = flb_mp_chunk_cobj_count_log_records(chunk_cobj);
 
-                        if (cfl_list_size(&chunk_cobj->records) == 0) {
+                        if (cfl_list_is_empty(&chunk_cobj->records)) {
                             if (output_records) {
                                 *output_records = 0;
                             }
@@ -3371,12 +3372,11 @@ int flb_processor_instance_check_properties(
 
             return -1;
         }
-        ins->config_map = config_map;
 
         /* Validate incoming properties against config map */
         ret = flb_config_map_properties_check(ins->p->name,
                                               &ins->properties,
-                                              ins->config_map);
+                                              config_map);
 
         /* Put the condition property back */
         if (has_condition) {
@@ -3388,8 +3388,10 @@ int flb_processor_instance_check_properties(
                 flb_helper("try the command: %s -F %s -h\n",
                            config->program_name, ins->p->name);
             }
+            flb_config_map_destroy(config_map);
             return -1;
         }
+        ins->config_map = config_map;
     }
     else if (has_condition) {
         /* Put the condition property back if no config map */
@@ -3406,7 +3408,6 @@ int flb_processor_instance_init(
         struct flb_config *config)
 {
     int ret;
-    char *name;
     struct flb_processor_plugin *p;
 
     if (ins->log_level == -1 &&
@@ -3416,17 +3417,16 @@ int flb_processor_instance_init(
 
     p = ins->p;
 
-    /* Get name or alias for the instance */
-    name = (char *) flb_processor_instance_get_name(ins);
-
+#ifdef FLB_HAVE_METRICS
     /* CMetrics */
     ins->cmt = cmt_create();
 
     if (!ins->cmt) {
         flb_error("[processor] could not create cmetrics context: %s",
-                  name);
+                  flb_processor_instance_get_name(ins));
         return -1;
     }
+#endif
 
     /*
      * Before to call the initialization callback, make sure that the received

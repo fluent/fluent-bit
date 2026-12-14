@@ -73,13 +73,68 @@ static void flb_downstream_conn_event_loop(struct flb_connection *connection,
     }
 }
 
+/*
+ * Tell whether the event coroutine of a connection has to give the event loop
+ * a turn before it invokes the event callback again.
+ *
+ * A callback that finds data available never suspends, so a peer that keeps
+ * the socket readable would keep the coroutine running and nothing else that
+ * is served by the same event loop would make progress. Every resume grants
+ * the coroutine a budget of callback invocations, once it is used the
+ * coroutine suspends and it is resumed by the read event of the connection,
+ * which the event loop reports again for as long as the socket has data.
+ *
+ * A positive callback result is the number of bytes it consumed, a large read
+ * is accounted as several invocations.
+ *
+ * The data left in the socket is not touched, so nothing is lost or
+ * reordered. The only data that would not raise a read event is what the TLS
+ * session has already decrypted, in that case the callback is invoked again.
+ */
+static int downstream_conn_event_budget_exhausted(
+    struct flb_connection *connection,
+    int result)
+{
+    int cost;
+
+    cost = 1;
+    if (result > FLB_DOWNSTREAM_EVENT_BUDGET_SIZE) {
+        cost = result / FLB_DOWNSTREAM_EVENT_BUDGET_SIZE;
+    }
+
+    if (connection->event_budget > cost) {
+        connection->event_budget -= cost;
+
+        return FLB_FALSE;
+    }
+
+    connection->event_budget = 0;
+
+    /* without a registered read event nothing would resume the coroutine */
+    if (!MK_EVENT_IS_REGISTERED((&connection->event)) ||
+        (connection->event_registration_mask & MK_EVENT_READ) == 0) {
+        return FLB_FALSE;
+    }
+
+#ifdef FLB_HAVE_TLS
+    if (connection->tls_session != NULL &&
+        flb_tls_session_pending(connection->tls_session) > 0) {
+        return FLB_FALSE;
+    }
+#endif
+
+    return FLB_TRUE;
+}
+
 static void flb_downstream_conn_async_event_loop(
     struct flb_connection *connection,
     struct flb_coro *coro)
 {
+    int result;
+
     while (FLB_TRUE) {
         connection->busy_flag = FLB_TRUE;
-        connection->event_callback(connection);
+        result = connection->event_callback(connection);
         connection->busy_flag = FLB_FALSE;
 
         if (connection->event_release_pending == FLB_TRUE) {
@@ -93,6 +148,17 @@ static void flb_downstream_conn_async_event_loop(
         }
 
         connection->coroutine = coro;
+
+        if (downstream_conn_event_budget_exhausted(connection,
+                                                   result) == FLB_TRUE) {
+            flb_coro_yield(coro, FLB_FALSE);
+
+            /* the connection can be released while the coroutine waits */
+            if (connection->fd == FLB_INVALID_SOCKET) {
+                connection->coroutine = NULL;
+                flb_downstream_conn_event_coro_terminate(coro);
+            }
+        }
     }
 }
 
@@ -183,6 +249,8 @@ static void flb_downstream_conn_accept_event_coro(void)
     flb_downstream_conn_async_event_loop(connection, coro);
 }
 
+#define FLB_DOWNSTREAM_PRESSURE_IDLE_SECONDS 60
+
 /* Config map for Downstream networking setup */
 struct flb_config_map downstream_net[] = {
     {
@@ -198,9 +266,16 @@ struct flb_config_map downstream_net[] = {
     },
 
     {
-     FLB_CONFIG_MAP_TIME, "net.io_timeout", "0s",
+     FLB_CONFIG_MAP_TIME, "net.io_timeout", "600s",
      0, FLB_TRUE, offsetof(struct flb_net_setup, io_timeout),
      "Set maximum time a connection can stay idle"
+    },
+
+    {
+     FLB_CONFIG_MAP_INT, "net.max_connections", "64",
+     0, FLB_TRUE, offsetof(struct flb_net_setup, max_connections),
+     "Set maximum connections per stream listener (0 disables the limit). Above half the limit, "
+     "recycle the longest-idle connection per sweep after 60 seconds idle when I/O timeouts are enabled."
     },
 
     {
@@ -505,6 +580,7 @@ struct flb_connection *flb_downstream_conn_get(struct flb_downstream *stream)
     int                    transport;
     struct flb_coro       *coroutine;
     int                    result;
+    int                    limit_reached;
 
     transport = stream->base.transport;
 
@@ -529,6 +605,26 @@ struct flb_connection *flb_downstream_conn_get(struct flb_downstream *stream)
         connection_fd = stream->server_fd;
     }
     else {
+        /*
+         * A stream listener that already holds its maximum number of
+         * connections takes the new client out of the backlog and closes it,
+         * the same way the event based accept path does.
+         */
+        flb_stream_acquire_lock(&stream->base, FLB_TRUE);
+        limit_reached = (stream->net_setup->max_connections > 0 &&
+                         mk_list_size(&stream->busy_queue) >=
+                         stream->net_setup->max_connections);
+        flb_stream_release_lock(&stream->base);
+
+        if (limit_reached) {
+            connection_fd = flb_net_accept(stream->server_fd);
+            if (connection_fd >= 0) {
+                flb_socket_close(connection_fd);
+            }
+
+            return NULL;
+        }
+
         connection_fd = FLB_INVALID_SOCKET;
     }
 
@@ -629,8 +725,15 @@ void flb_downstream_destroy(struct flb_downstream *stream)
                 mk_list_del(&connection->event._priority_head);
             }
 
-            destroy_conn(connection,
-                         connection->event_coroutine != NULL);
+            /*
+             * This is the terminal cleanup: no later sweep will run, so
+             * busy connections must be released immediately. This also
+             * covers accepts parked in a plugin coroutine (no event
+             * coroutine attached) whose connection memory would
+             * otherwise leak; the descriptors themselves were already
+             * closed by prepare_destroy_conn().
+             */
+            destroy_conn(connection, FLB_TRUE);
         }
 
         /* If the simulated UDP connection reference is set then
@@ -849,6 +952,21 @@ static int downstream_conn_event_start(
     flb_connection_enable_flags(connection, FLB_IO_ASYNC);
 
     flb_stream_acquire_lock(&stream->base, FLB_TRUE);
+    if (stream->net_setup->max_connections > 0 &&
+        mk_list_size(&stream->busy_queue) >= stream->net_setup->max_connections) {
+        flb_stream_release_lock(&stream->base);
+        flb_coro_destroy(coro);
+        flb_connection_destroy(connection);
+
+        if (fd == FLB_INVALID_SOCKET) {
+            fd = flb_net_accept(stream->server_fd);
+        }
+        if (fd != FLB_INVALID_SOCKET) {
+            flb_socket_close(fd);
+        }
+
+        return 0;
+    }
     mk_list_add(&connection->_head, &stream->busy_queue);
     flb_stream_release_lock(&stream->base);
 
@@ -1000,6 +1118,7 @@ void flb_downstream_conn_event_resume(struct flb_connection *connection)
 
     previous_coro = flb_coro_get();
     connection->event_wakeup_pending = FLB_FALSE;
+    connection->event_budget = FLB_DOWNSTREAM_EVENT_BUDGET;
 
     while (connection->event_coroutine != NULL) {
         flb_coro_resume(connection->event_coroutine);
@@ -1077,6 +1196,9 @@ int flb_downstream_conn_timeouts_stream(struct flb_downstream *stream)
     int                    log_error;
     struct mk_list        *tmp;
     time_t                 now;
+    int                    active = 0;
+    int                    limit = stream->base.net.max_connections;
+    struct flb_connection *oldest = NULL;
 
     now = time(NULL);
 
@@ -1111,6 +1233,18 @@ int flb_downstream_conn_timeouts_stream(struct flb_downstream *stream)
             elapsed_time = connection->net->io_timeout;
             log_error = connection->net->accept_timeout_log_error &&
                         connection->io_timeout_log_error;
+        }
+
+        if (!drop && connection->accept_callback != NULL && connection->net_error == -1 &&
+            !connection->event_release_pending && !connection->event_wakeup_pending) {
+            active++;
+            if (limit > 0 && connection->net->io_timeout > FLB_DOWNSTREAM_PRESSURE_IDLE_SECONDS &&
+                connection->ts_io_timeout > 0 && MK_EVENT_IS_REGISTERED((&connection->event)) &&
+                connection->ts_io_timeout - connection->net->io_timeout <=
+                    now - FLB_DOWNSTREAM_PRESSURE_IDLE_SECONDS &&
+                (oldest == NULL || connection->ts_io_timeout < oldest->ts_io_timeout)) {
+                oldest = connection;
+            }
         }
 
         if (drop) {
@@ -1155,6 +1289,11 @@ int flb_downstream_conn_timeouts_stream(struct flb_downstream *stream)
                 }
             }
         }
+    }
+
+    /* Reclaim gradually so a burst does not disconnect the entire idle pool at once. */
+    if (oldest != NULL && active > limit / 2) {
+        wake_event_coroutine(oldest, ETIMEDOUT);
     }
 
     flb_stream_release_lock(&stream->base);

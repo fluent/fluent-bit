@@ -476,7 +476,8 @@ static int flb_input_ingress_collector(struct flb_input_instance *ins,
             flb_input_ingress_signal(ins);
             return 0;
         }
-        event = mk_list_entry(ins->ingress_queue.next, struct flb_input_ingress_event, _head);
+        event = mk_list_entry_first(&ins->ingress_queue,
+                                    struct flb_input_ingress_event, _head);
         mk_list_del(&event->_head);
         mk_list_entry_init(&event->_head);
         /* In-flight events continue counting against queue bounds until their
@@ -520,7 +521,7 @@ static int flb_input_ingress_collector(struct flb_input_instance *ins,
         }
         else if (event->type == FLB_INPUT_INGRESS_METRICS) {
             if (event->metrics_resume == FLB_TRUE) {
-                metrics_context = cfl_list_entry(event->metrics.next, struct cmt, _head);
+                metrics_context = cfl_list_entry_first(&event->metrics, struct cmt, _head);
                 result = flb_input_metrics_append_skip_processor_stages(
                              ins, event->metrics_starting_stage,
                              event->tag,

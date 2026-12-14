@@ -25,11 +25,13 @@
 #include <fluent-bit/flb_pack.h>
 #include <fluent-bit/flb_http_client.h>
 #include <fluent-bit/flb_gzip.h>
+#include <fluent-bit/flb_zstd.h>
 #include <monkey/mk_core.h>
 #include "flb_tests_runtime.h"
 #include "../../plugins/in_splunk/splunk_prot.h"
 
 #define JSON_CONTENT_TYPE "application/json"
+#define SPLUNK_TEST_TOKEN "runtime-test-token"
 
 struct in_splunk_client_ctx {
     struct flb_upstream      *u;
@@ -1009,6 +1011,628 @@ void flb_test_splunk_xff_extract()
     test_ctx_destroy(ctx);
 }
 
+/* Send one request on its own connection and check the response */
+static void splunk_check_request(struct test_ctx *ctx, int port, int method,
+                                 char *uri, char *auth, char *encoding,
+                                 void *body, size_t body_len,
+                                 int expected_status, char *expected_payload)
+{
+    struct flb_connection *u_conn;
+    struct flb_http_client *c;
+    size_t b_sent;
+    int ret;
+
+    u_conn = flb_upstream_conn_get(ctx->httpc->u);
+    if (!TEST_CHECK(u_conn != NULL)) {
+        TEST_MSG("could not connect to port %d", port);
+        return;
+    }
+
+    c = flb_http_client(u_conn, method, uri, body, body_len,
+                        "127.0.0.1", port, NULL, 0);
+    if (!TEST_CHECK(c != NULL)) {
+        TEST_MSG("splunk_client failed");
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_http_add_header(c, FLB_HTTP_HEADER_CONTENT_TYPE,
+                              strlen(FLB_HTTP_HEADER_CONTENT_TYPE),
+                              JSON_CONTENT_TYPE, strlen(JSON_CONTENT_TYPE));
+    TEST_CHECK(ret == 0);
+    ret = flb_http_add_header(c, "Content-Encoding", 16, encoding, strlen(encoding));
+    TEST_CHECK(ret == 0);
+    if (auth != NULL) {
+        ret = flb_http_add_header(c, FLB_HTTP_HEADER_AUTH, strlen(FLB_HTTP_HEADER_AUTH),
+                                  auth, strlen(auth));
+        TEST_CHECK(ret == 0);
+    }
+
+    ret = flb_http_do(c, &b_sent);
+    if (!TEST_CHECK(ret == 0)) {
+        TEST_MSG("ret error. ret=%d\n", ret);
+    }
+    else if (!TEST_CHECK(c->resp.status == expected_status)) {
+        TEST_MSG("%s %s auth='%s' encoding=%s: expect: %d, got: %d\n",
+                 method == FLB_HTTP_POST ? "POST" : "PUT", uri,
+                 auth != NULL ? auth : "", encoding,
+                 expected_status, c->resp.status);
+    }
+    else if (expected_payload != NULL) {
+        if (!TEST_CHECK(c->resp.payload != NULL &&
+                        strstr(c->resp.payload, expected_payload) != NULL)) {
+            TEST_MSG("%s: expected '%s' in the response body", uri, expected_payload);
+        }
+    }
+
+    flb_http_client_destroy(c);
+    flb_upstream_conn_release(u_conn);
+}
+
+static struct test_ctx *splunk_token_ctx_create(struct flb_lib_out_cb *cb_data, int port)
+{
+    struct test_ctx *ctx;
+    char sport[16];
+    int ret;
+
+    snprintf(sport, 16, "%d", port);
+
+    clear_output_num();
+
+    ctx = test_ctx_create(cb_data);
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("test_ctx_create failed");
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                        "port", sport,
+                        "splunk_token", SPLUNK_TEST_TOKEN,
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "match", "*",
+                         "format", "json",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(ctx->flb);
+    TEST_CHECK(ret == 0);
+
+    ctx->httpc = splunk_client_ctx_create(port);
+    TEST_CHECK(ctx->httpc != NULL);
+
+    return ctx;
+}
+
+/*
+ * A request that carries an encoded body is answered from its Authorization
+ * header: the status must not depend on whether the body can be decoded.
+ */
+void flb_test_splunk_collector_token_before_decoding()
+{
+    struct flb_lib_out_cb cb_data;
+    struct test_ctx *ctx;
+    int port = 8821;
+    int i;
+    int num;
+    int ret;
+    char *uri = "/services/collector";
+    char *buf = "{\"event\": \"Pony 1 has left the barn\"}";
+    char *invalid = "this body is not encoded";
+    char *encodings[] = {"gzip", "zstd", "snappy"};
+    void *gz_data;
+    size_t gz_size;
+
+    cb_data.cb = cb_check_result_json;
+    cb_data.data = "\"event\":";
+
+    ctx = splunk_token_ctx_create(&cb_data, port);
+
+    ret = flb_gzip_compress((void *) buf, strlen(buf), &gz_data, &gz_size);
+    TEST_CHECK(ret != -1);
+
+    for (i = 0; i < 3; i++) {
+        splunk_check_request(ctx, port, FLB_HTTP_POST, uri, NULL, encodings[i],
+                             invalid, strlen(invalid), 401, "\"code\":2");
+        splunk_check_request(ctx, port, FLB_HTTP_POST, uri, "Basic dXNlcjpwYXNz", encodings[i],
+                             invalid, strlen(invalid), 401, "\"code\":3");
+        splunk_check_request(ctx, port, FLB_HTTP_POST, uri, "Splunk other-token", encodings[i],
+                             invalid, strlen(invalid), 403, "\"code\":4");
+    }
+
+    /* A body that decodes is rejected the same way and is not ingested */
+    splunk_check_request(ctx, port, FLB_HTTP_POST, uri, NULL, "gzip",
+                         gz_data, gz_size, 401, "\"code\":2");
+    splunk_check_request(ctx, port, FLB_HTTP_POST, uri, "Splunk other-token", "gzip",
+                         gz_data, gz_size, 403, "\"code\":4");
+
+    flb_time_msleep(1500);
+
+    num = get_output_num();
+    if (!TEST_CHECK(num == 0)) {
+        TEST_MSG("rejected requests were ingested: %d", num);
+    }
+
+    /* The configured token reaches the decoder */
+    splunk_check_request(ctx, port, FLB_HTTP_POST, uri, "Splunk " SPLUNK_TEST_TOKEN, "zstd",
+                         invalid, strlen(invalid), 400, NULL);
+    splunk_check_request(ctx, port, FLB_HTTP_POST, uri, "Splunk " SPLUNK_TEST_TOKEN, "gzip",
+                         gz_data, gz_size, 200, "\"code\":0");
+
+    flb_time_msleep(1500);
+
+    num = get_output_num();
+    if (!TEST_CHECK(num > 0)) {
+        TEST_MSG("no outputs");
+    }
+
+    flb_free(gz_data);
+    flb_upstream_conn_release(ctx->httpc->u_conn);
+    test_ctx_destroy(ctx);
+}
+
+/* Method, endpoint and raw Content-Type are checked from the headers as well */
+void flb_test_splunk_collector_headers_before_decoding()
+{
+    struct flb_lib_out_cb cb_data;
+    struct test_ctx *ctx;
+    int port = 8822;
+    int num;
+    char *auth = "Splunk " SPLUNK_TEST_TOKEN;
+    char *invalid = "this body is not encoded";
+
+    cb_data.cb = cb_check_result_json;
+    cb_data.data = "\"event\":";
+
+    ctx = splunk_token_ctx_create(&cb_data, port);
+
+    splunk_check_request(ctx, port, FLB_HTTP_PUT, "/services/collector", auth, "gzip",
+                         invalid, strlen(invalid), 400, "error: invalid HTTP method");
+    splunk_check_request(ctx, port, FLB_HTTP_POST, "/services/unknown", auth, "gzip",
+                         invalid, strlen(invalid), 400, "error: invalid HTTP endpoint");
+    splunk_check_request(ctx, port, FLB_HTTP_POST, "/services/unknown", auth, "zstd",
+                         invalid, strlen(invalid), 400, "error: invalid HTTP endpoint");
+
+    /* Credentials are still checked first */
+    splunk_check_request(ctx, port, FLB_HTTP_PUT, "/services/collector", NULL, "gzip",
+                         invalid, strlen(invalid), 401, "\"code\":2");
+    splunk_check_request(ctx, port, FLB_HTTP_POST, "/services/unknown", "Splunk other-token",
+                         "gzip", invalid, strlen(invalid), 403, "\"code\":4");
+
+    flb_time_msleep(1500);
+
+    num = get_output_num();
+    if (!TEST_CHECK(num == 0)) {
+        TEST_MSG("rejected requests were ingested: %d", num);
+    }
+
+    flb_upstream_conn_release(ctx->httpc->u_conn);
+    test_ctx_destroy(ctx);
+}
+
+/* Callback to verify that no record of a rejected request is delivered */
+static int cb_check_parser_limits(void *record, size_t size, void *data)
+{
+    char *result;
+    int num = get_output_num();
+
+    set_output_num(num + 1);
+
+    result = (char *) record;
+
+    if (!TEST_CHECK(strstr(result, "rejected") == NULL)) {
+        TEST_MSG("unexpected record in result '%s'", result);
+    }
+
+    flb_free(record);
+    return 0;
+}
+
+static void splunk_post_expect(struct test_ctx *ctx, int port, const char *uri,
+                               const char *content_type, const char *body,
+                               int expected_status, const char *expected_payload)
+{
+    int ret;
+    size_t b_sent;
+    struct flb_connection *u_conn;
+    struct flb_http_client *c;
+
+    u_conn = flb_upstream_conn_get(ctx->httpc->u);
+    if (!TEST_CHECK(u_conn != NULL)) {
+        TEST_MSG("could not connect to the input");
+        return;
+    }
+    u_conn->upstream = ctx->httpc->u;
+
+    c = flb_http_client(u_conn, FLB_HTTP_POST, uri, body, strlen(body),
+                        "127.0.0.1", port, NULL, 0);
+    if (!TEST_CHECK(c != NULL)) {
+        TEST_MSG("splunk_client failed");
+        flb_upstream_conn_release(u_conn);
+        return;
+    }
+
+    if (content_type != NULL) {
+        ret = flb_http_add_header(c, FLB_HTTP_HEADER_CONTENT_TYPE,
+                                  strlen(FLB_HTTP_HEADER_CONTENT_TYPE),
+                                  content_type, strlen(content_type));
+        TEST_CHECK(ret == 0);
+    }
+
+    ret = flb_http_do(c, &b_sent);
+    if (!TEST_CHECK(ret == 0)) {
+        TEST_MSG("ret error. ret=%d uri=%s\n", ret, uri);
+    }
+    else if (!TEST_CHECK(c->resp.status == expected_status)) {
+        TEST_MSG("http response code error. uri=%s body=%s expect: %d, got: %d\n",
+                 uri, body, expected_status, c->resp.status);
+    }
+    else if (expected_payload != NULL) {
+        if (!TEST_CHECK(c->resp.payload != NULL &&
+                        strstr(c->resp.payload, expected_payload) != NULL)) {
+            TEST_MSG("http response payload error. uri=%s expect: %s\n",
+                     uri, expected_payload);
+        }
+    }
+
+    flb_http_client_destroy(c);
+    flb_upstream_conn_release(u_conn);
+}
+
+void flb_test_splunk_parser_limits()
+{
+    struct flb_lib_out_cb cb_data;
+    struct test_ctx *ctx;
+    int ret;
+    int num;
+    int port = 8823;
+    char sport[16];
+    char *limit_message = "Request exceeds parser limits";
+    /* two records, three tokens each */
+    char *at_record_limit = "{\"event\": \"accepted 1\"}{\"event\": \"accepted 2\"}";
+    char *over_record_limit = "{\"event\": \"rejected 1\"}{\"event\": \"rejected 2\"}"
+                              "{\"event\": \"rejected 3\"}";
+    char *array_over_record_limit = "[{\"event\": \"rejected 4\"},{\"event\": \"rejected 5\"},"
+                                    "{\"event\": \"rejected 6\"}]";
+    /* one record, an object with five keys: eleven tokens */
+    char *at_token_limit = "{\"event\": \"accepted 3\", \"a\": 1, \"b\": 2, \"c\": 3, \"d\": 4}";
+    /* one record, an object with six keys: thirteen tokens */
+    char *over_token_limit = "{\"event\": \"rejected 7\", \"a\": 1, \"b\": 2, \"c\": 3,"
+                             " \"d\": 4, \"e\": 5}";
+    char *nested_over_token_limit = "{\"event\": \"rejected 8\", \"a\": [[[[[[[[[[1]]]]]]]]]]}";
+
+    snprintf(sport, 16, "%d", port);
+
+    clear_output_num();
+
+    cb_data.cb = cb_check_parser_limits;
+    cb_data.data = NULL;
+
+    ctx = test_ctx_create(&cb_data);
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("test_ctx_create failed");
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                        "port", sport,
+                        "parser.max_json_tokens", "11",
+                        "parser.max_records", "2",
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "match", "*",
+                         "format", "json",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    /* Start the engine */
+    ret = flb_start(ctx->flb);
+    if (!TEST_CHECK(ret == 0)) {
+        TEST_MSG("flb_start failed");
+        flb_destroy(ctx->flb);
+        flb_free(ctx);
+        return;
+    }
+
+    ctx->httpc = splunk_client_ctx_create(port);
+    if (!TEST_CHECK(ctx->httpc != NULL)) {
+        test_ctx_destroy(ctx);
+        return;
+    }
+    flb_upstream_conn_release(ctx->httpc->u_conn);
+
+    /* requests at the limits are accepted */
+    splunk_post_expect(ctx, port, "/services/collector", JSON_CONTENT_TYPE,
+                       at_record_limit, 200, NULL);
+    splunk_post_expect(ctx, port, "/services/collector/event", JSON_CONTENT_TYPE,
+                       at_token_limit, 200, NULL);
+
+    /* record limit: concatenated objects and top level array elements */
+    splunk_post_expect(ctx, port, "/services/collector", JSON_CONTENT_TYPE,
+                       over_record_limit, 413, limit_message);
+    splunk_post_expect(ctx, port, "/services/collector/event", JSON_CONTENT_TYPE,
+                       array_over_record_limit, 413, limit_message);
+    splunk_post_expect(ctx, port, "/services/collector/event/1.0", JSON_CONTENT_TYPE,
+                       over_record_limit, 413, limit_message);
+
+    /* a JSON payload sent without a content type takes the same path */
+    splunk_post_expect(ctx, port, "/services/collector", NULL,
+                       over_record_limit, 413, limit_message);
+
+    /* token limit */
+    splunk_post_expect(ctx, port, "/services/collector", JSON_CONTENT_TYPE,
+                       over_token_limit, 413, limit_message);
+    splunk_post_expect(ctx, port, "/services/collector/event", JSON_CONTENT_TYPE,
+                       nested_over_token_limit, 413, limit_message);
+
+    /* the raw endpoint does not parse JSON, the payload is one record */
+    splunk_post_expect(ctx, port, "/services/collector/raw", "text/plain",
+                       "accepted raw 1\naccepted raw 2\naccepted raw 3", 200, NULL);
+
+    /* the input keeps accepting valid requests */
+    splunk_post_expect(ctx, port, "/services/collector", JSON_CONTENT_TYPE,
+                       at_record_limit, 200, NULL);
+
+    /* waiting to flush */
+    flb_time_msleep(1500);
+
+    num = get_output_num();
+    if (!TEST_CHECK(num > 0))  {
+        TEST_MSG("no outputs");
+    }
+
+    test_ctx_destroy(ctx);
+}
+
+void flb_test_splunk_parser_limits_default()
+{
+    struct flb_lib_out_cb cb_data;
+    struct test_ctx *ctx;
+    int i;
+    int ret;
+    int num;
+    int port = 8824;
+    char sport[16];
+    flb_sds_t body;
+
+    snprintf(sport, 16, "%d", port);
+
+    clear_output_num();
+
+    cb_data.cb = cb_check_result_json;
+    cb_data.data = "\"event\":";
+
+    ctx = test_ctx_create(&cb_data);
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("test_ctx_create failed");
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                        "port", sport,
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "match", "*",
+                         "format", "json",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    /* Start the engine */
+    ret = flb_start(ctx->flb);
+    if (!TEST_CHECK(ret == 0)) {
+        TEST_MSG("flb_start failed");
+        flb_destroy(ctx->flb);
+        flb_free(ctx);
+        return;
+    }
+
+    ctx->httpc = splunk_client_ctx_create(port);
+    if (!TEST_CHECK(ctx->httpc != NULL)) {
+        test_ctx_destroy(ctx);
+        return;
+    }
+    flb_upstream_conn_release(ctx->httpc->u_conn);
+
+    /* a regular batch is far below the default limits */
+    body = flb_sds_create_size(8192);
+    TEST_CHECK(body != NULL);
+    for (i = 0; i < 100; i++) {
+        flb_sds_cat_safe(&body, "{\"event\": \"Pony has left the barn\", \"n\": 1}", 43);
+    }
+
+    splunk_post_expect(ctx, port, "/services/collector", JSON_CONTENT_TYPE,
+                       body, 200, NULL);
+    flb_sds_destroy(body);
+
+    /* waiting to flush */
+    flb_time_msleep(1500);
+
+    num = get_output_num();
+    if (!TEST_CHECK(num > 0))  {
+        TEST_MSG("no outputs");
+    }
+
+    test_ctx_destroy(ctx);
+}
+
+void flb_test_splunk_parser_limits_invalid()
+{
+    struct flb_lib_out_cb cb_data;
+    struct test_ctx *ctx;
+    int ret;
+
+    cb_data.cb = cb_check_result_json;
+    cb_data.data = "\"event\":";
+
+    ctx = test_ctx_create(&cb_data);
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("test_ctx_create failed");
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                        "port", "8823",
+                        "parser.max_records", "0",
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "match", "*",
+                         "format", "json",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    /* The engine does not start with an invalid limit */
+    ret = flb_start(ctx->flb);
+    TEST_CHECK(ret != 0);
+
+    flb_destroy(ctx->flb);
+    flb_free(ctx);
+}
+
+/* Repeat a payload until the buffer holds at least 'size' bytes */
+static char *splunk_repeat_payload(const char *unit, size_t unit_len, size_t size, size_t *out_len)
+{
+    char *buf;
+    size_t count;
+    size_t i;
+
+    count = (size / unit_len) + 1;
+    buf = flb_malloc(count * unit_len);
+    if (!TEST_CHECK(buf != NULL)) {
+        exit(EXIT_FAILURE);
+    }
+
+    for (i = 0; i < count; i++) {
+        memcpy(buf + (i * unit_len), unit, unit_len);
+    }
+    *out_len = count * unit_len;
+
+    return buf;
+}
+
+/*
+ * When http_server.max_decoded_body_size is not set, a decoded body is limited
+ * to four times http_server.buffer_max_size. An explicit value replaces it.
+ */
+static void flb_test_splunk_decoded_body_limit(int port, char *limit, int expected_status)
+{
+    struct flb_lib_out_cb cb_data;
+    struct test_ctx *ctx;
+    int ret;
+    int num;
+    char sport[16];
+    char *uri = "/services/collector";
+    char *unit = "{\"event\": \"Pony 1 has left the barn\"}";
+    char *large;
+    size_t large_size;
+    void *gz_large;
+    size_t gz_large_size;
+    void *zstd_large;
+    size_t zstd_large_size;
+    void *gz_small;
+    size_t gz_small_size;
+
+    snprintf(sport, 16, "%d", port);
+
+    clear_output_num();
+
+    cb_data.cb = cb_check_result_json;
+    cb_data.data = "\"event\":";
+
+    ctx = test_ctx_create(&cb_data);
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("test_ctx_create failed");
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                        "port", sport,
+                        "http_server.buffer_chunk_size", "16K",
+                        "http_server.buffer_max_size", "64K",
+                        NULL);
+    TEST_CHECK(ret == 0);
+    if (limit != NULL) {
+        ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                            "http_server.max_decoded_body_size", limit,
+                            NULL);
+        TEST_CHECK(ret == 0);
+    }
+
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "match", "*",
+                         "format", "json",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(ctx->flb);
+    TEST_CHECK(ret == 0);
+
+    ctx->httpc = splunk_client_ctx_create(port);
+    TEST_CHECK(ctx->httpc != NULL);
+
+    /* 300000 decoded bytes: above 4 * 64K, a few hundred bytes once encoded */
+    large = splunk_repeat_payload(unit, strlen(unit), 300000, &large_size);
+    ret = flb_gzip_compress(large, large_size, &gz_large, &gz_large_size);
+    TEST_CHECK(ret != -1);
+    ret = flb_zstd_compress(large, large_size, &zstd_large, &zstd_large_size);
+    TEST_CHECK(ret != -1);
+    ret = flb_gzip_compress((void *) unit, strlen(unit), &gz_small, &gz_small_size);
+    TEST_CHECK(ret != -1);
+    TEST_CHECK(gz_large_size < 64000 && zstd_large_size < 64000);
+
+    splunk_check_request(ctx, port, FLB_HTTP_POST, uri, NULL, "gzip",
+                         gz_large, gz_large_size, expected_status, NULL);
+    splunk_check_request(ctx, port, FLB_HTTP_POST, uri, NULL, "zstd",
+                         zstd_large, zstd_large_size, expected_status, NULL);
+
+    flb_time_msleep(1500);
+
+    num = get_output_num();
+    if (expected_status == 413) {
+        if (!TEST_CHECK(num == 0)) {
+            TEST_MSG("rejected requests were ingested: %d", num);
+        }
+    }
+    else if (!TEST_CHECK(num > 0)) {
+        TEST_MSG("no outputs");
+    }
+
+    /* A body within the limit is accepted */
+    clear_output_num();
+    splunk_check_request(ctx, port, FLB_HTTP_POST, uri, NULL, "gzip",
+                         gz_small, gz_small_size, 200, "\"code\":0");
+
+    flb_time_msleep(1500);
+
+    num = get_output_num();
+    if (!TEST_CHECK(num > 0)) {
+        TEST_MSG("no outputs");
+    }
+
+    flb_free(large);
+    flb_free(gz_large);
+    flb_free(zstd_large);
+    flb_free(gz_small);
+    flb_upstream_conn_release(ctx->httpc->u_conn);
+    test_ctx_destroy(ctx);
+}
+
+void flb_test_splunk_decoded_body_limit_default()
+{
+    flb_test_splunk_decoded_body_limit(8823, NULL, 413);
+}
+
+void flb_test_splunk_decoded_body_limit_explicit()
+{
+    flb_test_splunk_decoded_body_limit(8824, "1M", 200);
+}
+
 TEST_LIST = {
     {"health", flb_test_splunk_health},
     {"collector", flb_test_splunk_collector},
@@ -1024,5 +1648,12 @@ TEST_LIST = {
     {"collector_event_with_auth_key", flb_test_splunk_collector_event_hec_token_key},
     {"collector_raw_with_auth_key", flb_test_splunk_collector_raw_hec_token_key},
     {"collector_xff_extract", flb_test_splunk_xff_extract},
+    {"collector_token_before_decoding", flb_test_splunk_collector_token_before_decoding},
+    {"collector_headers_before_decoding", flb_test_splunk_collector_headers_before_decoding},
+    {"parser_limits", flb_test_splunk_parser_limits},
+    {"parser_limits_default", flb_test_splunk_parser_limits_default},
+    {"parser_limits_invalid", flb_test_splunk_parser_limits_invalid},
+    {"decoded_body_limit_default", flb_test_splunk_decoded_body_limit_default},
+    {"decoded_body_limit_explicit", flb_test_splunk_decoded_body_limit_explicit},
     {NULL, NULL}
 };

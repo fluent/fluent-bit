@@ -1081,10 +1081,287 @@ void flb_test_format_none_large_record()
     flb_free(buf);
 }
 
+#define STREAM_DURATION_MS    4000
+#define STREAM_MIN_FLUSHES    2
+#define STREAM_BLOCK_RECORDS  1024
+
+static int cb_count_flush(void *record, size_t size, void *data)
+{
+    (void) size;
+    (void) data;
+
+    set_output_num(get_output_num() + 1);
+    flb_free(record);
+
+    return 0;
+}
+
+/* Write the same block back-to-back on a connection for the given time */
+static int stream_blocks(flb_sockfd_t fd, const char *block, size_t size,
+                         int milliseconds)
+{
+    size_t off;
+    ssize_t bytes;
+    uint64_t end;
+    struct flb_time tm;
+
+    flb_time_get(&tm);
+    end = flb_time_to_nanosec(&tm) + ((uint64_t) milliseconds * 1000000);
+
+    do {
+        off = 0;
+        while (off < size) {
+            bytes = send(fd, block + off, size - off, 0);
+            if (bytes <= 0) {
+                return -1;
+            }
+            off += bytes;
+        }
+        flb_time_get(&tm);
+    } while (flb_time_to_nanosec(&tm) < end);
+
+    return 0;
+}
+
+/*
+ * A client that keeps writing on one connection must not hold the event loop:
+ * the records of another input have to be collected and flushed while the
+ * stream is active.
+ */
+void flb_test_tcp_sustained_stream()
+{
+    struct flb_lib_out_cb cb_data;
+    struct test_ctx *ctx;
+    flb_sockfd_t fd;
+    int ret;
+    int in_ffd;
+    int out_ffd;
+    int before;
+    int flushes;
+    size_t size;
+    size_t record_size;
+    char *block;
+    char *record = "sustained stream record: 0123456789 0123456789 0123456789\n";
+
+    clear_output_num();
+
+    cb_data.cb = cb_count_flush;
+    cb_data.data = NULL;
+
+    ctx = test_ctx_create(&cb_data);
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("test_ctx_create failed");
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                        "tag", "stream",
+                        "format", "none",
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    /* only the records of the second input reach the test callback */
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "match", "dummy",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    in_ffd = flb_input(ctx->flb, (char *) "dummy", NULL);
+    TEST_CHECK(in_ffd >= 0);
+    ret = flb_input_set(ctx->flb, in_ffd,
+                        "tag", "dummy",
+                        "rate", "20",
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    out_ffd = flb_output(ctx->flb, (char *) "null", NULL);
+    TEST_CHECK(out_ffd >= 0);
+    ret = flb_output_set(ctx->flb, out_ffd,
+                         "match", "stream",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    /* Start the engine */
+    ret = flb_start(ctx->flb);
+    TEST_CHECK(ret == 0);
+
+    record_size = strlen(record);
+
+    /* a block of complete records, so every write ends on a record boundary */
+    size = record_size * STREAM_BLOCK_RECORDS;
+    block = flb_malloc(size);
+    if (!TEST_CHECK(block != NULL)) {
+        test_ctx_destroy(ctx);
+        exit(EXIT_FAILURE);
+    }
+    for (ret = 0; ret < STREAM_BLOCK_RECORDS; ret++) {
+        memcpy(block + (ret * record_size), record, record_size);
+    }
+
+    /* use default host/port */
+    fd = connect_tcp(NULL, -1);
+    if (!TEST_CHECK(fd >= 0)) {
+        flb_free(block);
+        test_ctx_destroy(ctx);
+        exit(EXIT_FAILURE);
+    }
+
+    before = get_output_num();
+    ret = stream_blocks(fd, block, size, STREAM_DURATION_MS);
+    flushes = get_output_num() - before;
+
+    if (!TEST_CHECK(ret == 0)) {
+        TEST_MSG("failed to send, errno=%d", errno);
+    }
+
+    if (!TEST_CHECK(flushes >= STREAM_MIN_FLUSHES)) {
+        TEST_MSG("only %d flushes observed while the stream was active",
+                 flushes);
+    }
+
+    flb_free(block);
+    flb_socket_close(fd);
+    test_ctx_destroy(ctx);
+}
+
+#define TLS_SMALL_CHUNK_RECORDS  200
+
+/*
+ * The client writes many records in one TLS record and keeps the connection
+ * open. The input reads them in small pieces, so most of the data is served
+ * from the TLS session and not from the socket: all the records have to be
+ * ingested without waiting for another write of the client.
+ */
+void flb_test_tcp_with_tls_small_chunk()
+{
+    struct flb_connection *client_connection;
+    struct flb_upstream   *upstream;
+    struct flb_lib_out_cb  cb_data;
+    size_t                 sent;
+    struct test_ctx       *ctx;
+    int                    ret;
+    int                    num;
+    int                    i;
+    int                    retries;
+    size_t                 size;
+    size_t                 line_size;
+    char                  *buf;
+    struct flb_tls        *tls;
+    char *line = "tls record 0123456789 0123456789 0123456789 0123456789 0123456789\n";
+
+    clear_output_num();
+
+    cb_data.cb = cb_count_msgpack;
+    cb_data.data = &cb_data;
+
+    ctx = test_ctx_create(&cb_data);
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("test_ctx_create failed");
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                        "format",       "none",
+                        "chunk_size",   "1",
+                        "tls",          "on",
+                        "tls.verify",   "no",
+                        "tls.vhost",    TLS_CERTIFICATE_HOSTNAME,
+                        "tls.crt_file", TLS_CERTIFICATE_FILENAME,
+                        "tls.key_file", TLS_PRIVATE_KEY_FILENAME,
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "match", "*",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    /* Start the engine */
+    ret = flb_start(ctx->flb);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_tls_init();
+    TEST_CHECK(ret == 0);
+
+    tls = flb_tls_create(FLB_TLS_CLIENT_MODE,
+                         FLB_FALSE,
+                         FLB_TRUE,
+                         TLS_CERTIFICATE_HOSTNAME,
+                         NULL,
+                         NULL,
+                         NULL,
+                         NULL,
+                         NULL);
+
+    TEST_CHECK(tls != NULL);
+
+    upstream = flb_upstream_create(ctx->flb->config,
+                                   DEFAULT_HOST,
+                                   DEFAULT_PORT,
+                                   FLB_IO_TCP | FLB_IO_TLS,
+                                   tls);
+
+    TEST_CHECK(upstream != NULL);
+
+    flb_stream_disable_async_mode(&upstream->base);
+
+    upstream->base.net.io_timeout = DEFAULT_IO_TIMEOUT;
+
+    /* the payload fits in a single TLS record (16 KB) */
+    line_size = strlen(line);
+    size = line_size * TLS_SMALL_CHUNK_RECORDS;
+    buf = flb_malloc(size);
+    if (!TEST_CHECK(buf != NULL)) {
+        exit(EXIT_FAILURE);
+    }
+    for (i = 0; i < TLS_SMALL_CHUNK_RECORDS; i++) {
+        memcpy(buf + (i * line_size), line, line_size);
+    }
+
+    client_connection = flb_upstream_conn_get(upstream);
+
+    TEST_CHECK(client_connection != NULL);
+
+    if (client_connection != NULL) {
+        ret = flb_io_net_write(client_connection,
+                               (void *) buf,
+                               size,
+                               &sent);
+
+        TEST_CHECK(ret > 0);
+        TEST_CHECK(sent == size);
+
+        /* the connection stays open while waiting for the records */
+        for (retries = 0; retries < 50; retries++) {
+            if (get_output_num() >= TLS_SMALL_CHUNK_RECORDS) {
+                break;
+            }
+            flb_time_msleep(100);
+        }
+    }
+
+    num = get_output_num();
+
+    if (!TEST_CHECK(num == TLS_SMALL_CHUNK_RECORDS))  {
+        TEST_MSG("got %d records, expected %d", num, TLS_SMALL_CHUNK_RECORDS);
+    }
+
+    flb_free(buf);
+
+    sleep(1);
+
+    flb_stop(ctx->flb);
+    flb_upstream_destroy(upstream);
+    flb_tls_destroy(tls);
+    flb_destroy(ctx->flb);
+    flb_free(ctx);
+}
+
 TEST_LIST = {
     {"tcp", flb_test_tcp},
     {"tcp_with_source_address", flb_test_tcp_with_source_address},
     {"tcp_with_tls", flb_test_tcp_with_tls},
+    {"tcp_with_tls_small_chunk", flb_test_tcp_with_tls_small_chunk},
     {"tcp_with_tls_crl_valid_client", flb_test_tcp_tls_crl_valid_client},
     {"tcp_with_tls_crl_revoked_client", flb_test_tcp_tls_crl_revoked_client},
     {"format_none", flb_test_format_none},
@@ -1094,6 +1371,7 @@ TEST_LIST = {
     {"format_none_with_unknown_parser", flb_test_format_none_with_unknown_parser},
 #endif
     {"format_none_large_record", flb_test_format_none_large_record},
+    {"sustained_stream", flb_test_tcp_sustained_stream},
     {"65535_records_issue_5336", flb_test_issue_5336},
     {NULL, NULL}
 };

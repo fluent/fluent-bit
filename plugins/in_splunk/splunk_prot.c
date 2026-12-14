@@ -448,11 +448,15 @@ static ssize_t parse_hec_payload_json(struct flb_splunk *ctx,
     struct flb_pack_state pack_state;
 
     /* Initialize packer */
-    flb_pack_state_init(&pack_state);
+    ret = flb_pack_state_init(&pack_state);
+    if (ret != 0) {
+        return -1;
+    }
 
     /* Pack JSON as msgpack */
-    ret = flb_pack_json_state(payload, size,
-                              &pack, &out_size, &pack_state);
+    ret = flb_pack_json_state_limit(payload, size, &pack, &out_size, &pack_state,
+                                    ctx->ins->parser_limits.max_json_tokens,
+                                    ctx->ins->parser_limits.max_records);
     flb_pack_state_reset(&pack_state);
 
     /* Handle exceptions */
@@ -464,7 +468,11 @@ static ssize_t parse_hec_payload_json(struct flb_splunk *ctx,
         flb_plg_warn(ctx->ins, "invalid JSON message, skipping");
         return -1;
     }
-    else if (ret == -1) {
+    else if (ret == FLB_ERR_PARSE_LIMIT) {
+        flb_plg_warn(ctx->ins, "JSON payload exceeds the parser limits, skipping");
+        return ret;
+    }
+    else if (ret != 0) {
         return -1;
     }
 
@@ -585,6 +593,9 @@ static int send_json_message_response_ng(struct flb_http_response *response,
     else if (http_status == 403) {
         flb_http_response_set_message(response, "Forbidden");
     }
+    else if (http_status == 413) {
+        flb_http_response_set_message(response, "Payload Too Large");
+    }
 
     flb_http_response_set_header(response,
                                 "content-type", 0,
@@ -703,12 +714,7 @@ static int process_hec_raw_payload_ng(struct flb_http_request *request,
     size_t size = 0;
     char *auth_header;
 
-    if (request->content_type == NULL) {
-        send_response_ng(response, 400, "error: header 'Content-Type' is not set\n");
-
-        return -1;
-    }
-    else if (strcasecmp(request->content_type, "text/plain") != 0) {
+    if (strcasecmp(request->content_type, "text/plain") != 0) {
         /* Not necessary to specify content-type for Splunk HEC. */
         flb_plg_debug(ctx->ins, "Mark as unknown type for ingested payloads");
     }
@@ -733,23 +739,15 @@ static int process_hec_raw_payload_ng(struct flb_http_request *request,
                                     remote_addr, remote_addr_len);
 }
 
-int splunk_prot_handle_ng(struct flb_http_request *request,
-                          struct flb_http_response *response)
+int splunk_prot_authorize_ng(struct flb_http_request *request,
+                             struct flb_http_response *response)
 {
     struct flb_splunk *context;
-    struct flb_log_event_encoder encoder;
-    int                ret = -1;
-    flb_sds_t          tag;
-    struct flb_http_server_session *parent_session;
-    char *hval = NULL;
-    size_t hlen = 0;
-    const char *peer;
-    const char *remote_addr = NULL;
-    size_t remote_addr_len = 0;
+    int ret;
 
-    context = (struct flb_splunk *) response->stream->user_data;
+    context = response->stream->user_data;
 
-    if (request->path[0] != '/') {
+    if (request->path == NULL || request->path[0] != '/') {
         send_response_ng(response, 400, "error: invalid request\n");
         return -1;
     }
@@ -770,11 +768,10 @@ int splunk_prot_handle_ng(struct flb_http_request *request,
             send_response_ng(response, 400, "error: invalid HTTP endpoint\n");
         }
 
-        return 0;
+        /* The GET response is complete. Skip inflation and payload handling. */
+        return -1;
     }
 
-    /* Under services/collector endpoints are required for
-     * authentication if provided splunk_token */
     ret = validate_auth_header_ng(context, request);
 
     if (ret < 0) {
@@ -796,6 +793,49 @@ int splunk_prot_handle_ng(struct flb_http_request *request,
 
         return -1;
     }
+
+    /*
+     * The remaining checks only need the request line and headers. Answer
+     * here so a request the handler would reject is not decoded first.
+     */
+    if (request->method != HTTP_METHOD_POST) {
+        send_response_ng(response, 400, "error: invalid HTTP method\n");
+        return -1;
+    }
+
+    if (strcasecmp(request->path, "/services/collector/raw/1.0") == 0 ||
+        strcasecmp(request->path, "/services/collector/raw") == 0) {
+        if (request->content_type == NULL) {
+            send_response_ng(response, 400, "error: header 'Content-Type' is not set\n");
+            return -1;
+        }
+    }
+    else if (strcasecmp(request->path, "/services/collector/event/1.0") != 0 &&
+             strcasecmp(request->path, "/services/collector/event") != 0 &&
+             strcasecmp(request->path, "/services/collector") != 0) {
+        send_response_ng(response, 400, "error: invalid HTTP endpoint\n");
+        return -1;
+    }
+
+    return 0;
+}
+
+int splunk_prot_handle_ng(struct flb_http_request *request,
+                          struct flb_http_response *response)
+{
+    struct flb_splunk *context;
+    struct flb_log_event_encoder encoder;
+    int                ret = -1;
+    int                raw_endpoint;
+    flb_sds_t          tag;
+    struct flb_http_server_session *parent_session;
+    char *hval = NULL;
+    size_t hlen = 0;
+    const char *peer;
+    const char *remote_addr = NULL;
+    size_t remote_addr_len = 0;
+
+    context = (struct flb_splunk *) response->stream->user_data;
 
     parent_session = (struct flb_http_server_session *) request->stream->parent;
     if (parent_session != NULL) {
@@ -823,6 +863,13 @@ int splunk_prot_handle_ng(struct flb_http_request *request,
         return -1;
     }
 
+    raw_endpoint = strcasecmp(request->path, "/services/collector/raw/1.0") == 0 ||
+                   strcasecmp(request->path, "/services/collector/raw") == 0;
+    if (raw_endpoint && request->content_type == NULL) {
+        send_response_ng(response, 400, "error: header 'Content-Type' is not set\n");
+        return -1;
+    }
+
     tag = flb_sds_create(context->ins->tag);
 
     if (tag == NULL) {
@@ -836,8 +883,7 @@ int splunk_prot_handle_ng(struct flb_http_request *request,
         return -1;
     }
 
-    if (strcasecmp(request->path, "/services/collector/raw/1.0") == 0 ||
-        strcasecmp(request->path, "/services/collector/raw") == 0) {
+    if (raw_endpoint) {
         ret = process_hec_raw_payload_ng(request, response, tag, context, &encoder,
                                          remote_addr, remote_addr_len);
         if (ret == -2) {
@@ -874,6 +920,12 @@ int splunk_prot_handle_ng(struct flb_http_request *request,
         if (ret == FLB_INPUT_INGRESS_BUSY) {
             send_json_message_response_ng(response, 503,
                                           "{\"text\":\"Server overloaded\",\"code\":9}");
+            ret = -1;
+        }
+        else if (ret == FLB_ERR_PARSE_LIMIT) {
+            send_json_message_response_ng(response, 413,
+                                          "{\"text\":\"Request exceeds parser limits\","
+                                          "\"code\":6}");
             ret = -1;
         }
         else if (ret != 0) {

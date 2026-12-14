@@ -34,6 +34,15 @@ struct flb_connection;
 #define FLB_DOWNSTREAM_CONN_RELEASED  0
 #define FLB_DOWNSTREAM_CONN_DEFERRED  1
 
+/*
+ * Event callback invocations granted to a connection event coroutine every
+ * time it is resumed, before it has to give the event loop a turn. A callback
+ * that reports more than FLB_DOWNSTREAM_EVENT_BUDGET_SIZE consumed bytes is
+ * accounted as one invocation per FLB_DOWNSTREAM_EVENT_BUDGET_SIZE bytes.
+ */
+#define FLB_DOWNSTREAM_EVENT_BUDGET       8
+#define FLB_DOWNSTREAM_EVENT_BUDGET_SIZE  32768
+
 /* Downstream handler */
 struct flb_downstream {
     struct flb_stream      base;

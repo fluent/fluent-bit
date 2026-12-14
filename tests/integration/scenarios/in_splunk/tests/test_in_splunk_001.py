@@ -1,5 +1,7 @@
+import gzip
 import json
 import os
+import socket
 import time
 
 import pytest
@@ -187,6 +189,22 @@ def test_in_splunk_rejects_invalid_requests(method, endpoint):
     assert result["status_code"] >= 400
 
 
+def test_in_splunk_raw_sends_one_response_for_missing_content_type():
+    service = Service("splunk_http1_keepalive.yaml")
+    try:
+        service.start()
+        with socket.create_connection(("127.0.0.1", service.flb_listener_port), timeout=5) as connection:
+            connection.sendall(b"POST /services/collector/raw HTTP/1.0\r\nHost: localhost\r\n"
+                               b"Content-Length: 9\r\n\r\nraw event")
+            with connection.makefile("rb") as response:
+                headers, body = response.read().split(b"\r\n\r\n", 1)
+    finally:
+        service.stop()
+
+    assert headers.startswith(b"HTTP/1.1 400 ")
+    assert body == b"error: header 'Content-Type' is not set\n"
+
+
 def test_in_splunk_accepts_missing_authorization_header_by_default():
     service = Service("splunk_http1_keepalive.yaml")
     service.start()
@@ -260,6 +278,123 @@ def test_in_splunk_hec_auth_status_codes(case):
 
     assert result["status_code"] == case["status_code"]
     assert result["body"] == case["body"]
+
+
+def test_in_splunk_auth_before_inflation():
+    service = Service("splunk_http1_token_auth.yaml")
+    service.start()
+    base_url = f"http://127.0.0.1:{service.flb_listener_port}"
+    headers = {"Content-Encoding": "gzip", "Content-Type": "application/json"}
+    try:
+        response = requests.get(f"{base_url}/services/collector/health", headers=headers,
+                                data=b"invalid gzip", timeout=5)
+        assert response.status_code == 200
+        assert response.json()["code"] == 200
+
+        endpoint = base_url + SPLUNK_HEC_ENDPOINT
+        headers["Authorization"] = "Splunk invalid"
+        response = requests.post(endpoint, headers=headers, data=b"invalid gzip", timeout=5)
+        assert response.status_code == 403
+        assert response.json()["code"] == 4
+
+        headers["Authorization"] = f"Splunk {SPLUNK_HEC_TOKEN}"
+        response = requests.post(endpoint, headers=headers, data=b"invalid gzip", timeout=5)
+        assert response.status_code == 400
+
+        response = requests.post(endpoint, headers=headers, data=gzip.compress(b'{"event":"x"}'),
+                                 timeout=5)
+        assert response.status_code == 200
+        assert response.json()["code"] == 0
+    finally:
+        service.stop()
+
+
+ENCODED_BODY_HTTP_MODES = ["http1.1", "http2-prior-knowledge"]
+ENCODED_BODY_ENCODINGS = ["gzip", "zstd", "snappy"]
+UNDECODABLE_BODY = b"this body is not encoded"
+
+
+def _read_log(service):
+    with open(service.flb.log_file, "r", encoding="utf-8", errors="replace") as log_file:
+        return log_file.read()
+
+
+@pytest.mark.parametrize("http_mode", ENCODED_BODY_HTTP_MODES)
+def test_in_splunk_token_checked_before_decoding_any_encoding(http_mode):
+    service = Service("splunk_on_http2_token_auth.yaml")
+    service.start()
+    url = f"http://127.0.0.1:{service.flb_listener_port}{SPLUNK_HEC_ENDPOINT}"
+    expected_version = "2" if http_mode == "http2-prior-knowledge" else "1.1"
+    rejected = gzip.compress(json.dumps({"event": "event-from-rejected-request"}).encode())
+    accepted = gzip.compress(json.dumps({"event": "event-from-accepted-request"}).encode())
+    auth_cases = [
+        (None, 401, 2),
+        ("Basic dXNlcjpwYXNz", 401, 3),
+        ("Splunk invalid", 403, 4),
+    ]
+    try:
+        for encoding in ENCODED_BODY_ENCODINGS:
+            for authorization, status_code, hec_code in auth_cases:
+                headers = [f"Content-Encoding: {encoding}", "Content-Type: application/json"]
+                if authorization:
+                    headers.append(f"Authorization: {authorization}")
+                result = run_curl_request(url, UNDECODABLE_BODY, headers=headers, http_mode=http_mode)
+                assert result["http_version"] == expected_version
+                assert result["status_code"] == status_code, (encoding, authorization)
+                assert json.loads(result["body"])["code"] == hec_code
+
+        headers = ["Content-Encoding: gzip", "Content-Type: application/json"]
+        result = run_curl_request(url, rejected, headers=headers, http_mode=http_mode)
+        assert result["status_code"] == 401
+        result = run_curl_request(url, rejected, headers=headers + ["Authorization: Splunk invalid"],
+                                  http_mode=http_mode)
+        assert result["status_code"] == 403
+
+        headers.append(f"Authorization: Splunk {SPLUNK_HEC_TOKEN}")
+        result = run_curl_request(url, accepted, headers=headers, http_mode=http_mode)
+        assert result["status_code"] == 200
+        assert result["body"] == SUCCESS_BODY
+
+        service.wait_for_log_message("event-from-accepted-request")
+        assert "event-from-rejected-request" not in _read_log(service)
+    finally:
+        service.stop()
+
+
+@pytest.mark.parametrize("http_mode", ENCODED_BODY_HTTP_MODES)
+def test_in_splunk_method_and_endpoint_checked_before_decoding(http_mode):
+    service = Service("splunk_on_http2_token_auth.yaml")
+    service.start()
+    base_url = f"http://127.0.0.1:{service.flb_listener_port}"
+    try:
+        for encoding in ENCODED_BODY_ENCODINGS:
+            headers = [
+                f"Content-Encoding: {encoding}",
+                "Content-Type: application/json",
+                f"Authorization: Splunk {SPLUNK_HEC_TOKEN}",
+            ]
+            result = run_curl_request(base_url + SPLUNK_HEC_ENDPOINT, UNDECODABLE_BODY, method="PUT",
+                                      headers=headers, http_mode=http_mode)
+            assert result["status_code"] == 400
+            assert result["body"] == "error: invalid HTTP method\n"
+
+            result = run_curl_request(base_url + "/services/unknown", UNDECODABLE_BODY,
+                                      headers=headers, http_mode=http_mode)
+            assert result["status_code"] == 400
+            assert result["body"] == "error: invalid HTTP endpoint\n"
+
+            headers[1] = "Content-Type:"
+            result = run_curl_request(base_url + "/services/collector/raw", UNDECODABLE_BODY,
+                                      headers=headers, http_mode=http_mode)
+            assert result["status_code"] == 400
+            assert result["body"] == "error: header 'Content-Type' is not set\n"
+
+            # Credentials are still checked first
+            result = run_curl_request(base_url + "/services/unknown", UNDECODABLE_BODY,
+                                      headers=headers[:1], http_mode=http_mode)
+            assert result["status_code"] == 401
+    finally:
+        service.stop()
 
 
 @pytest.mark.parametrize(

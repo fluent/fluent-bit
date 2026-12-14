@@ -621,8 +621,8 @@ st_init_table_with_size(const struct st_hash_type *type, st_index_t size)
         }
 #endif
     }
-    tab->entries = (st_table_entry *) malloc(get_allocated_entries(tab)
-					     * sizeof(st_table_entry));
+    tab->entries = (st_table_entry *) calloc(get_allocated_entries(tab),
+					     sizeof(st_table_entry));
 #ifndef RUBY
     if (tab->entries == NULL) {
         st_free_table(tab);
@@ -780,8 +780,10 @@ count_collision(const struct st_hash_type *type)
 /* Rebuild table TAB.  Rebuilding removes all deleted bins and entries
    and can change size of the table entries and bins arrays.
    Rebuilding is implemented by creation of a new table or by
-   compaction of the existing one.  */
-static void
+   compaction of the existing one.  Return zero on success.  When the
+   new table can not be allocated, leave TAB as it is and return a
+   negative value.  */
+static int
 rebuild_table(st_table *tab)
 {
     st_index_t i, ni, bound;
@@ -808,6 +810,10 @@ rebuild_table(st_table *tab)
     else {
         new_tab = st_init_table_with_size(tab->type,
 					  2 * tab->num_entries - 1);
+#ifndef RUBY
+	if (new_tab == NULL)
+	    return -1;
+#endif
 	new_entries = new_tab->entries;
     }
     ni = 0;
@@ -850,6 +856,7 @@ rebuild_table(st_table *tab)
 #ifdef ST_DEBUG
     st_check(tab);
 #endif
+    return 0;
 }
 
 /* Return the next secondary hash index for table TAB using previous
@@ -1163,20 +1170,26 @@ st_get_key(st_table *tab, st_data_t key, st_data_t *result)
 }
 #endif /* RUBY */
 
-/* Check the table and rebuild it if it is necessary.  */
-static inline void
+/* Check the table and rebuild it if it is necessary.  Return zero on
+   success and a negative value when the rebuild failed.  */
+static inline int
 rebuild_table_if_necessary(st_table *tab)
 {
     st_index_t bound = tab->entries_bound;
 
-    if (bound == get_allocated_entries(tab))
-        rebuild_table(tab);
+    if (bound == get_allocated_entries(tab)) {
+        if (rebuild_table(tab) != 0)
+	    return -1;
+    }
     st_assert(tab->entries_bound < get_allocated_entries(tab));
+    return 0;
 }
 
 /* Insert (KEY, VALUE) into table TAB and return zero.  If there is
    already entry with KEY in the table, return nonzero and and update
-   the value of the found entry.  */
+   the value of the found entry.  Return a negative value, and leave
+   the table as it is, when it has to grow and the memory can not be
+   allocated.  */
 int
 st_insert(st_table *tab, st_data_t key, st_data_t value)
 {
@@ -1189,7 +1202,8 @@ st_insert(st_table *tab, st_data_t key, st_data_t value)
 
     hash_value = do_hash(key, tab);
  retry:
-    rebuild_table_if_necessary(tab);
+    if (rebuild_table_if_necessary(tab) != 0)
+        return -1;
     if (tab->bins == NULL) {
         bin = find_entry(tab, hash_value, key);
 	if (EXPECT(bin == REBUILT_TABLE_ENTRY_IND, 0))
@@ -1349,8 +1363,8 @@ st_copy(st_table *old_tab)
         }
 #endif
     }
-    new_tab->entries = (st_table_entry *) malloc(get_allocated_entries(old_tab)
-						 * sizeof(st_table_entry));
+    new_tab->entries = (st_table_entry *) calloc(get_allocated_entries(old_tab),
+						 sizeof(st_table_entry));
 #ifndef RUBY
     if (new_tab->entries == NULL) {
         st_free_table(new_tab);

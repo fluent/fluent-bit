@@ -24,6 +24,7 @@
 #include <msgpack.h>
 #include "flb_tests_runtime.h"
 #include "../../plugins/processor_content_modifier/cm.h"
+#include "../../plugins/processor_content_modifier/cm_utils.h"
 
 struct processor_test {
     flb_ctx_t *flb;    /* Fluent Bit library context */
@@ -870,6 +871,26 @@ static void flb_logs_action_convert_from_int_to_string()
     processor_test_destroy(ctx);
 }
 
+static void test_referenced_string_to_double(void)
+{
+    struct cfl_variant input = {
+        .type = CFL_VARIANT_STRING,
+        .referenced = CFL_TRUE,
+        .data.as_string = "invalid",
+        .size = 7
+    };
+    struct cfl_variant *output = NULL;
+
+    TEST_CHECK(cm_utils_variant_convert(&input, &output, CFL_VARIANT_DOUBLE) == CFL_FALSE);
+    TEST_CHECK(output == NULL);
+    input.data.as_string = "0.5";
+    input.size = 1;
+    TEST_ASSERT(cm_utils_variant_convert(&input, &output, CFL_VARIANT_DOUBLE) == CFL_TRUE);
+    TEST_ASSERT(output != NULL);
+    TEST_CHECK(output->type == CFL_VARIANT_DOUBLE && output->data.as_double == 0.0);
+    cfl_variant_destroy(output);
+}
+
 static void flb_logs_action_convert_from_string_to_double()
 {
     struct processor_test *ctx;
@@ -1001,6 +1022,146 @@ static void flb_logs_action_convert_from_double_to_string()
     }
 
     p = "[0, {\"k\":\"sample\", \"d_key\":123.456}]";
+    len = strlen(p);
+    bytes = flb_lib_push(ctx->flb, ctx->i_ffd, p, len);
+    TEST_CHECK(bytes == len);
+
+    processor_test_destroy(ctx);
+}
+
+/* the string keeps the shortest digits, not "0.10000000000000001" */
+static void flb_logs_action_convert_from_double_to_string_shortest()
+{
+    struct processor_test *ctx;
+    struct flb_lib_out_cb cb_data;
+    int ret;
+    char *p;
+    int bytes;
+    size_t len;
+    struct expect_str expect[] = {
+      {"\"d_key\":\"0.1\"", FLB_TRUE},
+      {"\"k\":\"sample\"", FLB_TRUE},
+      {NULL, FLB_TRUE}
+    };
+
+    struct cfl_variant action = {
+        .type = CFL_VARIANT_STRING,
+        .data.as_string = "convert",
+    };
+    struct cfl_variant context = {
+        .type = CFL_VARIANT_STRING,
+        .data.as_string = "message",
+    };
+    struct cfl_variant key = {
+        .type = CFL_VARIANT_STRING,
+        .data.as_string = "d_key",
+    };
+    struct cfl_variant converted_type = {
+        .type = CFL_VARIANT_STRING,
+        .data.as_string = "string",
+    };
+
+    /* Prepare output callback with expected result */
+    cb_data.cb = cb_check_result;
+    cb_data.data = &expect;
+
+    ctx = processor_test_create(FLB_PROCESSOR_LOGS, &cb_data);
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("failed to create ctx");
+        return;
+    }
+
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "format", "json",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_processor_unit_set_property(ctx->pu, "action", &action);
+    TEST_CHECK(ret == 0);
+    ret = flb_processor_unit_set_property(ctx->pu, "context", &context);
+    TEST_CHECK(ret == 0);
+    ret = flb_processor_unit_set_property(ctx->pu, "key", &key);
+    TEST_CHECK(ret == 0);
+    ret = flb_processor_unit_set_property(ctx->pu, "converted_type", &converted_type);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(ctx->flb);
+    if (!TEST_CHECK(ret == 0)) {
+        TEST_MSG("flb_start failed");
+        return;
+    }
+
+    p = "[0, {\"k\":\"sample\", \"d_key\":0.1}]";
+    len = strlen(p);
+    bytes = flb_lib_push(ctx->flb, ctx->i_ffd, p, len);
+    TEST_CHECK(bytes == len);
+
+    processor_test_destroy(ctx);
+}
+
+/* an integer-valued double is converted without a ".0" suffix */
+static void flb_logs_action_convert_from_double_to_string_whole()
+{
+    struct processor_test *ctx;
+    struct flb_lib_out_cb cb_data;
+    int ret;
+    char *p;
+    int bytes;
+    size_t len;
+    struct expect_str expect[] = {
+      {"\"d_key\":\"5\"", FLB_TRUE},
+      {"\"k\":\"sample\"", FLB_TRUE},
+      {NULL, FLB_TRUE}
+    };
+
+    struct cfl_variant action = {
+        .type = CFL_VARIANT_STRING,
+        .data.as_string = "convert",
+    };
+    struct cfl_variant context = {
+        .type = CFL_VARIANT_STRING,
+        .data.as_string = "message",
+    };
+    struct cfl_variant key = {
+        .type = CFL_VARIANT_STRING,
+        .data.as_string = "d_key",
+    };
+    struct cfl_variant converted_type = {
+        .type = CFL_VARIANT_STRING,
+        .data.as_string = "string",
+    };
+
+    /* Prepare output callback with expected result */
+    cb_data.cb = cb_check_result;
+    cb_data.data = &expect;
+
+    ctx = processor_test_create(FLB_PROCESSOR_LOGS, &cb_data);
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("failed to create ctx");
+        return;
+    }
+
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "format", "json",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_processor_unit_set_property(ctx->pu, "action", &action);
+    TEST_CHECK(ret == 0);
+    ret = flb_processor_unit_set_property(ctx->pu, "context", &context);
+    TEST_CHECK(ret == 0);
+    ret = flb_processor_unit_set_property(ctx->pu, "key", &key);
+    TEST_CHECK(ret == 0);
+    ret = flb_processor_unit_set_property(ctx->pu, "converted_type", &converted_type);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(ctx->flb);
+    if (!TEST_CHECK(ret == 0)) {
+        TEST_MSG("flb_start failed");
+        return;
+    }
+
+    p = "[0, {\"k\":\"sample\", \"d_key\":5.0}]";
     len = strlen(p);
     bytes = flb_lib_push(ctx->flb, ctx->i_ffd, p, len);
     TEST_CHECK(bytes == len);
@@ -2186,6 +2347,7 @@ static void flb_logs_raw_results(void)
 }
 
 TEST_LIST = {
+    {"referenced_string_to_double", test_referenced_string_to_double},
     {"logs.raw.chain_equivalence", flb_logs_raw_chain_equivalence},
     {"logs.raw.results", flb_logs_raw_results},
     {"logs.raw.equivalence", flb_logs_raw_equivalence},
@@ -2202,6 +2364,8 @@ TEST_LIST = {
     {"logs.action.convert_from_int_to_string" , flb_logs_action_convert_from_int_to_string },
     {"logs.action.convert_from_string_to_double" , flb_logs_action_convert_from_string_to_double },
     {"logs.action.convert_from_double_to_string" , flb_logs_action_convert_from_double_to_string },
+    {"logs.action.convert_from_double_to_string_shortest" , flb_logs_action_convert_from_double_to_string_shortest },
+    {"logs.action.convert_from_double_to_string_whole" , flb_logs_action_convert_from_double_to_string_whole },
     {"logs.action.convert_from_string_to_boolean" , flb_logs_action_convert_from_string_to_boolean },
     {"logs.action.convert_from_int_to_boolean" , flb_logs_action_convert_from_int_to_boolean },
     {"logs.action.convert_from_int_to_double" , flb_logs_action_convert_from_int_to_double },

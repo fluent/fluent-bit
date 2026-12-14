@@ -1067,7 +1067,7 @@ static struct flb_config_map config_map[] = {
     /* Kubernetes Token command */
     {
      FLB_CONFIG_MAP_STR, "kube_token_command", NULL,
-     0, FLB_FALSE, 0,
+     FLB_CONFIG_MAP_SENSITIVE, FLB_FALSE, 0,
      "command to get Kubernetes authorization token"
     },
 

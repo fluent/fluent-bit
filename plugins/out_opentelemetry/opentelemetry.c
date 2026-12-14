@@ -714,7 +714,7 @@ int opentelemetry_legacy_post(struct opentelemetry_context *ctx,
             flb_plg_error(ctx->ins, "cannot zstd payload, disabling compression");
         }
     }
-    else {
+    if (!compressed) {
         final_body = (void *) body;
         final_body_len = body_len;
     }
@@ -1698,12 +1698,12 @@ static struct flb_config_map config_map[] = {
     },
     {
      FLB_CONFIG_MAP_STR, "http_user", NULL,
-     0, FLB_TRUE, offsetof(struct opentelemetry_context, http_user),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct opentelemetry_context, http_user),
      "Set HTTP auth user"
     },
     {
      FLB_CONFIG_MAP_STR, "http_passwd", "",
-     0, FLB_TRUE, offsetof(struct opentelemetry_context, http_passwd),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct opentelemetry_context, http_passwd),
      "Set HTTP auth password"
     },
 #ifdef FLB_HAVE_SIGNV4
@@ -1723,7 +1723,7 @@ static struct flb_config_map config_map[] = {
 #endif
     {
      FLB_CONFIG_MAP_SLIST_1, "header", NULL,
-     FLB_CONFIG_MAP_MULT, FLB_TRUE, offsetof(struct opentelemetry_context, headers),
+     FLB_CONFIG_MAP_MULT | FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct opentelemetry_context, headers),
      "Add a HTTP header key/value pair. Multiple headers can be set"
     },
     {

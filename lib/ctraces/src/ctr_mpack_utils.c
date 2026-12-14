@@ -22,6 +22,28 @@
 #include <mpack/mpack.h>
 #include <limits.h>
 
+/*
+ * A string or binary payload can't be longer than the input that is left in
+ * the reader, so the announced length is checked before a buffer of that size
+ * is created. A reader with a fill function can still receive more data, the
+ * check only applies to readers that hold the complete input.
+ *
+ * The check runs after the tag is read, while the string or binary value is
+ * still open, so the buffered bytes are counted here: mpack_reader_remaining()
+ * is only valid between complete values and flags an error in builds that
+ * track open values.
+ */
+static int check_payload_length(mpack_reader_t *reader, size_t length)
+{
+    if (reader->fill == NULL && length > (size_t) (reader->end - reader->data)) {
+        mpack_reader_flag_error(reader, mpack_error_invalid);
+
+        return CTR_MPACK_ENGINE_ERROR;
+    }
+
+    return CTR_MPACK_SUCCESS;
+}
+
 int ctr_mpack_consume_string_or_nil_tag(mpack_reader_t *reader, cfl_sds_t *output_buffer)
 {
     int result;
@@ -254,6 +276,10 @@ int ctr_mpack_consume_string_tag(mpack_reader_t *reader, cfl_sds_t *output_buffe
         return CTR_MPACK_CORRUPT_INPUT_DATA_ERROR;
     }
 
+    if (check_payload_length(reader, string_length) != CTR_MPACK_SUCCESS) {
+        return CTR_MPACK_ENGINE_ERROR;
+    }
+
     *output_buffer = cfl_sds_create_size(string_length + 1);
 
     if (NULL == *output_buffer) {
@@ -309,6 +335,10 @@ int ctr_mpack_consume_binary_tag(mpack_reader_t *reader, cfl_sds_t *output_buffe
     }
 
     string_length = mpack_tag_bin_length(&tag);
+
+    if (check_payload_length(reader, string_length) != CTR_MPACK_SUCCESS) {
+        return CTR_MPACK_ENGINE_ERROR;
+    }
 
     *output_buffer = cfl_sds_create_size(string_length);
 

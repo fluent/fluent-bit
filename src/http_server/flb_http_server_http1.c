@@ -58,6 +58,70 @@ static void dummy_mk_http_request_init(struct mk_http_session *session,
     mk_http_request_init(session, request, session->server);
 }
 
+/*
+ * Length of the body of the request that was just parsed when it is
+ * delimited by Content-Length.
+ *
+ * The parser reports as body every byte that is buffered after the
+ * headers. When the client pipelines requests, the buffer can also hold
+ * the next request, so the body is limited here to the declared length.
+ */
+static size_t http1_request_body_length(struct flb_http1_server_session *session)
+{
+    size_t   body_length;
+    long int content_length;
+
+    body_length = session->inner_request.data.len;
+    content_length = session->inner_parser.header_content_length;
+
+    if (content_length >= 0 && (size_t) content_length < body_length) {
+        body_length = (size_t) content_length;
+    }
+
+    return body_length;
+}
+
+/*
+ * Remove the empty lines found at the beginning of the receive buffer.
+ *
+ * Some clients send an extra CRLF after a request body. Those bytes are not
+ * part of the body, and a server should ignore empty lines received where
+ * a request line is expected (RFC 9112, section 2.2).
+ */
+static void http1_skip_empty_lines(struct flb_http1_server_session *session)
+{
+    size_t    length;
+    size_t    offset;
+    cfl_sds_t buffer;
+
+    buffer = session->parent->incoming_data;
+
+    if (buffer == NULL) {
+        return;
+    }
+
+    length = cfl_sds_len(buffer);
+    offset = 0;
+
+    while (offset + 1 < length &&
+           buffer[offset] == '\r' && buffer[offset + 1] == '\n') {
+        offset += 2;
+    }
+
+    if (offset == 0) {
+        return;
+    }
+
+    length -= offset;
+
+    if (length > 0) {
+        memmove(buffer, &buffer[offset], length);
+    }
+
+    buffer[length] = '\0';
+    cfl_sds_set_len(buffer, length);
+}
+
 static int http1_evict_request(struct flb_http1_server_session *session)
 {
     size_t    session_buffer_length;
@@ -72,9 +136,21 @@ static int http1_evict_request(struct flb_http1_server_session *session)
 
     session_buffer_length = cfl_sds_len(session_buffer);
 
-    request_length = mk_http_parser_request_size(&session->inner_parser,
-                                                 session_buffer,
-                                                 session_buffer_length);
+    if (!mk_http_parser_is_content_chunked(&session->inner_parser) &&
+        session->inner_request.data.data != NULL &&
+        session->inner_request.data.data >= session_buffer) {
+        /*
+         * The request ends where its Content-Length body ends. The bytes
+         * after it belong to the next request and stay in the buffer.
+         */
+        request_length = (session->inner_request.data.data - session_buffer) +
+                         http1_request_body_length(session);
+    }
+    else {
+        request_length = mk_http_parser_request_size(&session->inner_parser,
+                                                     session_buffer,
+                                                     session_buffer_length);
+    }
 
     if (request_length == -1 ||
         request_length > session_buffer_length) {
@@ -91,6 +167,10 @@ static int http1_evict_request(struct flb_http1_server_session *session)
                 session_buffer_length);
 
         session_buffer[session_buffer_length] = '\0';
+        cfl_sds_set_len(session_buffer, session_buffer_length);
+
+        /* the remaining bytes are the beginning of the next request */
+        http1_skip_empty_lines(session);
     }
     else {
         cfl_sds_set_len(session_buffer, 0);
@@ -271,7 +351,7 @@ static int http1_session_process_request(struct flb_http1_server_session *sessio
     else if (session->inner_request.data.data != NULL) {
         session->stream.request.body = \
             cfl_sds_create_len(session->inner_request.data.data,
-                               session->inner_request.data.len);
+                               http1_request_body_length(session));
 
         if (session->stream.request.body == NULL) {
             session->stream.status = HTTP_STREAM_STATUS_ERROR;
@@ -562,6 +642,17 @@ int flb_http1_server_session_ingest(struct flb_http1_server_session *session,
      * Each new byte is examined once, even when CRLFCRLF spans several reads.
      */
     if (!session->headers_complete) {
+        if (session->header_scan_offset == 0) {
+            /* a new request starts here, empty lines before it are ignored */
+            http1_skip_empty_lines(session);
+
+            /* a lone CR can be the first half of an empty line, wait for more */
+            if (cfl_sds_len(session->parent->incoming_data) == 1 &&
+                session->parent->incoming_data[0] == '\r') {
+                return HTTP_SERVER_SUCCESS;
+            }
+        }
+
         header_limit = HTTP_SERVER_DEFAULT_HTTP1_MAX_HEADER_SIZE;
         if (session->parent->parent != NULL &&
             session->parent->parent->http1_max_header_size > 0) {

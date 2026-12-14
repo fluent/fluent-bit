@@ -492,8 +492,9 @@ static ssize_t parse_payload_ndjson(struct flb_in_elasticsearch *ctx, flb_sds_t 
     }
 
     /* Pack JSON as msgpack */
-    ret = flb_pack_json_state(payload, size,
-                              &pack, &out_size, &pack_state);
+    ret = flb_pack_json_state_limit(payload, size, &pack, &out_size, &pack_state,
+                                    ctx->ins->parser_limits.max_json_tokens,
+                                    ctx->ins->parser_limits.max_records);
     if (ret == 0) {
         /* The packer can succeed with a complete prefix of an incomplete request. */
         for (offset = pack_state.last_byte; offset < size; offset++) {
@@ -516,8 +517,8 @@ static ssize_t parse_payload_ndjson(struct flb_in_elasticsearch *ctx, flb_sds_t 
         flb_plg_warn(ctx->ins, "invalid JSON message, skipping");
         return FLB_ERR_JSON_INVAL;
     }
-    else if (ret == -1) {
-        return -1;
+    else if (ret != 0) {
+        return ret;
     }
 
     /* Process the packaged JSON and return the last byte used */
@@ -546,6 +547,9 @@ static int send_response_ng(struct flb_http_response *response,
     }
     else if (http_status == 400) {
         flb_http_response_set_message(response, "Bad Request");
+    }
+    else if (http_status == 413) {
+        flb_http_response_set_message(response, "Payload Too Large");
     }
 
     if (content_type != NULL) {
@@ -642,19 +646,6 @@ static int process_payload_ng(struct flb_http_request *request,
 {
     int ret;
 
-    if (request->content_type == NULL) {
-        send_response_ng(response, 400, NULL, "error: header 'Content-Type' is not set\n");
-
-        return -1;
-    }
-
-    if (strncasecmp(request->content_type, "application/x-ndjson", 20) != 0 &&
-        strncasecmp(request->content_type, "application/json", 16) != 0) {
-        send_response_ng(response, 400, NULL, "error: invalid 'Content-Type'\n");
-
-        return -1;
-    }
-
     if (request->body == NULL || cfl_sds_len(request->body) == 0) {
         send_response_ng(response, 400, NULL, "error: no payload found\n");
         return -1;
@@ -665,6 +656,9 @@ static int process_payload_ng(struct flb_http_request *request,
     if (ret == FLB_ERR_JSON_INVAL) {
         send_response_ng(response, 400, NULL, "error: invalid bulk payload\n");
     }
+    else if (ret == FLB_ERR_PARSE_LIMIT) {
+        send_response_ng(response, 413, NULL, "error: request exceeds parser limits\n");
+    }
     else if (ret != 0 && ret != FLB_INPUT_INGRESS_BUSY) {
         send_response_ng(response, 500, NULL, "error: could not ingest bulk payload\n");
     }
@@ -672,22 +666,12 @@ static int process_payload_ng(struct flb_http_request *request,
     return ret;
 }
 
-int in_elasticsearch_bulk_prot_handle_ng(struct flb_http_request *request,
-                                         struct flb_http_response *response)
+int in_elasticsearch_bulk_prot_check_headers(struct flb_http_request *request,
+                                             struct flb_http_response *response)
 {
-    flb_sds_t                    bulk_statuses;
-    flb_sds_t                    bulk_response;
-    const char                  *error_str;
     struct flb_in_elasticsearch *context;
-    int                          result;
-    flb_sds_t                    tag;
-    size_t                       len;
-    flb_sds_t                    tmp;
 
-    bulk_statuses = NULL;
-    bulk_response = NULL;
-
-    context = (struct flb_in_elasticsearch *) response->stream->user_data;
+    context = response->stream->user_data;
 
     if (request->path == NULL || request->path[0] != '/') {
         send_response_ng(response, 400, NULL, "error: invalid request\n");
@@ -697,7 +681,7 @@ int in_elasticsearch_bulk_prot_handle_ng(struct flb_http_request *request,
     /* HTTP/1.1 needs Host header */
     if (request->protocol_version == HTTP_PROTOCOL_VERSION_11 &&
         request->host == NULL) {
-
+        send_response_ng(response, 400, NULL, "error: missing host header\n");
         return -1;
     }
 
@@ -722,111 +706,137 @@ int in_elasticsearch_bulk_prot_handle_ng(struct flb_http_request *request,
             send_json_response_ng(response, 200, "{}");
         }
 
-        return 0;
+        return -1;
     }
-    else if (request->method == HTTP_METHOD_POST) {
-        if (strcmp(request->path, "/_bulk") == 0) {
-            bulk_statuses = flb_sds_create_size(context->ins->http_server_config->buffer_max_size);
-
-            if (bulk_statuses == NULL) {
-                return -1;
-            }
-
-            bulk_response = flb_sds_create_size(context->ins->http_server_config->buffer_max_size);
-
-            if (bulk_response == NULL) {
-                flb_sds_destroy(bulk_statuses);
-                return -1;
-            }
-
-            tag = flb_sds_create(context->ins->tag);
-
-            if (tag == NULL) {
-                flb_sds_destroy(bulk_statuses);
-                flb_sds_destroy(bulk_response);
-                return -1;
-            }
-
-            result = process_payload_ng(request, response, context, tag, &bulk_statuses);
-
-            flb_sds_destroy(tag);
-
-            if (result == FLB_INPUT_INGRESS_BUSY) {
-                send_response_ng(response, 503, NULL,
-                                 "error: deferred ingress queue is full\n");
-                flb_sds_destroy(bulk_statuses);
-                flb_sds_destroy(bulk_response);
-                return -1;
-            }
-            else if (result != 0) {
-                flb_sds_destroy(bulk_statuses);
-                flb_sds_destroy(bulk_response);
-                return -1;
-            }
-
-            len = flb_sds_len(bulk_statuses);
-
-            if (flb_sds_alloc(bulk_response) < len + 27) {
-                tmp = flb_sds_increase(bulk_response, len + 27 - flb_sds_alloc(bulk_response));
-
-                if (tmp == NULL) {
-                    flb_sds_destroy(bulk_statuses);
-                    flb_sds_destroy(bulk_response);
-                    return -1;
-                }
-
-                bulk_response = tmp;
-            }
-
-            error_str = strstr(bulk_statuses, "\"status\":40");
-
-            if (error_str){
-                tmp = flb_sds_cat(bulk_response, "{\"errors\":true,\"items\":[", 24);
-            }
-            else {
-                tmp = flb_sds_cat(bulk_response, "{\"errors\":false,\"items\":[", 25);
-            }
-
-            if (tmp == NULL) {
-                flb_sds_destroy(bulk_statuses);
-                flb_sds_destroy(bulk_response);
-                return -1;
-            }
-
-            bulk_response = tmp;
-
-            tmp = flb_sds_cat(bulk_response, bulk_statuses, flb_sds_len(bulk_statuses));
-            if (tmp == NULL) {
-                flb_sds_destroy(bulk_statuses);
-                flb_sds_destroy(bulk_response);
-                return -1;
-            }
-            bulk_response = tmp;
-
-            tmp = flb_sds_cat(bulk_response, "]}", 2);
-            if (tmp == NULL) {
-                flb_sds_destroy(bulk_statuses);
-                flb_sds_destroy(bulk_response);
-                return -1;
-            }
-            bulk_response = tmp;
-
-            send_json_response_ng(response, 200, bulk_response);
-
-            flb_sds_destroy(bulk_statuses);
-            flb_sds_destroy(bulk_response);
-
-        } else {
-            send_response_ng(response, 400, NULL, "error: invalid HTTP endpoint\n");
-
-            return -1;
-        }
-    }
-    else {
+    else if (request->method != HTTP_METHOD_POST) {
         send_response_ng(response, 400, NULL, "error: invalid HTTP method\n");
+        return -1;
+    }
+
+    if (strcmp(request->path, "/_bulk") != 0) {
+        send_response_ng(response, 400, NULL, "error: invalid HTTP endpoint\n");
+        return -1;
+    }
+
+    if (request->content_type == NULL) {
+        send_response_ng(response, 400, NULL, "error: header 'Content-Type' is not set\n");
 
         return -1;
     }
+
+    if (strncasecmp(request->content_type, "application/x-ndjson", 20) != 0 &&
+        strncasecmp(request->content_type, "application/json", 16) != 0) {
+        send_response_ng(response, 400, NULL, "error: invalid 'Content-Type'\n");
+
+        return -1;
+    }
+
+    return 0;
+}
+
+int in_elasticsearch_bulk_prot_handle_ng(struct flb_http_request *request,
+                                         struct flb_http_response *response)
+{
+    flb_sds_t                    bulk_statuses;
+    flb_sds_t                    bulk_response;
+    const char                  *error_str;
+    struct flb_in_elasticsearch *context;
+    int                          result;
+    flb_sds_t                    tag;
+    size_t                       len;
+    flb_sds_t                    tmp;
+
+    context = (struct flb_in_elasticsearch *) response->stream->user_data;
+
+    bulk_statuses = flb_sds_create_size(context->ins->http_server_config->buffer_max_size);
+
+    if (bulk_statuses == NULL) {
+        return -1;
+    }
+
+    bulk_response = flb_sds_create_size(context->ins->http_server_config->buffer_max_size);
+
+    if (bulk_response == NULL) {
+        flb_sds_destroy(bulk_statuses);
+        return -1;
+    }
+
+    tag = flb_sds_create(context->ins->tag);
+
+    if (tag == NULL) {
+        flb_sds_destroy(bulk_statuses);
+        flb_sds_destroy(bulk_response);
+        return -1;
+    }
+
+    result = process_payload_ng(request, response, context, tag, &bulk_statuses);
+
+    flb_sds_destroy(tag);
+
+    if (result == FLB_INPUT_INGRESS_BUSY) {
+        send_response_ng(response, 503, NULL,
+                         "error: deferred ingress queue is full\n");
+        flb_sds_destroy(bulk_statuses);
+        flb_sds_destroy(bulk_response);
+        return -1;
+    }
+    else if (result != 0) {
+        flb_sds_destroy(bulk_statuses);
+        flb_sds_destroy(bulk_response);
+        return -1;
+    }
+
+    len = flb_sds_len(bulk_statuses);
+
+    if (flb_sds_alloc(bulk_response) < len + 27) {
+        tmp = flb_sds_increase(bulk_response, len + 27 - flb_sds_alloc(bulk_response));
+
+        if (tmp == NULL) {
+            flb_sds_destroy(bulk_statuses);
+            flb_sds_destroy(bulk_response);
+            return -1;
+        }
+
+        bulk_response = tmp;
+    }
+
+    error_str = strstr(bulk_statuses, "\"status\":40");
+
+    if (error_str) {
+        tmp = flb_sds_cat(bulk_response, "{\"errors\":true,\"items\":[", 24);
+    }
+    else {
+        tmp = flb_sds_cat(bulk_response, "{\"errors\":false,\"items\":[", 25);
+    }
+
+    if (tmp == NULL) {
+        flb_sds_destroy(bulk_statuses);
+        flb_sds_destroy(bulk_response);
+        return -1;
+    }
+
+    bulk_response = tmp;
+
+    tmp = flb_sds_cat(bulk_response, bulk_statuses, flb_sds_len(bulk_statuses));
+    if (tmp == NULL) {
+        flb_sds_destroy(bulk_statuses);
+        flb_sds_destroy(bulk_response);
+        return -1;
+    }
+    bulk_response = tmp;
+
+    tmp = flb_sds_cat(bulk_response, "]}", 2);
+    if (tmp == NULL) {
+        flb_sds_destroy(bulk_statuses);
+        flb_sds_destroy(bulk_response);
+        return -1;
+    }
+    bulk_response = tmp;
+
+    send_json_response_ng(response, 200, bulk_response);
+
+    flb_sds_destroy(bulk_statuses);
+    flb_sds_destroy(bulk_response);
 
     return 0;
 }
