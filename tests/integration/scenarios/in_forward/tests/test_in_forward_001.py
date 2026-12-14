@@ -1324,6 +1324,38 @@ def test_in_forward_packed_forward_gzip():
     assert records[0]["message"] == "gzip-packed-forward"
 
 
+@pytest.mark.parametrize("footer", ["missing", "invalid_crc"])
+def test_in_forward_packed_forward_gzip_rejects_invalid_member(footer):
+    service = Service("in_forward.yaml")
+    service.start()
+
+    try:
+        first = gzip.compress(_pack_obj([TEST_TS, {"message": "first member"}]))
+        second = gzip.compress(_pack_obj([TEST_TS, {"message": "second member"}]))
+        if footer == "missing":
+            second = second[:-8]
+        else:
+            second = second[:-8] + bytes([second[-8] ^ 1]) + second[-7:]
+        payload = _pack_obj([TEST_TAG, first + second, {"compressed": "gzip", "chunk": "bad"}])
+
+        with socket.create_connection(("127.0.0.1", service.flb_listener_port), timeout=5) as sock:
+            sock.sendall(payload)
+            assert sock.recv(4096) == b""
+
+        packed = _pack_obj([TEST_TS, {"message": "accepted"}])
+        payload = _pack_obj([TEST_TAG, gzip.compress(b"") + gzip.compress(packed),
+                             {"compressed": "gzip", "chunk": "good"}])
+        with socket.create_connection(("127.0.0.1", service.flb_listener_port), timeout=5) as sock:
+            sock.sendall(payload)
+            assert _recv_msgpack_value(sock) == {"ack": "good"}
+
+        records = service.wait_for_record_count(1)
+    finally:
+        service.stop()
+
+    assert [record["message"] for record in records] == ["accepted"]
+
+
 def test_in_forward_packed_forward_uncompressed_with_ack():
     service = Service("in_forward.yaml")
     service.start()
@@ -1985,6 +2017,93 @@ def test_in_forward_secure_forward_auth_failure():
     assert pong[0] == "PONG"
     assert pong[1] is False
     assert "username/password mismatch" in pong[2]
+
+
+def test_in_forward_secure_forward_rejects_non_string_ping_digest():
+    service = Service("in_forward_secure.yaml")
+    service.start()
+
+    try:
+        for _ in range(3):
+            with socket.create_connection(("127.0.0.1", service.flb_listener_port), timeout=5) as sock:
+                helo = _recv_msgpack_value(sock)
+                assert helo[0] == "HELO"
+
+                sock.sendall(_pack_obj(["PING", "client-node", "client-salt-1234", 1,
+                                        SECURE_USERNAME, ""]))
+                try:
+                    assert sock.recv(1) == b""
+                except ConnectionResetError:
+                    pass
+
+        service.wait_for_log_contains("Invalid shared_key_digest type message")
+
+        with socket.create_connection(("127.0.0.1", service.flb_listener_port), timeout=5) as sock:
+            pong = _secure_forward_handshake(
+                sock,
+                username=SECURE_USERNAME,
+                password=SECURE_PASSWORD,
+                shared_key=SECURE_SHARED_KEY,
+            )
+        assert pong[0] == "PONG"
+        assert pong[1] is True
+    finally:
+        service.stop()
+
+
+@pytest.mark.parametrize("header", [b"\xdd\xff\xff\xff\xff", b"\xdf\xff\xff\xff\xff"])
+def test_in_forward_secure_forward_rejects_large_ping_container(header):
+    service = Service("in_forward_secure.yaml")
+    service.start()
+
+    try:
+        with socket.create_connection(("127.0.0.1", service.flb_listener_port), timeout=5) as sock:
+            _recv_msgpack_value(sock)
+            sock.sendall(header)
+            try:
+                assert sock.recv(1) == b""
+            except ConnectionResetError:
+                pass
+
+        service.wait_for_log_contains("invalid PING frame or MessagePack allocation budget exceeded")
+
+        with socket.create_connection(("127.0.0.1", service.flb_listener_port), timeout=5) as sock:
+            pong = _secure_forward_handshake(
+                sock,
+                username=SECURE_USERNAME,
+                password=SECURE_PASSWORD,
+                shared_key=SECURE_SHARED_KEY,
+            )
+        assert pong[0] == "PONG"
+        assert pong[1] is True
+    finally:
+        service.stop()
+
+
+def test_in_forward_secure_forward_rejects_empty_ping_type():
+    service = Service("in_forward_secure.yaml")
+    service.start()
+
+    try:
+        with socket.create_connection(("127.0.0.1", service.flb_listener_port), timeout=5) as sock:
+            _recv_msgpack_value(sock)
+            sock.sendall(_pack_obj(["", "", "", "", "", ""]))
+            try:
+                assert sock.recv(1) == b""
+            except ConnectionResetError:
+                pass
+
+        with socket.create_connection(("127.0.0.1", service.flb_listener_port), timeout=5) as sock:
+            pong = _secure_forward_handshake(
+                sock,
+                username=SECURE_USERNAME,
+                password=SECURE_PASSWORD,
+                shared_key=SECURE_SHARED_KEY,
+            )
+        assert pong[0] == "PONG"
+        assert pong[1] is True
+    finally:
+        service.stop()
 
 
 def test_in_forward_e2e_forward_receiver_preserves_metadata_and_signal_options():

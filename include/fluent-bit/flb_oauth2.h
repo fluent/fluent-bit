@@ -31,6 +31,13 @@
 #define FLB_OAUTH2_DEFAULT_SKEW_SECS 60
 #define FLB_OAUTH2_DEFAULT_EXPIRES   300
 
+/*
+ * Upper bound accepted for 'expires_in' (10 years, in seconds): larger
+ * intervals are nonsensical for a token lifetime and cannot be safely
+ * represented by the time_t expiration arithmetic on every platform.
+ */
+#define FLB_OAUTH2_MAX_EXPIRES_IN    315360000
+
 enum flb_oauth2_auth_method {
     FLB_OAUTH2_AUTH_METHOD_BASIC = 0,
     FLB_OAUTH2_AUTH_METHOD_POST  = 1,
