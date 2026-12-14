@@ -1994,6 +1994,7 @@ struct queue_bypass_result {
     int skipped_joined;
     int groups_before_skipped;
     int late_seen;
+    int boundary_seen;
     int other;
 };
 
@@ -2030,6 +2031,9 @@ static int cb_check_queue_bypass(void *record, size_t size, void *data)
     }
     else if (strstr(record, ML_BYPASS_FRAME) != NULL) {
         result->late_seen++;
+    }
+    else if (strstr(record, "end-of-bypass") != NULL) {
+        result->boundary_seen++;
     }
     else if (strstr(record, ML_WORKER_FRAME) == NULL) {
         /* Filler frames pass through on their own while the queue is full. */
@@ -2106,7 +2110,9 @@ static void flb_test_multiline_output_queue_bypass_resets_pending(void)
     struct flb_lib_out_cb callback;
     const char *pending = "[1,{\"log\":\"" ML_BYPASS_PENDING "\"}]";
     const char *skipped = "[3,{\"log\":\"" ML_BYPASS_SKIPPED "\"}]";
-    const char *late_frame = "[4,{\"log\":\"" ML_BYPASS_FRAME "\"}]";
+    /* End the continuation explicitly before the one-minute parser timeout. */
+    const char *late_frame = "[4,{\"log\":\"" ML_BYPASS_FRAME "\"}]"
+                             "[5,{\"log\":\"end-of-bypass\"}]";
 
     expected = flb_calloc(1, sizeof(struct queue_bypass_result));
     TEST_ASSERT(expected != NULL);
@@ -2174,11 +2180,19 @@ static void flb_test_multiline_output_queue_bypass_resets_pending(void)
     TEST_CHECK(flb_lib_push(flb, input, (char *) late_frame, strlen(late_frame)) ==
                strlen(late_frame));
 
-    /* Shutdown flushes whatever is still pending, then check every record. */
-    records = get_output_num();
-    flb_time_msleep(500);
+    /* Shutdown itself flushes pending records and could hide a missing reset. */
+    for (i = 0; i < 5000; i++) {
+        pthread_mutex_lock(&result_mutex);
+        records = expected->late_seen;
+        pthread_mutex_unlock(&result_mutex);
+        if (records > 0) {
+            break;
+        }
+        flb_time_msleep(1);
+    }
+    TEST_CHECK(records == 1);
+    TEST_MSG("late frame seen alone %d times before shutdown", records);
     TEST_CHECK(flb_engine_exit(flb->config) >= 0);
-    wait_with_timeout_at_least(5000, &records, records + 1);
     TEST_CHECK(flb_stop(flb) == 0);
 
     TEST_CHECK(expected->pending_seen == 1);
@@ -2187,6 +2201,7 @@ static void flb_test_multiline_output_queue_bypass_resets_pending(void)
              expected->pending_seen, expected->pending_joined);
     TEST_CHECK(expected->skipped_seen == 1);
     TEST_CHECK(expected->skipped_joined == 0);
+    TEST_CHECK(expected->boundary_seen == 1);
     TEST_CHECK(expected->late_seen == 1);
     TEST_MSG("late frame seen alone %d times", expected->late_seen);
     TEST_CHECK(expected->other == 0);
