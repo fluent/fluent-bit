@@ -76,6 +76,27 @@ static void proxy_cb_flush(struct flb_event_chunk *event_chunk,
     FLB_OUTPUT_RETURN(ret);
 }
 
+/*
+ * The proxy definition shares one event type convention for every plugin type:
+ * the FLB_OUTPUT_* flags, with 0 (unset) meaning logs. Translate it to the
+ * FLB_INPUT_* event type used to append the data of an input plugin. Return -1
+ * if the value is not a single event type an input plugin supports.
+ */
+static int proxy_input_event_type(int event_type)
+{
+    switch (event_type) {
+    case 0:
+    case FLB_OUTPUT_LOGS:
+        return FLB_INPUT_LOGS;
+    case FLB_OUTPUT_METRICS:
+        return FLB_INPUT_METRICS;
+    case FLB_OUTPUT_TRACES:
+        return FLB_INPUT_TRACES;
+    default:
+        return -1;
+    }
+}
+
 static int flb_proxy_input_cb_collect(struct flb_input_instance *ins,
                                       struct flb_config *config, void *in_context)
 {
@@ -103,7 +124,7 @@ static int flb_proxy_input_cb_collect(struct flb_input_instance *ins,
             return -1;
         }
 
-        event_type = ctx->proxy->def->event_type;
+        event_type = proxy_input_event_type(ctx->proxy->def->event_type);
 
         if (event_type == FLB_INPUT_METRICS) {
             ret = cmt_decode_msgpack_create(&cmt, (char *) data, len, &offset);
@@ -142,7 +163,7 @@ static int flb_proxy_input_cb_collect(struct flb_input_instance *ins,
         }
         else {
             flb_error("[proxy] unsupported event_type %d for input plugin '%s'",
-                      event_type, ins->name);
+                      ctx->proxy->def->event_type, ins->name);
             proxy_go_input_cleanup(ctx, data);
             return -1;
         }
@@ -442,6 +463,12 @@ static int flb_proxy_register_input(struct flb_plugin_proxy *proxy,
                                     struct flb_config *config)
 {
     struct flb_input_plugin *in;
+
+    if (proxy_input_event_type(def->event_type) == -1) {
+        flb_error("[proxy] unsupported event_type %d for input plugin '%s'",
+                  def->event_type, def->name);
+        return -1;
+    }
 
     in = flb_calloc(1, sizeof(struct flb_input_plugin));
     if (!in) {
