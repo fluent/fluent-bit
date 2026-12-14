@@ -369,12 +369,27 @@ jobs:
           vuln-type: "os,library"
           severity: "CRITICAL,HIGH"
 
-      - name: Dockle - multi-arch
-        uses: hands-lab/dockle-action@083a964bbcffa92bdd5f85fe3672da5d81ae1a57 # v1
-        with:
-          image: "${{ inputs.registry }}/${{ inputs.image }}:${{ inputs.version }}"
-          exit-code: "1"
-          exit-level: WARN
+      - name: Dockle (Linux amd64)
+        shell: bash
+        env:
+          IMAGE_REF: "${{ inputs.registry }}/${{ inputs.image }}:${{ inputs.version }}"
+          DOCKLE_VERSION: "0.4.15"
+          # Pinned digest from goodwithtech/homebrew-r's Dockle formula.
+          DOCKLE_SHA256: "8bfc9183d1d3d67800edb45bea4bb63ddf1d28bec5f89944075a07007d79caad"
+        run: |
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf -- "$tmpdir"' EXIT
+          archive="$tmpdir/dockle.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$archive" \
+            "https://github.com/goodwithtech/dockle/releases/download/v${DOCKLE_VERSION}/dockle_${DOCKLE_VERSION}_Linux-64bit.tar.gz"
+          printf '%s  %s\n' "$DOCKLE_SHA256" "$archive" | sha256sum --check --strict
+          tar -xzf "$archive" -C "$tmpdir" dockle
+
+          # Reuse the Docker login above; Dockle only needs the local archive.
+          docker pull --platform linux/amd64 "$IMAGE_REF"
+          docker image save --output "$tmpdir/image.tar" "$IMAGE_REF"
+          "$tmpdir/dockle" --input "$tmpdir/image.tar" --exit-code 1 --exit-level WARN
 
   call-build-images-sign:
     if: inputs.push
