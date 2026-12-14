@@ -55,6 +55,8 @@
 */
 
 /* Test functions */
+static void test_timer_shutdown(void);
+static void test_timer_shutdown_after_flush(void);
 void flb_test_log_to_metrics_counter_k8s(void);
 void flb_test_log_to_metrics_counter(void);
 void flb_test_log_to_metrics_counter_k8s_two_tuples(void);
@@ -116,6 +118,8 @@ void flb_test_log_to_metrics_label(void);
 
 /* Test list */
 TEST_LIST = {
+    {"timer_shutdown", test_timer_shutdown},
+    {"timer_shutdown_after_flush", test_timer_shutdown_after_flush},
     {"counter_k8s",            flb_test_log_to_metrics_counter_k8s            },
     {"counter",                flb_test_log_to_metrics_counter                },
     {"counter_k8s_two_tuples", flb_test_log_to_metrics_counter_k8s_two_tuples },
@@ -227,6 +231,73 @@ void wait_with_timeout(uint32_t timeout_ms, char *out_result)
             break;
         }
     }
+}
+
+static void check_timer_shutdown(int wait_for_flush)
+{
+    int i;
+    int input;
+    int filter;
+    int out;
+    size_t size;
+    char result[sizeof(output)];
+    char batch[] = "[1,{\"log\":\"first\"}][2,{\"log\":\"last-record\"}]";
+    const char *metric = "\"name\":\"shutdown_count\"";
+    char *first;
+    struct flb_lib_out_cb cb = {callback_test, NULL};
+    flb_ctx_t *ctx;
+
+    reset_output_state();
+    ctx = flb_create();
+    TEST_ASSERT(ctx != NULL);
+    TEST_ASSERT(flb_service_set(ctx, "flush", "0.1", "grace", "1", NULL) == 0);
+    input = flb_input(ctx, "lib", NULL);
+    TEST_ASSERT(input >= 0);
+    TEST_ASSERT(flb_input_set(ctx, input, "tag", "source", NULL) == 0);
+    filter = flb_filter(ctx, "log_to_metrics", NULL);
+    TEST_ASSERT(filter >= 0);
+    TEST_ASSERT(flb_filter_set(ctx, filter,
+                               "match", "source",
+                               "tag", "metrics",
+                               "metric_mode", "counter",
+                               "metric_name", "shutdown_count",
+                               "metric_description", "Counts records",
+                               "flush_interval_sec", wait_for_flush ? "1" : "60", NULL) == 0);
+    out = flb_output(ctx, "lib", &cb);
+    TEST_ASSERT(out >= 0);
+    TEST_ASSERT(flb_output_set(ctx, out, "match", "*", "format", "json", NULL) == 0);
+    TEST_ASSERT(flb_start(ctx) == 0);
+    TEST_CHECK(flb_lib_push(ctx, input, batch, strlen(batch)) == strlen(batch));
+
+    /* Wait for the batch or the first timer tick, depending on the case. */
+    for (i = 0; i < 100; i++) {
+        snapshot_output(result, &size);
+        if (buffer_contains(result, size, "last-record") &&
+            (!wait_for_flush || buffer_contains(result, size, metric))) {
+            break;
+        }
+        flb_time_msleep(50);
+    }
+    TEST_CHECK(buffer_contains(result, size, "last-record"));
+    TEST_CHECK(buffer_contains(result, size, metric) == wait_for_flush);
+    TEST_CHECK(flb_stop(ctx) == 0);
+    snapshot_output(result, &size);
+    first = strstr(result, metric);
+    if (TEST_CHECK(first != NULL)) {
+        TEST_CHECK(strstr(first + strlen(metric), metric) == NULL);
+        TEST_CHECK(strstr(first, "\"value\":2.0") != NULL);
+    }
+    flb_destroy(ctx);
+}
+
+static void test_timer_shutdown(void)
+{
+    check_timer_shutdown(FLB_FALSE);
+}
+
+static void test_timer_shutdown_after_flush(void)
+{
+    check_timer_shutdown(FLB_TRUE);
 }
 
 void flb_test_log_to_metrics_counter_k8s(void)
