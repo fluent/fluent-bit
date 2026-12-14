@@ -390,7 +390,6 @@ static void flush_output_records(struct ml_ctx *ctx, int shutdown)
 {
     int ret;
     uint64_t now;
-    size_t limit;
     size_t published;
     struct mk_list *head;
     struct mk_list *tmp;
@@ -399,7 +398,6 @@ static void flush_output_records(struct ml_ctx *ctx, int shutdown)
     struct ml_stream *stream;
 
     mk_list_init(&records);
-    limit = output_queue_limit(ctx);
     published = 0;
 
     pthread_mutex_lock(&ctx->output_unit->lock);
@@ -428,7 +426,7 @@ static void flush_output_records(struct ml_ctx *ctx, int shutdown)
         ret = in_emitter_add_record(stream->tag, flb_sds_len(stream->tag),
                                     record->data, record->size, ctx->ins_emitter,
                                     stream->input);
-        if (ret == ML_EMITTER_BUSY && (limit == 0 || record->size <= limit)) {
+        if (ret == ML_EMITTER_BUSY) {
             /* Keep this record and the ones after it, in order, for a retry. */
             break;
         }
