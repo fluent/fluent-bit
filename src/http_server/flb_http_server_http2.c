@@ -725,11 +725,9 @@ static int http2_header_callback(nghttp2_session *inner_session,
         }
     }
 
-    result = flb_http_request_set_header(&stream->request, 
-                                         (char *) name, 
-                                         name_length, 
-                                         (void *) value, 
-                                         value_length);
+    result = flb_http_server_set_request_header(&stream->request,
+                                                (char *) name, name_length,
+                                                (char *) value, value_length);
 
     if (result != 0) {
         return -1;
