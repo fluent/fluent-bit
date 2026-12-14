@@ -170,6 +170,149 @@ void flb_test_winevtlog_missing_channel_fails_without_ignore(void)
     flb_destroy(ctx);
 }
 
+/*
+ * All channels missing and tolerated while a database is configured:
+ * the load loop must handle the empty channel list and the engine must
+ * start, collect and stop cleanly.
+ */
+void flb_test_winevtlog_missing_channel_with_db_ignored(void)
+{
+    int ret;
+    flb_ctx_t *ctx;
+    int in_ffd;
+    int out_ffd;
+    const char *db_path = "flb_winevtlog_rt_test.db";
+
+    remove(db_path);
+
+    ctx = flb_create();
+    TEST_CHECK(ctx != NULL);
+
+    in_ffd = flb_input(ctx, (char *) "winevtlog", NULL);
+    TEST_CHECK(in_ffd >= 0);
+    ret = flb_input_set(ctx, in_ffd,
+                        "channels", MISSING_CHANNEL_A,
+                        "ignore_missing_channels", "true",
+                        "db", db_path,
+                        "interval_sec", "1",
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    out_ffd = flb_output(ctx, (char *) "null", NULL);
+    TEST_CHECK(out_ffd >= 0);
+    flb_output_set(ctx, out_ffd, "match", "*", NULL);
+
+    ret = flb_start(ctx);
+    TEST_CHECK(ret == 0);
+
+    if (ret == 0) {
+        flb_time_msleep(2500);
+        flb_stop(ctx);
+    }
+    flb_destroy(ctx);
+
+    remove(db_path);
+}
+
+/* event_template_cache_size must reject zero when maps are enabled */
+void flb_test_winevtlog_rejects_zero_template_cache_size(void)
+{
+    int ret;
+    flb_ctx_t *ctx;
+    int in_ffd;
+    int out_ffd;
+
+    ctx = flb_create();
+    TEST_CHECK(ctx != NULL);
+
+    in_ffd = flb_input(ctx, (char *) "winevtlog", NULL);
+    TEST_CHECK(in_ffd >= 0);
+    ret = flb_input_set(ctx, in_ffd,
+                        "channels", "Application",
+                        "event_data_as_map", "true",
+                        "event_template_cache_size", "0",
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    out_ffd = flb_output(ctx, (char *) "null", NULL);
+    TEST_CHECK(out_ffd >= 0);
+    flb_output_set(ctx, out_ffd, "match", "*", NULL);
+
+    ret = flb_start(ctx);
+    TEST_CHECK(ret != 0);
+
+    flb_destroy(ctx);
+}
+
+/*
+ * event_template_cache_size is used as the bucket count of the template
+ * cache hash table: values over the supported maximum must be rejected
+ * instead of driving a huge allocation.
+ */
+void flb_test_winevtlog_rejects_excessive_template_cache_size(void)
+{
+    int ret;
+    flb_ctx_t *ctx;
+    int in_ffd;
+    int out_ffd;
+
+    ctx = flb_create();
+    TEST_CHECK(ctx != NULL);
+
+    in_ffd = flb_input(ctx, (char *) "winevtlog", NULL);
+    TEST_CHECK(in_ffd >= 0);
+    ret = flb_input_set(ctx, in_ffd,
+                        "channels", "Application",
+                        "event_data_as_map", "true",
+                        "event_template_cache_size", "100000000",
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    out_ffd = flb_output(ctx, (char *) "null", NULL);
+    TEST_CHECK(out_ffd >= 0);
+    flb_output_set(ctx, out_ffd, "match", "*", NULL);
+
+    ret = flb_start(ctx);
+    TEST_CHECK(ret != 0);
+
+    flb_destroy(ctx);
+}
+
+/* an in-range template cache size keeps working with maps enabled */
+void flb_test_winevtlog_accepts_valid_template_cache_size(void)
+{
+    int ret;
+    flb_ctx_t *ctx;
+    int in_ffd;
+    int out_ffd;
+
+    ctx = flb_create();
+    TEST_CHECK(ctx != NULL);
+
+    in_ffd = flb_input(ctx, (char *) "winevtlog", NULL);
+    TEST_CHECK(in_ffd >= 0);
+    ret = flb_input_set(ctx, in_ffd,
+                        "channels", "Application",
+                        "event_data_as_map", "true",
+                        "event_template_cache_size", "512",
+                        "interval_sec", "1",
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    out_ffd = flb_output(ctx, (char *) "null", NULL);
+    TEST_CHECK(out_ffd >= 0);
+    flb_output_set(ctx, out_ffd, "match", "*", NULL);
+
+    ret = flb_start(ctx);
+    TEST_CHECK(ret == 0);
+
+    if (ret == 0) {
+        flb_time_msleep(2500);
+        flb_stop(ctx);
+    }
+    flb_destroy(ctx);
+}
+
 /* Test list */
 TEST_LIST = {
     {"all_channels_missing_ignored",
@@ -180,5 +323,13 @@ TEST_LIST = {
      flb_test_winevtlog_mixed_channels_ignored},
     {"missing_channel_fails_without_ignore",
      flb_test_winevtlog_missing_channel_fails_without_ignore},
+    {"missing_channel_with_db_ignored",
+     flb_test_winevtlog_missing_channel_with_db_ignored},
+    {"rejects_zero_template_cache_size",
+     flb_test_winevtlog_rejects_zero_template_cache_size},
+    {"rejects_excessive_template_cache_size",
+     flb_test_winevtlog_rejects_excessive_template_cache_size},
+    {"accepts_valid_template_cache_size",
+     flb_test_winevtlog_accepts_valid_template_cache_size},
     {NULL, NULL}
 };

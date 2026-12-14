@@ -284,7 +284,7 @@ int cm_utils_variant_convert(struct cfl_variant *input_value,
             }
 
             as_double = strtod(str, &converstion_canary);
-            if (errno == ERANGE) {
+            if (errno == ERANGE || converstion_canary == str) {
                 errno = errno_backup;
                 if (tmp) {
                     cfl_variant_destroy(tmp);
@@ -294,11 +294,6 @@ int cm_utils_variant_convert(struct cfl_variant *input_value,
 
             if (tmp) {
                 cfl_variant_destroy(tmp);
-            }
-
-            if (as_double == 0 && converstion_canary == input_value->data.as_string) {
-                errno = errno_backup;
-                return CFL_FALSE;
             }
 
             tmp = cfl_variant_create_from_double(as_double);
@@ -366,8 +361,8 @@ int cm_utils_variant_convert(struct cfl_variant *input_value,
         if (output_type == CFL_VARIANT_STRING ||
             output_type == CFL_VARIANT_BYTES) {
 
-            ret = snprintf(buf, sizeof(buf), "%.17g", input_value->data.as_double);
-            if (ret < 0 || ret >= sizeof(buf)) {
+            ret = flb_pack_double_to_text(input_value->data.as_double, buf, sizeof(buf));
+            if (ret < 0) {
                 return CFL_FALSE;
             }
             tmp = cfl_variant_create_from_string_s(buf, ret, CFL_FALSE);
@@ -439,6 +434,10 @@ int cm_utils_variant_convert(struct cfl_variant *input_value,
         }
     }
     else {
+        return CFL_FALSE;
+    }
+
+    if (!tmp) {
         return CFL_FALSE;
     }
 

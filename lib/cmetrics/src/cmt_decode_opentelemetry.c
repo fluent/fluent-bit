@@ -20,6 +20,7 @@
 #include "cmt_protobuf.h"
 #include <cmetrics/cmetrics.h>
 #include <cmetrics/cmt_metric.h>
+#include <cmetrics/cmt_otlp_metadata.h>
 #include <cmetrics/cmt_map.h>
 #include <cmetrics/cmt_gauge.h>
 #include <cmetrics/cmt_counter.h>
@@ -30,13 +31,19 @@
 #include <cmetrics/cmt_atomic.h>
 #include <cmetrics/cmt_compat.h>
 #include <cmetrics/cmt_decode_opentelemetry.h>
+#include "cmt_label_index.h"
 
 #include <math.h>
 #include <inttypes.h>
 #include <stdint.h>
 #include <limits.h>
+#include <string.h>
 
-static struct cfl_variant *clone_variant(Opentelemetry__Proto__Common__V1__AnyValue *source);
+/* Distinguish absent optional values from allocation failures. */
+#define CLONE_UNSUPPORTED_VALUE -1
+
+static struct cfl_variant *clone_variant(Opentelemetry__Proto__Common__V1__AnyValue *source,
+                                          int *status);
 
 static int clone_array(struct cfl_array *target,
                        Opentelemetry__Proto__Common__V1__ArrayValue *source);
@@ -48,7 +55,6 @@ static int clone_kvlist_entry(struct cfl_kvlist *target,
                            Opentelemetry__Proto__Common__V1__KeyValue *source);
 
 static struct cmt_map_label *create_label(char *caption, size_t length);
-static int append_new_map_label_key(struct cmt_map *map, char *name);
 static int append_new_metric_label_value(struct cmt_metric *metric, char *name, size_t length);
 static int decode_metric_unit(struct cmt_map *map, char *unit);
 static uint64_t compute_metric_hash(struct cmt_map *map, struct cmt_metric *sample);
@@ -61,14 +67,18 @@ static int clone_exemplars_to_kvlist(struct cfl_kvlist *target,
                                      Opentelemetry__Proto__Metrics__V1__Exemplar **exemplars,
                                      size_t exemplar_count);
 
-static struct cfl_variant *clone_variant(Opentelemetry__Proto__Common__V1__AnyValue *source)
+static struct cfl_variant *clone_variant(Opentelemetry__Proto__Common__V1__AnyValue *source,
+                                          int *status)
 {
     struct cfl_kvlist  *new_child_kvlist;
     struct cfl_array   *new_child_array;
     struct cfl_variant *result_instance = NULL;
     int                 result;
 
-    if (source == NULL) {
+    *status = CMT_DECODE_OPENTELEMETRY_ALLOCATION_ERROR;
+    if (source == NULL || source->value_case ==
+        OPENTELEMETRY__PROTO__COMMON__V1__ANY_VALUE__VALUE__NOT_SET) {
+        *status = CLONE_UNSUPPORTED_VALUE;
         return NULL;
     }
     if (source->value_case == OPENTELEMETRY__PROTO__COMMON__V1__ANY_VALUE__VALUE_STRING_VALUE) {
@@ -103,6 +113,7 @@ static struct cfl_variant *clone_variant(Opentelemetry__Proto__Common__V1__AnyVa
         result = clone_kvlist(new_child_kvlist, source->kvlist_value);
         if (result) {
             cfl_variant_destroy(result_instance);
+            *status = result;
 
             return NULL;
         }
@@ -124,6 +135,7 @@ static struct cfl_variant *clone_variant(Opentelemetry__Proto__Common__V1__AnyVa
         result = clone_array(new_child_array, source->array_value);
         if (result) {
             cfl_variant_destroy(result_instance);
+            *status = result;
 
             return NULL;
         }
@@ -131,6 +143,13 @@ static struct cfl_variant *clone_variant(Opentelemetry__Proto__Common__V1__AnyVa
     else if (source->value_case == OPENTELEMETRY__PROTO__COMMON__V1__ANY_VALUE__VALUE_BYTES_VALUE) {
         result_instance = cfl_variant_create_from_bytes((char *) source->bytes_value.data, source->bytes_value.len,
                                                         CFL_FALSE);
+    }
+    else {
+        *status = CLONE_UNSUPPORTED_VALUE;
+    }
+
+    if (result_instance != NULL) {
+        *status = CMT_DECODE_OPENTELEMETRY_SUCCESS;
     }
 
     return result_instance;
@@ -165,9 +184,9 @@ static int clone_array_entry(struct cfl_array *target,
         return CMT_DECODE_OPENTELEMETRY_SUCCESS;
     }
 
-    new_child_instance = clone_variant(source);
+    new_child_instance = clone_variant(source, &result);
     if (new_child_instance == NULL) {
-        return CMT_DECODE_OPENTELEMETRY_ALLOCATION_ERROR;
+        return result;
     }
 
     result = cfl_array_append(target, new_child_instance);
@@ -212,10 +231,10 @@ static int clone_kvlist_entry(struct cfl_kvlist *target,
         return CMT_DECODE_OPENTELEMETRY_SUCCESS;
     }
 
-    new_child_instance = clone_variant(source->value);
+    new_child_instance = clone_variant(source->value, &result);
 
     if (new_child_instance == NULL) {
-        return CMT_DECODE_OPENTELEMETRY_ALLOCATION_ERROR;
+        return result;
     }
 
     result = cfl_kvlist_insert(target, source->key, new_child_instance);
@@ -341,52 +360,12 @@ static uint64_t compute_metric_hash(struct cmt_map *map, struct cmt_metric *samp
     return cfl_hash_64bits_digest(&state);
 }
 
-static char *map_type_to_key(int map_type)
-{
-    switch (map_type) {
-    case CMT_COUNTER:
-        return "counter";
-    case CMT_GAUGE:
-        return "gauge";
-    case CMT_UNTYPED:
-        return "untyped";
-    case CMT_SUMMARY:
-        return "summary";
-    case CMT_HISTOGRAM:
-        return "histogram";
-    case CMT_EXP_HISTOGRAM:
-        return "exp_histogram";
-    default:
-        return "unknown";
-    }
-}
-
 static struct cfl_kvlist *get_or_create_metric_metadata_context(struct cmt *cmt, struct cmt_map *map)
 {
-    struct cfl_kvlist *otlp_root;
-    struct cfl_kvlist *metrics_root;
-    struct cfl_kvlist *type_root;
-
-    if (cmt == NULL || map == NULL || map->opts == NULL || map->opts->fqname == NULL) {
-        return NULL;
+    if (!map->otlp_metadata) {
+        map->otlp_metadata = cfl_kvlist_create();
     }
-
-    otlp_root = get_or_create_external_metadata_kvlist(cmt->external_metadata, "otlp");
-    if (otlp_root == NULL) {
-        return NULL;
-    }
-
-    metrics_root = get_or_create_external_metadata_kvlist(otlp_root, "metrics");
-    if (metrics_root == NULL) {
-        return NULL;
-    }
-
-    type_root = get_or_create_external_metadata_kvlist(metrics_root, map_type_to_key(map->type));
-    if (type_root == NULL) {
-        return NULL;
-    }
-
-    return get_or_create_external_metadata_kvlist(type_root, map->opts->fqname);
+    return map->otlp_metadata;
 }
 
 static struct cfl_kvlist *get_or_create_data_point_metadata_context(struct cmt *cmt,
@@ -394,28 +373,58 @@ static struct cfl_kvlist *get_or_create_data_point_metadata_context(struct cmt *
                                                                      struct cmt_metric *sample,
                                                                      uint64_t timestamp)
 {
-    char key[128];
-    struct cfl_kvlist *metric_context;
-    struct cfl_kvlist *datapoints_context;
-
-    if (sample != NULL && sample->hash == 0 && cfl_list_size(&sample->labels) > 0) {
+    if (sample == NULL) {
+        return NULL;
+    }
+    if (sample->hash == 0 && cfl_list_size(&sample->labels) > 0) {
         sample->hash = compute_metric_hash(map, sample);
     }
-
-    metric_context = get_or_create_metric_metadata_context(cmt, map);
-    if (metric_context == NULL) {
-        return NULL;
+    if (sample->otlp_metadata == NULL) {
+        sample->otlp_metadata = cfl_kvlist_create();
+        if (sample->otlp_metadata && cmt_otlp_capture_labels(map, sample) != 0) {
+            return NULL;
+        }
     }
+    return sample->otlp_metadata;
+}
 
-    datapoints_context = get_or_create_external_metadata_kvlist(metric_context, "datapoints");
-    if (datapoints_context == NULL) {
-        return NULL;
+/* Keep telemetry attributes typed; string labels remain available to native exporters. */
+static int clone_point_attributes(struct cfl_kvlist *metadata,
+                                  Opentelemetry__Proto__Common__V1__KeyValue **attributes,
+                                  size_t count)
+{
+    struct cfl_kvlist *copy;
+    size_t index;
+    int result;
+
+    copy = cfl_kvlist_create();
+    if (copy == NULL) {
+        return -1;
     }
-
-    snprintf(key, sizeof(key) - 1, "%" PRIx64 ":%" PRIu64,
-             sample != NULL ? sample->hash : 0, timestamp);
-
-    return get_or_create_external_metadata_kvlist(datapoints_context, key);
+    for (index = 0; index < count; index++) {
+        if (attributes[index] != NULL &&
+            (attributes[index]->value == NULL ||
+             attributes[index]->value->value_case ==
+             OPENTELEMETRY__PROTO__COMMON__V1__ANY_VALUE__VALUE__NOT_SET)) {
+            continue;
+        }
+        result = clone_kvlist_entry(copy, attributes[index]);
+        if (result == CLONE_UNSUPPORTED_VALUE) {
+            /* A partial typed tree would change the attributes. Retain the
+             * label-derived representation when any nested value is absent. */
+            cfl_kvlist_destroy(copy);
+            return 0;
+        }
+        if (attributes[index] == NULL || result != 0) {
+            cfl_kvlist_destroy(copy);
+            return -1;
+        }
+    }
+    if (cfl_kvlist_insert_kvlist(metadata, "attributes", copy) != 0) {
+        cfl_kvlist_destroy(copy);
+        return -1;
+    }
+    return 0;
 }
 
 static int clone_exemplars_to_kvlist(struct cfl_kvlist *target,
@@ -535,22 +544,6 @@ static int clone_exemplars_to_kvlist(struct cfl_kvlist *target,
     return 0;
 }
 
-static int append_new_map_label_key(struct cmt_map *map, char *name)
-{
-    struct cmt_map_label *label;
-
-    label = create_label(name, (size_t) -1);
-
-    if (label == NULL) {
-        return CMT_DECODE_OPENTELEMETRY_ALLOCATION_ERROR;
-    }
-
-    cfl_list_add(&label->_head, &map->label_keys);
-    map->label_count++;
-
-    return CMT_DECODE_OPENTELEMETRY_SUCCESS;
-}
-
 static int append_new_metric_label_value(struct cmt_metric *metric, char *name, size_t length)
 {
     struct cmt_map_label *label;
@@ -568,6 +561,7 @@ static int append_new_metric_label_value(struct cmt_metric *metric, char *name, 
 
 static int decode_data_point_labels(struct cmt *cmt,
                                     struct cmt_map *map,
+                                    struct cmt_label_index *label_index_map,
                                     struct cmt_metric *metric,
                                     size_t attribute_count,
                                     Opentelemetry__Proto__Common__V1__KeyValue **attribute_list)
@@ -578,10 +572,7 @@ static int decode_data_point_labels(struct cmt *cmt,
     size_t                                      attribute_index;
     size_t                                      map_label_index;
     size_t                                      map_label_count;
-    struct cfl_list                             *label_iterator;
-    struct cmt_map_label                       *current_label;
     size_t                                      label_index;
-    int                                         label_found;
     Opentelemetry__Proto__Common__V1__KeyValue *attribute;
     int                                         result;
 
@@ -595,7 +586,7 @@ static int decode_data_point_labels(struct cmt *cmt,
         return CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR;
     }
 
-    map_label_count = cfl_list_size(&map->label_keys);
+    map_label_count = label_index_map->key_count;
     if (attribute_count > SIZE_MAX - map_label_count) {
         return CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR;
     }
@@ -618,37 +609,22 @@ static int decode_data_point_labels(struct cmt *cmt,
             break;
         }
 
-        label_found = CMT_FALSE;
-        label_index = 0;
-
-        cfl_list_foreach(label_iterator, &map->label_keys) {
-            current_label = cfl_list_entry(label_iterator, struct cmt_map_label, _head);
-
-            if (current_label->name != NULL &&
-                strcmp(current_label->name, attribute->key) == 0) {
-                label_found = CMT_TRUE;
-
-                break;
-            }
-
-            label_index++;
+        if (!cmt_label_index_lookup(label_index_map, attribute->key, &label_index) &&
+            cmt_label_index_append(label_index_map, map, attribute->key,
+                                   &label_index) != 0) {
+            result = CMT_DECODE_OPENTELEMETRY_ALLOCATION_ERROR;
+            break;
         }
 
-        if (label_found == CMT_FALSE) {
-            result = append_new_map_label_key(map, attribute->key);
+        if (label_index >= alloc_count) {
+            result = CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR;
+            break;
         }
 
-        if (result == CMT_DECODE_OPENTELEMETRY_SUCCESS) {
-            if (label_index >= alloc_count) {
-                result = CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR;
-                break;
-            }
-
-            value_index_list[label_index] = (void *) attribute;
-        }
+        value_index_list[label_index] = (void *) attribute;
     }
 
-    map_label_count = cfl_list_size(&map->label_keys);
+    map_label_count = label_index_map->key_count;
 
     for (map_label_index = 0 ;
          result == CMT_DECODE_OPENTELEMETRY_SUCCESS &&
@@ -724,8 +700,33 @@ static int decode_data_point_labels(struct cmt *cmt,
     return result;
 }
 
+/* A repeated label-less point replaces the static sample's previous point. */
+static void reset_static_data_point(struct cmt_map *map)
+{
+    struct cmt_metric *metric;
+    struct cmt_histogram *histogram;
+
+    metric = &map->metric;
+
+    if (metric->otlp_metadata != NULL) {
+        cfl_kvlist_destroy(metric->otlp_metadata);
+        metric->otlp_metadata = NULL;
+    }
+
+    if (map->type == CMT_HISTOGRAM && metric->hist_buckets != NULL) {
+        histogram = (struct cmt_histogram *) map->parent;
+        memset(metric->hist_buckets, 0,
+               sizeof(uint64_t) * (histogram->buckets->count + 1));
+    }
+    else if (map->type == CMT_SUMMARY && metric->sum_quantiles != NULL) {
+        memset(metric->sum_quantiles, 0,
+               sizeof(uint64_t) * metric->sum_quantiles_count);
+    }
+}
+
 static int decode_numerical_data_point(struct cmt *cmt,
                                        struct cmt_map *map,
+                                       struct cmt_label_index *label_index_map,
                                        Opentelemetry__Proto__Metrics__V1__NumberDataPoint *data_point)
 {
     int                static_metric_detected;
@@ -737,9 +738,9 @@ static int decode_numerical_data_point(struct cmt *cmt,
     result = CMT_DECODE_OPENTELEMETRY_SUCCESS;
 
     if (data_point->n_attributes == 0) {
-        if (map->metric_static_set == CMT_FALSE) {
-            static_metric_detected = CMT_TRUE;
-        }
+        /* Label-less points always target the static sample, the last
+         * one wins, as released versions behave. */
+        static_metric_detected = CMT_TRUE;
     }
 
     if (static_metric_detected == CMT_FALSE) {
@@ -753,6 +754,7 @@ static int decode_numerical_data_point(struct cmt *cmt,
 
         result = decode_data_point_labels(cmt,
                                           map,
+                                          label_index_map,
                                           sample,
                                           data_point->n_attributes,
                                           data_point->attributes);
@@ -768,7 +770,9 @@ static int decode_numerical_data_point(struct cmt *cmt,
     }
     else {
         sample = &map->metric;
-
+        if (map->metric_static_set) {
+            reset_static_data_point(map);
+        }
         map->metric_static_set = CMT_TRUE;
     }
 
@@ -799,6 +803,10 @@ static int decode_numerical_data_point(struct cmt *cmt,
         }
 
         point_metadata = get_or_create_data_point_metadata_context(cmt, map, sample, data_point->time_unix_nano);
+        if (point_metadata == NULL || clone_point_attributes(point_metadata, data_point->attributes,
+                                                            data_point->n_attributes) != 0) {
+            return CMT_DECODE_OPENTELEMETRY_ALLOCATION_ERROR;
+        }
         if (point_metadata != NULL) {
             cfl_kvlist_insert_uint64(point_metadata, "start_time_unix_nano", data_point->start_time_unix_nano);
             cfl_kvlist_insert_uint64(point_metadata, "flags", data_point->flags);
@@ -827,6 +835,7 @@ static int decode_numerical_data_point_list(struct cmt *cmt,
                                             size_t data_point_count,
                                             Opentelemetry__Proto__Metrics__V1__NumberDataPoint **data_point_list)
 {
+    struct cmt_label_index label_index_map;
     size_t index;
     int    result;
 
@@ -836,21 +845,30 @@ static int decode_numerical_data_point_list(struct cmt *cmt,
         return CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR;
     }
 
+    if (cmt_label_index_init(&label_index_map, map) != 0) {
+        return CMT_DECODE_OPENTELEMETRY_ALLOCATION_ERROR;
+    }
+
     for (index = 0 ;
          result == 0 &&
          index < data_point_count ; index++) {
         if (data_point_list[index] == NULL) {
-            return CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR;
+            result = CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR;
+            break;
         }
 
-        result = decode_numerical_data_point(cmt, map, data_point_list[index]);
+        result = decode_numerical_data_point(cmt, map, &label_index_map,
+                                             data_point_list[index]);
     }
+
+    cmt_label_index_destroy(&label_index_map);
 
     return result;
 }
 
 static int decode_summary_data_point(struct cmt *cmt,
                                      struct cmt_map *map,
+                                     struct cmt_label_index *label_index_map,
                                      Opentelemetry__Proto__Metrics__V1__SummaryDataPoint *data_point)
 {
     int                 static_metric_detected;
@@ -909,9 +927,9 @@ static int decode_summary_data_point(struct cmt *cmt,
     static_metric_detected = CMT_FALSE;
 
     if (data_point->n_attributes == 0) {
-        if (map->metric_static_set == CMT_FALSE) {
-            static_metric_detected = CMT_TRUE;
-        }
+        /* Label-less points always target the static sample, the last
+         * one wins, as released versions behave. */
+        static_metric_detected = CMT_TRUE;
     }
 
     if (static_metric_detected == CMT_FALSE) {
@@ -925,6 +943,7 @@ static int decode_summary_data_point(struct cmt *cmt,
 
         result = decode_data_point_labels(cmt,
                                           map,
+                                          label_index_map,
                                           sample,
                                           data_point->n_attributes,
                                           data_point->attributes);
@@ -942,7 +961,9 @@ static int decode_summary_data_point(struct cmt *cmt,
     }
     else {
         sample = &map->metric;
-
+        if (map->metric_static_set) {
+            reset_static_data_point(map);
+        }
         map->metric_static_set = CMT_TRUE;
     }
 
@@ -973,6 +994,10 @@ static int decode_summary_data_point(struct cmt *cmt,
                               data_point->count);
 
         point_metadata = get_or_create_data_point_metadata_context(cmt, map, sample, data_point->time_unix_nano);
+        if (point_metadata == NULL || clone_point_attributes(point_metadata, data_point->attributes,
+                                                            data_point->n_attributes) != 0) {
+            return CMT_DECODE_OPENTELEMETRY_ALLOCATION_ERROR;
+        }
         if (point_metadata != NULL) {
             cfl_kvlist_insert_uint64(point_metadata, "start_time_unix_nano", data_point->start_time_unix_nano);
             cfl_kvlist_insert_uint64(point_metadata, "flags", data_point->flags);
@@ -994,6 +1019,7 @@ static int decode_summary_data_point_list(struct cmt *cmt,
                                           size_t data_point_count,
                                           Opentelemetry__Proto__Metrics__V1__SummaryDataPoint **data_point_list)
 {
+    struct cmt_label_index label_index_map;
     size_t index;
     int    result;
 
@@ -1003,25 +1029,35 @@ static int decode_summary_data_point_list(struct cmt *cmt,
         return CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR;
     }
 
+    if (cmt_label_index_init(&label_index_map, map) != 0) {
+        return CMT_DECODE_OPENTELEMETRY_ALLOCATION_ERROR;
+    }
+
     for (index = 0 ;
          result == CMT_DECODE_OPENTELEMETRY_SUCCESS &&
          index < data_point_count ; index++) {
         if (data_point_list[index] == NULL) {
-            return CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR;
+            result = CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR;
+            break;
         }
 
-        result = decode_summary_data_point(cmt, map, data_point_list[index]);
+        result = decode_summary_data_point(cmt, map, &label_index_map,
+                                           data_point_list[index]);
     }
+
+    cmt_label_index_destroy(&label_index_map);
 
     return result;
 }
 
 static int decode_histogram_data_point(struct cmt *cmt,
                                        struct cmt_map *map,
+                                       struct cmt_label_index *label_index_map,
                                        Opentelemetry__Proto__Metrics__V1__HistogramDataPoint *data_point)
 {
     int                   static_metric_detected;
     struct cmt_histogram *histogram;
+    uint64_t cumulative = 0;
     struct cmt_metric    *sample;
     int                   result;
     size_t                index;
@@ -1079,9 +1115,9 @@ static int decode_histogram_data_point(struct cmt *cmt,
     static_metric_detected = CMT_FALSE;
 
     if (data_point->n_attributes == 0) {
-        if (map->metric_static_set == CMT_FALSE) {
-            static_metric_detected = CMT_TRUE;
-        }
+        /* Label-less points always target the static sample, the last
+         * one wins, as released versions behave. */
+        static_metric_detected = CMT_TRUE;
     }
 
     if (static_metric_detected == CMT_FALSE) {
@@ -1095,6 +1131,7 @@ static int decode_histogram_data_point(struct cmt *cmt,
 
         result = decode_data_point_labels(cmt,
                                           map,
+                                          label_index_map,
                                           sample,
                                           data_point->n_attributes,
                                           data_point->attributes);
@@ -1112,7 +1149,9 @@ static int decode_histogram_data_point(struct cmt *cmt,
     }
     else {
         sample = &map->metric;
-
+        if (map->metric_static_set) {
+            reset_static_data_point(map);
+        }
         map->metric_static_set = CMT_TRUE;
     }
 
@@ -1135,8 +1174,11 @@ static int decode_histogram_data_point(struct cmt *cmt,
         for (index = 0 ;
              index < data_point->n_bucket_counts;
              index++) {
-            cmt_metric_hist_set(sample, data_point->time_unix_nano,
-                                index, data_point->bucket_counts[index]);
+            if (UINT64_MAX - cumulative < data_point->bucket_counts[index]) {
+                return CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR;
+            }
+            cumulative += data_point->bucket_counts[index];
+            cmt_metric_hist_set(sample, data_point->time_unix_nano, index, cumulative);
         }
 
         cmt_metric_hist_sum_set(sample, data_point->time_unix_nano,
@@ -1145,6 +1187,10 @@ static int decode_histogram_data_point(struct cmt *cmt,
                                   data_point->count);
 
         point_metadata = get_or_create_data_point_metadata_context(cmt, map, sample, data_point->time_unix_nano);
+        if (point_metadata == NULL || clone_point_attributes(point_metadata, data_point->attributes,
+                                                            data_point->n_attributes) != 0) {
+            return CMT_DECODE_OPENTELEMETRY_ALLOCATION_ERROR;
+        }
         if (point_metadata != NULL) {
             cfl_kvlist_insert_uint64(point_metadata, "start_time_unix_nano", data_point->start_time_unix_nano);
             cfl_kvlist_insert_uint64(point_metadata, "flags", data_point->flags);
@@ -1176,6 +1222,7 @@ static int decode_histogram_data_point_list(struct cmt *cmt,
                                             size_t data_point_count,
                                             Opentelemetry__Proto__Metrics__V1__HistogramDataPoint **data_point_list)
 {
+    struct cmt_label_index label_index_map;
     size_t index;
     int    result;
 
@@ -1185,15 +1232,23 @@ static int decode_histogram_data_point_list(struct cmt *cmt,
         return CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR;
     }
 
+    if (cmt_label_index_init(&label_index_map, map) != 0) {
+        return CMT_DECODE_OPENTELEMETRY_ALLOCATION_ERROR;
+    }
+
     for (index = 0 ;
          result == 0 &&
          index < data_point_count ; index++) {
         if (data_point_list[index] == NULL) {
-            return CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR;
+            result = CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR;
+            break;
         }
 
-        result = decode_histogram_data_point(cmt, map, data_point_list[index]);
+        result = decode_histogram_data_point(cmt, map, &label_index_map,
+                                             data_point_list[index]);
     }
+
+    cmt_label_index_destroy(&label_index_map);
 
     return result;
 }
@@ -1286,6 +1341,14 @@ static int decode_histogram_entry(struct cmt *cmt,
 
     histogram = (struct cmt_histogram *) instance;
 
+    /* The histogram is created with the default buckets, which it owns. The
+     * layout is defined by the first data point, so release them here and let
+     * decode_histogram_data_point() attach the ones from the payload.
+     */
+    if (histogram->buckets != NULL) {
+        cmt_histogram_buckets_destroy(histogram->buckets);
+    }
+
     histogram->buckets = NULL;
     histogram->map->metric_static_set = 0;
 
@@ -1311,6 +1374,7 @@ static int decode_histogram_entry(struct cmt *cmt,
 
 static int decode_exponential_histogram_data_point(struct cmt *cmt,
                                                    struct cmt_map *map,
+                                                   struct cmt_label_index *label_index_map,
                                                    Opentelemetry__Proto__Metrics__V1__ExponentialHistogramDataPoint *data_point)
 {
     Opentelemetry__Proto__Metrics__V1__ExponentialHistogramDataPoint__Buckets *positive;
@@ -1345,9 +1409,9 @@ static int decode_exponential_histogram_data_point(struct cmt *cmt,
     static_metric_detected = CMT_FALSE;
 
     if (data_point->n_attributes == 0) {
-        if (map->metric_static_set == CMT_FALSE) {
-            static_metric_detected = CMT_TRUE;
-        }
+        /* Label-less points always target the static sample, the last
+         * one wins, as released versions behave. */
+        static_metric_detected = CMT_TRUE;
     }
 
     if (static_metric_detected == CMT_FALSE) {
@@ -1361,6 +1425,7 @@ static int decode_exponential_histogram_data_point(struct cmt *cmt,
 
         result = decode_data_point_labels(cmt,
                                           map,
+                                          label_index_map,
                                           sample,
                                           data_point->n_attributes,
                                           data_point->attributes);
@@ -1376,6 +1441,9 @@ static int decode_exponential_histogram_data_point(struct cmt *cmt,
     }
     else {
         sample = &map->metric;
+        if (map->metric_static_set) {
+            reset_static_data_point(map);
+        }
         map->metric_static_set = CMT_TRUE;
     }
 
@@ -1438,6 +1506,10 @@ static int decode_exponential_histogram_data_point(struct cmt *cmt,
         struct cfl_kvlist *point_metadata;
 
         point_metadata = get_or_create_data_point_metadata_context(cmt, map, sample, data_point->time_unix_nano);
+        if (point_metadata == NULL || clone_point_attributes(point_metadata, data_point->attributes,
+                                                            data_point->n_attributes) != 0) {
+            return CMT_DECODE_OPENTELEMETRY_ALLOCATION_ERROR;
+        }
         if (point_metadata != NULL) {
             cfl_kvlist_insert_uint64(point_metadata, "start_time_unix_nano", data_point->start_time_unix_nano);
             cfl_kvlist_insert_uint64(point_metadata, "flags", data_point->flags);
@@ -1470,6 +1542,7 @@ static int decode_exponential_histogram_data_point_list(
     size_t data_point_count,
     Opentelemetry__Proto__Metrics__V1__ExponentialHistogramDataPoint **data_point_list)
 {
+    struct cmt_label_index label_index_map;
     size_t index;
     int    result;
 
@@ -1479,16 +1552,24 @@ static int decode_exponential_histogram_data_point_list(
         return CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR;
     }
 
+    if (cmt_label_index_init(&label_index_map, map) != 0) {
+        return CMT_DECODE_OPENTELEMETRY_ALLOCATION_ERROR;
+    }
+
     for (index = 0 ;
          result == CMT_DECODE_OPENTELEMETRY_SUCCESS &&
          index < data_point_count ;
          index++) {
         if (data_point_list[index] == NULL) {
-            return CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR;
+            result = CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR;
+            break;
         }
 
-        result = decode_exponential_histogram_data_point(cmt, map, data_point_list[index]);
+        result = decode_exponential_histogram_data_point(cmt, map, &label_index_map,
+                                                         data_point_list[index]);
     }
+
+    cmt_label_index_destroy(&label_index_map);
 
     return result;
 }
@@ -1702,7 +1783,7 @@ static int decode_metrics_entry(struct cmt *cmt,
                                         metric_subsystem,
                                         metric_name,
                                         metric_description,
-                                        (struct cmt_histogram_buckets *) cmt,
+                                        NULL,
                                         0, NULL);
 
         if (instance == NULL) {

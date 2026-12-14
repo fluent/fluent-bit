@@ -20,6 +20,8 @@
 #ifndef FLB_CONFIG_FORMAT_MAIN_H
 #define FLB_CONFIG_FORMAT_MAIN_H
 
+#include <stdio.h>
+
 #include <fluent-bit/flb_info.h>
 #include <fluent-bit/flb_sds.h>
 #include <monkey/mk_core.h>
@@ -87,6 +89,9 @@ struct flb_cf {
     /* origin format */
     int format;
 
+    /* Borrowed stream for the entry file while parsing a Fleet reload. */
+    FILE *entry_file;
+
     /* global service */
     struct flb_cf_section *service;
 
@@ -132,8 +137,17 @@ struct flb_cf {
 };
 
 
+/*
+ * Limits for include patterns. The platform glob descends one level for every
+ * path component that follows the first wildcard, and every component that has
+ * a wildcard multiplies the number of directories to read.
+ */
+#define FLB_CF_INCLUDE_MAX_COMPONENTS           64
+#define FLB_CF_INCLUDE_MAX_WILDCARD_COMPONENTS  4
+
 struct flb_cf *flb_cf_create();
 struct flb_cf *flb_cf_create_from_file(struct flb_cf *cf, char *file);
+int flb_cf_include_pattern_normalize(const char *pattern, char *out, size_t size);
 flb_sds_t flb_cf_key_translate(struct flb_cf *cf, char *key, int len);
 
 void flb_cf_destroy(struct flb_cf *cf);

@@ -5,6 +5,7 @@
 #include <fluent-bit/flb_error.h>
 #include <fluent-bit/flb_socket.h>
 #include <fluent-bit/flb_http_client.h>
+#include <fluent-bit/flb_kv.h>
 
 #include "flb_tests_internal.h"
 
@@ -1077,6 +1078,162 @@ void test_http_response_chunked_oversized_length()
     test_ctx_destroy(ctx);
 }
 
+/*
+ * A streaming caller consumes the decoded payload while the buffer still ends
+ * with the first hex digit of the next chunk-size line ("1" of "1a\r\n").
+ * Consuming must leave that digit undecoded, so the next chunk is parsed as
+ * 0x1a bytes and not as a 0xa-byte chunk followed by garbage.
+ */
+void test_http_response_chunked_consume_keeps_partial_size_line()
+{
+    int ret;
+    struct test_ctx *ctx;
+    struct flb_http_client *c;
+    const char *next = "abcdefghijklmnopqrstuvwxy\n";
+
+    ctx = test_ctx_create();
+    if (!TEST_CHECK(ctx != NULL)) {
+        exit(EXIT_FAILURE);
+    }
+
+    c = flb_http_client(ctx->u_conn, FLB_HTTP_GET, "/", NULL, 0,
+                        "127.0.0.1", 80, NULL, FLB_HTTP_11);
+    if (!TEST_CHECK(c != NULL)) {
+        TEST_MSG("flb_http_client failed");
+        test_ctx_destroy(ctx);
+        exit(EXIT_FAILURE);
+    }
+
+    append_response_fragment(c,
+                             "HTTP/1.1 200 OK\r\n"
+                             "Transfer-Encoding: chunked\r\n"
+                             "\r\n"
+                             "6\r\nline1\n\r\n"
+                             "1");
+    ret = flb_http_client_process_response_buffer(c);
+    TEST_CHECK(ret == FLB_HTTP_CHUNK_AVAILABLE);
+    TEST_CHECK(c->resp.chunk_processed_end - c->resp.payload == 6);
+    TEST_CHECK(strncmp(c->resp.payload, "line1\n", 6) == 0);
+
+    ret = flb_http_client_consume_payload(c, 6);
+    TEST_CHECK(ret == FLB_HTTP_OK);
+    TEST_CHECK(c->resp.payload_size == 1);
+    TEST_CHECK(c->resp.chunk_processed_end == c->resp.payload);
+    TEST_MSG("undecoded bytes marked as decoded: %ld",
+             (long) (c->resp.chunk_processed_end - c->resp.payload));
+
+    append_response_fragment(c, "a\r\nabcdefghijklmnopqrstuvwxy\n\r\n");
+    ret = flb_http_client_process_response_buffer(c);
+    TEST_CHECK(ret == FLB_HTTP_CHUNK_AVAILABLE);
+    TEST_MSG("ret=%d (expected FLB_HTTP_CHUNK_AVAILABLE=%d)", ret, FLB_HTTP_CHUNK_AVAILABLE);
+    TEST_CHECK(c->resp.payload_size == strlen(next));
+    TEST_CHECK(c->resp.chunk_processed_end - c->resp.payload == (ssize_t) strlen(next));
+    TEST_CHECK(strncmp(c->resp.payload, next, strlen(next)) == 0);
+
+    flb_http_client_destroy(c);
+    test_ctx_destroy(ctx);
+}
+
+/* Consuming the whole decoded payload leaves the decoder ready for the next chunk. */
+void test_http_response_chunked_consume_full_payload()
+{
+    int ret;
+    struct test_ctx *ctx;
+    struct flb_http_client *c;
+
+    ctx = test_ctx_create();
+    if (!TEST_CHECK(ctx != NULL)) {
+        exit(EXIT_FAILURE);
+    }
+
+    c = flb_http_client(ctx->u_conn, FLB_HTTP_GET, "/", NULL, 0,
+                        "127.0.0.1", 80, NULL, FLB_HTTP_11);
+    if (!TEST_CHECK(c != NULL)) {
+        TEST_MSG("flb_http_client failed");
+        test_ctx_destroy(ctx);
+        exit(EXIT_FAILURE);
+    }
+
+    append_response_fragment(c,
+                             "HTTP/1.1 200 OK\r\n"
+                             "Transfer-Encoding: chunked\r\n"
+                             "\r\n"
+                             "6\r\nline1\n\r\n");
+    ret = flb_http_client_process_response_buffer(c);
+    TEST_CHECK(ret == FLB_HTTP_CHUNK_AVAILABLE);
+
+    ret = flb_http_client_consume_payload(c, 6);
+    TEST_CHECK(ret == FLB_HTTP_OK);
+    TEST_CHECK(c->resp.payload_size == 0);
+    TEST_CHECK(c->resp.chunk_processed_end == c->resp.payload);
+
+    append_response_fragment(c, "6\r\nline2\n\r\n");
+    ret = flb_http_client_process_response_buffer(c);
+    TEST_CHECK(ret == FLB_HTTP_CHUNK_AVAILABLE);
+    TEST_CHECK(c->resp.payload_size == 6);
+    TEST_CHECK(strncmp(c->resp.payload, "line2\n", 6) == 0);
+
+    /* consuming more than the payload is rejected */
+    ret = flb_http_client_consume_payload(c, 7);
+    TEST_CHECK(ret == FLB_HTTP_ERROR);
+
+    flb_http_client_destroy(c);
+    test_ctx_destroy(ctx);
+}
+
+/*
+ * The last chunk and the start of the trailer section arrive with a data
+ * chunk. Consuming the decoded payload must keep the pending trailer bytes
+ * right after it, so the trailer is parsed once the rest arrives.
+ */
+void test_http_response_chunked_consume_keeps_partial_trailer()
+{
+    int ret;
+    struct test_ctx *ctx;
+    struct flb_http_client *c;
+
+    ctx = test_ctx_create();
+    if (!TEST_CHECK(ctx != NULL)) {
+        exit(EXIT_FAILURE);
+    }
+
+    c = flb_http_client(ctx->u_conn, FLB_HTTP_GET, "/", NULL, 0,
+                        "127.0.0.1", 80, NULL, FLB_HTTP_11);
+    if (!TEST_CHECK(c != NULL)) {
+        TEST_MSG("flb_http_client failed");
+        test_ctx_destroy(ctx);
+        exit(EXIT_FAILURE);
+    }
+
+    append_response_fragment(c,
+                             "HTTP/1.1 200 OK\r\n"
+                             "Transfer-Encoding: chunked\r\n"
+                             "\r\n"
+                             "6\r\nline1\n\r\n"
+                             "0\r\n"
+                             "X-Check: a\r");
+    ret = flb_http_client_process_response_buffer(c);
+    TEST_CHECK(ret == FLB_HTTP_CHUNK_AVAILABLE);
+    TEST_CHECK(c->resp.payload_size == 6);
+    TEST_CHECK(strncmp(c->resp.payload, "line1\n", 6) == 0);
+
+    ret = flb_http_client_consume_payload(c, 6);
+    TEST_CHECK(ret == FLB_HTTP_OK);
+    TEST_CHECK(c->resp.payload_size == 0);
+    TEST_CHECK(c->resp.chunk_processed_end == c->resp.payload);
+    TEST_CHECK(strncmp(c->resp.payload, "X-Check: a\r", 11) == 0);
+    TEST_MSG("pending trailer bytes were not kept after the payload");
+
+    append_response_fragment(c, "\n\r\n");
+    ret = flb_http_client_process_response_buffer(c);
+    TEST_CHECK(ret == FLB_HTTP_OK);
+    TEST_MSG("ret=%d (expected FLB_HTTP_OK=%d)", ret, FLB_HTTP_OK);
+    TEST_CHECK(c->resp.payload_size == 0);
+
+    flb_http_client_destroy(c);
+    test_ctx_destroy(ctx);
+}
+
 void test_http_timeout_setters_preserve_upstream_io_timeout()
 {
     struct test_ctx *ctx;
@@ -1146,7 +1303,163 @@ static void test_http_request_target_validation(void)
     test_ctx_destroy(ctx);
 }
 
+void test_http_header_validation(void)
+{
+    unsigned int byte;
+    int expected;
+    size_t sent;
+    char name[] = "X-Test";
+    char value[] = "aXb";
+    struct test_ctx *ctx;
+    struct flb_http_client *client;
+    struct flb_http_request *request;
+    struct flb_kv *header;
+
+    ctx = test_ctx_create();
+    TEST_ASSERT(ctx != NULL);
+    ctx->u_conn->stream = &ctx->u->base;
+    for (byte = 0; byte <= 255; byte++) {
+        value[1] = (char) byte;
+        expected = (byte < 0x20 && byte != '\t') || byte == 0x7f ? -1 : 0;
+        client = flb_http_client(ctx->u_conn, FLB_HTTP_GET, "/", NULL, 0, NULL, 0, NULL, 0);
+        request = flb_http_request_create();
+        TEST_ASSERT(client != NULL);
+        TEST_ASSERT(request != NULL);
+        TEST_CHECK(flb_http_add_header(client, name, 6, value, 3) == expected);
+        TEST_CHECK(flb_http_request_set_header(request, name, 6, value, 3) == expected);
+        if (expected == -1) {
+            sent = 0;
+            TEST_CHECK(flb_http_do_request(client, &sent) == FLB_HTTP_ERROR);
+            TEST_CHECK(sent == 0);
+            TEST_CHECK(flb_http_request_commit(request) == -1);
+        }
+        flb_http_request_destroy(request);
+        flb_free(request);
+        flb_http_client_destroy(client);
+    }
+    for (byte = 0; byte <= 255; byte++) {
+        name[2] = (char) byte;
+        expected = ((byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') ||
+                    (byte >= '0' && byte <= '9') ||
+                    (byte != 0 && strchr("!#$%&'*+-.^_`|~", byte) != NULL)) ? 0 : -1;
+        TEST_CHECK(flb_http_header_validate(name, 6, "ok", 2) == expected);
+        client = flb_http_client(ctx->u_conn, FLB_HTTP_GET, "/", NULL, 0, NULL, 0, NULL, 0);
+        request = flb_http_request_create();
+        TEST_ASSERT(client != NULL);
+        TEST_ASSERT(request != NULL);
+        TEST_CHECK(flb_http_add_header(client, name, 6, "ok", 2) == expected);
+        TEST_CHECK(flb_http_request_set_header(request, name, 6, "ok", 2) == expected);
+        flb_http_request_destroy(request);
+        flb_free(request);
+        flb_http_client_destroy(client);
+    }
+    TEST_CHECK(flb_http_header_validate("", 0, "ok", 2) == -1);
+    TEST_CHECK(flb_http_header_validate(NULL, 1, "ok", 2) == -1);
+    TEST_CHECK(flb_http_header_validate("X", 1, NULL, 1) == -1);
+    TEST_CHECK(flb_http_header_validate("X", 1, "", 0) == 0);
+    TEST_CHECK(flb_http_header_validate("X", 1, "acme\r\nX-Evil: yes", 17) == -1);
+    TEST_CHECK(flb_http_header_validate("X", 1, "acme\r\n\r\n", 8) == -1);
+    client = flb_http_client(ctx->u_conn, FLB_HTTP_GET, "/", NULL, 0, NULL, 0, NULL, 0);
+    TEST_ASSERT(client != NULL);
+    header = flb_kv_item_create_len(&client->headers, "X-Test", 6, "bad\r\nvalue", 10);
+    TEST_ASSERT(header != NULL);
+    sent = 0;
+    TEST_CHECK(flb_http_do_request(client, &sent) == FLB_HTTP_ERROR);
+    TEST_CHECK(sent == 0);
+    flb_http_client_destroy(client);
+
+    request = flb_http_request_create();
+    TEST_ASSERT(request != NULL);
+    TEST_CHECK(flb_http_request_set_header(request, "X-Test", 0, "", 0) == 0);
+    TEST_CHECK(strcmp(flb_http_request_get_header(request, "x-test"), "") == 0);
+    TEST_CHECK(flb_http_request_set_header(request, "X-Test", 0, "safe", 0) == 0);
+    TEST_CHECK(flb_http_request_set_header(request, "X-Test", 0, "bad\n", 0) == -1);
+    TEST_CHECK(strcmp(flb_http_request_get_header(request, "x-test"), "safe") == 0);
+    flb_http_request_destroy(request);
+    flb_free(request);
+    test_ctx_destroy(ctx);
+}
+
+void test_http1_header_serialization_validation(void)
+{
+    struct flb_http_request *request;
+    struct flb_http_client_session session = {0};
+    struct flb_http_stream stream = {0};
+
+    request = flb_http_request_create();
+    TEST_ASSERT(request != NULL);
+    stream.parent = &session;
+    request->stream = &stream;
+    request->protocol_version = HTTP_PROTOCOL_VERSION_11;
+    request->method = HTTP_METHOD_GET;
+    request->path = cfl_sds_create("/");
+    TEST_ASSERT(request->path != NULL);
+    TEST_CHECK(flb_hash_table_add(request->headers, "X-Test", 6, "bad\r\nvalue", 10) >= 0);
+    TEST_CHECK(flb_http1_request_commit(request) == -6);
+    TEST_CHECK(session.outgoing_data == NULL);
+    flb_hash_table_del(request->headers, "X-Test");
+    request->host = cfl_sds_create("localhost\r\nX-Evil: yes");
+    TEST_ASSERT(request->host != NULL);
+    TEST_CHECK(flb_http1_request_commit(request) == -7);
+    TEST_CHECK(session.outgoing_data == NULL);
+    flb_http_request_destroy(request);
+    flb_free(request);
+
+    request = flb_http_request_create();
+    TEST_ASSERT(request != NULL);
+    request->stream = &stream;
+    request->protocol_version = HTTP_PROTOCOL_VERSION_20;
+    stream.role = HTTP_STREAM_ROLE_SERVER;
+    TEST_CHECK(flb_http_request_set_header(request, ":method", 0, "GET", 0) == 0);
+    TEST_CHECK(flb_http_request_set_header(request, ":path", 0, "/", 0) == 0);
+    stream.role = HTTP_STREAM_ROLE_CLIENT;
+    TEST_CHECK(flb_http_request_set_header(request, ":method", 0, "GET", 0) == -1);
+    flb_http_request_destroy(request);
+    flb_free(request);
+}
+
+void test_http1_empty_header_serialization(void)
+{
+    struct flb_http_request *request;
+    struct flb_http_client_session session = {0};
+    struct flb_http_stream stream = {0};
+    const char expected[] = "GET / HTTP/1.1\r\nX-Empty: \r\n\r\n";
+
+    request = flb_http_request_create();
+    TEST_ASSERT(request != NULL);
+    stream.parent = &session;
+    stream.role = HTTP_STREAM_ROLE_CLIENT;
+    session.http1.parent = &session;
+    session.outgoing_data = cfl_sds_create("");
+    TEST_ASSERT(session.outgoing_data != NULL);
+    request->stream = &stream;
+    request->protocol_version = HTTP_PROTOCOL_VERSION_11;
+    request->method = HTTP_METHOD_GET;
+    request->path = cfl_sds_create("/");
+    TEST_ASSERT(request->path != NULL);
+
+    TEST_CHECK(flb_http_request_set_header(request, "X-Empty", 0, "", 0) == 0);
+    TEST_CHECK(flb_http1_request_commit(request) == 0);
+    TEST_CHECK(cfl_sds_len(session.outgoing_data) == sizeof(expected) - 1);
+    TEST_CHECK(strcmp(session.outgoing_data, expected) == 0);
+
+    /* Replacing a nonempty value must preserve the same empty wire value. */
+    TEST_CHECK(flb_http_request_set_header(request, "X-Empty", 0, "value", 0) == 0);
+    TEST_CHECK(flb_http_request_set_header(request, "X-Empty", 0, "", 0) == 0);
+    cfl_sds_len_set(session.outgoing_data, 0);
+    TEST_CHECK(flb_http1_request_commit(request) == 0);
+    TEST_CHECK(cfl_sds_len(session.outgoing_data) == sizeof(expected) - 1);
+    TEST_CHECK(strcmp(session.outgoing_data, expected) == 0);
+
+    cfl_sds_destroy(session.outgoing_data);
+    flb_http_request_destroy(request);
+    flb_free(request);
+}
+
 TEST_LIST = {
+    { "http1_empty_header_serialization", test_http1_empty_header_serialization},
+    { "http1_header_serialization_validation", test_http1_header_serialization_validation},
+    { "header_validation", test_http_header_validation},
     { "request_target_validation", test_http_request_target_validation},
     { "http_buffer_increase"  , test_http_buffer_increase},
     { "add_get_header"        , test_http_add_get_header},
@@ -1180,6 +1493,9 @@ TEST_LIST = {
     { "response_chunked_partial_trailer_preserves_chunk_available", test_http_response_chunked_partial_trailer_preserves_chunk_available},
     { "response_chunked_invalid_size_suffix", test_http_response_chunked_invalid_size_suffix},
     { "response_chunked_oversized_length", test_http_response_chunked_oversized_length},
+    { "response_chunked_consume_keeps_partial_size_line", test_http_response_chunked_consume_keeps_partial_size_line},
+    { "response_chunked_consume_full_payload", test_http_response_chunked_consume_full_payload},
+    { "response_chunked_consume_keeps_partial_trailer", test_http_response_chunked_consume_keeps_partial_trailer},
     { "timeout_setters_preserve_upstream_io_timeout", test_http_timeout_setters_preserve_upstream_io_timeout},
     { 0 }
 };

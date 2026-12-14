@@ -209,7 +209,11 @@ static void *trace_chunk_pipeline_thread(void *arg)
     if (ctx->props != NULL) {
         mk_list_foreach(head, ctx->props) {
             prop = mk_list_entry(head, struct flb_kv, _head);
-            flb_output_set_property(output, prop->key, prop->val);
+            ret = flb_output_set_property(output, prop->key, prop->val);
+            if (ret != 0) {
+                flb_error("unable to set property '%s' for trace output", prop->key);
+                goto error_output;
+            }
         }
     }
 
@@ -551,6 +555,7 @@ int flb_chunk_trace_context_hit_limit(void *input)
             pthread_mutex_unlock(&in->chunk_trace_lock);
             return FLB_TRUE;
         }
+        pthread_mutex_unlock(&in->chunk_trace_lock);
         return FLB_FALSE;
     case FLB_CHUNK_TRACE_LIMIT_COUNT:
         if (ctxt->limit.count <= ctxt->trace_count) {

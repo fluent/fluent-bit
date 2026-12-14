@@ -172,6 +172,9 @@ struct flb_connection {
     int event_wakeup_pending;
     int event_release_pending;
 
+    /* Event callback invocations left before yielding to the event loop */
+    int event_budget;
+
     /* Per-connection I/O flags */
     int flags;
 

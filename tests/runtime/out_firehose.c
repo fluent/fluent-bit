@@ -643,6 +643,52 @@ void flb_test_firehose_aggregation_custom_time_format(void)
     flb_destroy(ctx);
 }
 
+/* A time_key longer than the free buffer space must not be appended */
+void flb_test_firehose_time_key_exceeds_buffer(void)
+{
+    int ret;
+    flb_ctx_t *ctx;
+    int in_ffd;
+    int out_ffd;
+    size_t key_len = 4 * 1024 * 1024;
+    char *time_key;
+    const char *record = "[1, {\"message\":\"long_time_key\"}]";
+
+    time_key = malloc(key_len + 1);
+    TEST_CHECK(time_key != NULL);
+    if (!time_key) {
+        return;
+    }
+    memset(time_key, 'k', key_len);
+    time_key[key_len] = '\0';
+
+    setenv("FLB_FIREHOSE_PLUGIN_UNDER_TEST", "true", 1);
+
+    ctx = flb_create();
+
+    in_ffd = flb_input(ctx, (char *) "lib", NULL);
+    TEST_CHECK(in_ffd >= 0);
+    flb_input_set(ctx, in_ffd, "tag", "test", NULL);
+
+    out_ffd = flb_output(ctx, (char *) "kinesis_firehose", NULL);
+    TEST_CHECK(out_ffd >= 0);
+    flb_output_set(ctx, out_ffd, "match", "*", NULL);
+    flb_output_set(ctx, out_ffd, "region", "us-west-2", NULL);
+    flb_output_set(ctx, out_ffd, "delivery_stream", "fluent", NULL);
+    flb_output_set(ctx, out_ffd, "time_key", time_key, NULL);
+    flb_output_set(ctx, out_ffd, "Retry_Limit", "1", NULL);
+
+    ret = flb_start(ctx);
+    TEST_CHECK(ret == 0);
+
+    flb_lib_push(ctx, in_ffd, (char *) record, strlen(record));
+
+    sleep(2);
+    flb_stop(ctx);
+    flb_destroy(ctx);
+    free(time_key);
+}
+
 /* Test list */
 TEST_LIST = {
     {"success", flb_test_firehose_success },
@@ -662,5 +708,6 @@ TEST_LIST = {
     {"aggregation_empty_records", flb_test_firehose_aggregation_empty_records },
     {"aggregation_error_handling", flb_test_firehose_aggregation_error_handling },
     {"aggregation_custom_time_format", flb_test_firehose_aggregation_custom_time_format },
+    {"time_key_exceeds_buffer", flb_test_firehose_time_key_exceeds_buffer },
     {NULL, NULL}
 };

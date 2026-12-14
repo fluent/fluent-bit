@@ -86,11 +86,16 @@ static struct flb_upstream_node *flb_upstream_node_create_url(struct flb_azure_k
                     sds_host = flb_sds_create(host);
                     sds_port = flb_sds_create(port);
 
+                    /*
+                     * The node takes ownership of the host, the port and
+                     * the hash table, also when its creation fails.
+                     */
                     node = flb_upstream_node_create(
                         NULL, sds_host, sds_port, FLB_TRUE, ctx->ins->tls->verify,
                         ctx->ins->tls->verify_hostname,
                         ctx->ins->tls->debug, ctx->ins->tls->vhost, NULL, NULL, NULL,
                         NULL, NULL, kv, config);
+                    kv = NULL;
 
                     if (!node) {
                         flb_plg_error(ctx->ins, "error creating resource upstream node");
@@ -104,8 +109,8 @@ static struct flb_upstream_node *flb_upstream_node_create_url(struct flb_azure_k
                 flb_plg_error(ctx->ins, "error storing resource uri");
             }
 
-            /* avoid destorying if function is successful */
-            if (!node) {
+            /* the hash table was not handed over to a node */
+            if (kv) {
                 flb_hash_table_destroy(kv);
             }
         }

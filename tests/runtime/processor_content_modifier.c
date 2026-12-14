@@ -24,6 +24,7 @@
 #include <msgpack.h>
 #include "flb_tests_runtime.h"
 #include "../../plugins/processor_content_modifier/cm.h"
+#include "../../plugins/processor_content_modifier/cm_utils.h"
 
 struct processor_test {
     flb_ctx_t *flb;    /* Fluent Bit library context */
@@ -870,6 +871,26 @@ static void flb_logs_action_convert_from_int_to_string()
     processor_test_destroy(ctx);
 }
 
+static void test_referenced_string_to_double(void)
+{
+    struct cfl_variant input = {
+        .type = CFL_VARIANT_STRING,
+        .referenced = CFL_TRUE,
+        .data.as_string = "invalid",
+        .size = 7
+    };
+    struct cfl_variant *output = NULL;
+
+    TEST_CHECK(cm_utils_variant_convert(&input, &output, CFL_VARIANT_DOUBLE) == CFL_FALSE);
+    TEST_CHECK(output == NULL);
+    input.data.as_string = "0.5";
+    input.size = 1;
+    TEST_ASSERT(cm_utils_variant_convert(&input, &output, CFL_VARIANT_DOUBLE) == CFL_TRUE);
+    TEST_ASSERT(output != NULL);
+    TEST_CHECK(output->type == CFL_VARIANT_DOUBLE && output->data.as_double == 0.0);
+    cfl_variant_destroy(output);
+}
+
 static void flb_logs_action_convert_from_string_to_double()
 {
     struct processor_test *ctx;
@@ -1001,6 +1022,146 @@ static void flb_logs_action_convert_from_double_to_string()
     }
 
     p = "[0, {\"k\":\"sample\", \"d_key\":123.456}]";
+    len = strlen(p);
+    bytes = flb_lib_push(ctx->flb, ctx->i_ffd, p, len);
+    TEST_CHECK(bytes == len);
+
+    processor_test_destroy(ctx);
+}
+
+/* the string keeps the shortest digits, not "0.10000000000000001" */
+static void flb_logs_action_convert_from_double_to_string_shortest()
+{
+    struct processor_test *ctx;
+    struct flb_lib_out_cb cb_data;
+    int ret;
+    char *p;
+    int bytes;
+    size_t len;
+    struct expect_str expect[] = {
+      {"\"d_key\":\"0.1\"", FLB_TRUE},
+      {"\"k\":\"sample\"", FLB_TRUE},
+      {NULL, FLB_TRUE}
+    };
+
+    struct cfl_variant action = {
+        .type = CFL_VARIANT_STRING,
+        .data.as_string = "convert",
+    };
+    struct cfl_variant context = {
+        .type = CFL_VARIANT_STRING,
+        .data.as_string = "message",
+    };
+    struct cfl_variant key = {
+        .type = CFL_VARIANT_STRING,
+        .data.as_string = "d_key",
+    };
+    struct cfl_variant converted_type = {
+        .type = CFL_VARIANT_STRING,
+        .data.as_string = "string",
+    };
+
+    /* Prepare output callback with expected result */
+    cb_data.cb = cb_check_result;
+    cb_data.data = &expect;
+
+    ctx = processor_test_create(FLB_PROCESSOR_LOGS, &cb_data);
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("failed to create ctx");
+        return;
+    }
+
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "format", "json",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_processor_unit_set_property(ctx->pu, "action", &action);
+    TEST_CHECK(ret == 0);
+    ret = flb_processor_unit_set_property(ctx->pu, "context", &context);
+    TEST_CHECK(ret == 0);
+    ret = flb_processor_unit_set_property(ctx->pu, "key", &key);
+    TEST_CHECK(ret == 0);
+    ret = flb_processor_unit_set_property(ctx->pu, "converted_type", &converted_type);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(ctx->flb);
+    if (!TEST_CHECK(ret == 0)) {
+        TEST_MSG("flb_start failed");
+        return;
+    }
+
+    p = "[0, {\"k\":\"sample\", \"d_key\":0.1}]";
+    len = strlen(p);
+    bytes = flb_lib_push(ctx->flb, ctx->i_ffd, p, len);
+    TEST_CHECK(bytes == len);
+
+    processor_test_destroy(ctx);
+}
+
+/* an integer-valued double is converted without a ".0" suffix */
+static void flb_logs_action_convert_from_double_to_string_whole()
+{
+    struct processor_test *ctx;
+    struct flb_lib_out_cb cb_data;
+    int ret;
+    char *p;
+    int bytes;
+    size_t len;
+    struct expect_str expect[] = {
+      {"\"d_key\":\"5\"", FLB_TRUE},
+      {"\"k\":\"sample\"", FLB_TRUE},
+      {NULL, FLB_TRUE}
+    };
+
+    struct cfl_variant action = {
+        .type = CFL_VARIANT_STRING,
+        .data.as_string = "convert",
+    };
+    struct cfl_variant context = {
+        .type = CFL_VARIANT_STRING,
+        .data.as_string = "message",
+    };
+    struct cfl_variant key = {
+        .type = CFL_VARIANT_STRING,
+        .data.as_string = "d_key",
+    };
+    struct cfl_variant converted_type = {
+        .type = CFL_VARIANT_STRING,
+        .data.as_string = "string",
+    };
+
+    /* Prepare output callback with expected result */
+    cb_data.cb = cb_check_result;
+    cb_data.data = &expect;
+
+    ctx = processor_test_create(FLB_PROCESSOR_LOGS, &cb_data);
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("failed to create ctx");
+        return;
+    }
+
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "format", "json",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_processor_unit_set_property(ctx->pu, "action", &action);
+    TEST_CHECK(ret == 0);
+    ret = flb_processor_unit_set_property(ctx->pu, "context", &context);
+    TEST_CHECK(ret == 0);
+    ret = flb_processor_unit_set_property(ctx->pu, "key", &key);
+    TEST_CHECK(ret == 0);
+    ret = flb_processor_unit_set_property(ctx->pu, "converted_type", &converted_type);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(ctx->flb);
+    if (!TEST_CHECK(ret == 0)) {
+        TEST_MSG("flb_start failed");
+        return;
+    }
+
+    p = "[0, {\"k\":\"sample\", \"d_key\":5.0}]";
     len = strlen(p);
     bytes = flb_lib_push(ctx->flb, ctx->i_ffd, p, len);
     TEST_CHECK(bytes == len);
@@ -1876,7 +2037,321 @@ static void flb_logs_otel_log_attributes_invalid_otlp_metadata()
     processor_test_destroy(ctx);
 }
 
+/* Compare the optimized path with the existing CFL path on identical batches. */
+static void check_raw_chain_equivalence(const char *action, const char *json,
+                                        int expected_result, size_t modifiers)
+{
+    int ret;
+    int root_type;
+    int raw_result;
+    int expected_ret;
+    int input_records;
+    int actual_records;
+    int expected_records;
+    char *data;
+    char *saved;
+    char *actual_json;
+    char *expected_json;
+    size_t bytes;
+    size_t actual_size;
+    size_t expected_size;
+    size_t probe_size;
+    size_t index;
+    struct flb_processor_instance *instances[6];
+    void *actual;
+    void *expected;
+    void *probe;
+    flb_ctx_t *flb;
+    struct flb_processor *proc;
+    struct flb_processor_unit *unit;
+    struct flb_processor_instance *ins;
+    struct flb_processor_plugin *original;
+    struct flb_processor_plugin fallback;
+    struct flb_log_event_decoder actual_decoder;
+    struct flb_log_event_decoder expected_decoder;
+    struct flb_log_event actual_event;
+    struct flb_log_event expected_event;
+
+    flb = flb_create();
+    TEST_CHECK(flb != NULL);
+    proc = flb_processor_create(flb->config, "raw_equivalence", NULL, 0);
+    TEST_CHECK(proc != NULL);
+    TEST_CHECK(modifiers > 0 && modifiers <= 6);
+    for (index = 0; index < modifiers; index++) {
+        unit = flb_processor_unit_create(proc, FLB_PROCESSOR_LOGS, "content_modifier");
+        TEST_CHECK(unit != NULL);
+        TEST_CHECK(flb_processor_unit_set_property_str(unit, "action", action) == 0);
+        TEST_CHECK(flb_processor_unit_set_property_str(unit, "context", "body") == 0);
+        TEST_CHECK(flb_processor_unit_set_property_str(unit, "key", "target") == 0);
+        if (strcmp(action, "delete") != 0) {
+            TEST_CHECK(flb_processor_unit_set_property_str(unit, "value", "replacement") == 0);
+        }
+        instances[index] = unit->ctx;
+    }
+    TEST_CHECK(flb_processor_init(proc) == 0);
+    ins = unit->ctx;
+    original = ins->p;
+    fallback = *original;
+    fallback.cb_process_logs_raw = NULL;
+
+    ret = flb_pack_json(json, strlen(json), &data, &bytes, &root_type, NULL);
+    TEST_CHECK(ret == 0);
+    saved = flb_malloc(bytes);
+    TEST_CHECK(saved != NULL);
+    memcpy(saved, data, bytes);
+    probe = NULL;
+    probe_size = 0;
+    raw_result = original->cb_process_logs_raw(instances, modifiers, data, bytes,
+                                               &probe, &probe_size, "test", 4);
+    TEST_CHECK(raw_result == expected_result);
+    TEST_CHECK(memcmp(data, saved, bytes) == 0);
+    flb_free(probe);
+
+    actual = NULL;
+    expected = NULL;
+    input_records = flb_mp_count_log_records(data, bytes);
+    TEST_CHECK(flb_processor_run_with_count(proc, 0, FLB_PROCESSOR_LOGS, "test", 4,
+                                           data, bytes, &actual, &actual_size,
+                                           input_records, &actual_records) == 0);
+    ins->p = &fallback;
+    TEST_CHECK(flb_processor_run_with_count(proc, 0, FLB_PROCESSOR_LOGS, "test", 4,
+                                           data, bytes, &expected, &expected_size,
+                                           input_records, &expected_records) == 0);
+    ins->p = original;
+    TEST_CHECK(actual_records == flb_mp_count_log_records(actual, actual_size));
+    TEST_CHECK(actual_records == expected_records);
+    TEST_CHECK(memcmp(data, saved, bytes) == 0);
+
+    TEST_CHECK(flb_log_event_decoder_init(&actual_decoder, actual, actual_size) == 0);
+    TEST_CHECK(flb_log_event_decoder_init(&expected_decoder, expected, expected_size) == 0);
+    flb_log_event_decoder_read_groups(&actual_decoder, FLB_TRUE);
+    flb_log_event_decoder_read_groups(&expected_decoder, FLB_TRUE);
+    while ((ret = flb_log_event_decoder_next(&actual_decoder, &actual_event)) == 0) {
+        expected_ret = flb_log_event_decoder_next(&expected_decoder, &expected_event);
+        TEST_CHECK(expected_ret == 0);
+        if (expected_ret != 0) {
+            break;
+        }
+        TEST_CHECK(actual_event.timestamp.tm.tv_sec == expected_event.timestamp.tm.tv_sec);
+        TEST_CHECK(actual_event.timestamp.tm.tv_nsec == expected_event.timestamp.tm.tv_nsec);
+        actual_json = flb_msgpack_to_json_str(4096, actual_event.body, FLB_TRUE);
+        expected_json = flb_msgpack_to_json_str(4096, expected_event.body, FLB_TRUE);
+        TEST_CHECK(actual_json != NULL && expected_json != NULL);
+        TEST_CHECK(strcmp(actual_json, expected_json) == 0);
+        flb_free(actual_json);
+        flb_free(expected_json);
+        actual_json = flb_msgpack_to_json_str(4096, actual_event.metadata, FLB_TRUE);
+        expected_json = flb_msgpack_to_json_str(4096, expected_event.metadata, FLB_TRUE);
+        TEST_CHECK(actual_json != NULL && expected_json != NULL);
+        TEST_CHECK(strcmp(actual_json, expected_json) == 0);
+        flb_free(actual_json);
+        flb_free(expected_json);
+    }
+    TEST_CHECK(flb_log_event_decoder_get_last_result(&actual_decoder) == 0);
+    TEST_CHECK(flb_log_event_decoder_next(&expected_decoder, &expected_event) != 0);
+    TEST_CHECK(flb_log_event_decoder_get_last_result(&expected_decoder) == 0);
+    flb_log_event_decoder_destroy(&actual_decoder);
+    flb_log_event_decoder_destroy(&expected_decoder);
+    if (actual != data) {
+        flb_free(actual);
+    }
+    if (expected != data) {
+        flb_free(expected);
+    }
+    flb_free(saved);
+    flb_free(data);
+    flb_processor_destroy(proc);
+    flb_destroy(flb);
+}
+
+static void check_raw_equivalence(const char *action, const char *json, int expected_result)
+{
+    check_raw_chain_equivalence(action, json, expected_result, 1);
+}
+
+static void flb_logs_raw_chain_equivalence(void)
+{
+    const char *actions[] = {"insert", "upsert", "delete", "rename"};
+    const char *json =
+        "[[1700000000,{\"origin\":\"test\"}],"
+        "{\"target\":\"first\",\"target\":\"second\",\"replacement\":\"collision\"}]"
+        "[[1700000001,{}],{\"nested\":{\"values\":[true,null,1,1.5]}}]"
+        "[[1700000002,{}],{}]";
+    size_t index;
+    size_t count;
+
+    for (index = 0; index < sizeof(actions) / sizeof(actions[0]); index++) {
+        for (count = 3; count <= 6; count += 3) {
+            check_raw_chain_equivalence(actions[index], json, FLB_PROCESSOR_RAW_MODIFIED, count);
+            check_raw_chain_equivalence(actions[index],
+                                        "[[1700000000,{}],{\"target\":\"plain\"}]"
+                                        "[[-1,{}],{}]"
+                                        "[[1700000001,{}],{\"target\":\"grouped\"}]"
+                                        "[[-2,{}],{}]", FLB_PROCESSOR_RAW_UNSUPPORTED, count);
+        }
+    }
+}
+
+static void flb_logs_raw_equivalence(void)
+{
+    const char *actions[] = {"insert", "upsert", "delete", "rename"};
+    const char *batch =
+        "[[1700000000.125,{\"source\":\"test\"}],"
+        "{\"target\":\"first\",\"target\":\"second\",\"replacement\":\"existing\",\"nested\":{\"x\":[null,true,1,1.5]}}]"
+        "[[1700000001,{}],{\"other\":\"unchanged\"}]"
+        "[[1700000002,{}],{}]";
+    size_t index;
+
+    for (index = 0; index < sizeof(actions) / sizeof(actions[0]); index++) {
+        check_raw_equivalence(actions[index], batch, FLB_PROCESSOR_RAW_MODIFIED);
+        check_raw_equivalence(actions[index], "[1700000000,{\"target\":\"legacy\"}]",
+                              FLB_PROCESSOR_RAW_UNSUPPORTED);
+        check_raw_equivalence(actions[index],
+                              "[[-1,{\"resource\":\"test\"}],{\"scope\":\"group\"}]"
+                              "[[1700000000,{}],{\"target\":\"grouped\"}]"
+                              "[[-2,{}],{}]", FLB_PROCESSOR_RAW_UNSUPPORTED);
+        /* Unsupported records after a modified prefix must discard the private output. */
+        check_raw_equivalence(actions[index],
+                              "[[1700000000,{}],{\"target\":\"plain\"}]"
+                              "[[-1,{}],{}]"
+                              "[[1700000001,{}],{\"target\":\"grouped\"}]"
+                              "[[-2,{}],{}]", FLB_PROCESSOR_RAW_UNSUPPORTED);
+        check_raw_equivalence(actions[index],
+                              "[[1700000000,{}],{\"target\":\"valid\"}]"
+                              "[[-3,{}],{\"target\":\"invalid marker\"}]",
+                              FLB_PROCESSOR_RAW_UNSUPPORTED);
+    }
+    check_raw_equivalence("insert", "[[1700000000,{}],{\"target\":\"keep\"}]",
+                          FLB_PROCESSOR_RAW_NOTOUCH);
+    check_raw_equivalence("delete", "[[1700000000,{}],{\"other\":\"keep\"}]",
+                          FLB_PROCESSOR_RAW_NOTOUCH);
+    check_raw_equivalence("rename", "[[1700000000,{}],{}]", FLB_PROCESSOR_RAW_NOTOUCH);
+}
+
+static void flb_logs_raw_invalid_batch(void)
+{
+    int ret;
+    size_t bytes;
+    size_t out_size;
+    int root_type;
+    char *data;
+    void *out;
+    flb_ctx_t *flb;
+    struct flb_processor *proc;
+    struct flb_processor_unit *unit;
+    struct flb_processor_instance *ins;
+    const char *json = "[[1700000000,{}],{\"target\":\"valid\"}]"
+                       "[[1700000001,{}],{\"target\":\"truncated\"}]";
+
+    flb = flb_create();
+    proc = flb_processor_create(flb->config, "raw_invalid", NULL, 0);
+    unit = flb_processor_unit_create(proc, FLB_PROCESSOR_LOGS, "content_modifier");
+    TEST_CHECK(flb_processor_unit_set_property_str(unit, "action", "upsert") == 0);
+    TEST_CHECK(flb_processor_unit_set_property_str(unit, "key", "target") == 0);
+    TEST_CHECK(flb_processor_unit_set_property_str(unit, "value", "replacement") == 0);
+    TEST_CHECK(flb_processor_init(proc) == 0);
+    ins = unit->ctx;
+    TEST_CHECK(flb_pack_json(json, strlen(json), &data, &bytes, &root_type, NULL) == 0);
+    out = NULL;
+    out_size = 0;
+    ret = ins->p->cb_process_logs_raw(&ins, 1, data, bytes - 1, &out, &out_size, "test", 4);
+    TEST_CHECK(ret == FLB_PROCESSOR_RAW_UNSUPPORTED);
+    TEST_CHECK(out == NULL && out_size == 0);
+    flb_free(data);
+    flb_processor_destroy(proc);
+    flb_destroy(flb);
+}
+
+static int raw_test_result;
+
+static int raw_test_callback(struct flb_processor_instance **instances, size_t count,
+                             const void *data, size_t bytes,
+                             void **out_buf, size_t *out_size,
+                             const char *tag, int tag_len)
+{
+    *out_buf = NULL;
+    *out_size = 0;
+    return raw_test_result;
+}
+
+static void flb_logs_raw_results(void)
+{
+    int ret;
+    int root_type;
+    size_t bytes;
+    size_t out_size;
+    size_t index;
+    char *data;
+    char *json;
+    void *out;
+    flb_ctx_t *flb;
+    struct flb_processor *proc;
+    struct flb_processor_unit *unit;
+    struct flb_processor_instance *ins;
+    struct flb_processor_plugin *original;
+    struct flb_processor_plugin mock;
+    int results[] = {FLB_PROCESSOR_RAW_NOTOUCH, FLB_PROCESSOR_RAW_UNSUPPORTED,
+                     FLB_PROCESSOR_RAW_MODIFIED, FLB_PROCESSOR_FAILURE};
+    const char *input = "[[1700000000,{}],{\"message\":\"test\"}]";
+
+    for (index = 0; index < sizeof(results) / sizeof(results[0]); index++) {
+        flb = flb_create();
+        proc = flb_processor_create(flb->config, "raw_results", NULL, 0);
+        unit = flb_processor_unit_create(proc, FLB_PROCESSOR_LOGS, "modify");
+        TEST_CHECK(flb_processor_unit_set_property_str(unit, "add", "first yes") == 0);
+        unit = flb_processor_unit_create(proc, FLB_PROCESSOR_LOGS, "content_modifier");
+        TEST_CHECK(flb_processor_unit_set_property_str(unit, "action", "insert") == 0);
+        TEST_CHECK(flb_processor_unit_set_property_str(unit, "key", "second") == 0);
+        TEST_CHECK(flb_processor_unit_set_property_str(unit, "value", "yes") == 0);
+        TEST_CHECK(flb_processor_init(proc) == 0);
+        ins = unit->ctx;
+        original = ins->p;
+        mock = *original;
+        mock.cb_process_logs_raw = raw_test_callback;
+        ins->p = &mock;
+        raw_test_result = results[index];
+        TEST_CHECK(flb_pack_json(input, strlen(input), &data, &bytes, &root_type, NULL) == 0);
+        out = NULL;
+        out_size = 0;
+        ret = flb_processor_run(proc, 0, FLB_PROCESSOR_LOGS, "test", 4,
+                               data, bytes, &out, &out_size);
+        if (raw_test_result == FLB_PROCESSOR_FAILURE) {
+            TEST_CHECK(ret == -1);
+            TEST_CHECK(out == NULL);
+        }
+        else if (raw_test_result == FLB_PROCESSOR_RAW_MODIFIED) {
+            TEST_CHECK(ret == -1);
+            TEST_CHECK(out == NULL && out_size == 0);
+        }
+        else {
+            TEST_CHECK(ret == 0);
+            json = flb_msgpack_raw_to_json_sds(out, out_size, FLB_TRUE);
+            TEST_CHECK(json != NULL);
+            TEST_CHECK(strstr(json, "first") != NULL);
+            if (raw_test_result == FLB_PROCESSOR_RAW_UNSUPPORTED) {
+                TEST_CHECK(strstr(json, "second") != NULL);
+            }
+            else {
+                TEST_CHECK(strstr(json, "second") == NULL);
+            }
+            flb_sds_destroy(json);
+        }
+        ins->p = original;
+        if (out != data) {
+            flb_free(out);
+        }
+        flb_free(data);
+        flb_processor_destroy(proc);
+        flb_destroy(flb);
+    }
+}
+
 TEST_LIST = {
+    {"referenced_string_to_double", test_referenced_string_to_double},
+    {"logs.raw.chain_equivalence", flb_logs_raw_chain_equivalence},
+    {"logs.raw.results", flb_logs_raw_results},
+    {"logs.raw.equivalence", flb_logs_raw_equivalence},
+    {"logs.raw.invalid_batch", flb_logs_raw_invalid_batch},
     {"logs.action.insert"           , flb_logs_action_insert },
     {"logs.action.delete"           , flb_logs_action_delete },
     {"logs.action.rename"           , flb_logs_action_rename },
@@ -1889,6 +2364,8 @@ TEST_LIST = {
     {"logs.action.convert_from_int_to_string" , flb_logs_action_convert_from_int_to_string },
     {"logs.action.convert_from_string_to_double" , flb_logs_action_convert_from_string_to_double },
     {"logs.action.convert_from_double_to_string" , flb_logs_action_convert_from_double_to_string },
+    {"logs.action.convert_from_double_to_string_shortest" , flb_logs_action_convert_from_double_to_string_shortest },
+    {"logs.action.convert_from_double_to_string_whole" , flb_logs_action_convert_from_double_to_string_whole },
     {"logs.action.convert_from_string_to_boolean" , flb_logs_action_convert_from_string_to_boolean },
     {"logs.action.convert_from_int_to_boolean" , flb_logs_action_convert_from_int_to_boolean },
     {"logs.action.convert_from_int_to_double" , flb_logs_action_convert_from_int_to_double },

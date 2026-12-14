@@ -22,6 +22,7 @@
 
 #define FLB_YAML                 FLB_TESTS_DATA_PATH "/data/reload/yaml/processor.yaml"
 #define FLB_YAML_MISSING_INCLUDE FLB_TESTS_DATA_PATH "/data/reload/yaml/missing_include.yaml"
+#define FLB_YAML_OAUTH2_NO_VALIDATE FLB_TESTS_DATA_PATH "/data/reload/yaml/oauth2_no_validate.yaml"
 #define FLB_CLASSIC              FLB_TESTS_DATA_PATH "/data/reload/fluent-bit.conf"
 #define FLB_CLASSIC_PATH         FLB_TESTS_DATA_PATH "/data/reload/"
 
@@ -311,6 +312,74 @@ void test_reload_yaml_missing_include()
     flb_destroy(ctx);
 }
 
+#ifdef FLB_HAVE_TLS
+/*
+ * A new configuration with oauth2 settings that do not enable oauth2.validate
+ * is refused before the running context is stopped.
+ */
+void test_reload_oauth2_settings_need_validate()
+{
+    struct flb_cf *cf = NULL;
+    struct flb_cf *cf_opts;
+    struct flb_cf_section *section;
+    struct cfl_variant *ret;
+    flb_ctx_t *ctx;
+    int status;
+    int grace;
+
+    cf_opts = flb_cf_create();
+    TEST_CHECK(cf_opts != NULL);
+
+    section = flb_cf_section_create(cf_opts, "INPUT", 5);
+    TEST_CHECK(section != NULL);
+
+    ret = flb_cf_section_property_add(cf_opts, section->properties, "name", 0, "dummy", 0);
+    TEST_CHECK(ret != NULL);
+
+    ctx = flb_create();
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("flb_create failed");
+        exit(EXIT_FAILURE);
+    }
+
+    cf = ctx->config->cf_main;
+
+    status = flb_reload_reconstruct_cf(cf_opts, cf);
+    TEST_CHECK(status == 0);
+
+    cf = flb_cf_create_from_file(cf, FLB_YAML);
+    TEST_CHECK(cf != NULL);
+
+    ctx->config->conf_path_file = flb_sds_create(FLB_YAML);
+    ctx->config->enable_hot_reload = FLB_TRUE;
+    ctx->config->ensure_thread_safety_on_hot_reloading = FLB_TRUE;
+    grace = ctx->config->grace;
+
+    status = flb_config_load_config_format(ctx->config, cf);
+    TEST_CHECK(status == 0);
+
+    status = flb_start(ctx);
+    TEST_CHECK(status == 0);
+
+    flb_sds_destroy(ctx->config->conf_path_file);
+    ctx->config->conf_path_file = flb_sds_create(FLB_YAML_OAUTH2_NO_VALIDATE);
+
+    status = flb_reload(ctx, cf_opts);
+    TEST_CHECK(status == FLB_RELOAD_HALTED);
+
+    /* the running context is kept, with its own shutdown settings */
+    TEST_CHECK(flb_context_get() == ctx);
+    TEST_CHECK(ctx->config->grace == grace);
+    TEST_CHECK(ctx->config->shutdown_by_hot_reloading == FLB_FALSE);
+    TEST_CHECK(ctx->config->hot_reloading == FLB_FALSE);
+
+    flb_cf_destroy(cf_opts);
+
+    flb_stop(ctx);
+    flb_destroy(ctx);
+}
+#endif
+
 /* Test hot reload watchdog timeout functionality */
 #ifndef FLB_SYSTEM_WINDOWS
 void test_reload_watchdog_timeout()
@@ -459,6 +528,9 @@ TEST_LIST = {
     { "reload"         , test_reload},
     { "reload_yaml"    , test_reload_yaml},
     { "reload_yaml_missing_include", test_reload_yaml_missing_include},
+#ifdef FLB_HAVE_TLS
+    { "reload_oauth2_settings_need_validate", test_reload_oauth2_settings_need_validate},
+#endif
     { "reload_watchdog_timeout", test_reload_watchdog_timeout},
     { 0 }
 };

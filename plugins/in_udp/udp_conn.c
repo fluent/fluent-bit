@@ -474,6 +474,21 @@ static ssize_t parse_payload_none(struct udp_conn *conn)
     return consumed;
 }
 
+/*
+ * Release the JSON parser state and set up a new one. On failure the state is
+ * left released (no tokens), the caller retries before the next conversion.
+ */
+static int pack_state_restart(struct udp_conn *conn)
+{
+    flb_pack_state_reset(&conn->pack_state);
+    if (flb_pack_state_init(&conn->pack_state) != 0) {
+        return -1;
+    }
+    conn->pack_state.multiple = FLB_TRUE;
+
+    return 0;
+}
+
 /* Callback invoked every time an event is triggered for a connection */
 int udp_conn_event(void *data)
 {
@@ -494,10 +509,8 @@ int udp_conn_event(void *data)
 
     if (ctx->format == FLB_UDP_FMT_JSON &&
         conn->buf_len > 0) {
-        flb_pack_state_reset(&conn->pack_state);
-        flb_pack_state_init(&conn->pack_state);
-
-        conn->pack_state.multiple = FLB_TRUE;
+        /* A failure is handled before the next conversion */
+        pack_state_restart(conn);
     }
 
     conn->buf_len = 0;
@@ -551,15 +564,22 @@ int udp_conn_event(void *data)
 
     /* JSON Format handler */
     if (ctx->format == FLB_UDP_FMT_JSON) {
+        /* A previous restart of the parser state might have failed, retry it */
+        if (conn->pack_state.tokens == NULL && pack_state_restart(conn) != 0) {
+            flb_plg_error(ctx->ins,
+                          "could not initialize JSON parser state, data discarded");
+            conn->buf_len = 0;
+            return -1;
+        }
+
         ret_payload = parse_payload_json(conn);
         if (ret_payload == 0) {
             /* Incomplete JSON message, we need more data */
             return -1;
         }
         else if (ret_payload == -1) {
-            flb_pack_state_reset(&conn->pack_state);
-            flb_pack_state_init(&conn->pack_state);
-            conn->pack_state.multiple = FLB_TRUE;
+            /* A failure is handled before the next conversion */
+            pack_state_restart(conn);
             return -1;
         }
     }
@@ -627,7 +647,13 @@ struct udp_conn *udp_conn_add(struct flb_connection *connection,
 
     /* Initialize JSON parser */
     if (ctx->format == FLB_UDP_FMT_JSON) {
-        flb_pack_state_init(&conn->pack_state);
+        if (flb_pack_state_init(&conn->pack_state) != 0) {
+            flb_plg_error(ctx->ins, "could not initialize JSON parser state");
+            flb_free(conn->buf_data);
+            flb_free(conn);
+
+            return NULL;
+        }
         conn->pack_state.multiple = FLB_TRUE;
     }
 

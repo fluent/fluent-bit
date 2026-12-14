@@ -237,7 +237,7 @@ struct flb_cfl_ra_value *flb_cfl_ra_key_to_value(flb_sds_t ckey,
     result->v = *val;
 
     if ((val->type == CFL_VARIANT_ARRAY || val->type == CFL_VARIANT_KVLIST)
-        && subkeys != NULL && mk_list_size(subkeys) > 0) {
+        && subkeys != NULL && mk_list_is_empty(subkeys) != 0) {
         ret = subkey_to_variant(val, subkeys, &out_key, &out_val);
         if (ret == 0) {
             ret = cfl_variant_to_ra_value(*out_val, result);
@@ -286,7 +286,7 @@ int flb_cfl_ra_key_value_get(flb_sds_t ckey, struct cfl_variant vobj,
     val = kvpair->val;
 
     if ((val->type == CFL_VARIANT_ARRAY || val->type == CFL_VARIANT_KVLIST)
-        && subkeys != NULL && mk_list_size(subkeys) > 0) {
+        && subkeys != NULL && mk_list_is_empty(subkeys) != 0) {
         ret = subkey_to_variant(val, subkeys, &o_key, &o_val);
         if (ret == 0) {
             *out_key = o_key;
@@ -340,7 +340,7 @@ int flb_cfl_ra_key_strcmp(flb_sds_t ckey, struct cfl_variant vobj,
     val = kvpair->val;
 
     if ((val->type == CFL_VARIANT_ARRAY || val->type == CFL_VARIANT_KVLIST)
-        && subkeys != NULL && mk_list_size(subkeys) > 0) {
+        && subkeys != NULL && mk_list_is_empty(subkeys) != 0) {
         ret = subkey_to_variant(val, subkeys, &out_key, &out_val);
         if (ret == 0) {
             return cfl_variant_strcmp(*out_val, str, len);
@@ -372,7 +372,7 @@ int flb_cfl_ra_key_regex_match(flb_sds_t ckey, struct cfl_variant vobj,
     val = kvpair->val;
 
     if ((val->type == CFL_VARIANT_ARRAY || val->type == CFL_VARIANT_KVLIST)
-        && subkeys != NULL && mk_list_size(subkeys) > 0) {
+        && subkeys != NULL && mk_list_is_empty(subkeys) != 0) {
         ret = subkey_to_variant(val, subkeys, &out_key, &out_val);
         if (ret == 0) {
             if (out_val->type != CFL_VARIANT_STRING) {

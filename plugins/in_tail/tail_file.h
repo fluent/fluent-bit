@@ -33,6 +33,15 @@
 
 #ifdef FLB_SYSTEM_WINDOWS
 #include "win32.h"
+#define tail_file_fstat win32_fstat
+#define tail_file_read win32_read
+#define tail_file_seek win32_seek
+#define tail_file_close CloseHandle
+#else
+#define tail_file_fstat fstat
+#define tail_file_read read
+#define tail_file_seek lseek
+#define tail_file_close close
 #endif
 
 #ifdef FLB_HAVE_REGEX
@@ -155,6 +164,7 @@ static inline off_t flb_tail_file_db_offset(struct flb_tail_file *file)
 
 int flb_tail_file_update_offset_marker(struct flb_tail_file *file);
 int flb_tail_file_offset_marker_matches(struct flb_tail_file *file);
+int flb_tail_file_read_offset_is_valid(struct flb_tail_file *file);
 int flb_tail_file_reset_on_truncate(struct flb_tail_file *file,
                                     int64_t size_delta,
                                     const char *caller);

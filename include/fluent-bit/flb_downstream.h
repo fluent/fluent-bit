@@ -34,6 +34,15 @@ struct flb_connection;
 #define FLB_DOWNSTREAM_CONN_RELEASED  0
 #define FLB_DOWNSTREAM_CONN_DEFERRED  1
 
+/*
+ * Event callback invocations granted to a connection event coroutine every
+ * time it is resumed, before it has to give the event loop a turn. A callback
+ * that reports more than FLB_DOWNSTREAM_EVENT_BUDGET_SIZE consumed bytes is
+ * accounted as one invocation per FLB_DOWNSTREAM_EVENT_BUDGET_SIZE bytes.
+ */
+#define FLB_DOWNSTREAM_EVENT_BUDGET       8
+#define FLB_DOWNSTREAM_EVENT_BUDGET_SIZE  32768
+
 /* Downstream handler */
 struct flb_downstream {
     struct flb_stream      base;
@@ -94,6 +103,18 @@ int flb_downstream_conn_release_all(struct flb_downstream *stream);
  */
 int flb_downstream_conn_event_accept(
         struct flb_downstream *stream,
+        flb_connection_accept_callback accept_callback,
+        void *accept_callback_data,
+        flb_connection_event_callback event_callback,
+        int mask);
+
+/*
+ * Same as flb_downstream_conn_event_accept() for a socket that was already
+ * accepted, for example by another worker. The socket is always consumed.
+ */
+int flb_downstream_conn_event_adopt(
+        struct flb_downstream *stream,
+        flb_sockfd_t fd,
         flb_connection_accept_callback accept_callback,
         void *accept_callback_data,
         flb_connection_event_callback event_callback,

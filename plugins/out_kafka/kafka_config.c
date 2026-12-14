@@ -40,6 +40,9 @@ struct flb_out_kafka *flb_out_kafka_create(struct flb_output_instance *ins,
     struct flb_split_entry *entry;
     struct flb_out_kafka *ctx;
     rd_kafka_conf_res_t res;
+#ifdef FLB_HAVE_AWS_MSK_IAM
+    struct flb_aws_msk_iam_tls msk_iam_tls = {0};
+#endif
 
     /* Configuration context */
     ctx = flb_calloc(1, sizeof(struct flb_out_kafka));
@@ -47,8 +50,14 @@ struct flb_out_kafka *flb_out_kafka_create(struct flb_output_instance *ins,
         flb_errno();
         return NULL;
     }
+    ret = pthread_mutex_init(&ctx->topics_lock, NULL);
+    if (ret != 0) {
+        flb_plg_error(ins, "unable to initialize Kafka topics lock: %d", ret);
+        flb_free(ctx);
+        return NULL;
+    }
     ctx->ins = ins;
-    ctx->blocked = FLB_FALSE;
+    cfl_atomic_store(&ctx->blocked, FLB_FALSE);
     mk_list_init(&ctx->topics);
 #ifdef FLB_HAVE_KAFKA_SCHEMA_REGISTRY
     mk_list_init(&ctx->schema_registry_endpoints);
@@ -57,6 +66,7 @@ struct flb_out_kafka *flb_out_kafka_create(struct flb_output_instance *ins,
     ret = flb_output_config_map_set(ins, (void*) ctx);
     if (ret == -1) {
         flb_plg_error(ins, "unable to load configuration.");
+        pthread_mutex_destroy(&ctx->topics_lock);
         flb_free(ctx);
 
         return NULL;
@@ -99,6 +109,7 @@ struct flb_out_kafka *flb_out_kafka_create(struct flb_output_instance *ins,
     if (!ctx->conf) {
         flb_plg_error(ctx->ins, "error creating context");
         flb_sds_destroy(ctx->sasl_mechanism);
+        pthread_mutex_destroy(&ctx->topics_lock);
         flb_free(ctx);
         return NULL;
     }
@@ -247,6 +258,18 @@ struct flb_out_kafka *flb_out_kafka_create(struct flb_output_instance *ins,
             flb_plg_error(ctx->ins, "failed to setup MSK IAM authentication");
         }
         else {
+            /* The credential endpoints follow the instance TLS settings */
+            msk_iam_tls.verify = ctx->ins->tls_verify;
+            msk_iam_tls.verify_hostname = ctx->ins->tls_verify_hostname;
+            msk_iam_tls.debug = ctx->ins->tls_debug;
+            msk_iam_tls.vhost = ctx->ins->tls_vhost;
+            msk_iam_tls.ca_path = ctx->ins->tls_ca_path;
+            msk_iam_tls.ca_file = ctx->ins->tls_ca_file;
+            msk_iam_tls.crt_file = ctx->ins->tls_crt_file;
+            msk_iam_tls.key_file = ctx->ins->tls_key_file;
+            msk_iam_tls.key_passwd = ctx->ins->tls_key_passwd;
+            flb_aws_msk_iam_set_tls(ctx->msk_iam, &msk_iam_tls);
+
             res = rd_kafka_conf_set(ctx->conf, "sasl.oauthbearer.config",
                                     "principal=admin", errstr, sizeof(errstr));
             if (res != RD_KAFKA_CONF_OK) {
@@ -362,6 +385,7 @@ int flb_out_kafka_destroy(struct flb_out_kafka *ctx)
     flb_kafka_schema_registry_destroy(ctx);
 #endif
 
+    pthread_mutex_destroy(&ctx->topics_lock);
     flb_free(ctx);
     return 0;
 }
