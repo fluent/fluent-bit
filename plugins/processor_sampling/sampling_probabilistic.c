@@ -40,7 +40,7 @@ static struct flb_config_map settings_config_map[] = {
 static int cb_init(struct flb_config *config, struct sampling *ctx)
 {
     int ret;
-    struct sampling_rule *settings;
+    struct sampling_settings *settings;
 
     flb_plg_info(ctx->ins, "initializing 'probabilistic' sampling processor");
 
@@ -126,10 +126,10 @@ static int cb_do_sampling(struct sampling *ctx, void *plugin_context,
 
 static int cb_exit(struct flb_config *config, void *data)
 {
-    struct sampling_rule *rule = data;
+    struct sampling_settings *settings = data;
 
-    if (rule) {
-        flb_free(rule);
+    if (settings) {
+        flb_free(settings);
     }
 
     return 0;
