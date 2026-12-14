@@ -248,6 +248,14 @@ if(FLB_METRICS AND FLB_PROCESSOR_LABELS)
   list(APPEND UNIT_TESTS_FILES processor_labels.c)
 endif()
 
+if(FLB_PROCESSOR_OPENTELEMETRY_ENVELOPE)
+  list(APPEND UNIT_TESTS_FILES processor_opentelemetry_envelope.c)
+endif()
+
+if(FLB_PROCESSOR_SAMPLING)
+  list(APPEND UNIT_TESTS_FILES processor_sampling.c)
+endif()
+
 set(UNIT_TESTS_DATA
   data/fips/disabled.cnf
   data/tls/certificate.pem
