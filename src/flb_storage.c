@@ -30,6 +30,10 @@
 #include <stdio.h>
 
 #include <chunkio/cio_file_st.h>
+#ifdef CIO_HAVE_BACKEND_FILESYSTEM
+#include <errno.h>
+#include <sys/stat.h>
+#endif
 
 static struct cmt *metrics_context_create(struct flb_storage_metrics *sm)
 {
@@ -858,6 +862,21 @@ static inline int flb_storage_chunk_restore_state(struct cio_chunk *src, int was
 }
 
 #ifdef CIO_HAVE_BACKEND_FILESYSTEM
+static int dlq_chunk_path(struct cio_chunk *ch, char *path, size_t size)
+{
+    int ret;
+
+#ifdef _WIN32
+    ret = snprintf(path, size, "%s\\%s\\%s",
+                   ch->ctx->options.root_path, ch->st->name, ch->name);
+#else
+    ret = snprintf(path, size, "%s/%s/%s",
+                   ch->ctx->options.root_path, ch->st->name, ch->name);
+#endif
+
+    return ret >= 0 && (size_t) ret < size;
+}
+
 /*
  * ChunkIO only tracks the content size of mapped chunks: a chunk that is down
  * reports zero bytes. Rejected chunks recovered from disk are kept down, so
@@ -865,7 +884,6 @@ static inline int flb_storage_chunk_restore_state(struct cio_chunk *src, int was
  */
 static ssize_t dlq_chunk_content_size(struct cio_chunk *ch)
 {
-    int ret;
     FILE *fp;
     size_t read_bytes;
     ssize_t size;
@@ -876,14 +894,7 @@ static ssize_t dlq_chunk_content_size(struct cio_chunk *ch)
         return cio_chunk_get_content_size(ch);
     }
 
-#ifdef _WIN32
-    ret = snprintf(path, sizeof(path), "%s\\%s\\%s",
-                   ch->ctx->options.root_path, ch->st->name, ch->name);
-#else
-    ret = snprintf(path, sizeof(path), "%s/%s/%s",
-                   ch->ctx->options.root_path, ch->st->name, ch->name);
-#endif
-    if (ret < 0 || (size_t) ret >= sizeof(path)) {
+    if (!dlq_chunk_path(ch, path, sizeof(path))) {
         return cio_chunk_get_real_size(ch);
     }
 
@@ -946,6 +957,9 @@ int flb_storage_quarantine_chunk(struct flb_config *ctx,
     int     err = 0;
     char    name[256];
     struct cio_chunk *dst;
+    char path[PATH_MAX];
+    struct stat st;
+    int remove_on_failure;
     char safe_tag[128];
     char safe_out[64];
     int64_t current_size;
@@ -1014,11 +1028,16 @@ int flb_storage_quarantine_chunk(struct flb_config *ctx,
     }
 
     /* The source may hold the last up slot. Only map dst for this copy. */
-    if (cio_chunk_is_up(dst) == CIO_FALSE && cio_chunk_up_force(dst) != CIO_OK) {
-        flb_warn("[storage] cannot bring DLQ destination up");
-        cio_chunk_close(dst, CIO_FALSE);
-        flb_free(buf);
-        return flb_storage_chunk_restore_state(src, was_up, -1);
+    if (cio_chunk_is_up(dst) == CIO_FALSE) {
+        /* A down chunk has a path but may not have a file until forced up. */
+        remove_on_failure = dlq_chunk_path(dst, path, sizeof(path)) &&
+                            stat(path, &st) == -1 && errno == ENOENT;
+        if (cio_chunk_up_force(dst) != CIO_OK) {
+            flb_warn("[storage] cannot bring DLQ destination up");
+            cio_chunk_close(dst, remove_on_failure);
+            flb_free(buf);
+            return flb_storage_chunk_restore_state(src, was_up, -1);
+        }
     }
 
     if (cio_chunk_write(dst, buf, size) != CIO_OK ||
