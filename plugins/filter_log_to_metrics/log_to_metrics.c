@@ -1154,6 +1154,12 @@ static int cb_log_to_metrics_filter(const void *data, size_t bytes,
         }
     }
 
+    /* Another emitter can drain a batch after our shutdown pause has
+     * stopped the timer. Publish once for the whole batch in that case.
+     */
+    if (ctx->timer_mode && config->is_shutting_down && ctx->new_data) {
+        cb_send_metric_chunk(config, ctx);
+    }
 
     if (ctx->discard_logs) {
         *out_buf = NULL;
