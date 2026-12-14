@@ -4,6 +4,10 @@
 #include <errno.h>
 #include <assert.h>
 #include <sys/stat.h>
+#ifndef _WIN32
+#include <signal.h>
+#include <sys/resource.h>
+#endif
 
 #include <fluent-bit/flb_compat.h>
 #include <fluent-bit/flb_info.h>
@@ -828,7 +832,67 @@ static void test_dlq_limit_uses_content_size_of_down_chunks(void)
     test_cleanup_with_cio(ctx, root);
 }
 
+#ifndef _WIN32
+static void test_dlq_failed_mapping(void)
+{
+    char root[256];
+    char dir[512];
+    char path[768];
+    struct flb_config *ctx;
+    struct cio_chunk *src;
+    struct rlimit saved;
+    struct rlimit limit;
+    void (*handler)(int);
+    FILE *file;
+    int rc;
+    int existing;
+
+    tmpdir_for(root, sizeof(root), "mapping");
+    join_path(dir, sizeof(dir), root, "rejected");
+    TEST_ASSERT(mkpath(dir) == 0);
+    ctx = make_ctx_fs(root, "rejected");
+    src = make_src_chunk(ctx, FLB_STORAGE_FS, "input",
+                         "mapping-0-0000000000.000000000.flb", "payload");
+    TEST_ASSERT(src != NULL);
+    TEST_ASSERT(cio_set_max_chunks_up(ctx->cio, 1) == CIO_OK);
+    snprintf(path, sizeof(path), "%s/tag_502_out_%p.flb", dir, (void *) src);
+
+    /* Allow creation but fail the initial allocation after opening the file. */
+    TEST_ASSERT(getrlimit(RLIMIT_FSIZE, &saved) == 0);
+    limit = saved;
+    limit.rlim_cur = 0;
+    for (existing = 0; existing <= 1; existing++) {
+        if (existing) {
+            file = fopen(path, "wb");
+            TEST_ASSERT(file != NULL);
+            fclose(file);
+        }
+
+        handler = signal(SIGXFSZ, SIG_IGN);
+        TEST_ASSERT(handler != SIG_ERR);
+        if (setrlimit(RLIMIT_FSIZE, &limit) != 0) {
+            signal(SIGXFSZ, handler);
+            TEST_CHECK(0);
+            break;
+        }
+        rc = flb_storage_quarantine_chunk(ctx, src, "tag", 502, "out");
+        TEST_ASSERT(setrlimit(RLIMIT_FSIZE, &saved) == 0);
+        signal(SIGXFSZ, handler);
+
+        TEST_CHECK(rc == -1);
+        TEST_CHECK(count_flb_files(dir) == existing);
+        TEST_CHECK(cio_chunk_is_up(src) == CIO_TRUE);
+    }
+    FLB_UNLINK(path);
+    cio_chunk_close(src, CIO_FALSE);
+    test_cleanup_with_cio(ctx, root);
+}
+#endif
+
 TEST_LIST = {
+#ifndef _WIN32
+    { "dlq_failed_mapping", test_dlq_failed_mapping },
+#endif
     { "dlq_copy_from_fs_chunk",  test_dlq_copy_from_fs_chunk },
     { "dlq_disabled_no_copy",    test_dlq_disabled_no_copy },
     { "dlq_restores_chunk_state_when_initially_down",   test_dlq_restores_chunk_state_when_initially_down },
