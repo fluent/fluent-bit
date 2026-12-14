@@ -671,6 +671,15 @@ int flb_http1_server_session_ingest(struct flb_http1_server_session *session,
                 if (data[offset - 1] == ' ') {
                     session->request_line_state = MK_ST_REQ_URI;
                 }
+                else if (data[offset - 1] == '\r' || data[offset - 1] == '\n') {
+                    /*
+                     * A line break cannot be part of the method. Accepting
+                     * it would let an empty line inside the request line
+                     * pass as the end of the header block.
+                     */
+                    session->stream.status = HTTP_STREAM_STATUS_ERROR;
+                    return HTTP_SERVER_PROVIDER_ERROR;
+                }
                 else if (offset > 11) {
                     /* Monkey rejects a non-space method byte at index > 10. */
                     session->stream.status = HTTP_STREAM_STATUS_ERROR;
@@ -735,6 +744,18 @@ int flb_http1_server_session_ingest(struct flb_http1_server_session *session,
         session->headers_complete = FLB_FALSE;
     }
     else if (result == MK_HTTP_PARSER_PENDING) {
+        /*
+         * The header block is complete, so the parser can only be waiting
+         * for the body. Any other state means it did not see the end of the
+         * headers where the scan above did: reject the request instead of
+         * parsing the whole buffer again on every read.
+         */
+        if (session->inner_parser.level != REQ_LEVEL_BODY) {
+            session->stream.status = HTTP_STREAM_STATUS_ERROR;
+
+            return HTTP_SERVER_PROVIDER_ERROR;
+        }
+
         /*
          * The body is incomplete. Reset Monkey's pointers before the receive
          * buffer can move. Header reparsing is bounded by the independent header
