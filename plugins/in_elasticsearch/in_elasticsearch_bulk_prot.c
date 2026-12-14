@@ -482,7 +482,7 @@ static ssize_t parse_payload_ndjson(struct flb_in_elasticsearch *ctx, flb_sds_t 
     int ret;
     int out_size;
     size_t offset;
-    char *pack;
+    char *pack = NULL;
     struct flb_pack_state pack_state;
 
     /* Initialize packer */
@@ -500,7 +500,6 @@ static ssize_t parse_payload_ndjson(struct flb_in_elasticsearch *ctx, flb_sds_t 
         for (offset = pack_state.last_byte; offset < size; offset++) {
             if (payload[offset] != ' ' && payload[offset] != '\t' &&
                 payload[offset] != '\r' && payload[offset] != '\n') {
-                flb_free(pack);
                 ret = FLB_ERR_JSON_INVAL;
                 break;
             }
@@ -508,23 +507,18 @@ static ssize_t parse_payload_ndjson(struct flb_in_elasticsearch *ctx, flb_sds_t 
     }
     flb_pack_state_reset(&pack_state);
 
-    /* Handle exceptions */
-    if (ret == FLB_ERR_JSON_PART) {
+    if (ret == 0) {
+        ret = process_ndpack(ctx, tag, pack, out_size, bulk_statuses);
+    }
+    else if (ret == FLB_ERR_JSON_PART) {
         flb_plg_warn(ctx->ins, "JSON data is incomplete, skipping");
-        return FLB_ERR_JSON_INVAL;
+        ret = FLB_ERR_JSON_INVAL;
     }
     else if (ret == FLB_ERR_JSON_INVAL) {
         flb_plg_warn(ctx->ins, "invalid JSON message, skipping");
-        return FLB_ERR_JSON_INVAL;
-    }
-    else if (ret != 0) {
-        return ret;
     }
 
-    /* Process the packaged JSON and return the last byte used */
-    ret = process_ndpack(ctx, tag, pack, out_size, bulk_statuses);
     flb_free(pack);
-
     return ret;
 }
 
