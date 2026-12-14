@@ -1111,6 +1111,8 @@ void test_http1_rejects_invalid_partial_request_line(void)
     } cases[] = {
         {"ABCDEFGHIJK", HTTP_SERVER_SUCCESS},
         {"ABCDEFGHIJKL", HTTP_SERVER_PROVIDER_ERROR},
+        {"GET\r", HTTP_SERVER_PROVIDER_ERROR},
+        {"GET\n", HTTP_SERVER_PROVIDER_ERROR},
         {"GET /bad\r", HTTP_SERVER_PROVIDER_ERROR},
         {"GET /bad\n", HTTP_SERVER_PROVIDER_ERROR},
         {"GET /query?q=x\n", HTTP_SERVER_PROVIDER_ERROR},
@@ -1158,6 +1160,62 @@ void test_http1_rejects_invalid_partial_request_line(void)
             flb_http_server_session_destroy(session);
         }
     }
+}
+
+/*
+ * An empty line inside the method must not be taken as the end of the header
+ * block: the rest of the request line would reach the parser unbounded.
+ */
+void test_http1_rejects_line_break_in_method(void)
+{
+    struct flb_http_server server;
+    struct flb_http_server_session *session;
+    const char *prefix = "X\r\n\r\nGET /?";
+    unsigned char *request;
+    size_t fragments[] = {1, 1024, 64 * 1024};
+    size_t index;
+    size_t offset;
+    size_t length;
+    size_t size;
+    int result;
+
+    size = 64 * 1024;
+    request = flb_malloc(size);
+    if (!TEST_CHECK(request != NULL)) {
+        return;
+    }
+    memset(request, 'a', size);
+    memcpy(request, prefix, strlen(prefix));
+
+    memset(&server, 0, sizeof(server));
+    server.buffer_max_size = HTTP_SERVER_MAXIMUM_BUFFER_SIZE;
+
+    for (index = 0; index < sizeof(fragments) / sizeof(fragments[0]); index++) {
+        session = flb_http_server_session_create(HTTP_PROTOCOL_VERSION_11);
+        if (!TEST_CHECK(session != NULL)) {
+            flb_free(request);
+            return;
+        }
+        session->parent = &server;
+
+        result = HTTP_SERVER_SUCCESS;
+        for (offset = 0; offset < size && result == HTTP_SERVER_SUCCESS; offset += length) {
+            length = fragments[index];
+            if (length > size - offset) {
+                length = size - offset;
+            }
+            result = flb_http_server_session_ingest(session, request + offset, length);
+        }
+
+        TEST_CHECK_(result == HTTP_SERVER_PROVIDER_ERROR, "fragment size: %zu", fragments[index]);
+        /* the line break is within the first fragment for every size */
+        TEST_CHECK(offset == fragments[index] * (fragments[index] == 1 ? 2 : 1));
+        TEST_CHECK(session->http1.headers_complete == FLB_FALSE);
+        TEST_CHECK(session->http1.stream.status == HTTP_STREAM_STATUS_ERROR);
+        flb_http_server_session_destroy(session);
+    }
+
+    flb_free(request);
 }
 
 /* Exercise every delimiter split and SDS growth without timing assertions. */
@@ -1398,6 +1456,7 @@ TEST_LIST = {
     { "http_body_inflation_budget", test_http_body_inflation_budget },
     { "http1_rejects_invalid_partial_request_line", test_http1_rejects_invalid_partial_request_line },
     { "http1_header_limit_binary_units", test_http1_header_limit_binary_units },
+    { "http1_rejects_line_break_in_method", test_http1_rejects_line_break_in_method },
     { "http1_fragmented_header_limit", test_http1_fragmented_header_limit },
     { "http_server_accept_reaps_stale_sessions_with_limit",
       test_http_server_accept_reaps_stale_sessions_with_limit },
