@@ -160,19 +160,35 @@ int cmt_label_index_init(struct cmt_label_index *index, struct cmt_map *map)
     return 0;
 }
 
+size_t cmt_label_index_reserved_capacity(struct cmt_label_index *index, size_t count)
+{
+    size_t capacity;
+    size_t used;
+
+    used = index != NULL ? index->count : 0;
+    if (count > (SIZE_MAX / 4) - used) {
+        return 0;
+    }
+    count += used;
+
+    capacity = CMT_LABEL_INDEX_INITIAL_CAPACITY;
+    if (index != NULL && index->capacity != 0) {
+        capacity = index->capacity;
+    }
+    while (count * 2 > capacity) {
+        capacity *= 2;
+    }
+
+    return capacity;
+}
+
 int cmt_label_index_reserve(struct cmt_label_index *index, size_t count)
 {
     size_t capacity;
 
-    if (count > (SIZE_MAX / 4) - index->count) {
+    capacity = cmt_label_index_reserved_capacity(index, count);
+    if (capacity == 0) {
         return -1;
-    }
-    count += index->count;
-
-    capacity = index->capacity ? index->capacity :
-                                 CMT_LABEL_INDEX_INITIAL_CAPACITY;
-    while (count * 2 > capacity) {
-        capacity *= 2;
     }
 
     if (capacity == index->capacity) {

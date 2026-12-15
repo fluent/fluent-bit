@@ -384,6 +384,13 @@ int in_tail_collect_event(void *file, struct flb_config *config)
     return 0;
 }
 
+static void tail_cleanup(struct flb_tail_config *ctx)
+{
+    flb_tail_file_remove_all(ctx);
+    flb_tail_fs_exit(ctx);
+    flb_tail_config_destroy(ctx);
+}
+
 /* Initialize plugin */
 static int in_tail_init(struct flb_input_instance *in,
                         struct flb_config *config, void *data)
@@ -412,8 +419,7 @@ static int in_tail_init(struct flb_input_instance *in,
     /* Delete stale files that are not monitored from the database */
     ret = flb_tail_db_stale_file_delete(in, config, ctx);
     if (ret == -1) {
-        flb_tail_config_destroy(ctx);
-        return -1;
+        goto error;
     }
 #endif
 
@@ -427,15 +433,11 @@ static int in_tail_init(struct flb_input_instance *in,
         ctx->read_from_head = FLB_TRUE;
     }
 
-    /* Set plugin context */
-    flb_input_set_context(in, ctx);
-
     /* Register an event collector */
     ret = flb_input_set_collector_event(in, in_tail_collect_static,
                                         ctx->ch_manager[0], config);
     if (ret == -1) {
-        flb_tail_config_destroy(ctx);
-        return -1;
+        goto error;
     }
     ctx->coll_fd_static = ret;
 
@@ -445,8 +447,7 @@ static int in_tail_init(struct flb_input_instance *in,
                                        ctx->refresh_interval_nsec,
                                        config);
     if (ret == -1) {
-        flb_tail_config_destroy(ctx);
-        return -1;
+        goto error;
     }
     ctx->coll_fd_scan = ret;
 
@@ -455,8 +456,7 @@ static int in_tail_init(struct flb_input_instance *in,
                                        ctx->watcher_interval, 0,
                                        config);
     if (ret == -1) {
-        flb_tail_config_destroy(ctx);
-        return -1;
+        goto error;
     }
     ctx->coll_fd_watcher = ret;
 
@@ -465,8 +465,7 @@ static int in_tail_init(struct flb_input_instance *in,
                                        ctx->rotate_wait, 0,
                                        config);
     if (ret == -1) {
-        flb_tail_config_destroy(ctx);
-        return -1;
+        goto error;
     }
     ctx->coll_fd_rotated = ret;
 
@@ -474,8 +473,7 @@ static int in_tail_init(struct flb_input_instance *in,
     ret = flb_input_set_collector_event(in, in_tail_collect_pending,
                                         ctx->ch_pending[0], config);//1, 0, config);
     if (ret == -1) {
-        flb_tail_config_destroy(ctx);
-        return -1;
+        goto error;
     }
     ctx->coll_fd_pending = ret;
 
@@ -493,8 +491,7 @@ static int in_tail_init(struct flb_input_instance *in,
                                            config);
         if (ret == -1) {
             ctx->docker_mode = FLB_FALSE;
-            flb_tail_config_destroy(ctx);
-            return -1;
+            goto error;
         }
         ctx->coll_fd_dmode_flush = ret;
     }
@@ -507,14 +504,18 @@ static int in_tail_init(struct flb_input_instance *in,
                                            config);
         if (ret == -1) {
             ctx->multiline = FLB_FALSE;
-            flb_tail_config_destroy(ctx);
-            return -1;
+            goto error;
         }
         ctx->coll_fd_mult_flush = ret;
     }
 #endif
 
+    flb_input_set_context(in, ctx);
     return 0;
+
+error:
+    tail_cleanup(ctx);
+    return -1;
 }
 
 /* Pre-run callback / before the event loop */
@@ -532,10 +533,7 @@ static int in_tail_exit(void *data, struct flb_config *config)
     (void) *config;
     struct flb_tail_config *ctx = data;
 
-    flb_tail_file_remove_all(ctx);
-    flb_tail_fs_exit(ctx);
-    flb_tail_config_destroy(ctx);
-
+    tail_cleanup(ctx);
     return 0;
 }
 

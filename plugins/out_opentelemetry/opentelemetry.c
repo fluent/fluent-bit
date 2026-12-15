@@ -662,9 +662,8 @@ int opentelemetry_legacy_post(struct opentelemetry_context *ctx,
                               const char *uri,
                               struct flb_output_flush *out_flush)
 {
-    size_t                     final_body_len;
-    void                      *final_body;
-    int                        compressed;
+    size_t                     compressed_len = 0;
+    void                      *compressed_body = NULL;
     int                        out_ret;
     size_t                     b_sent;
     struct flb_connection     *u_conn;
@@ -679,8 +678,6 @@ int opentelemetry_legacy_post(struct opentelemetry_context *ctx,
 #endif
     int                       retry_after_status;
 
-    compressed = FLB_FALSE;
-
     u_conn = flb_upstream_conn_get(ctx->u);
 
     if (u_conn == NULL) {
@@ -694,47 +691,35 @@ int opentelemetry_legacy_post(struct opentelemetry_context *ctx,
 
     if (ctx->compress_gzip) {
         ret = flb_gzip_compress((void *) body, body_len,
-                                &final_body, &final_body_len);
-
-        if (ret == 0) {
-            compressed = FLB_TRUE;
-        }
-        else {
+                                &compressed_body, &compressed_len);
+        if (ret != 0) {
             flb_plg_error(ctx->ins, "cannot gzip payload, disabling compression");
         }
     }
     else if (ctx->compress_zstd) {
         ret = flb_zstd_compress((void *) body, body_len,
-                                &final_body, &final_body_len);
-
-        if (ret == 0) {
-            compressed = FLB_TRUE;
-        }
-        else {
+                                &compressed_body, &compressed_len);
+        if (ret != 0) {
             flb_plg_error(ctx->ins, "cannot zstd payload, disabling compression");
         }
     }
-    if (!compressed) {
-        final_body = (void *) body;
-        final_body_len = body_len;
+
+    if (compressed_body != NULL) {
+        body = compressed_body;
+        body_len = compressed_len;
     }
 
     /* Create HTTP client context */
     c = flb_http_client(u_conn, FLB_HTTP_POST, uri,
-                        final_body, final_body_len,
+                        body, body_len,
                         ctx->host, ctx->port,
                         ctx->proxy, 0);
 
     if (c == NULL) {
         flb_plg_error(ctx->ins, "error initializing http client");
 
-        if (compressed) {
-            flb_free(final_body);
-        }
-
-        flb_upstream_conn_release(u_conn);
-
-        return FLB_RETRY;
+        out_ret = FLB_RETRY;
+        goto cleanup;
     }
 
     if (c->proxy.host != NULL) {
@@ -798,7 +783,7 @@ int opentelemetry_legacy_post(struct opentelemetry_context *ctx,
 #endif
 #endif
 
-    if (compressed) {
+    if (compressed_body != NULL) {
         if (ctx->compress_gzip) {
             flb_http_set_content_encoding_gzip(c);
         }
@@ -883,12 +868,10 @@ int opentelemetry_legacy_post(struct opentelemetry_context *ctx,
     }
 
 cleanup:
-    if (compressed) {
-        flb_free(final_body);
+    if (c != NULL) {
+        flb_http_client_destroy(c);
     }
-
-    /* Destroy HTTP client context */
-    flb_http_client_destroy(c);
+    flb_free(compressed_body);
 
     /* Release the TCP connection */
     flb_upstream_conn_release(u_conn);

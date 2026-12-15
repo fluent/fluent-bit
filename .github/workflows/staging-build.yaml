@@ -104,6 +104,8 @@ jobs:
     needs:
       - staging-build-get-meta
       - staging-build-images
+      # The Linux package sync deletes versioned objects from the staging bucket.
+      - staging-build-packages
     runs-on: ubuntu-latest
     environment: staging
     permissions:
