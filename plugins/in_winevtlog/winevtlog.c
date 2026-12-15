@@ -1736,13 +1736,6 @@ cleanup:
     return succeeded;
 }
 
-static void winevtlog_rearm_signal(struct winevtlog_channel *ch)
-{
-    if (ch != NULL && ch->signal_event != NULL) {
-        SetEvent(ch->signal_event);
-    }
-}
-
 static int winevtlog_next(struct winevtlog_channel *ch, int hit_threshold)
 {
     EVT_HANDLE events[SUBSCRIBE_ARRAY_SIZE];
@@ -1800,7 +1793,6 @@ static int winevtlog_next(struct winevtlog_channel *ch, int hit_threshold)
             ch->last_error = status;
             ch->subscription_draining = FLB_FALSE;
             flb_warn("[in_winevtlog] subscription cancelled unexpectedly (err=%lu), will reconnect", status);
-            winevtlog_rearm_signal(ch);
             return FLB_FALSE;
         }
         if (status != ERROR_NO_MORE_ITEMS) {
@@ -1808,7 +1800,6 @@ static int winevtlog_next(struct winevtlog_channel *ch, int hit_threshold)
             ch->last_error = status;
             ch->subscription_draining = FLB_FALSE;
             flb_warn("[in_winevtlog] EvtNext failed (err=%lu), will reconnect", status);
-            winevtlog_rearm_signal(ch);
             return FLB_FALSE;
         }
 
@@ -2152,8 +2143,7 @@ int winevtlog_read(struct winevtlog_channel *ch, struct winevtlog_config *ctx,
              * well so a future tick can start a new notify cycle if needed.
              */
             if (ch->subscription != NULL && !ch->reconnect_needed) {
-                winevtlog_rearm_signal(ch);
-            }
+                }
             break;
         }
     }
