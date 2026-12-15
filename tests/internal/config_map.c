@@ -376,6 +376,61 @@ void test_multiple()
     flb_config_exit(config);
 }
 
+/* The raw value of a multi-value map comes from its first entry */
+void test_multiple_get_raw()
+{
+    int ret;
+    const char *raw;
+    struct context ctx;
+    struct mk_list *map;
+    struct mk_list prop;
+    struct flb_config_map *m;
+    struct flb_config_map_val *mv;
+    struct flb_config *config;
+
+    config = flb_config_init();
+    if (!config) {
+        exit(1);
+    }
+
+    memset(&ctx, '\0', sizeof(struct context));
+
+    flb_kv_init(&prop);
+    flb_kv_item_create(&prop, "mult_string", "first");
+    flb_kv_item_create(&prop, "mult_string", "second");
+
+    map = flb_config_map_create(config, config_map_mult);
+    TEST_CHECK(map != NULL);
+
+    ret = flb_config_map_set(config, &prop, map, &ctx);
+    TEST_CHECK(ret == 0);
+
+    /* populated list: the first entry is returned */
+    m = flb_config_map_find(map, "mult_string");
+    TEST_CHECK(m != NULL);
+
+    TEST_CHECK(ctx.mult_string != NULL && mk_list_is_empty(ctx.mult_string) != 0);
+    mv = mk_list_entry_first(ctx.mult_string, struct flb_config_map_val, _head);
+
+    raw = flb_config_map_get_raw(m);
+    TEST_CHECK(raw != NULL);
+    if (raw != NULL) {
+        TEST_CHECK(strcmp(raw, mv->val.str) == 0);
+        TEST_MSG("unexpected raw value: %s", raw);
+    }
+
+    /* empty list: there is no entry to read */
+    m = flb_config_map_find(map, "mult_boolean");
+    TEST_CHECK(m != NULL);
+
+    raw = flb_config_map_get_raw(m);
+    TEST_CHECK(raw == NULL);
+
+    flb_config_map_destroy(map);
+    flb_kv_release(&prop);
+    flb_config_exit(config);
+}
+
 /* Test that special properties like 'condition' are properly handled */
 void test_special_properties()
 {
@@ -424,6 +479,7 @@ TEST_LIST = {
     { "override_defaults" , test_override_defaults},
     { "no_multiple"       , test_no_multiple},
     { "multiple"          , test_multiple},
+    { "multiple_get_raw"  , test_multiple_get_raw},
     { "special_properties", test_special_properties},
     { 0 }
 };

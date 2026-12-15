@@ -84,7 +84,7 @@ void flb_sp_cmd_destroy(struct flb_sp_cmd *cmd)
     }
     flb_sds_destroy(cmd->source_name);
 
-    if (mk_list_size(&cmd->cond_list) > 0) {
+    if (mk_list_is_empty(&cmd->cond_list) != 0) {
         flb_sp_cmd_condition_del(cmd);
     }
 
@@ -176,7 +176,7 @@ struct flb_sp_cmd_key *flb_sp_key_create(struct flb_sp_cmd *cmd, int func,
          * - no aggregation mode (left side / first entry)
          * - aggregation using COUNT(*)
          */
-        if (mk_list_size(&cmd->keys) > 0 && aggr_func == 0 &&
+        if (mk_list_is_empty(&cmd->keys) != 0 && aggr_func == 0 &&
             record_func == 0 && time_func == 0) {
             flb_sp_cmd_key_del(key);
             cmd->status = FLB_SP_ERROR;
@@ -205,7 +205,7 @@ struct flb_sp_cmd_key *flb_sp_key_create(struct flb_sp_cmd *cmd, int func,
     }
 
     /* Lookup for any subkeys in the temporary list */
-    if (mk_list_size(cmd->tmp_subkeys) > 0) {
+    if (mk_list_is_empty(cmd->tmp_subkeys) != 0) {
         ret = swap_tmp_subkeys(&key->subkeys, cmd);
         if (ret == -1) {
             flb_sp_cmd_key_del(key);
@@ -617,7 +617,7 @@ struct flb_exp *flb_sp_cmd_condition_key(struct flb_sp_cmd *cmd,
     key->name = flb_sds_create(identifier);
     mk_list_add(&key->_head, &cmd->cond_list);
 
-    if (mk_list_size(cmd->tmp_subkeys) > 0) {
+    if (mk_list_is_empty(cmd->tmp_subkeys) != 0) {
         ret = swap_tmp_subkeys(&key->subkeys, cmd);
         if (ret == -1) {
             flb_sds_destroy(key->name);
@@ -776,7 +776,7 @@ int flb_sp_cmd_gb_key_add(struct flb_sp_cmd *cmd, const char *key)
     mk_list_add(&gb_key->_head, &cmd->gb_keys);
 
     /* Lookup for any subkeys in the temporary list */
-    if (mk_list_size(cmd->tmp_subkeys) > 0) {
+    if (mk_list_is_empty(cmd->tmp_subkeys) != 0) {
         ret = swap_tmp_subkeys(&gb_key->subkeys, cmd);
         if (ret == -1) {
             flb_sds_destroy(gb_key->name);

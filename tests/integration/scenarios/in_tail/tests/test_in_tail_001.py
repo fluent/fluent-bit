@@ -12,6 +12,7 @@ import pytest
 import requests
 
 from server.http_server import data_storage, http_server_run
+from utils.fluent_bit_manager import FluentBitStartupError
 from utils.fluent_bit_manager import fluent_bit_input_supports_config_property
 from utils.test_service import FluentBitTestService
 
@@ -970,6 +971,60 @@ def test_in_tail_delete_and_recreate_same_path_is_reingested(workspace):
     finally:
         writer_old.close()
         service.stop()
+
+
+@skip_on_windows
+@pytest.mark.parametrize("reject_delete", [False, True])
+def test_in_tail_restart_stale_inode_cleanup(workspace, reject_delete):
+    db_path = workspace / "tail.db"
+    active = [workspace / "first.log", workspace / "second.log"]
+    stale = workspace / "stale.log"
+    for path in [*active, stale]:
+        write_and_sync(path, f"{path.stem}\n")
+
+    service = Service("tail_stat.yaml", tail_path=workspace / "*.log", db_path=db_path)
+    try:
+        service.start()
+        assert_log_set(service.wait_for_records(3), ["first", "second", "stale"])
+    finally:
+        service.stop()
+
+    stale.unlink()
+    if reject_delete:
+        db = sqlite3.connect(db_path)
+        try:
+            db.execute(
+                "CREATE TRIGGER reject_delete BEFORE DELETE ON in_tail_files "
+                "BEGIN SELECT RAISE(ABORT, 'reject stale inode deletion'); END"
+            )
+            db.commit()
+        finally:
+            db.close()
+
+        try:
+            with pytest.raises(FluentBitStartupError):
+                service.start()
+            logs = Path(service.service.flb.log_file).read_text()
+            assert "cannot execute delete stale inodes" in logs
+        finally:
+            service.stop()
+        return
+
+    for path in active:
+        write_and_sync(path, f"{path.stem}-new\n")
+
+    try:
+        service.start()
+        assert_log_set(service.wait_for_records(2), ["first-new", "second-new"])
+    finally:
+        service.stop()
+
+    db = sqlite3.connect(db_path)
+    try:
+        rows = db.execute("SELECT inode FROM in_tail_files").fetchall()
+    finally:
+        db.close()
+    assert sorted(row[0] for row in rows) == sorted(path.stat().st_ino for path in active)
 
 
 @skip_on_windows

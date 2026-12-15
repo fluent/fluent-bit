@@ -25,6 +25,7 @@
 #include <fluent-bit/flb_sds.h>
 
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <msgpack.h>
@@ -378,7 +379,12 @@ static int render_msgpack_object(flb_sds_t *buffer,
         break;
     case MSGPACK_OBJECT_FLOAT32:
     case MSGPACK_OBJECT_FLOAT64:
-        length = snprintf(tmp, sizeof(tmp), "%.17g", object->via.f64);
+        if (!isfinite(object->via.f64)) {
+            /* JSON has no token for NaN or Infinity */
+            *buffer = flb_sds_cat(*buffer, "null", 4);
+            return (*buffer == NULL) ? -1 : 0;
+        }
+        length = flb_pack_double_to_str(object->via.f64, tmp, sizeof(tmp));
         break;
     case MSGPACK_OBJECT_STR:
         return json_append_escaped_string(buffer,
@@ -1084,7 +1090,12 @@ static int render_mutable_value(flb_sds_t *buffer,
         length = snprintf(tmp, sizeof(tmp), "%llu", value->data.uint);
         break;
     case FLB_JSON_MUT_REAL:
-        length = snprintf(tmp, sizeof(tmp), "%.17g", value->data.real);
+        if (!isfinite(value->data.real)) {
+            /* JSON has no token for NaN or Infinity */
+            *buffer = flb_sds_cat(*buffer, "null", 4);
+            return (*buffer == NULL) ? -1 : 0;
+        }
+        length = flb_pack_double_to_str(value->data.real, tmp, sizeof(tmp));
         break;
     case FLB_JSON_MUT_NULL:
         *buffer = flb_sds_cat(*buffer, "null", 4);

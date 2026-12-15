@@ -401,7 +401,7 @@ static struct flb_config_map config_map[] = {
     },
     {
      FLB_CONFIG_MAP_STR, "client_secret", (char *)NULL,
-     0, FLB_TRUE, offsetof(struct flb_az_li, client_secret),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_az_li, client_secret),
      "Set the client secret of the AAD application"
     },
     {

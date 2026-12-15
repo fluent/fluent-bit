@@ -333,7 +333,7 @@ static struct flb_config_map config_map[] = {
     },
     {
      FLB_CONFIG_MAP_SLIST_1, "header", NULL,
-     FLB_CONFIG_MAP_MULT, FLB_TRUE, offsetof(struct flb_out_ws, headers),
+     FLB_CONFIG_MAP_MULT | FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_out_ws, headers),
      "Add a HTTP header key/value pair to the initial HTTP request. Multiple headers can be set"
     },
     /* EOF */

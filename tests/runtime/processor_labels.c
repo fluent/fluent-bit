@@ -651,8 +651,33 @@ static void chained_labels()
     check_chained_labels("upsert", "upsert", "second two", NULL, 0, 1);
 }
 
+static void check_rejected_property(const char *key, const char *value)
+{
+    flb_ctx_t *ctx;
+    struct flb_processor *proc;
+    struct flb_processor_unit *unit;
+
+    ctx = flb_create();
+    TEST_ASSERT(ctx != NULL);
+    proc = flb_processor_create(ctx->config, "unit_test", NULL, 0);
+    TEST_ASSERT(proc != NULL);
+    unit = flb_processor_unit_create(proc, FLB_PROCESSOR_METRICS, "labels");
+    TEST_ASSERT(unit != NULL);
+    TEST_ASSERT(flb_processor_unit_set_property_str(unit, key, value) == 0);
+    TEST_CHECK(flb_processor_init(proc) == -1);
+    flb_processor_destroy(proc);
+    flb_destroy(ctx);
+}
+
+static void rejected_properties(void)
+{
+    check_rejected_property("unknown_property", "unused");
+    check_rejected_property("update", "hostname $['bad");
+}
+
 TEST_LIST = {
 #ifdef FLB_HAVE_METRICS
+    {"rejected_properties", rejected_properties},
     {"chained_labels", chained_labels},
     {"insert_label", insert_label},
     {"update_label", update_label},

@@ -8,6 +8,11 @@ import pytest
 import requests
 
 from server.http_server import data_storage, http_server_run
+from utils.sustained_stream import (
+    SECOND_CLIENT_MESSAGE,
+    assert_sustained_stream_is_fair,
+    observe_sustained_stream,
+)
 from utils.test_service import FluentBitTestService
 
 
@@ -177,3 +182,33 @@ def test_in_syslog_uds_dgram_plaintext():
         service.stop()
 
     _assert_message(payloads)
+
+
+@pytest.mark.parametrize("stream_tls", [False, True], ids=["plain", "tls"])
+def test_in_syslog_tcp_sustained_stream_keeps_other_inputs_flowing(monkeypatch, stream_tls):
+    stream_seconds = 5
+    header = b"<13>1 1970-01-01T00:00:00.000000+00:00 testhost testuser - - [] "
+    monkeypatch.setenv("STREAM_TLS", "on" if stream_tls else "off")
+    service = Service("in_syslog_tcp_sustained_stream.yaml")
+    second_port = service.service.allocate_port_env("SECOND_LISTENER_PORT")
+    service.start()
+
+    try:
+        # the heartbeat input is collected and flushed before the stream starts
+        service.read_forwarded_payloads(timeout=20)
+
+        observed = observe_sustained_stream(
+            data_storage["payloads"],
+            stream_port=service.flb_listener_port,
+            stream_block=(header + (b"x" * 199) + b"\n") * 320,
+            stream_seconds=stream_seconds,
+            second_port=second_port,
+            second_payload=header + SECOND_CLIENT_MESSAGE.encode("utf-8") + b"\n",
+            cafile=service.tls_crt_file,
+            stream_tls=stream_tls,
+        )
+    finally:
+        service.stop()
+
+    # the dummy input emits 10 records per second
+    assert_sustained_stream_is_fair(observed, stream_seconds, heartbeat_rate=10)

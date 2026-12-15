@@ -345,7 +345,7 @@ struct flb_slist_entry *flb_slist_entry_get(struct mk_list *list, int n)
     struct mk_list *head;
     struct flb_slist_entry *e;
 
-    if (!list || mk_list_size(list) == 0) {
+    if (!list || mk_list_is_empty(list) == 0) {
         return NULL;
     }
 

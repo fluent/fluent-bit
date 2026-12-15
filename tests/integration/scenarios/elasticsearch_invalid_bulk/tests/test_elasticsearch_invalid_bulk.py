@@ -118,3 +118,13 @@ def test_trailing_whitespace_accepted(tmp_path, trailer):
         assert send("elasticsearch", address, b'{"marker":"accepted"}' + trailer) == 200
         wait_for(lambda: '"marker":"accepted"' in log.read_text())
         assert process.poll() is None
+
+
+def test_bulk_parser_limits(tmp_path):
+    options = {"parser.max_json_tokens": 6, "parser.max_records": 2}
+    with daemon(tmp_path, "elasticsearch", options) as (address, process, log):
+        assert send("elasticsearch", address, b'{"extra":1,"field":2}') == 413
+        assert send("elasticsearch", address, b'{}\n{}') == 413
+        assert send("elasticsearch", address, b'{"marker":"after"}') == 200
+        wait_for(lambda: '"marker":"after"' in log.read_text())
+        assert process.poll() is None

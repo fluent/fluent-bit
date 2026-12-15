@@ -238,15 +238,25 @@ int flb_plugin_load(char *path, struct flb_plugins *ctx,
         return -1;
     }
 
+    /* Allocate everything needed to track the DSO before publishing its descriptor. */
+    plugin = flb_calloc(1, sizeof(struct flb_plugin));
+    if (!plugin) {
+        flb_errno();
+        goto error;
+    }
+    plugin->path = flb_sds_create(path);
+    if (!plugin->path) {
+        goto error;
+    }
+    plugin->dso_handle = dso_handle;
+
     /* Detect plugin type and link it to the main context */
     if (is_input(plugin_stname) == FLB_TRUE) {
         type = FLB_PLUGIN_INPUT;
         input = flb_malloc(sizeof(struct flb_input_plugin));
         if (!input) {
             flb_errno();
-            flb_free(plugin_stname);
-            dlclose(dso_handle);
-            return -1;
+            goto error;
         }
         memcpy(input, symbol, sizeof(struct flb_input_plugin));
         mk_list_add(&input->_head, &config->in_plugins);
@@ -256,9 +266,7 @@ int flb_plugin_load(char *path, struct flb_plugins *ctx,
         processor = flb_calloc(1, sizeof(struct flb_processor_plugin));
         if (processor == NULL) {
             flb_errno();
-            flb_free(plugin_stname);
-            dlclose(dso_handle);
-            return -1;
+            goto error;
         }
         /* Old descriptors end before cb_preflight. Do not read their trailing
          * memory; flags in the stable prefix opt into the new extension. */
@@ -280,9 +288,7 @@ int flb_plugin_load(char *path, struct flb_plugins *ctx,
         filter = flb_malloc(sizeof(struct flb_filter_plugin));
         if (!filter) {
             flb_errno();
-            flb_free(plugin_stname);
-            dlclose(dso_handle);
-            return -1;
+            goto error;
         }
         memcpy(filter, symbol, sizeof(struct flb_filter_plugin));
         mk_list_add(&filter->_head, &config->filter_plugins);
@@ -292,32 +298,17 @@ int flb_plugin_load(char *path, struct flb_plugins *ctx,
         output = flb_malloc(sizeof(struct flb_output_plugin));
         if (!output) {
             flb_errno();
-            flb_free(plugin_stname);
-            dlclose(dso_handle);
-            return -1;
+            goto error;
         }
         memcpy(output, symbol, sizeof(struct flb_output_plugin));
         mk_list_add(&output->_head, &config->out_plugins);
     }
-    flb_free(plugin_stname);
-
-    if (type == -1) {
+    else {
         flb_error("[plugin] plugin type not defined on '%s'", path);
-        dlclose(dso_handle);
-        return -1;
+        goto error;
     }
-
-    /* Create plugin context (internal reference only) */
-    plugin = flb_malloc(sizeof(struct flb_plugin));
-    if (!plugin) {
-        flb_errno();
-        dlclose(dso_handle);
-        return -1;
-    }
-
+    flb_free(plugin_stname);
     plugin->type = type;
-    plugin->path = flb_sds_create(path);
-    plugin->dso_handle = dso_handle;
 
     /* Link by type to the plugins parent context */
     if (type == FLB_PLUGIN_INPUT) {
@@ -334,6 +325,15 @@ int flb_plugin_load(char *path, struct flb_plugins *ctx,
     }
 
     return 0;
+
+error:
+    if (plugin) {
+        flb_sds_destroy(plugin->path);
+        flb_free(plugin);
+    }
+    flb_free(plugin_stname);
+    dlclose(dso_handle);
+    return -1;
 }
 
 int flb_plugin_load_router(char *path, struct flb_config *config)
@@ -366,6 +366,51 @@ int flb_plugin_load_router(char *path, struct flb_config *config)
     return 0;
 }
 
+/*
+ * Classic mode: every [PLUGINS] section holds 'Path' entries where the value
+ * is the plugin location:
+ *
+ *   [PLUGINS]
+ *       Path /path/to/flb-out_plugin.so
+ *
+ * The configuration context is owned by the caller.
+ */
+static int load_classic_plugins_sections(struct flb_cf *cf,
+                                         struct flb_config *config)
+{
+    int ret;
+    struct mk_list *head;
+    struct cfl_list *head_e;
+    struct flb_cf_section *section;
+    struct cfl_kvpair *entry;
+
+    mk_list_foreach(head, &cf->plugins) {
+        section = mk_list_entry(head, struct flb_cf_section, _head_section);
+
+        cfl_list_foreach(head_e, &section->properties->list) {
+            entry = cfl_list_entry(head_e, struct cfl_kvpair, _head);
+
+            if (strcasecmp(entry->key, "path") != 0) {
+                flb_warn("[plugin] unknown key '%s' in the plugins section, "
+                         "only 'path' is supported", entry->key);
+                continue;
+            }
+
+            if (entry->val == NULL || entry->val->type != CFL_VARIANT_STRING) {
+                flb_error("[plugin] invalid 'path' value in the plugins section");
+                return -1;
+            }
+
+            ret = flb_plugin_load_router(entry->val->data.as_string, config);
+            if (ret == -1) {
+                return -1;
+            }
+        }
+    }
+
+    return 0;
+}
+
 int flb_plugin_load_config_format(struct flb_cf *cf, struct flb_config *config)
 {
     int ret;
@@ -373,6 +418,14 @@ int flb_plugin_load_config_format(struct flb_cf *cf, struct flb_config *config)
     struct cfl_list *head_e;
     struct flb_cf_section *section;
     struct cfl_kvpair *entry;
+
+    /*
+     * In classic mode the plugin location is the value of a 'Path' entry, in
+     * Yaml the section is a list where every entry key is the location.
+     */
+    if (cf->format == FLB_CF_CLASSIC) {
+        return load_classic_plugins_sections(cf, config);
+    }
 
     /* read all 'plugins' sections */
     mk_list_foreach(head, &cf->plugins) {
@@ -384,7 +437,7 @@ int flb_plugin_load_config_format(struct flb_cf *cf, struct flb_config *config)
             /* Load plugin with router function */
             ret = flb_plugin_load_router(entry->key, config);
             if (ret == -1) {
-                flb_cf_destroy(cf);
+                /* the config format context is owned by the caller */
                 return -1;
             }
         }
@@ -455,6 +508,7 @@ int flb_plugin_load_config_file(const char *file, struct flb_config *config)
          */
         ret = flb_plugin_load_config_format(cf, config);
         if (ret == -1) {
+            flb_cf_destroy(cf);
             return -1;
         }
     }

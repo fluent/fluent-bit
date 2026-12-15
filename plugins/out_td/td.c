@@ -236,7 +236,7 @@ static int cb_td_exit(void *data, struct flb_config *config)
 static struct flb_config_map config_map[] = {
     {
       FLB_CONFIG_MAP_STR, "API", (char *)NULL,
-      0, FLB_TRUE, offsetof(struct flb_td, api),
+      FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_td, api),
       "Set the API key"
     },
     {

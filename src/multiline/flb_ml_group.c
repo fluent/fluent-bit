@@ -51,7 +51,7 @@ int flb_ml_group_add_parser(struct flb_ml *ctx, struct flb_ml_parser_ins *p)
 {
     struct flb_ml_group *group = NULL;
 
-    if (mk_list_size(&ctx->groups) == 0) {
+    if (mk_list_is_empty(&ctx->groups) == 0) {
         group = flb_ml_group_create(ctx);
         if (!group) {
             return -1;

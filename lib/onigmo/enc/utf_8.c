@@ -315,8 +315,11 @@ static const signed char trans[][0x100] = {
 static int
 mbc_enc_len(const UChar* p, const UChar* e, OnigEncoding enc ARG_UNUSED)
 {
-  int firstbyte = *p++;
+  int firstbyte;
   state_t s;
+
+  if (p >= e) return ONIGENC_CONSTRUCT_MBCLEN_NEEDMORE(1);
+  firstbyte = *p++;
   s = trans[0][firstbyte];
   if (s < 0) return s == ACCEPT ? ONIGENC_CONSTRUCT_MBCLEN_CHARFOUND(1) :
                                   ONIGENC_CONSTRUCT_MBCLEN_INVALID();

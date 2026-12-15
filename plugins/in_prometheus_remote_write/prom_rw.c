@@ -60,6 +60,7 @@ static int prom_rw_init(struct flb_input_instance *ins,
                                              prom_rw_prot_handle_ng,
                                              ctx);
     if (ret == 0) {
+        http_server_options.authorization_callback = prom_rw_prot_check_headers;
         if (http_server_options.workers > 1) {
             ret = flb_input_ingress_enable(ins);
         }
