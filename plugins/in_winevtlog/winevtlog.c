@@ -2138,12 +2138,10 @@ int winevtlog_read(struct winevtlog_channel *ch, struct winevtlog_config *ctx,
         if (read_size > ctx->total_size_threshold) {
             hit_threshold = FLB_TRUE;
             /*
-             * read limit per cycle: subscription_draining stays TRUE so the
-             * next collect continues with EvtNext without waiting. Re-arm as
-             * well so a future tick can start a new notify cycle if needed.
+             * hit reading threshold on read, then break. subscription_draining
+             * stays TRUE so the next collect continues with EvtNext without
+             * waiting for a new notification.
              */
-            if (ch->subscription != NULL && !ch->reconnect_needed) {
-                }
             break;
         }
     }
