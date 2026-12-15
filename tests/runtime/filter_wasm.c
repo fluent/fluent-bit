@@ -409,6 +409,95 @@ void flb_test_append_tag(void)
     flb_destroy(ctx);
 }
 
+struct marker_count {
+    int valid;
+    int invalid;
+};
+
+/* Count the records by marker, the callback runs once per record */
+static int cb_count_markers(void *record, size_t size, void *data)
+{
+    struct marker_count *count = data;
+
+    pthread_mutex_lock(&result_mutex);
+    if (strstr(record, "\"k\":\"a\"") != NULL) {
+        count->valid++;
+    }
+    if (strstr(record, "\"k\":\"b\"") != NULL) {
+        count->invalid++;
+    }
+    pthread_mutex_unlock(&result_mutex);
+
+    flb_free(record);
+
+    return 0;
+}
+
+/*
+ * The module returns the record for {"k":"a"} and a string that is not
+ * valid JSON for {"k":"b"}. All records are pushed together so they are
+ * processed by the same filter call.
+ */
+void flb_test_invalid_json_after_valid_record(void)
+{
+    int ret;
+    flb_ctx_t *ctx;
+    int in_ffd;
+    int out_ffd;
+    int filter_ffd;
+    int valid;
+    int invalid;
+    char *input = "[0, {\"k\":\"a\"}][0, {\"k\":\"b\"}][0, {\"k\":\"a\"}]";
+    struct flb_lib_out_cb cb_data;
+    struct marker_count count = { 0 };
+
+    ctx = flb_create();
+    flb_service_set(ctx, "flush", FLUSH_INTERVAL, "grace", "1", NULL);
+
+    cb_data.cb = cb_count_markers;
+    cb_data.data = &count;
+
+    filter_ffd = flb_filter(ctx, (char *) "wasm", NULL);
+    TEST_CHECK(filter_ffd >= 0);
+    ret = flb_filter_set(ctx, filter_ffd,
+                         "Match", "*",
+                         "wasm_path", DPATH_WASM "/invalid_json_on_marker.wasm",
+                         "function_name", "filter",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    in_ffd = flb_input(ctx, (char *) "lib", NULL);
+    TEST_CHECK(in_ffd >= 0);
+    flb_input_set(ctx, in_ffd, "tag", "test.wasm", NULL);
+
+    out_ffd = flb_output(ctx, (char *) "lib", (void *)&cb_data);
+    TEST_CHECK(out_ffd >= 0);
+    flb_output_set(ctx, out_ffd,
+                   "match", "test.wasm",
+                   "format", "json",
+                   NULL);
+
+    ret = flb_start(ctx);
+    TEST_CHECK(ret == 0);
+
+    flb_lib_push(ctx, in_ffd, input, strlen(input));
+    flb_time_msleep(2000);
+
+    /* stop the engine first so no callback is pending when counting */
+    flb_stop(ctx);
+
+    pthread_mutex_lock(&result_mutex);
+    valid = count.valid;
+    invalid = count.invalid;
+    pthread_mutex_unlock(&result_mutex);
+
+    /* valid records are kept, the invalid one is not emitted */
+    TEST_CHECK(valid == 2);
+    TEST_CHECK(invalid == 0);
+
+    flb_destroy(ctx);
+}
+
 void flb_test_helloworld(void)
 {
     int ret;
@@ -1203,6 +1292,7 @@ TEST_LIST = {
     {"v2_signature", flb_test_v2_signature},
     {"hello_world", flb_test_helloworld},
     {"append_tag", flb_test_append_tag},
+    {"invalid_json_after_valid_record", flb_test_invalid_json_after_valid_record},
     {"numeric_records", flb_test_numerics_records},
     {"array_contains_null", flb_test_array_contains_null},
     {"drop_all_records", flb_test_drop_all_records},
