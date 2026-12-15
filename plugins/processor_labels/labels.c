@@ -315,6 +315,7 @@ static int process_label_modification_kvlist_setting(
                 flb_plg_error(plugin_instance,
                               "could not create record accessor for '%s'",
                               value->str);
+                flb_free(kv_node);
                 return -1;
             }
         }
@@ -324,7 +325,9 @@ static int process_label_modification_kvlist_setting(
 
         kv_node->key = cfl_sds_create(key->str);
         if (kv_node->key == NULL) {
-            flb_ra_destroy(kv_node->ra);
+            if (kv_node->ra) {
+                flb_ra_destroy(kv_node->ra);
+            }
             flb_free(kv_node);
             flb_plg_error(plugin_instance,
                           "could not create label key '%s'",
@@ -335,7 +338,9 @@ static int process_label_modification_kvlist_setting(
         kv_node->val = cfl_sds_create(value->str);
         if (kv_node->val == NULL) {
             cfl_sds_destroy(kv_node->key);
-            flb_ra_destroy(kv_node->ra);
+            if (kv_node->ra) {
+                flb_ra_destroy(kv_node->ra);
+            }
             flb_free(kv_node);
             flb_plg_error(plugin_instance,
                           "could not create label value '%s'",

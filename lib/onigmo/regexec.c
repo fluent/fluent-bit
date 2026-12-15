@@ -1804,6 +1804,17 @@ static int string_cmp_ic(OnigEncoding enc, int case_fold_flag,
 # define ABSENT_END_POS        end
 #endif /* USE_MATCH_RANGE_MUST_BE_INSIDE_OF_SPECIFIED_RANGE */
 
+/* Point sprev at the head of the last character of [start, s), which a back
+   reference has just matched. An empty match leaves sprev as it was: it is
+   still the character before s, and there may be no character at s. */
+#define SPREV_AFTER_BACKREF(start) do {\
+  if ((start) < s) {\
+    int len_;\
+    sprev = (start);\
+    while (sprev + (len_ = enclen(encode, sprev, end)) < s)\
+      sprev += len_;\
+  }\
+} while(0)
 
 #ifdef USE_CAPTURE_HISTORY
 static int
@@ -2643,6 +2654,7 @@ match_at(regex_t* reg, const UChar* str, const UChar* end,
       NEXT;
 
     CASE(OP_CCLASS_MB)  MOP_IN(OP_CCLASS_MB);
+      DATA_ENSURE(1);
       if (! ONIGENC_IS_MBC_HEAD(encode, s, end)) goto fail;
 
     cclass_mb:
@@ -3179,8 +3191,7 @@ match_at(regex_t* reg, const UChar* str, const UChar* end,
       GET_MEMNUM_INC(mem, p);
     backref:
       {
-	int len;
-	UChar *pstart, *pend;
+	UChar *pstart, *pend, *swork;
 
 	/* if you want to remove following line,
 	   you should check in parse and compile time. */
@@ -3198,10 +3209,9 @@ match_at(regex_t* reg, const UChar* str, const UChar* end,
 		: (UChar* )((void* )mem_end_stk[mem]));
 	n = pend - pstart;
 	DATA_ENSURE(n);
-	sprev = s;
+	swork = s;
 	STRING_CMP(pstart, s, n);
-	while (sprev + (len = enclen(encode, sprev, end)) < s)
-	  sprev += len;
+	SPREV_AFTER_BACKREF(swork);
 
 	MOP_OUT;
 	JUMP;
@@ -3210,8 +3220,7 @@ match_at(regex_t* reg, const UChar* str, const UChar* end,
     CASE(OP_BACKREFN_IC)  MOP_IN(OP_BACKREFN_IC);
       GET_MEMNUM_INC(mem, p);
       {
-	int len;
-	UChar *pstart, *pend;
+	UChar *pstart, *pend, *swork;
 
 	/* if you want to remove following line,
 	   you should check in parse and compile time. */
@@ -3229,10 +3238,9 @@ match_at(regex_t* reg, const UChar* str, const UChar* end,
 		: (UChar* )((void* )mem_end_stk[mem]));
 	n = pend - pstart;
 	DATA_ENSURE(n);
-	sprev = s;
+	swork = s;
 	STRING_CMP_IC(case_fold_flag, pstart, &s, (int)n, end);
-	while (sprev + (len = enclen(encode, sprev, end)) < s)
-	  sprev += len;
+	SPREV_AFTER_BACKREF(swork);
 
 	MOP_OUT;
 	JUMP;
@@ -3241,8 +3249,8 @@ match_at(regex_t* reg, const UChar* str, const UChar* end,
 
     CASE(OP_BACKREF_MULTI)  MOP_IN(OP_BACKREF_MULTI);
       {
-	int len, is_fail;
-	UChar *pstart, *pend, *swork;
+	int is_fail;
+	UChar *pstart, *pend, *swork, *sbegin;
 
 	GET_LENGTH_INC(tlen, p);
 	for (i = 0; i < tlen; i++) {
@@ -3261,13 +3269,12 @@ match_at(regex_t* reg, const UChar* str, const UChar* end,
 		  : (UChar* )((void* )mem_end_stk[mem]));
 	  n = pend - pstart;
 	  DATA_ENSURE_CONTINUE(n);
-	  sprev = s;
 	  swork = s;
 	  STRING_CMP_VALUE(pstart, swork, n, is_fail);
 	  if (is_fail) continue;
+	  sbegin = s;
 	  s = swork;
-	  while (sprev + (len = enclen(encode, sprev, end)) < s)
-	    sprev += len;
+	  SPREV_AFTER_BACKREF(sbegin);
 
 	  p += (SIZE_MEMNUM * (tlen - i - 1));
 	  break; /* success */
@@ -3280,8 +3287,8 @@ match_at(regex_t* reg, const UChar* str, const UChar* end,
 
     CASE(OP_BACKREF_MULTI_IC)  MOP_IN(OP_BACKREF_MULTI_IC);
       {
-	int len, is_fail;
-	UChar *pstart, *pend, *swork;
+	int is_fail;
+	UChar *pstart, *pend, *swork, *sbegin;
 
 	GET_LENGTH_INC(tlen, p);
 	for (i = 0; i < tlen; i++) {
@@ -3300,13 +3307,12 @@ match_at(regex_t* reg, const UChar* str, const UChar* end,
 		  : (UChar* )((void* )mem_end_stk[mem]));
 	  n = pend - pstart;
 	  DATA_ENSURE_CONTINUE(n);
-	  sprev = s;
 	  swork = s;
 	  STRING_CMP_VALUE_IC(case_fold_flag, pstart, &swork, n, end, is_fail);
 	  if (is_fail) continue;
+	  sbegin = s;
 	  s = swork;
-	  while (sprev + (len = enclen(encode, sprev, end)) < s)
-	    sprev += len;
+	  SPREV_AFTER_BACKREF(sbegin);
 
 	  p += (SIZE_MEMNUM * (tlen - i - 1));
 	  break; /* success */
@@ -3319,7 +3325,7 @@ match_at(regex_t* reg, const UChar* str, const UChar* end,
 #ifdef USE_BACKREF_WITH_LEVEL
     CASE(OP_BACKREF_WITH_LEVEL)
       {
-	int len;
+	UChar *swork;
 	OnigOptionType ic;
 	LengthType level;
 
@@ -3327,11 +3333,10 @@ match_at(regex_t* reg, const UChar* str, const UChar* end,
 	GET_LENGTH_INC(level, p);
 	GET_LENGTH_INC(tlen,  p);
 
-	sprev = s;
+	swork = s;
 	if (backref_match_at_nested_level(reg, stk, stk_base, ic,
 		  case_fold_flag, (int )level, (int )tlen, p, &s, end)) {
-	  while (sprev + (len = enclen(encode, sprev, end)) < s)
-	    sprev += len;
+	  SPREV_AFTER_BACKREF(swork);
 
 	  p += (SIZE_MEMNUM * tlen);
 	}
@@ -3532,7 +3537,7 @@ match_at(regex_t* reg, const UChar* str, const UChar* end,
 #ifdef USE_OP_PUSH_OR_JUMP_EXACT
     CASE(OP_PUSH_OR_JUMP_EXACT1)  MOP_IN(OP_PUSH_OR_JUMP_EXACT1);
       GET_RELADDR_INC(addr, p);
-      if (*p == *s && DATA_ENSURE_CHECK1) {
+      if (DATA_ENSURE_CHECK1 && *p == *s) {
 	p++;
 	DO_CACHE_MATCH_OPT(reg, stk_base, repeat_stk, msa->enable_cache_match_opt, pbegin, msa->num_cache_table, msa->num_cache_opcode, msa->cache_index_table, s - str, msa->match_cache);
 	STACK_PUSH_ALT(p + addr, s, sprev, pkeep);
@@ -3546,7 +3551,7 @@ match_at(regex_t* reg, const UChar* str, const UChar* end,
 
     CASE(OP_PUSH_IF_PEEK_NEXT)  MOP_IN(OP_PUSH_IF_PEEK_NEXT);
       GET_RELADDR_INC(addr, p);
-      if (*p == *s) {
+      if (DATA_ENSURE_CHECK1 && *p == *s) {
 	p++;
 	DO_CACHE_MATCH_OPT(reg, stk_base, repeat_stk, msa->enable_cache_match_opt, pbegin, msa->num_cache_table, msa->num_cache_opcode, msa->cache_index_table, s - str, msa->match_cache);
 	STACK_PUSH_ALT(p + addr, s, sprev, pkeep);
@@ -3758,7 +3763,7 @@ match_at(regex_t* reg, const UChar* str, const UChar* end,
 	else {
 	  STACK_PUSH_ALT(p + addr, s, sprev, pkeep); /* Push possible point. */
 	  /* For approximating enclen. Strict version of enclen does not work here. */
-	  n = enclen_approximate(encode, s, end);
+	  n = (s < end) ? enclen_approximate(encode, s, end) : 1;
 	  STACK_PUSH_ABSENT_POS(absent, ABSENT_END_POS); /* Save the original pos. */
 	  STACK_PUSH_ALT(selfp, s + n, s, pkeep); /* Next iteration. */
 	  STACK_PUSH_ABSENT;
@@ -4234,6 +4239,12 @@ map_search_backward(OnigEncoding enc, UChar map[],
 		    const UChar* text_start, const UChar* text_end)
 {
   const UChar *s = text_start;
+
+  /* A backward search can start at the end, where there is no character. */
+  if (s >= text_end) {
+    s = onigenc_get_prev_char_head(enc, adjust_text, text_end, text_end);
+    if (IS_NULL(s)) return (UChar* )NULL;
+  }
 
   while (s >= text) {
     if (map[*s]) return (UChar* )s;

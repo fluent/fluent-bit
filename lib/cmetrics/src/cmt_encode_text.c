@@ -29,6 +29,8 @@
 #include <cmetrics/cmt_time.h>
 #include <cmetrics/cmt_compat.h>
 
+#include "cmt_encode_value.h"
+
 static const char *map_type_to_otlp_key(int map_type)
 {
     switch (map_type) {
@@ -159,7 +161,8 @@ static void append_variant_value(cfl_sds_t *buf, struct cfl_variant *value)
         cfl_sds_cat_safe(buf, tmp, len);
     }
     else if (value->type == CFL_VARIANT_DOUBLE) {
-        len = snprintf(tmp, sizeof(tmp), "%.17g", value->data.as_double);
+        len = cmt_double_snprintf(tmp, sizeof(tmp), value->data.as_double,
+                                  CMT_DOUBLE_NAME_PROMETHEUS, "%.17g");
         cfl_sds_cat_safe(buf, tmp, len);
     }
     else if (value->type == CFL_VARIANT_BYTES) {
@@ -285,6 +288,8 @@ static void append_histogram_metric_value(cfl_sds_t *buf,
     struct cmt_histogram         *histogram;
     struct cmt_histogram_buckets *buckets;
     size_t                        index;
+    char                          bound_str[64];
+    char                          sum_str[64];
 
     histogram = (struct cmt_histogram *) map->parent;
     buckets = histogram->buckets;
@@ -293,10 +298,18 @@ static void append_histogram_metric_value(cfl_sds_t *buf,
 
     for (index = 0 ; index <= buckets->count ; index++) {
         if (index < buckets->count) {
+            /*
+             * An explicit bound is rendered like the implicit one below, so a
+             * bucket that reaches infinity reads "+Inf" in both cases.
+             */
+            cmt_double_snprintf(bound_str, sizeof(bound_str) - 1,
+                                buckets->upper_bounds[index],
+                                CMT_DOUBLE_NAME_PROMETHEUS, "%g");
+
             entry_buffer_index = snprintf(entry_buffer,
                                            sizeof(entry_buffer) - 1,
-                                           "%g",
-                                           buckets->upper_bounds[index]);
+                                           "%s",
+                                           bound_str);
 
             bucket_value_format_string = "=%" PRIu64 ", ";
         }
@@ -322,10 +335,14 @@ static void append_histogram_metric_value(cfl_sds_t *buf,
 
     cfl_sds_cat_safe(buf, "}, ", 3);
 
+    cmt_double_snprintf(sum_str, sizeof(sum_str) - 1,
+                        cmt_metric_hist_get_sum_value(metric),
+                        CMT_DOUBLE_NAME_PROMETHEUS, "%g");
+
     entry_buffer_length = snprintf(entry_buffer,
                                    sizeof(entry_buffer) - 1 ,
-                                   "sum=%g, ",
-                                   cmt_metric_hist_get_sum_value(metric));
+                                   "sum=%s, ",
+                                   sum_str);
 
     cfl_sds_cat_safe(buf, entry_buffer, entry_buffer_length);
 
@@ -348,6 +365,9 @@ static void append_summary_metric_value(cfl_sds_t *buf,
     char                entry_buffer[256];
     struct cmt_summary *summary;
     size_t              index;
+    char                quantile_str[64];
+    char                value_str[64];
+    char                sum_str[64];
 
     summary = (struct cmt_summary *) map->parent;
 
@@ -355,28 +375,39 @@ static void append_summary_metric_value(cfl_sds_t *buf,
 
     for (index = 0 ; index < summary->quantiles_count ; index++) {
         if (index < summary->quantiles_count - 1) {
-            quantile_pair_format_string = "%g=%g, ";
+            quantile_pair_format_string = "%s=%s, ";
         }
         else {
-            quantile_pair_format_string = "%g=%g ";
+            quantile_pair_format_string = "%s=%s ";
         }
+
+        cmt_double_snprintf(quantile_str, sizeof(quantile_str) - 1,
+                            summary->quantiles[index],
+                            CMT_DOUBLE_NAME_PROMETHEUS, "%g");
+
+        cmt_double_snprintf(value_str, sizeof(value_str) - 1,
+                            cmt_summary_quantile_get_value(metric, index),
+                            CMT_DOUBLE_NAME_PROMETHEUS, "%g");
 
         entry_buffer_length = snprintf(entry_buffer,
                                        sizeof(entry_buffer) - 1,
                                        quantile_pair_format_string,
-                                       summary->quantiles[index],
-                                       cmt_summary_quantile_get_value(metric,
-                                                                      index));
+                                       quantile_str,
+                                       value_str);
 
         cfl_sds_cat_safe(buf, entry_buffer, entry_buffer_length);
     }
 
     cfl_sds_cat_safe(buf, "}, ", 3);
 
+    cmt_double_snprintf(sum_str, sizeof(sum_str) - 1,
+                        cmt_summary_get_sum_value(metric),
+                        CMT_DOUBLE_NAME_PROMETHEUS, "%g");
+
     entry_buffer_length = snprintf(entry_buffer,
                                    sizeof(entry_buffer) - 1 ,
-                                   "sum=%g, ",
-                                   cmt_summary_get_sum_value(metric));
+                                   "sum=%s, ",
+                                   sum_str);
 
     cfl_sds_cat_safe(buf, entry_buffer, entry_buffer_length);
 
@@ -475,6 +506,7 @@ static void append_metric_value(cfl_sds_t *buf, struct cmt_map *map,
     int len;
     double val;
     char tmp[128];
+    char val_str[64];
 
     if (map->type == CMT_HISTOGRAM) {
         return append_histogram_metric_value(buf, map, metric);
@@ -489,7 +521,11 @@ static void append_metric_value(cfl_sds_t *buf, struct cmt_map *map,
     /* Retrieve metric value */
     val = cmt_metric_get_value(metric);
 
-    len = snprintf(tmp, sizeof(tmp) - 1, " = %.17g\n", val);
+    /* Keep non-finite values readable with the tokens used elsewhere here */
+    cmt_double_snprintf(val_str, sizeof(val_str) - 1, val,
+                        CMT_DOUBLE_NAME_PROMETHEUS, "%.17g");
+
+    len = snprintf(tmp, sizeof(tmp) - 1, " = %s\n", val_str);
     cfl_sds_cat_safe(buf, tmp, len);
 }
 

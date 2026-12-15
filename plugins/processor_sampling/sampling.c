@@ -135,29 +135,35 @@ static int cb_init(struct flb_processor_instance *processor_instance,
     if (!ctx) {
         return FLB_PROCESSOR_FAILURE;
     }
-    processor_instance->context = (void *) ctx;
 
     /* register plugins */
     sampling_plugin_register(ctx);
 
     ret = sampling_config_process_rules(config, ctx);
-    if (ret == -1) {
+    if (ret != 0) {
         flb_plg_error(processor_instance, "failed to parse sampling rules");
-        flb_free(ctx);
-        return -1;
+        goto error;
     }
 
     /* get the scheduler context */
     sched = flb_sched_ctx_get();
     if (!sched) {
         flb_plg_error(ctx->ins, "could not get scheduler context");
-        return -1;
+        goto error;
     }
 
     /* initialize the backend plugin */
     ret = ctx->plugin->cb_init(config, ctx);
+    if (ret != 0) {
+        goto error;
+    }
 
+    flb_processor_instance_set_context(processor_instance, ctx);
     return FLB_PROCESSOR_SUCCESS;
+
+error:
+    sampling_config_destroy(config, ctx);
+    return FLB_PROCESSOR_FAILURE;
 }
 
 static int cb_exit(struct flb_processor_instance *processor_instance, void *data)

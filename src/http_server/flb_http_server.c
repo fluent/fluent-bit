@@ -20,6 +20,7 @@
 #include <fluent-bit/flb_mem.h>
 #include <fluent-bit/flb_compression.h>
 #include <fluent-bit/flb_input.h>
+#include <fluent-bit/flb_kv.h>
 #include <fluent-bit/flb_engine.h>
 #include <fluent-bit/flb_network.h>
 #include <fluent-bit/flb_pthread.h>
@@ -1296,6 +1297,10 @@ int flb_http_server_options_init_from_input(struct flb_http_server_options *opti
     options->tls_provider = input_instance->tls;
     options->networking_flags = input_instance->flags;
     options->networking_setup = &input_instance->net_setup;
+    /* Let the HTTP idle timeout apply unless the input overrides it explicitly. */
+    if (flb_kv_get_key_value("net.io_timeout", &input_instance->net_properties) == NULL) {
+        options->networking_setup->io_timeout = 0;
+    }
     options->event_loop = flb_input_event_loop_get(input_instance);
     options->system_context = input_instance->config;
     options->buffer_max_size = buffer_max_size;
@@ -1323,6 +1328,16 @@ static int http_server_header_size_is_valid(const char *value)
            strcasecmp(suffix, "MiB") == 0 ||
            strcasecmp(suffix, "G") == 0 || strcasecmp(suffix, "GB") == 0 ||
            strcasecmp(suffix, "GiB") == 0;
+}
+
+/* Without an explicit limit, scale the decoded body budget with the wire limit. */
+static size_t http_server_derived_decoded_body_size(size_t buffer_max_size)
+{
+    if (buffer_max_size >= SIZE_MAX / HTTP_SERVER_DECODED_BODY_SIZE_FACTOR) {
+        return SIZE_MAX - 1;
+    }
+
+    return buffer_max_size * HTTP_SERVER_DECODED_BODY_SIZE_FACTOR;
 }
 
 int flb_input_http_server_options_init(struct flb_http_server_options *options,
@@ -1371,7 +1386,14 @@ int flb_input_http_server_options_init(struct flb_http_server_options *options,
 
     if (server_config != NULL) {
         options->idle_timeout = server_config->idle_timeout;
-        options->max_decoded_body_size = server_config->max_decoded_body_size;
+        if (flb_kv_get_key_value("http_server.max_decoded_body_size",
+                                 &input_instance->http_server_properties) != NULL) {
+            options->max_decoded_body_size = server_config->max_decoded_body_size;
+        }
+        else {
+            options->max_decoded_body_size =
+                http_server_derived_decoded_body_size(buffer_max_size);
+        }
         if (server_config->http1_max_header_size != NULL) {
             if (!http_server_header_size_is_valid(server_config->http1_max_header_size)) {
                 flb_error("[http_server] invalid http_server.http1_max_header_size");

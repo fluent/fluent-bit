@@ -86,8 +86,15 @@ static struct sampling_plugin *sampling_config_get_plugin(int type)
     struct mk_list *map;
     struct flb_kv *kv_entry;
 
+    /* The backend also needs the map to apply defaults when settings are omitted. */
+    map = flb_config_map_create(config, ctx->plugin->config_map);
+    if (!map) {
+        flb_plg_error(ctx->ins, "failed to create map for plugin rules");
+        return -1;
+    }
+    ctx->plugin_config_map = map;
+
     if (!ctx->sampling_settings) {
-        /* no rules have been defined */
         return 0;
     }
 
@@ -147,13 +154,6 @@ static struct sampling_plugin *sampling_config_get_plugin(int type)
             return -1;
         }
     }
-
-    map = flb_config_map_create(config, ctx->plugin->config_map);
-    if (!map) {
-        flb_plg_error(ctx->ins, "failed to create map for plugin rules");
-        return -1;
-    }
-    ctx->plugin_config_map = map;
 
     ret = flb_config_map_properties_check(ctx->type_str, &ctx->plugin_settings_properties, map);
     if (ret == -1) {

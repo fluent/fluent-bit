@@ -446,7 +446,7 @@ static struct flb_config_map config_map[] = {
 
     {
      FLB_CONFIG_MAP_STR, "shared_key", NULL,
-     0, FLB_TRUE, offsetof(struct flb_azure, shared_key),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_azure, shared_key),
      "The primary or the secondary Connected Sources client authentication key."
     },
 

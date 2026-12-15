@@ -121,6 +121,8 @@ struct flb_tls_backend {
     int (*net_write) (struct flb_tls_session *, const void *data,
                       size_t len);
     int (*net_handshake) (struct flb_tls *, char *, void *);
+    /* Decrypted bytes buffered by the session and not read yet (optional) */
+    int (*net_pending) (struct flb_tls_session *);
 
 #if defined(FLB_SYSTEM_WINDOWS)
     int (*set_certstore_name)(struct flb_tls *tls, const char *certstore_name);
@@ -204,6 +206,8 @@ int flb_tls_session_create(struct flb_tls *tls,
                            struct flb_coro *co);
 
 const char *flb_tls_session_get_alpn(struct flb_tls_session *session);
+
+int flb_tls_session_pending(struct flb_tls_session *session);
 
 int flb_tls_net_read(struct flb_tls_session *session,
                      void *buf,

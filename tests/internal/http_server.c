@@ -6,6 +6,7 @@
 #include <fluent-bit/flb_zstd.h>
 #include <fluent-bit/flb_engine.h>
 #include <fluent-bit/flb_http_common.h>
+#include <fluent-bit/flb_input.h>
 #include <fluent-bit/flb_io.h>
 #include <fluent-bit/flb_network.h>
 #include <fluent-bit/flb_pthread.h>
@@ -207,6 +208,67 @@ void test_http_server_rejects_invalid_decoded_body_limit()
     options.max_decoded_body_size = SIZE_MAX;
 
     TEST_CHECK(flb_http_server_init_with_options(&server, &options) == -1);
+}
+
+/*
+ * Inputs derive the decoded body limit from the request buffer limit unless
+ * http_server.max_decoded_body_size is set.
+ */
+void test_http_server_input_decoded_body_limit()
+{
+    struct flb_config *config;
+    struct flb_input_instance *ins;
+    struct flb_http_server_options options;
+    int ret;
+
+    config = flb_config_init();
+    if (!TEST_CHECK(config != NULL)) {
+        return;
+    }
+
+    ins = flb_input_new(config, "http", NULL, FLB_FALSE);
+    if (ins == NULL) {
+        /* the http input is optional: nothing to check in a build without it */
+        flb_config_exit(config);
+        return;
+    }
+
+    ins->http_server_config->buffer_max_size = 4000000;
+    ret = flb_input_http_server_options_init(&options, ins, 0, NULL, NULL);
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(options.buffer_max_size == 4000000);
+    TEST_CHECK(options.max_decoded_body_size ==
+               4000000 * HTTP_SERVER_DECODED_BODY_SIZE_FACTOR);
+
+    ins->http_server_config->buffer_max_size = 1024;
+    ret = flb_input_http_server_options_init(&options, ins, 0, NULL, NULL);
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(options.max_decoded_body_size ==
+               1024 * HTTP_SERVER_DECODED_BODY_SIZE_FACTOR);
+
+    /* The derived value saturates below the value reserved for invalid sizes */
+    ins->http_server_config->buffer_max_size = SIZE_MAX / 2;
+    ret = flb_input_http_server_options_init(&options, ins, 0, NULL, NULL);
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(options.max_decoded_body_size == SIZE_MAX - 1);
+
+    /* An explicit value is used as is; the field mirrors the config map result */
+    ret = flb_input_set_property(ins, "http_server.max_decoded_body_size", "8192");
+    TEST_CHECK(ret == 0);
+    ins->http_server_config->buffer_max_size = 4000000;
+    ins->http_server_config->max_decoded_body_size = 8192;
+    ret = flb_input_http_server_options_init(&options, ins, 0, NULL, NULL);
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(options.max_decoded_body_size == 8192);
+
+    /* An explicit zero is kept, so the server applies its 100M limit */
+    ins->http_server_config->max_decoded_body_size = 0;
+    ret = flb_input_http_server_options_init(&options, ins, 0, NULL, NULL);
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(options.max_decoded_body_size == 0);
+
+    flb_input_instance_destroy(ins);
+    flb_config_exit(config);
 }
 
 void test_http_server_options_multi_worker_magic()
@@ -1019,6 +1081,8 @@ void test_http1_header_limit_binary_units(void)
 
     memset(&config, 0, sizeof(config));
     memset(&input, 0, sizeof(input));
+    mk_list_init(&input.net_properties);
+    mk_list_init(&input.http_server_properties);
     flb_http_server_config_init(&server_config);
     input.config = &config;
     input.http_server_config = &server_config;
@@ -1047,6 +1111,8 @@ void test_http1_rejects_invalid_partial_request_line(void)
     } cases[] = {
         {"ABCDEFGHIJK", HTTP_SERVER_SUCCESS},
         {"ABCDEFGHIJKL", HTTP_SERVER_PROVIDER_ERROR},
+        {"GET\r", HTTP_SERVER_PROVIDER_ERROR},
+        {"GET\n", HTTP_SERVER_PROVIDER_ERROR},
         {"GET /bad\r", HTTP_SERVER_PROVIDER_ERROR},
         {"GET /bad\n", HTTP_SERVER_PROVIDER_ERROR},
         {"GET /query?q=x\n", HTTP_SERVER_PROVIDER_ERROR},
@@ -1094,6 +1160,62 @@ void test_http1_rejects_invalid_partial_request_line(void)
             flb_http_server_session_destroy(session);
         }
     }
+}
+
+/*
+ * An empty line inside the method must not be taken as the end of the header
+ * block: the rest of the request line would reach the parser unbounded.
+ */
+void test_http1_rejects_line_break_in_method(void)
+{
+    struct flb_http_server server;
+    struct flb_http_server_session *session;
+    const char *prefix = "X\r\n\r\nGET /?";
+    unsigned char *request;
+    size_t fragments[] = {1, 1024, 64 * 1024};
+    size_t index;
+    size_t offset;
+    size_t length;
+    size_t size;
+    int result;
+
+    size = 64 * 1024;
+    request = flb_malloc(size);
+    if (!TEST_CHECK(request != NULL)) {
+        return;
+    }
+    memset(request, 'a', size);
+    memcpy(request, prefix, strlen(prefix));
+
+    memset(&server, 0, sizeof(server));
+    server.buffer_max_size = HTTP_SERVER_MAXIMUM_BUFFER_SIZE;
+
+    for (index = 0; index < sizeof(fragments) / sizeof(fragments[0]); index++) {
+        session = flb_http_server_session_create(HTTP_PROTOCOL_VERSION_11);
+        if (!TEST_CHECK(session != NULL)) {
+            flb_free(request);
+            return;
+        }
+        session->parent = &server;
+
+        result = HTTP_SERVER_SUCCESS;
+        for (offset = 0; offset < size && result == HTTP_SERVER_SUCCESS; offset += length) {
+            length = fragments[index];
+            if (length > size - offset) {
+                length = size - offset;
+            }
+            result = flb_http_server_session_ingest(session, request + offset, length);
+        }
+
+        TEST_CHECK_(result == HTTP_SERVER_PROVIDER_ERROR, "fragment size: %zu", fragments[index]);
+        /* the line break is within the first fragment for every size */
+        TEST_CHECK(offset == fragments[index] * (fragments[index] == 1 ? 2 : 1));
+        TEST_CHECK(session->http1.headers_complete == FLB_FALSE);
+        TEST_CHECK(session->http1.stream.status == HTTP_STREAM_STATUS_ERROR);
+        flb_http_server_session_destroy(session);
+    }
+
+    flb_free(request);
 }
 
 /* Exercise every delimiter split and SDS growth without timing assertions. */
@@ -1328,10 +1450,13 @@ TEST_LIST = {
     { "http_request_compression_roundtrip", test_http_request_compression_roundtrip },
     { "http_server_rejects_invalid_decoded_body_limit",
       test_http_server_rejects_invalid_decoded_body_limit },
+    { "http_server_input_decoded_body_limit",
+      test_http_server_input_decoded_body_limit },
     { "http_body_inflation_limit", test_http_body_inflation_limit },
     { "http_body_inflation_budget", test_http_body_inflation_budget },
     { "http1_rejects_invalid_partial_request_line", test_http1_rejects_invalid_partial_request_line },
     { "http1_header_limit_binary_units", test_http1_header_limit_binary_units },
+    { "http1_rejects_line_break_in_method", test_http1_rejects_line_break_in_method },
     { "http1_fragmented_header_limit", test_http1_fragmented_header_limit },
     { "http_server_accept_reaps_stale_sessions_with_limit",
       test_http_server_accept_reaps_stale_sessions_with_limit },

@@ -78,7 +78,8 @@ static int in_http_init(struct flb_input_instance *ins,
                                              http_prot_handle_ng,
                                              ctx);
     if (ret == 0) {
-        if (ctx->oauth2_ctx != NULL) {
+        /* The callback runs before the server decodes the request body */
+        if (ctx->oauth2_ctx != NULL || ctx->enable_health_endpoint == FLB_TRUE) {
             http_server_options.authorization_callback = http_prot_authorize_ng;
         }
         if (http_server_options.workers > 1) {
@@ -227,5 +228,6 @@ struct flb_input_plugin in_http_plugin = {
     .cb_resume_checked = in_http_resume,
     .cb_exit      = in_http_exit,
     .config_map   = config_map,
-    .flags        = FLB_INPUT_NET_SERVER | FLB_INPUT_HTTP_SERVER | FLB_IO_OPT_TLS
+    .flags        = FLB_INPUT_NET_SERVER | FLB_INPUT_HTTP_SERVER | FLB_IO_OPT_TLS |
+                    FLB_INPUT_PARSER_LIMITS | FLB_INPUT_FORM_LIMIT
 };

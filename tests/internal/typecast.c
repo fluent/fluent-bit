@@ -347,11 +347,73 @@ void float_to_str()
     msgpack_unpacked_destroy(&result);
 }
 
+/* a float is cast to the shortest string that keeps its value */
+void float_to_str_shortest()
+{
+    int i;
+    size_t off;
+    msgpack_sbuffer sbuf;
+    msgpack_packer  pck;
+    msgpack_unpacked result;
+    struct flb_typecast_rule *rule = NULL;
+    struct flb_typecast_value *val = NULL;
+    struct float_case {
+        double input;
+        const char *expected;
+    };
+    struct float_case cases[] = {
+        { 0.072,               "0.072"               },
+        { 0.1,                 "0.1"                 },
+        { 0.30000000000000004, "0.30000000000000004" },
+        { 5.0,                 "5.0"                 },
+        { -2.0,                "-2.0"                },
+        /* out of the range of a long long */
+        { 1e300,               "1e300"               },
+    };
+
+    rule = flb_typecast_rule_create("float", 5, "string", 6);
+    if (!TEST_CHECK(rule != NULL)) {
+        TEST_MSG("failed to create rule");
+        exit(EXIT_FAILURE);
+    }
+
+    for (i = 0; i < (int) (sizeof(cases) / sizeof(cases[0])); i++) {
+        off = 0;
+        msgpack_sbuffer_init(&sbuf);
+        msgpack_packer_init(&pck, &sbuf, msgpack_sbuffer_write);
+        msgpack_pack_double(&pck, cases[i].input);
+
+        msgpack_unpacked_init(&result);
+        msgpack_unpack_next(&result, sbuf.data, sbuf.size, &off);
+
+        val = flb_typecast_value_create(result.data, rule);
+        if (!TEST_CHECK(val != NULL)) {
+            TEST_MSG("failed to create value");
+            exit(EXIT_FAILURE);
+        }
+
+        TEST_CHECK(val->type == FLB_TYPECAST_TYPE_STR);
+        TEST_CHECK(strtod(val->val.str, NULL) == cases[i].input);
+#ifdef FLB_HAVE_YYJSON
+        if (!TEST_CHECK(strcmp(val->val.str, cases[i].expected) == 0)) {
+            TEST_MSG("got %s. expect \"%s\"", val->val.str, cases[i].expected);
+        }
+#endif
+
+        flb_typecast_value_destroy(val);
+        msgpack_sbuffer_destroy(&sbuf);
+        msgpack_unpacked_destroy(&result);
+    }
+
+    flb_typecast_rule_destroy(rule);
+}
+
 TEST_LIST = {
     {"str_to_int",     str_to_int},
     {"int_to_str",     int_to_str},
     {"str_to_float",   str_to_float},
     {"float_to_str",   float_to_str},
+    {"float_to_str_shortest", float_to_str_shortest},
     {"bool_to_str",    bool_to_str},
     {"str_to_bool",    str_to_bool},
     {"str_to_hex",     str_to_hex},

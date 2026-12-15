@@ -132,6 +132,7 @@ class WorkflowTests(unittest.TestCase):
         jobs = workflow("staging-build.yaml")["jobs"]
         upload = jobs["staging-build-upload-schema-s3"]
         self.assertIn("staging-build-images", upload["needs"])
+        self.assertIn("staging-build-packages", upload["needs"])
         for step in upload["steps"]:
             self.assertFalse(step.get("continue-on-error", False))
         self.assertIn("release_metadata.py validate", str(upload["steps"]))

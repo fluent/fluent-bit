@@ -658,7 +658,7 @@ static int cfl_to_json(struct cfl_variant *var, flb_sds_t *buf)
                 return -1;
             }
 
-            if (head->next != &kvlist->list) {
+            if (kv != cfl_list_entry_last(&kvlist->list, struct cfl_kvpair, _head)) {
                 if (flb_sds_cat_safe(buf, ",", 1) != 0) {
                     return -1;
                 }
@@ -896,7 +896,7 @@ static struct flb_ra_parser* get_ra_parser(struct flb_cfl_record_accessor *cra)
 {
     struct flb_ra_parser *rp = NULL;
 
-    if (mk_list_size(&cra->list) == 0) {
+    if (mk_list_is_empty(&cra->list) == 0) {
         return NULL;
     }
     rp = mk_list_entry_first(&cra->list, struct flb_ra_parser, _head);

@@ -27,6 +27,7 @@
 #include <rdkafka.h>
 
 struct flb_aws_msk_iam;
+struct flb_aws_provider;
 
 struct flb_msk_iam_cb {
     void *plugin_ctx;
@@ -43,5 +44,31 @@ struct flb_aws_msk_iam *flb_aws_msk_iam_register_oauth_cb(struct flb_config *con
                                                           const char *cluster_arn,
                                                           struct flb_kafka_opaque *opaque);
 void flb_aws_msk_iam_destroy(struct flb_aws_msk_iam *ctx);
+
+/*
+ * TLS settings for the HTTPS endpoints used by the credential provider chain.
+ * String members are borrowed: they must stay valid for the context lifetime.
+ */
+struct flb_aws_msk_iam_tls {
+    int verify;
+    int verify_hostname;
+    int debug;
+    const char *vhost;
+    const char *ca_path;
+    const char *ca_file;
+    const char *crt_file;
+    const char *key_file;
+    const char *key_passwd;
+};
+
+/* Replace the default TLS settings (peer verification with system CAs). */
+int flb_aws_msk_iam_set_tls(struct flb_aws_msk_iam *ctx,
+                            const struct flb_aws_msk_iam_tls *tls);
+
+/*
+ * Create the credential provider used by the token refresh callback. The
+ * provider owns a client TLS context built from the configured settings.
+ */
+struct flb_aws_provider *flb_aws_msk_iam_provider_create(struct flb_aws_msk_iam *ctx);
 
 #endif

@@ -81,7 +81,7 @@ static inline int instance_id(struct flb_config *config)
 {
     struct flb_filter_instance *entry;
 
-    if (mk_list_size(&config->filters) == 0) {
+    if (mk_list_is_empty(&config->filters) == 0) {
         return 0;
     }
 
@@ -703,6 +703,14 @@ int flb_filter_init(struct flb_config *config, struct flb_filter_instance *ins)
         ret = p->cb_init(ins, config, ins->data);
         if (ret != 0) {
             flb_error("Failed initialize filter %s", ins->name);
+
+            /*
+             * A plugin that fails to initialize is responsible for releasing
+             * its own resources before returning, so any context it might
+             * have registered is no longer valid. Drop the reference to make
+             * sure no caller invokes the exit callback with it.
+             */
+            ins->context = NULL;
             return -1;
         }
     }
