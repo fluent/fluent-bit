@@ -467,6 +467,10 @@ flb_runtime_lock_tests("runtime-port-2020"
   flb-rt-core_internal_logger
   flb-rt-filter_wasm)
 
+# Uses a process-global drain hook in in_winevtlog; serialize with itself.
+flb_runtime_lock_tests("runtime-winevtlog-drain-hook"
+  flb-rt-in_winevtlog)
+
 flb_runtime_lock_tests("runtime-port-4318"
   flb-rt-in_opentelemetry
   flb-rt-in_opentelemetry_routing
