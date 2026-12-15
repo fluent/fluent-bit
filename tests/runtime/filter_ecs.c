@@ -6,6 +6,20 @@
 
 #define ERROR_RESPONSE "NOT FOUND"
 
+/*
+ * Task response whose first container has a DockerId shorter than the 12
+ * character short ID. It is followed by a valid container that matches the
+ * tag: the response must be rejected before reaching it.
+ */
+#define SHORT_DOCKER_ID_RESPONSE                                           \
+    "{\"Arn\": \"arn:aws:ecs:us-west-2:012345678910:task/default/"          \
+    "e01d58a8-151b-40e8-bc01-22647b9ecfec\",\"Containers\": [{"            \
+    "\"DockerId\": \"79c7\",\"DockerName\": \"ecs-nginx\","              \
+    "\"Name\": \"nginx\"},{"                                              \
+    "\"DockerId\": \"79c796ed2a7f864f485c76f83f3165488097279d296a7c05bd"   \
+    "5201a1c69b2920\",\"DockerName\": \"ecs-nginx-2\","                   \
+    "\"Name\": \"nginx\"}],\"Family\": \"nginx-efs\",\"Version\": \"2\"}"
+
 
 struct filter_test {
     flb_ctx_t *flb;    /* Fluent Bit library context */
@@ -432,6 +446,57 @@ static void flb_test_ecs_filter_task_error()
     filter_test_destroy(ctx);
 }
 
+static void flb_test_ecs_filter_short_docker_id()
+{
+    int len;
+    int ret;
+    int bytes;
+    char *p;
+    struct flb_lib_out_cb cb_data;
+    struct filter_test *ctx;
+    struct filter_test_result expected = { 0 };
+
+    /* mocks calls- signals that we are in test mode */
+    setenv("FLB_ECS_PLUGIN_UNDER_TEST", "true", 1);
+    setenv("TEST_TASK_RESPONSE", SHORT_DOCKER_ID_RESPONSE, 1);
+
+    /* Create test context */
+    ctx = filter_test_create((void *) &cb_data, "79c796ed2a7f");
+    if (!ctx) {
+        exit(EXIT_FAILURE);
+    }
+
+    /* Configure filter */
+    ret = flb_filter_set(ctx->flb, ctx->f_ffd,
+                         "ecs_tag_prefix", "",
+                         "ADD", "resource $ClusterName.$TaskID.$ECSContainerName",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    /* the task response is rejected, the record gets no task metadata */
+    expected.expected_records = 1;
+    expected.expected_pattern = "\"resource\":\"cluster_name..\"";
+    expected.expected_pattern_index = 0;
+    cb_data.cb = cb_check_result;
+    cb_data.data = (void *) &expected;
+
+    /* Start the engine */
+    ret = flb_start(ctx->flb);
+    TEST_CHECK(ret == 0);
+
+    /* Ingest data samples */
+    p = "[0, {\"log\":\"error: my error\"}]";
+    len = strlen(p);
+    bytes = flb_lib_push(ctx->flb, ctx->i_ffd, p, len);
+    TEST_CHECK(bytes == len);
+
+    /* check number of outputted records */
+    sleep(2);
+    TEST_CHECK(expected.actual_records == expected.expected_records);
+    filter_test_destroy(ctx);
+    unsetenv("TEST_TASK_RESPONSE");
+}
+
 TEST_LIST = {
 
     {"flb_test_ecs_filter_mark_tag_failed"  , flb_test_ecs_filter_mark_tag_failed },
@@ -440,6 +505,7 @@ TEST_LIST = {
     {"flb_test_ecs_filter_cluster_metadata_only"  , flb_test_ecs_filter_cluster_metadata_only },
     {"flb_test_ecs_filter_cluster_error"  , flb_test_ecs_filter_cluster_error },
     {"flb_test_ecs_filter_task_error"  , flb_test_ecs_filter_task_error },
+    {"flb_test_ecs_filter_short_docker_id"  , flb_test_ecs_filter_short_docker_id },
 
     {NULL, NULL}
 };
