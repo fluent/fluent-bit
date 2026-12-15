@@ -1347,6 +1347,7 @@ static void close_handles(struct winevtlog_channel *ch)
         }
     }
     ch->count = 0;
+    ch->subscription_draining = FLB_FALSE;
 }
 
 
@@ -1783,23 +1784,26 @@ static int winevtlog_next(struct winevtlog_channel *ch, int hit_threshold)
         return FLB_FALSE;
     }
 
-    wait = WaitForSingleObject(ch->signal_event, 0);
-    if (wait == WAIT_FAILED) {
-        flb_error("subscription is invalid. err code = %d", GetLastError());
-        return FLB_FALSE;
-    }
-    else if (wait != WAIT_OBJECT_0) {
-        return FLB_FALSE;
-    }
+    if (ch->subscription_draining != FLB_TRUE) {
+        wait = WaitForSingleObject(ch->signal_event, 0);
+        if (wait == WAIT_FAILED) {
+            flb_error("subscription is invalid. err code = %d", GetLastError());
+            return FLB_FALSE;
+        }
+        else if (wait != WAIT_OBJECT_0) {
+            return FLB_FALSE;
+        }
 
-    /*
-     * EvtSubscribe uses a manual-reset event: Windows calls SetEvent when new
-     * records are available. Reset it before EvtNext drains the batch so any
-     * SetEvent that arrives during the drain stays signaled for the next
-     * winevtlog_next call. Resetting only after ERROR_NO_MORE_ITEMS can clear
-     * that wakeup and leave the channel idle while events still arrive.
-     */
-    ResetEvent(ch->signal_event);
+        /*
+         * EvtSubscribe uses a manual-reset event: Windows calls SetEvent when
+         * new records are available. Reset before the first EvtNext of a notify
+         * cycle so any SetEvent during the drain stays signaled for the *next*
+         * collect tick. Resetting only after ERROR_NO_MORE_ITEMS can clear that
+         * wakeup (vectordotdev/vector#25194).
+         */
+        ResetEvent(ch->signal_event);
+        ch->subscription_draining = FLB_TRUE;
+    }
 
     has_next = EvtNext(ch->subscription, SUBSCRIBE_ARRAY_SIZE,
                        events, INFINITE, 0, &count);
@@ -1816,10 +1820,12 @@ static int winevtlog_next(struct winevtlog_channel *ch, int hit_threshold)
             if (ch->cancelled_by_us) {
                 /* Consume this flag and return early */
                 ch->cancelled_by_us = FALSE;
+                ch->subscription_draining = FLB_FALSE;
                 return FLB_FALSE;
             }
             ch->reconnect_needed = TRUE;
             ch->last_error = status;
+            ch->subscription_draining = FLB_FALSE;
             flb_warn("[in_winevtlog] subscription cancelled unexpectedly (err=%lu), will reconnect", status);
             winevtlog_rearm_signal(ch);
             return FLB_FALSE;
@@ -1827,10 +1833,13 @@ static int winevtlog_next(struct winevtlog_channel *ch, int hit_threshold)
         if (status != ERROR_NO_MORE_ITEMS) {
             ch->reconnect_needed = TRUE;
             ch->last_error = status;
+            ch->subscription_draining = FLB_FALSE;
             flb_warn("[in_winevtlog] EvtNext failed (err=%lu), will reconnect", status);
             winevtlog_rearm_signal(ch);
             return FLB_FALSE;
         }
+
+        ch->subscription_draining = FLB_FALSE;
     }
 
     if (status == ERROR_SUCCESS) {
@@ -2165,9 +2174,9 @@ int winevtlog_read(struct winevtlog_channel *ch, struct winevtlog_config *ctx,
         if (read_size > ctx->total_size_threshold) {
             hit_threshold = FLB_TRUE;
             /*
-             * read limit per cycle: re-arm after the pre-drain ResetEvent in
-             * winevtlog_next so the next collect revisits this channel without
-             * waiting for a fresh OS signal (vectordotdev/vector#25195).
+             * read limit per cycle: subscription_draining stays TRUE so the
+             * next collect continues with EvtNext without waiting. Re-arm as
+             * well so a future tick can start a new notify cycle if needed.
              */
             if (ch->subscription != NULL && !ch->reconnect_needed) {
                 winevtlog_rearm_signal(ch);
