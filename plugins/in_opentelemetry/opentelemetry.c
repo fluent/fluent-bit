@@ -144,7 +144,11 @@ static int in_opentelemetry_init(struct flb_input_instance *ins,
         }
         /* The callback enforces payload bytes independently of protocol overhead. */
         http_server_options.buffer_max_size += FLB_OTEL_HTTP_OVERHEAD_SIZE;
-        if (http_server_options.workers > 1) {
+        /* Synchronous JWKS I/O must never block the engine event loop. */
+        if (ctx->oauth2_ctx != NULL) {
+            http_server_options.use_caller_event_loop = FLB_FALSE;
+        }
+        if (http_server_options.workers > 1 || !http_server_options.use_caller_event_loop) {
             ret = flb_input_ingress_enable(ins);
         }
     }
