@@ -1481,6 +1481,61 @@ void test_authorization_details_invalid_config(void)
     flb_config_exit(config);
 }
 
+void test_response_oversized_rejects_complete_prefix(void)
+{
+    int ret;
+    size_t body_size = 70000;
+    const char *json = "{\"access_token\":\"prefix-token\","
+                       "\"token_type\":\"Bearer\",\"expires_in\":3600}";
+    char *body;
+    flb_sds_t token;
+    struct flb_config *config;
+    struct flb_oauth2 *ctx;
+    struct oauth2_mock_server server;
+
+    config = flb_config_init();
+    if (!TEST_CHECK(config != NULL)) {
+        return;
+    }
+
+    /* A complete token object followed by padding beyond the 64 KiB buffer. */
+    body = flb_malloc(body_size + 1);
+    if (!TEST_CHECK(body != NULL)) {
+        flb_config_exit(config);
+        return;
+    }
+    memset(body, ' ', body_size);
+    memcpy(body, json, strlen(json));
+    body[body_size] = '\0';
+
+    ret = oauth2_mock_server_start_with_body(&server, 3600, 0, body);
+    if (!TEST_CHECK(ret == 0)) {
+        flb_free(body);
+        flb_config_exit(config);
+        return;
+    }
+
+    ctx = create_oauth_ctx(config, &server, FLB_OAUTH2_DEFAULT_SKEW_SECS);
+    if (TEST_CHECK(ctx != NULL)) {
+#ifdef FLB_SYSTEM_MACOS
+        ret = oauth2_mock_server_wait_ready(&server);
+        TEST_CHECK(ret == 0);
+#endif
+        token = NULL;
+        ret = flb_oauth2_get_access_token(ctx, &token, FLB_FALSE);
+
+        /* The response was not read completely, so it must not yield a token. */
+        TEST_CHECK(ret == -1);
+        TEST_CHECK(token == NULL);
+        TEST_CHECK(ctx->access_token == NULL);
+        flb_oauth2_destroy(ctx);
+    }
+
+    oauth2_mock_server_stop(&server);
+    flb_free(body);
+    flb_config_exit(config);
+}
+
 void test_caching_and_refresh(void)
 {
     int ret;
@@ -1786,6 +1841,7 @@ TEST_LIST = {
     {"parse_rejects_invalid_expires_in", test_parse_rejects_invalid_expires_in},
     {"parse_accepts_max_expires_in", test_parse_accepts_max_expires_in},
     {"response_buffer_limit", test_response_buffer_limit},
+    {"response_oversized_rejects_complete_prefix", test_response_oversized_rejects_complete_prefix},
     {"authorization_details_config", test_authorization_details_config},
     {"authorization_details_invalid_config", test_authorization_details_invalid_config},
     {"caching_and_refresh", test_caching_and_refresh},
