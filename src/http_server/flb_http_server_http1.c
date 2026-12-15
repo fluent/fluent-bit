@@ -631,7 +631,8 @@ int flb_http1_server_session_ingest(struct flb_http1_server_session *session,
     size_t available;
     size_t header_limit;
     size_t offset;
-    const char *data;
+    char *data;
+    char saved_byte;
 
     /*
      * Wait for a complete, bounded header block before invoking Monkey. Keep
@@ -722,7 +723,8 @@ int flb_http1_server_session_ingest(struct flb_http1_server_session *session,
         }
     }
 
-    available = cfl_sds_len(session->parent->incoming_data);
+    data = session->parent->incoming_data;
+    available = cfl_sds_len(data);
     parse_length = available;
     if (first_parse && session->parent->parent->authorization_callback != NULL) {
         /* Validate framing with the same parser, even for a coalesced body. */
@@ -730,9 +732,21 @@ int flb_http1_server_session_ingest(struct flb_http1_server_session *session,
     }
 
     for (;;) {
+        /*
+         * Monkey uses a NUL-terminated search when no chunk bytes remain.
+         * Hide any coalesced body until the header-only parse returns.
+         */
+        if (parse_length < available) {
+            saved_byte = data[parse_length];
+            data[parse_length] = '\0';
+        }
+
         result = mk_http_parser(&session->inner_request, &session->inner_parser,
-                                session->parent->incoming_data, parse_length,
-                                &session->inner_server);
+                                data, parse_length, &session->inner_server);
+
+        if (parse_length < available) {
+            data[parse_length] = saved_byte;
+        }
 
         if (result != MK_HTTP_PARSER_OK &&
             (result != MK_HTTP_PARSER_PENDING || session->inner_parser.level != REQ_LEVEL_BODY)) {

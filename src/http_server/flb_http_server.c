@@ -509,8 +509,8 @@ int flb_http_server_authorize(struct flb_http_server_session *session,
     context.response = &stream->response;
 
     return flb_downstream_conn_event_call_parent(session->connection,
-                                                  flb_http_server_request_callback_dispatch,
-                                                  &context);
+                                                 flb_http_server_request_callback_dispatch,
+                                                 &context);
 }
 
 static int flb_http_server_session_is_idle(struct flb_http_server_session *session)
