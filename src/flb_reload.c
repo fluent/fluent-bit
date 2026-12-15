@@ -46,6 +46,38 @@
 #endif
 #include <stdlib.h>
 
+#ifdef FLB_HAVE_TLS
+static int check_input_oauth2_config(struct flb_input_instance *ins, struct flb_config *config)
+{
+    int ret;
+    struct flb_oauth2_jwt_cfg cfg = {0};
+    struct flb_oauth2_jwt_ctx *ctx;
+
+    ret = flb_input_oauth2_jwt_property_check(ins, config);
+    if (ret != 0) {
+        return -1;
+    }
+
+    ret = flb_config_map_set(config, &ins->oauth2_jwt_properties, ins->oauth2_jwt_config_map, &cfg);
+    if (ret != 0 || !cfg.validate) {
+        return ret;
+    }
+
+    if (!cfg.issuer) {
+        flb_error("[reload] oauth2.issuer is required when oauth2.validate is enabled");
+        return -1;
+    }
+
+    /* Run startup validation before stopping the old pipeline. Keys are fetched on demand. */
+    ctx = flb_oauth2_jwt_context_create(config, &cfg);
+    if (!ctx) {
+        return -1;
+    }
+    flb_oauth2_jwt_context_destroy(ctx);
+    return 0;
+}
+#endif
+
 static int flb_input_propery_check_all(struct flb_config *config)
 {
     int ret;
@@ -77,11 +109,14 @@ static int flb_input_propery_check_all(struct flb_config *config)
         }
 
 #ifdef FLB_HAVE_TLS
-        /* Check that the oauth2 settings enable the validation they configure */
-        ret = flb_oauth2_jwt_properties_check(flb_input_name(ins),
-                                              &ins->oauth2_jwt_properties);
-        if (ret == -1) {
-            return -1;
+        /* Use the same OAuth2 option names and policy checks as input startup. */
+        if (mk_list_is_empty(&ins->oauth2_jwt_properties) != 0) {
+            ret = check_input_oauth2_config(ins, config);
+            if (ret == -1) {
+                return -1;
+            }
+            flb_config_map_destroy(ins->oauth2_jwt_config_map);
+            ins->oauth2_jwt_config_map = NULL;
         }
 #endif
 
