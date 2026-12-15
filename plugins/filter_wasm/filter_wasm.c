@@ -344,12 +344,15 @@ static int cb_wasm_filter(const void *data, size_t bytes,
         /* release 'ret_val' if it was allocated */
         if (ret_val != NULL) {
             flb_free(ret_val);
+            ret_val = NULL;
         }
 
         if (ctx->event_format == FLB_FILTER_WASM_FMT_JSON) {
             /* release 'json_buf' if it was allocated */
             if (json_buf != NULL) {
                 flb_free(json_buf);
+                /* flb_pack_json() leaves the pointer untouched on failure */
+                json_buf = NULL;
             }
         }
     }
