@@ -1658,11 +1658,16 @@ def test_in_opentelemetry_http1_authorizes_before_body():
         address = ("127.0.0.1", service.flb_listener_port)
         headers = (b"POST /v1/logs HTTP/1.1\r\nHost: localhost\r\n"
                    b"Content-Type: application/x-protobuf\r\n")
-        for framing in (b"Content-Length: 1048576", b"Transfer-Encoding: chunked"):
+        # Rejection must neither wait for a body nor parse an oversized
+        # chunk-size field sent in the same write as the headers.
+        for framing, prefix in (
+            (b"Content-Length: 1048576", b""),
+            (b"Transfer-Encoding: chunked", b""),
+            (b"Transfer-Encoding: chunked", b"f" * 32 + b"\r\n"),
+        ):
             with socket.create_connection(address, timeout=5) as sock:
-                sock.sendall(headers + b"Authorization: Bearer invalid\r\n" + framing + b"\r\n")
-                # No body bytes are sent. Rejection must not wait for them.
-                sock.sendall(b"\r\n")
+                sock.sendall(headers + b"Authorization: Bearer invalid\r\n"
+                             + framing + b"\r\n\r\n" + prefix)
                 response = http.client.HTTPResponse(sock)
                 response.begin()
                 assert response.status == 401
