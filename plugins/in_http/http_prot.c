@@ -908,7 +908,8 @@ static int request_has_body(struct flb_http_request *request)
         return FLB_TRUE;
     }
 
-    if (request->content_length > 0) {
+    if (request->content_length > 0 ||
+        flb_http_request_get_header(request, "transfer-encoding") != NULL) {
         return FLB_TRUE;
     }
 
