@@ -1792,6 +1792,8 @@ static int winevtlog_next(struct winevtlog_channel *ch, int hit_threshold)
             ch->reconnect_needed = TRUE;
             ch->last_error = status;
             ch->subscription_draining = FLB_FALSE;
+            /* keep the channel runnable if reconnect is retried or exhausted */
+            SetEvent(ch->signal_event);
             flb_warn("[in_winevtlog] subscription cancelled unexpectedly (err=%lu), will reconnect", status);
             return FLB_FALSE;
         }
@@ -1799,6 +1801,8 @@ static int winevtlog_next(struct winevtlog_channel *ch, int hit_threshold)
             ch->reconnect_needed = TRUE;
             ch->last_error = status;
             ch->subscription_draining = FLB_FALSE;
+            /* keep the channel runnable if reconnect is retried or exhausted */
+            SetEvent(ch->signal_event);
             flb_warn("[in_winevtlog] EvtNext failed (err=%lu), will reconnect", status);
             return FLB_FALSE;
         }
@@ -1998,6 +2002,7 @@ int winevtlog_try_reconnect(struct winevtlog_channel *ch, struct winevtlog_confi
     ch->next_retry_deadline = 0;
     ch->last_error        = 0;
     ch->count             = 0;
+    ch->subscription_draining = FLB_FALSE;
 
     flb_plg_debug(ctx->ins, "reconnected subscription for '%s'", ch->name);
     flb_free(wide_channel);
