@@ -270,6 +270,7 @@ static int flb_http_server_apply_options(struct flb_http_server *session,
 
 static int flb_http_server_session_read(struct flb_http_server_session *session)
 {
+    unsigned char *read_buffer;
     size_t sent;
     size_t read_buffer_size;
     ssize_t result;
@@ -277,27 +278,32 @@ static int flb_http_server_session_read(struct flb_http_server_session *session)
                               "Content-Length: 0\r\n"
                               "Connection: close\r\n\r\n";
 
-    if (session->read_buffer == NULL) {
-        if (session->parent != NULL &&
-            session->parent->buffer_chunk_size > 0) {
-            read_buffer_size = session->parent->buffer_chunk_size;
-        }
-        else {
-            read_buffer_size = HTTP_SERVER_INITIAL_BUFFER_SIZE;
-        }
+    read_buffer_size = session->parent->buffer_chunk_size;
+    if (read_buffer_size == 0) {
+        read_buffer_size = HTTP_SERVER_INITIAL_BUFFER_SIZE;
+    }
 
-        session->read_buffer = flb_malloc(read_buffer_size);
-        if (session->read_buffer == NULL) {
+    /* Limit read-ahead before the HTTP/1 header callback, even when the
+     * configured read chunk is large enough for an entire upload. */
+    if (session->version <= HTTP_PROTOCOL_VERSION_11 && !session->http1.headers_complete &&
+        session->parent->authorization_callback != NULL &&
+        read_buffer_size > HTTP_SERVER_DEFAULT_HTTP1_MAX_HEADER_SIZE) {
+        read_buffer_size = HTTP_SERVER_DEFAULT_HTTP1_MAX_HEADER_SIZE;
+    }
+
+    if (session->read_buffer_size < read_buffer_size) {
+        read_buffer = flb_realloc(session->read_buffer, read_buffer_size);
+        if (read_buffer == NULL) {
             flb_errno();
             return -1;
         }
-
+        session->read_buffer = read_buffer;
         session->read_buffer_size = read_buffer_size;
     }
 
     result = flb_io_net_read(session->connection,
                              (void *) session->read_buffer,
-                             session->read_buffer_size);
+                             read_buffer_size);
 
     if (result <= 0) {
         return -1;
@@ -448,6 +454,20 @@ static int flb_http_server_request_callback_dispatch(void *data)
     return context->callback(context->request, context->response);
 }
 
+int flb_http_server_authorize(struct flb_http_server_session *session,
+                              struct flb_http_stream *stream)
+{
+    struct flb_http_server_request_callback_context context;
+
+    context.callback = session->parent->authorization_callback;
+    context.request = &stream->request;
+    context.response = &stream->response;
+
+    return flb_downstream_conn_event_call_parent(session->connection,
+                                                  flb_http_server_request_callback_dispatch,
+                                                  &context);
+}
+
 static int flb_http_server_session_is_idle(struct flb_http_server_session *session)
 {
     if (!cfl_list_is_empty(&session->request_queue) ||
@@ -552,7 +572,18 @@ static int flb_http_server_client_activity_event_handler(void *data)
 
         stream = (struct flb_http_stream *) request->stream;
 
-        response = flb_http_response_begin(session, stream);
+        if (session->version == HTTP_PROTOCOL_VERSION_20) {
+            response = flb_http_response_begin(session, stream);
+            if (response == NULL) {
+                goto request_complete;
+            }
+        }
+        else {
+            response = &stream->response;
+            if (session->http1.response_complete) {
+                goto request_complete;
+            }
+        }
 
         if (request->body != NULL && request->content_length == 0) {
             request->content_length = cfl_sds_len(request->body);
@@ -560,15 +591,10 @@ static int flb_http_server_client_activity_event_handler(void *data)
 
         callback_context.request = request;
         callback_context.response = response;
-        if (server->authorization_callback != NULL) {
-            callback_context.callback = server->authorization_callback;
-            result = flb_downstream_conn_event_call_parent(
-                         connection,
-                         flb_http_server_request_callback_dispatch,
-                         &callback_context);
-            if (result != 0) {
-                goto request_complete;
-            }
+        if (session->version == HTTP_PROTOCOL_VERSION_20 &&
+            server->authorization_callback != NULL &&
+            flb_http_server_authorize(session, stream) != 0) {
+            goto request_complete;
         }
 
         if ((server->flags & FLB_HTTP_SERVER_FLAG_AUTO_INFLATE) != 0) {
@@ -600,6 +626,9 @@ request_complete:
         else {
             flb_http_request_destroy(&stream->request);
             flb_http_response_destroy(&stream->response);
+            if (session->http1.close_after_response) {
+                close_connection = FLB_TRUE;
+            }
         }
     }
 

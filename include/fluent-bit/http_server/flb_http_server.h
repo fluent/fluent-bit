@@ -67,7 +67,7 @@ struct flb_http_server_options {
     int                                  protocol_version;
     uint64_t                             flags;
     flb_http_server_request_processor_callback request_callback;
-    /* Runs before inflation; nonzero means a rejection response was committed. */
+    /* HTTP/1 runs at header completion without a body. Nonzero means response committed. */
     flb_http_server_request_processor_callback authorization_callback;
     void                                *user_data;
 
@@ -130,7 +130,7 @@ struct flb_http_server {
     struct cfl_list                     clients;
     struct cfl_list                     detached_clients;
     flb_http_server_request_processor_callback request_callback;
-    /* Runs before inflation; nonzero means a rejection response was committed. */
+    /* HTTP/1 runs at header completion without a body. Nonzero means response committed. */
     flb_http_server_request_processor_callback authorization_callback;
     void                               *user_data;
     size_t                              buffer_max_size;
@@ -246,6 +246,9 @@ int flb_http_server_session_init(struct flb_http_server_session *session, int ve
 struct flb_http_server_session *flb_http_server_session_create(int version);
 
 void flb_http_server_session_destroy(struct flb_http_server_session *session);
+
+int flb_http_server_authorize(struct flb_http_server_session *session,
+                              struct flb_http_stream *stream);
 
 int flb_http_server_session_ingest(struct flb_http_server_session *session,
                                    unsigned char *buffer,
