@@ -39,8 +39,14 @@
 #include <monkey/mk_core.h>
 #include "flb_tests_runtime.h"
 
+#ifdef FLB_HAVE_TLS
+#include <openssl/ssl.h>
+#endif
+
 #define JSON_CONTENT_TYPE "application/json"
 #define JSON_CHARSET_CONTENT_TYPE "application/json; charset=utf-8"
+
+#ifdef FLB_HAVE_TLS
 #define MOCK_JWKS_BODY "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"test\",\"n\":\"xCUx72fXOyrjUZiiPJZIa7HtYHdQo_LAAkYG3yAcl1mwmh8pXrXB71xSDBI5SZDtKW4g6FEzYmP0jv3xwBdrZO2HQYwdxpCLhiMKEF0neC5w4NsjFlZKpnO53GN5W_c95bEhlVbh7O2q3PZVDhF5x9bdjlDS84NA0CY2l10UbSvIz12XR8uXqt6w9WVznrCe7ucSex3YPBTwll8Tm5H1rs1tPSx_9D0CJtZvxhKfgJtDyJJmV9syI6hlRgXnAsOonycOGSLryaIBtttxKUwy6QQkA-qSLZe2EcG2XoeBy10geOZ4WKGRiGubuuDpB1yFFy4mXQULJF6anO2osE31SQ\",\"e\":\"AQAB\"}]}"
 #define MOCK_VALID_JWT "eyJhbGciOiJSUzI1NiIsImtpZCI6InRlc3QiLCJ0eXAiOiJKV1QifQ.eyJleHAiOjE4OTM0NTYwMDAsImlzcyI6Imlzc3VlciIsImF1ZCI6ImF1ZGllbmNlIiwiYXpwIjoiY2xpZW50MSJ9.TqWs06LUpQa0FGLejnOkWAD6v562d5CUh2NwsJ7iAuae9-WNFBKU6mP1zAaoafla6o5npee7RfbSzZNFI4PKhqAj69789JjAYV7IW-GSuMwJejHdVOWmCc5lmcZPH0EVxEkHA6lFQxYQwDCrfQ8Sd4Q3vYCV6sLPENcuNpQi9ytjVjaZs_7ONH2oA-sZ7EUchqJJoIBPfjit2yYsq9NeemxCzYMtngiC-IX12eEfaQ1cVYPIjhhN_NaMvapznp-BW4gnXkNoAZ1S-p1axWWY-6UgRdMYOr0Hy5PHQ9fCuHJ6Z-blYdtuGavCUGHK5ghX-JdH1WJ51F89992dQ5yF_w"
 
@@ -49,9 +55,10 @@ struct jwks_mock_server {
     int port;
     int stop;
     pthread_t thread;
+    SSL_CTX *tls;
 };
 
-static void jwks_mock_send_response(flb_sockfd_t fd)
+static void jwks_mock_send_response(SSL *session)
 {
     char buffer[2048];
     int len;
@@ -71,7 +78,7 @@ static void jwks_mock_send_response(flb_sockfd_t fd)
 
     total = 0;
     while (total < len) {
-        sent = send(fd, buffer + total, len - total, 0);
+        sent = SSL_write(session, buffer + total, len - total);
         if (sent <= 0) {
             break;
         }
@@ -85,6 +92,7 @@ static void *jwks_mock_server_thread(void *data)
     fd_set rfds;
     struct timeval tv;
     flb_sockfd_t client_fd;
+    SSL *session;
     char request[2048];
     int total;
     int bytes;
@@ -106,12 +114,17 @@ static void *jwks_mock_server_thread(void *data)
         }
 
         flb_net_socket_blocking(client_fd);
+        session = SSL_new(server->tls);
+        if (!session || SSL_set_fd(session, (int) client_fd) != 1 || SSL_accept(session) != 1) {
+            SSL_free(session);
+            flb_socket_close(client_fd);
+            continue;
+        }
 
         memset(request, 0, sizeof(request));
         total = 0;
         while (total < sizeof(request) - 1) {
-            bytes = recv(client_fd, request + total,
-                         (int) (sizeof(request) - 1 - total), 0);
+            bytes = SSL_read(session, request + total, (int) (sizeof(request) - 1 - total));
             if (bytes <= 0) {
                 break;
             }
@@ -123,7 +136,9 @@ static void *jwks_mock_server_thread(void *data)
             }
         }
 
-        jwks_mock_send_response(client_fd);
+        jwks_mock_send_response(session);
+        SSL_shutdown(session);
+        SSL_free(session);
         flb_socket_close(client_fd);
     }
 
@@ -208,7 +223,24 @@ static int jwks_mock_server_start(struct jwks_mock_server *server)
     }
 #endif
 
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+    /* The mock starts before Fluent Bit initializes OpenSSL. */
+    SSL_library_init();
+    server->tls = SSL_CTX_new(SSLv23_server_method());
+#else
+    server->tls = SSL_CTX_new(TLS_server_method());
+#endif
+    if (!server->tls ||
+        SSL_CTX_use_certificate_chain_file(server->tls, JWKS_TLS_DIR "/certificate.pem") != 1 ||
+        SSL_CTX_use_PrivateKey_file(server->tls, JWKS_TLS_DIR "/private_key.pem",
+                                    SSL_FILETYPE_PEM) != 1) {
+        SSL_CTX_free(server->tls);
+        flb_socket_close(server->listen_fd);
+        return -1;
+    }
+
     if (pthread_create(&server->thread, NULL, jwks_mock_server_thread, server) != 0) {
+        SSL_CTX_free(server->tls);
         perror("pthread_create");
         flb_socket_close(server->listen_fd);
         return -1;
@@ -225,9 +257,11 @@ static void jwks_mock_server_stop(struct jwks_mock_server *server)
 
     server->stop = 1;
     pthread_join(server->thread, NULL);
+    SSL_CTX_free(server->tls);
     flb_socket_close(server->listen_fd);
     server->listen_fd = FLB_INVALID_SOCKET;
 }
+#endif
 
 struct http_client_ctx {
     struct flb_upstream      *u;
@@ -1040,6 +1074,7 @@ void flb_test_http_tag_key_with_array_input(void)
     test_http_tag_key("[{\"tag\":\"new_tag\",\"test\":\"msg\"}]");
 }
 
+#ifdef FLB_HAVE_TLS
 void flb_test_http_oauth2_requires_token(void)
 {
     struct flb_lib_out_cb cb_data;
@@ -1060,7 +1095,7 @@ void flb_test_http_oauth2_requires_token(void)
         return;
     }
 
-    snprintf(jwks_url, sizeof(jwks_url), "http://127.0.0.1:%d/jwks", jwks.port);
+    snprintf(jwks_url, sizeof(jwks_url), "https://127.0.0.1:%d/jwks", jwks.port);
 
     ctx = test_ctx_create(&cb_data);
     if (!TEST_CHECK(ctx != NULL)) {
@@ -1072,6 +1107,7 @@ void flb_test_http_oauth2_requires_token(void)
                         "oauth2.validate", "true",
                         "oauth2.issuer", "issuer",
                         "oauth2.jwks_url", jwks_url,
+                        "oauth2.jwks_ca_file", JWKS_TLS_DIR "/certificate.pem",
                         "oauth2.allowed_audience", "audience",
                         "oauth2.allowed_clients", "client1",
                         NULL);
@@ -1130,7 +1166,7 @@ void flb_test_http_oauth2_accepts_valid_token(void)
         return;
     }
 
-    snprintf(jwks_url, sizeof(jwks_url), "http://127.0.0.1:%d/jwks", jwks.port);
+    snprintf(jwks_url, sizeof(jwks_url), "https://127.0.0.1:%d/jwks", jwks.port);
 
     ctx = test_ctx_create(&cb_data);
     if (!TEST_CHECK(ctx != NULL)) {
@@ -1142,6 +1178,7 @@ void flb_test_http_oauth2_accepts_valid_token(void)
                         "oauth2.validate", "true",
                         "oauth2.issuer", "issuer",
                         "oauth2.jwks_url", jwks_url,
+                        "oauth2.jwks_ca_file", JWKS_TLS_DIR "/certificate.pem",
                         "oauth2.allowed_audience", "audience",
                         "oauth2.allowed_clients", "client1",
                         NULL);
@@ -1184,6 +1221,7 @@ void flb_test_http_oauth2_accepts_valid_token(void)
     test_ctx_destroy(ctx);
     jwks_mock_server_stop(&jwks);
 }
+#endif
 
 void test_http_add_remote_addr(char *input, char *xff_content, char *expected_ip, char *http2_cfg)
 {
@@ -1343,6 +1381,7 @@ void flb_test_http_server_empty_property(void)
     flb_destroy(ctx);
 }
 
+#ifdef FLB_HAVE_TLS
 /*
  * Start a http input with a set of oauth2 properties and report whether the
  * engine started. The oauth2 settings only apply with oauth2.validate enabled.
@@ -1400,7 +1439,7 @@ static int oauth2_settings_start(const char *validate, const char *issuer,
 
 void flb_test_http_oauth2_settings_need_validate(void)
 {
-    const char *jwks_url = "http://127.0.0.1:1/jwks";
+    const char *jwks_url = "https://127.0.0.1:1/jwks";
 
     /* no oauth2 settings: starts as before */
     TEST_CHECK(oauth2_settings_start(NULL, NULL, NULL, NULL) == 0);
@@ -1417,7 +1456,11 @@ void flb_test_http_oauth2_settings_need_validate(void)
 
     /* enabled with the full set starts */
     TEST_CHECK(oauth2_settings_start("true", "issuer", jwks_url, "audience") == 0);
+    TEST_CHECK(oauth2_settings_start("true", "issuer", "HTTPS://idp.example/keys", "audience") == 0);
+    TEST_CHECK(oauth2_settings_start("true", "issuer", "http://127.0.0.1/keys", "audience") == 0);
+    TEST_CHECK(oauth2_settings_start("true", "issuer", "htps://idp:443/keys", "audience") != 0);
 }
+#endif
 
 /* Repeat a payload until the buffer holds at least 'size' bytes */
 static char *http_repeat_payload(const char *unit, size_t unit_len, size_t size, size_t *out_len)
@@ -1598,15 +1641,19 @@ TEST_LIST = {
     {"failure_response_code_400_bad_disk_write", flb_test_http_failure_400_bad_disk_write},
     {"tag_key_with_map_input", flb_test_http_tag_key_with_map_input},
     {"tag_key_with_array_input", flb_test_http_tag_key_with_array_input},
+#ifdef FLB_HAVE_TLS
     {"oauth2_requires_token", flb_test_http_oauth2_requires_token},
     {"oauth2_accepts_valid_token", flb_test_http_oauth2_accepts_valid_token},
+#endif
     {"add_remote_addr_skip_colliding_ng", flb_test_http_remote_addr_skip_colliding_ng},
     {"add_remote_addr_map_ng", flb_test_http_remote_addr_map_ng},
     {"add_remote_addr_array_ng", flb_test_http_remote_addr_array_ng},
     {"add_remote_addr_map", flb_test_http_remote_addr_map},
     {"add_remote_addr_array", flb_test_http_remote_addr_array},
     {"http_server_empty_property", flb_test_http_server_empty_property},
+#ifdef FLB_HAVE_TLS
     {"oauth2_settings_need_validate", flb_test_http_oauth2_settings_need_validate},
+#endif
     {"decoded_body_limit_default", flb_test_http_decoded_body_limit_default},
     {"decoded_body_limit_explicit", flb_test_http_decoded_body_limit_explicit},
     {NULL, NULL}
