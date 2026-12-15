@@ -1091,17 +1091,40 @@ static void cb_results(const char *name, const char *value,
 #endif
 
 #ifdef FLB_HAVE_REGEX
+/* Append to the composed tag; on failure the buffer is released */
+static int tag_compose_append(flb_sds_t *composed, const char *data, size_t len)
+{
+    flb_sds_t tmp;
+
+    tmp = flb_sds_cat(*composed, data, len);
+    if (!tmp) {
+        flb_errno();
+        flb_sds_destroy(*composed);
+        *composed = NULL;
+        return -1;
+    }
+    *composed = tmp;
+
+    return 0;
+}
+
+/*
+ * Compose the tag for a file. On success the tag is returned in a newly
+ * allocated and NUL-terminated buffer that the caller must release with
+ * flb_free().
+ */
 static int tag_compose(char *tag, struct flb_regex *tag_regex, char *fname,
-                       char *out_buf, size_t *out_size,
+                       char **out_buf, size_t *out_size,
                        struct flb_tail_config *ctx)
 #else
-static int tag_compose(char *tag, char *fname, char *out_buf, size_t *out_size,
+static int tag_compose(char *tag, char *fname, char **out_buf, size_t *out_size,
                        struct flb_tail_config *ctx)
 #endif
 {
     int i;
     size_t len;
     char *p;
+    char *buf = NULL;
     size_t buf_s = 0;
 #ifdef FLB_HAVE_REGEX
     ssize_t n;
@@ -1112,6 +1135,7 @@ static int tag_compose(char *tag, char *fname, char *out_buf, size_t *out_size,
     int ret;
     const char *tmp;
     size_t tmp_s;
+    flb_sds_t composed;
 #endif
 
 #ifdef FLB_HAVE_REGEX
@@ -1125,13 +1149,32 @@ static int tag_compose(char *tag, char *fname, char *out_buf, size_t *out_size,
         else {
             ht = flb_hash_table_create(FLB_HASH_TABLE_EVICT_NONE,
                                        FLB_HASH_TABLE_SIZE, FLB_HASH_TABLE_SIZE);
+            if (!ht) {
+                flb_regex_results_release(&result);
+                return -1;
+            }
             flb_regex_parse(tag_regex, &result, cb_results, ht);
+
+            /*
+             * A capture can be referenced more than once and its value can be
+             * longer than its placeholder, so the composed size is not bound
+             * by the template and file name lengths: use a growing buffer.
+             */
+            composed = flb_sds_create_size(strlen(tag) + strlen(fname) + 1);
+            if (!composed) {
+                flb_errno();
+                flb_hash_table_destroy(ht);
+                return -1;
+            }
 
             for (p = tag, beg = p; (beg = strchr(p, '<')); p = end + 2) {
                 if (beg != p) {
                     len = (beg - p);
-                    memcpy(out_buf + buf_s, p, len);
-                    buf_s += len;
+                    ret = tag_compose_append(&composed, p, len);
+                    if (ret != 0) {
+                        flb_hash_table_destroy(ht);
+                        return -1;
+                    }
                 }
 
                 beg++;
@@ -1143,12 +1186,15 @@ static int tag_compose(char *tag, char *fname, char *out_buf, size_t *out_size,
                     len = end - beg + 1;
                     ret = flb_hash_table_get(ht, beg, len, (void *) &tmp, &tmp_s);
                     if (ret != -1) {
-                        memcpy(out_buf + buf_s, tmp, tmp_s);
-                        buf_s += tmp_s;
+                        ret = tag_compose_append(&composed, tmp, tmp_s);
                     }
                     else {
-                        memcpy(out_buf + buf_s, "_", 1);
-                        buf_s++;
+                        ret = tag_compose_append(&composed, "_", 1);
+                    }
+
+                    if (ret != 0) {
+                        flb_hash_table_destroy(ht);
+                        return -1;
                     }
                 }
                 else {
@@ -1156,6 +1202,7 @@ static int tag_compose(char *tag, char *fname, char *out_buf, size_t *out_size,
                                   "missing closing angle bracket in tag %s "
                                   "at position %lu", tag, beg - tag);
                     flb_hash_table_destroy(ht);
+                    flb_sds_destroy(composed);
                     return -1;
                 }
             }
@@ -1163,9 +1210,21 @@ static int tag_compose(char *tag, char *fname, char *out_buf, size_t *out_size,
             flb_hash_table_destroy(ht);
             if (*p) {
                 len = strlen(p);
-                memcpy(out_buf + buf_s, p, len);
-                buf_s += len;
+                ret = tag_compose_append(&composed, p, len);
+                if (ret != 0) {
+                    return -1;
+                }
             }
+
+            buf_s = flb_sds_len(composed);
+            buf = flb_malloc(buf_s + 1);
+            if (!buf) {
+                flb_errno();
+                flb_sds_destroy(composed);
+                return -1;
+            }
+            memcpy(buf, composed, buf_s);
+            flb_sds_destroy(composed);
         }
     }
     else {
@@ -1175,63 +1234,71 @@ static int tag_compose(char *tag, char *fname, char *out_buf, size_t *out_size,
             return -1;
         }
 
+        /* The prefix, file name and suffix always fit in this size */
+        buf = flb_malloc(strlen(tag) + strlen(fname) + 1);
+        if (!buf) {
+            flb_errno();
+            return -1;
+        }
+
         /* Copy tag prefix if any */
         len = (p - tag);
         if (len > 0) {
-            memcpy(out_buf, tag, len);
+            memcpy(buf, tag, len);
             buf_s += len;
         }
 
         /* Append file name */
         len = strlen(fname);
-        memcpy(out_buf + buf_s, fname, len);
+        memcpy(buf + buf_s, fname, len);
         buf_s += len;
 
         /* Tag suffix (if any) */
         p++;
         if (*p) {
             len = strlen(tag);
-            memcpy(out_buf + buf_s, p, (len - (p - tag)));
+            memcpy(buf + buf_s, p, (len - (p - tag)));
             buf_s += (len - (p - tag));
         }
 
         /* Sanitize buffer */
         for (i = 0; i < buf_s; i++) {
-            if (out_buf[i] == '/' || out_buf[i] == '\\' || out_buf[i] == ':') {
+            if (buf[i] == '/' || buf[i] == '\\' || buf[i] == ':') {
                 if (i > 0) {
-                    out_buf[i] = '.';
+                    buf[i] = '.';
                 }
                 else {
-                    drop_bytes(out_buf, buf_s, i, 1);
+                    drop_bytes(buf, buf_s, i, 1);
                     buf_s--;
                     i--;
                 }
             }
 
-            if (i > 0 && out_buf[i] == '.') {
-                if (out_buf[i - 1] == '.') {
-                    drop_bytes(out_buf, buf_s, i, 1);
+            if (i > 0 && buf[i] == '.') {
+                if (buf[i - 1] == '.') {
+                    drop_bytes(buf, buf_s, i, 1);
                     buf_s--;
                     i--;
                 }
             }
-            else if (out_buf[i] == '*') {
-                    drop_bytes(out_buf, buf_s, i, 1);
+            else if (buf[i] == '*') {
+                    drop_bytes(buf, buf_s, i, 1);
                     buf_s--;
                     i--;
             }
         }
 
         /* Check for an ending '.' */
-        if (out_buf[buf_s - 1] == '.') {
-            drop_bytes(out_buf, buf_s, buf_s - 1, 1);
+        if (buf[buf_s - 1] == '.') {
+            drop_bytes(buf, buf_s, buf_s - 1, 1);
             buf_s--;
         }
 #ifdef FLB_HAVE_REGEX
     }
 #endif
 
-    out_buf[buf_s] = '\0';
+    buf[buf_s] = '\0';
+    *out_buf = buf;
     *out_size = buf_s;
 
     return 0;
@@ -1417,7 +1484,6 @@ int flb_tail_file_append(char *path, struct stat *st, int mode,
     uint64_t ts;
     uint64_t hash_bits;
     flb_sds_t hash_key;
-    size_t len;
     char *tag;
     char *name;
     size_t tag_len;
@@ -1622,24 +1688,17 @@ int flb_tail_file_append(char *path, struct stat *st, int mode,
 
     /* Initialize (optional) dynamic tag */
     if (ctx->dynamic_tag == FLB_TRUE) {
-        len = ctx->ins->tag_len + strlen(path) + 1;
-        tag = flb_malloc(len);
-        if (!tag) {
-            flb_errno();
-            flb_plg_error(ctx->ins, "failed to allocate tag buffer");
-            goto err_free_buf_data;
-        }
+        tag = NULL;
 #ifdef FLB_HAVE_REGEX
-        ret = tag_compose(ctx->ins->tag, ctx->tag_regex, path, tag, &tag_len, ctx);
+        ret = tag_compose(ctx->ins->tag, ctx->tag_regex, path, &tag, &tag_len, ctx);
 #else
-        ret = tag_compose(ctx->ins->tag, path, tag, &tag_len, ctx);
+        ret = tag_compose(ctx->ins->tag, path, &tag, &tag_len, ctx);
 #endif
         if (ret == 0) {
             file->tag_len = tag_len;
-            file->tag_buf = flb_strdup(tag);
+            file->tag_buf = tag;
         }
-        flb_free(tag);
-        if (ret != 0) {
+        else {
             flb_plg_error(ctx->ins, "failed to compose tag for file: %s", path);
             goto err_free_buf_data;
         }
