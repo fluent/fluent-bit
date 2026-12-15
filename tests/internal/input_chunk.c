@@ -1499,21 +1499,21 @@ static void direct_route_owner_only(int alias_mode)
         TEST_CHECK(flb_input_chunk_has_direct_routes(ic) == FLB_FALSE);
         TEST_CHECK(flb_input_chunk_get_tag(ic, &tag_buf, &ret) == 0);
         TEST_CHECK(ret == tag_len && memcmp(tag_buf, tag, tag_len) == 0);
-        goto cleanup;
     }
-
-    /* The direct route is persisted in the chunk metadata. */
-    routes = NULL;
-    route_count = 0;
-    TEST_CHECK(flb_input_chunk_has_direct_routes(ic) == FLB_TRUE);
-    ret = flb_input_chunk_get_direct_routes(ic, &routes, &route_count);
-    TEST_CHECK(ret == 0);
-    TEST_CHECK(route_count == 1);
-    if (ret == 0 && route_count == 1) {
-        TEST_CHECK(routes[0].id == (uint32_t) o_owner->id);
-    }
-    if (routes) {
-        flb_input_chunk_destroy_direct_routes(routes, route_count);
+    else {
+        /* The direct route is persisted in the chunk metadata. */
+        routes = NULL;
+        route_count = 0;
+        TEST_CHECK(flb_input_chunk_has_direct_routes(ic) == FLB_TRUE);
+        ret = flb_input_chunk_get_direct_routes(ic, &routes, &route_count);
+        TEST_CHECK(ret == 0);
+        TEST_CHECK(route_count == 1);
+        if (ret == 0 && route_count == 1) {
+            TEST_CHECK(routes[0].id == (uint32_t) o_owner->id);
+        }
+        if (routes) {
+            flb_input_chunk_destroy_direct_routes(routes, route_count);
+        }
     }
 
     /* Close the chunk as on shutdown, keeping its file. */
@@ -1524,7 +1524,7 @@ static void direct_route_owner_only(int alias_mode)
     if (!chunk_name) {
         goto cleanup;
     }
-    flb_hash_table_del_ptr(i_ins->ht_log_chunks, "direct.one", 10, ic);
+    flb_hash_table_del_ptr(i_ins->ht_log_chunks, tag, tag_len, ic);
     flb_input_chunk_destroy(ic, FLB_FALSE);
 
     /*
@@ -1555,11 +1555,22 @@ static void direct_route_owner_only(int alias_mode)
     }
     TEST_CHECK(flb_routes_mask_get_bit(replayed->routes_mask,
                                        o_owner->id, cfg->router) == 1);
-    TEST_CHECK(flb_routes_mask_get_bit(replayed->routes_mask,
-                                       o_other->id, cfg->router) == 0);
-    TEST_CHECK(o_other->fs_chunks_size == 0);
+    if (alias_mode == DIRECT_ROUTE_MAX_TAG) {
+        /* A legacy header replays by the original tag, matching both outputs. */
+        TEST_CHECK(flb_input_chunk_get_tag(replayed, &tag_buf, &ret) == 0);
+        TEST_CHECK(ret == tag_len && memcmp(tag_buf, tag, tag_len) == 0);
+        TEST_CHECK(flb_routes_mask_get_bit(replayed->routes_mask,
+                                           o_other->id, cfg->router) == 1);
+        TEST_CHECK(o_owner->fs_chunks_size > 0);
+        TEST_CHECK(o_other->fs_chunks_size == o_owner->fs_chunks_size);
+    }
+    else {
+        TEST_CHECK(flb_routes_mask_get_bit(replayed->routes_mask,
+                                           o_other->id, cfg->router) == 0);
+        TEST_CHECK(o_other->fs_chunks_size == 0);
+    }
 
-    /* The task of the replayed chunk delivers to the direct output only. */
+    /* Check the actual task routes as well as the accounting mask. */
     task_buf = flb_malloc(encoder->output_length);
     TEST_CHECK(task_buf != NULL);
     if (!task_buf) {
@@ -1568,7 +1579,7 @@ static void direct_route_owner_only(int alias_mode)
     memcpy(task_buf, encoder->output_buffer, encoder->output_length);
     err = FLB_FALSE;
     task = flb_task_create(1, task_buf, encoder->output_length, i_backlog,
-                           replayed, "direct.one", 10, cfg, &err);
+                           replayed, tag, tag_len, cfg, &err);
     TEST_CHECK(task != NULL);
     if (!task) {
         flb_free(task_buf);
@@ -1583,10 +1594,12 @@ static void direct_route_owner_only(int alias_mode)
             other_routes++;
         }
     }
-    TEST_CHECK(task_routes == 1);
-    TEST_CHECK(other_routes == 0);
+    TEST_CHECK(task_routes == (alias_mode == DIRECT_ROUTE_MAX_TAG ? 2 : 1));
+    TEST_CHECK(other_routes == (alias_mode == DIRECT_ROUTE_MAX_TAG ? 1 : 0));
     TEST_MSG("task routes: %d, routes to other outputs: %d", task_routes, other_routes);
     flb_task_destroy(task, FLB_TRUE);
+    TEST_CHECK(o_owner->fs_chunks_size == 0);
+    TEST_CHECK(o_other->fs_chunks_size == 0);
 
     /* The task event chunk only references the buffer */
     flb_free(task_buf);
