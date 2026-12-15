@@ -1328,6 +1328,7 @@ void test_authorization_details_config(void)
     struct oauth2_mock_server server;
     struct mk_list properties;
     struct mk_list *map;
+    struct flb_output_instance ins = {0};
     struct {
         char *property;
         char *value;
@@ -1341,6 +1342,7 @@ void test_authorization_details_config(void)
     if (!TEST_CHECK(config != NULL)) {
         return;
     }
+    ins.config = config;
 
     ret = test_setup_authorization_details_file(path, sizeof(path), file_details);
     if (!TEST_CHECK(ret == 0)) {
@@ -1379,7 +1381,7 @@ void test_authorization_details_config(void)
         }
         ret = flb_config_map_set(config, &properties, map, &cfg);
         TEST_CHECK(ret == 0);
-        ctx = flb_oauth2_create_from_config(config, &cfg);
+        ctx = flb_oauth2_create_from_config(&ins, &cfg);
         if (cfg.authorization_details_file) {
             /* Both the initial request and refresh must use the cached contents. */
             TEST_CHECK(unlink(path) == 0);
@@ -1435,11 +1437,13 @@ void test_authorization_details_invalid_config(void)
     struct flb_config *config;
     struct flb_oauth2_config cfg = {0};
     struct flb_oauth2 *ctx;
+    struct flb_output_instance ins = {0};
 
     config = flb_config_init();
     if (!TEST_CHECK(config != NULL)) {
         return;
     }
+    ins.config = config;
 
     ret = test_setup_authorization_details_file(path, sizeof(path), "[]");
     if (!TEST_CHECK(ret == 0)) {
@@ -1451,7 +1455,7 @@ void test_authorization_details_invalid_config(void)
     cfg.authorization_details_file = flb_sds_create(path);
 
     /* Both sources must be rejected even when the file is readable. */
-    ctx = flb_oauth2_create_from_config(config, &cfg);
+    ctx = flb_oauth2_create_from_config(&ins, &cfg);
     TEST_CHECK(ctx == NULL);
     flb_oauth2_destroy(ctx);
 
@@ -1459,7 +1463,7 @@ void test_authorization_details_invalid_config(void)
     TEST_CHECK(unlink(path) == 0);
     flb_sds_destroy(cfg.authorization_details);
     cfg.authorization_details = NULL;
-    ctx = flb_oauth2_create_from_config(config, &cfg);
+    ctx = flb_oauth2_create_from_config(&ins, &cfg);
     TEST_CHECK(ctx == NULL);
     flb_oauth2_destroy(ctx);
 
@@ -1467,7 +1471,7 @@ void test_authorization_details_invalid_config(void)
     for (index = 0; index < sizeof(empty_contents) / sizeof(empty_contents[0]); index++) {
         ret = write_text_file(path, empty_contents[index]);
         TEST_CHECK(ret == 0);
-        ctx = flb_oauth2_create_from_config(config, &cfg);
+        ctx = flb_oauth2_create_from_config(&ins, &cfg);
         TEST_CHECK(ctx == NULL);
         flb_oauth2_destroy(ctx);
     }
