@@ -1,7 +1,19 @@
 import base64
 import json
+import threading
+
+from werkzeug.serving import make_server
 
 from server.http_server import app, MOCK_JWKS_BODY
+
+
+def start_jwks_server(service, certificate, private_key):
+    """Serve the shared JWKS fixture over a dedicated verified HTTPS connection."""
+    port = service.allocate_port_env("TEST_SUITE_JWKS_PORT")
+    server = make_server("127.0.0.1", port, app, threaded=True,
+                         ssl_context=(certificate, private_key))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
 
 
 def duplicate_header_token(token, field):

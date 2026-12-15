@@ -52,17 +52,3 @@ int SSL_get_error(const SSL *session, int result)
     real_error = dlsym(RTLD_NEXT, "SSL_get_error");
     return real_error(session, result);
 }
-
-/* Preserve certificate and hostname verification while adding the test CA. */
-int SSL_CTX_load_verify_locations(SSL_CTX *context, const char *ca_file, const char *ca_path)
-{
-    int (*real_load)(SSL_CTX *, const char *, const char *);
-    const char *test_ca;
-
-    real_load = dlsym(RTLD_NEXT, "SSL_CTX_load_verify_locations");
-    test_ca = getenv("JWKS_TEST_CA");
-    if (test_ca != NULL) {
-        ca_file = test_ca;
-    }
-    return real_load(context, ca_file, ca_path);
-}
