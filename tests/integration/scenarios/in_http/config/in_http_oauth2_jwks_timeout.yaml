@@ -10,7 +10,8 @@ pipeline:
       port: ${FLUENT_BIT_TEST_LISTENER_PORT}
       oauth2.validate: true
       oauth2.issuer: issuer
-      oauth2.jwks_url: http://127.0.0.1:${TEST_SUITE_HTTP_PORT}/jwks
+      oauth2.jwks_url: https://127.0.0.1:${TEST_SUITE_JWKS_PORT}/jwks
+      oauth2.jwks_ca_file: ${CERTIFICATE_TEST}
       oauth2.allowed_audience: audience
       oauth2.allowed_clients: client1
       oauth2.jwks_response_timeout: 2s

@@ -39,7 +39,7 @@ from google.protobuf import json_format
 from utils.data_utils import read_json_file
 from utils.fluent_bit_manager import FluentBitStartupError
 from utils.http_matrix import PROTOCOL_CASES, curl_supports_http2, run_curl_request
-from utils.oauth2 import duplicate_header_token, track_jwks_requests
+from utils.oauth2 import duplicate_header_token, start_jwks_server, track_jwks_requests
 from utils.input_pause_resume import (
     assert_pause_resume_cycles,
     assert_shutdown_while_paused,
@@ -47,7 +47,6 @@ from utils.input_pause_resume import (
 )
 from utils.test_service import FluentBitTestService
 
-from server.http_server import http_server_run
 from server.otlp_server import configure_otlp_response, otlp_server_run, data_storage
 
 logger = logging.getLogger(__name__)
@@ -639,7 +638,7 @@ class Service:
         self.tls_crt_file = os.path.join(cert_dir, "certificate.pem")
         self.tls_key_file = os.path.join(cert_dir, "private_key.pem")
         self.use_auth_server = use_auth_server
-        self.auth_server_port = None
+        self.jwks_server = None
         self.service = FluentBitTestService(
             self.config_file,
             data_storage=data_storage,
@@ -654,23 +653,15 @@ class Service:
 
     def _start_receiver(self, service):
         if self.use_auth_server:
-            self.auth_server_port = service.allocate_port_env("TEST_SUITE_JWKS_PORT")
-            http_server_run(self.auth_server_port)
-            self.service.wait_for_http_endpoint(
-                f"http://127.0.0.1:{self.auth_server_port}/ping",
-                timeout=10,
-                interval=0.5,
-            )
+            self.jwks_server = start_jwks_server(service, self.tls_crt_file, self.tls_key_file)
         otlp_server_run(service.test_suite_http_port)
         url = f'http://127.0.0.1:{service.test_suite_http_port}/ping'
         self.service.wait_for_http_endpoint(url, timeout=10, interval=0.5)
 
     def _stop_receiver(self, service):
-        if self.auth_server_port is not None:
-            try:
-                requests.post(f"http://127.0.0.1:{self.auth_server_port}/shutdown", timeout=2)
-            except requests.RequestException:
-                pass
+        if self.jwks_server is not None:
+            self.jwks_server.shutdown()
+            self.jwks_server.server_close()
         try:
             requests.post(f'http://localhost:{service.test_suite_http_port}/shutdown', timeout=2)
         except requests.RequestException:
