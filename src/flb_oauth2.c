@@ -1258,7 +1258,11 @@ static int oauth2_http_request(struct flb_oauth2 *ctx, flb_sds_t body)
         flb_debug("[oauth2] HTTP Status=%i", c->resp.status);
     }
 
-    if (c->resp.payload_size > 0 && c->resp.status == 200) {
+    /*
+     * Only parse a response that was read completely. The HTTP client keeps
+     * the partial payload when it reaches the response buffer limit.
+     */
+    if (ret == 0 && c->resp.payload_size > 0 && c->resp.status == 200) {
         ret = flb_oauth2_parse_json_response(c->resp.payload,
                                              c->resp.payload_size, ctx);
         if (ret == 0) {
