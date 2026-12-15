@@ -69,7 +69,8 @@ int flb_hash_init(struct flb_hash *context, int hash_type)
         return FLB_CRYPTO_BACKEND_ERROR;
     }
 
-    context->digest_size = EVP_MD_CTX_size(context->backend_context);
+    /* Not EVP_MD_CTX_size(): OpenSSL 3.4+ headers bind it to a symbol that 3.0 lacks. */
+    context->digest_size = EVP_MD_size(digest_algorithm);
 
     return FLB_CRYPTO_SUCCESS;
 }
