@@ -18,6 +18,7 @@
 #include <fluent-bit/flb_utils.h>
 
 #include <chunkio/chunkio.h>
+#include <chunkio/cio_file_st.h>
 
 #include "flb_tests_internal.h"
 
@@ -742,8 +743,11 @@ static struct flb_config *restart_with_down_dlq_chunk(const char *root,
     return ctx;
 }
 
-static void test_dlq_limit_counts_recovered_down_chunks(void)
+static void check_dlq_limit_counts_recovered_down_chunks(int legacy)
 {
+    FILE *fp;
+    char path[512];
+    unsigned char zero_length[4] = {0};
     char root[256], rejdir[256], limit[32];
     struct flb_config *ctx = NULL;
     struct cio_chunk *src = NULL;
@@ -759,6 +763,17 @@ static void test_dlq_limit_counts_recovered_down_chunks(void)
     ctx = restart_with_down_dlq_chunk(root, payload, &dlq_chunk);
     TEST_CHECK(dlq_chunk != NULL);
     TEST_CHECK(count_flb_files(rejdir) == 1);
+
+    if (legacy) {
+        /* Model a down chunk whose legacy header has no stored length. */
+        TEST_ASSERT(dlq_chunk != NULL);
+        join_path(path, sizeof(path), rejdir, dlq_chunk->name);
+        fp = fopen(path, "r+b");
+        TEST_ASSERT(fp != NULL);
+        TEST_ASSERT(fseek(fp, CIO_FILE_CONTENT_LENGTH_OFFSET, SEEK_SET) == 0);
+        TEST_ASSERT(fwrite(zero_length, 1, sizeof(zero_length), fp) == sizeof(zero_length));
+        TEST_ASSERT(fclose(fp) == 0);
+    }
 
     /* The recovered content alone reaches the limit */
     snprintf(limit, sizeof(limit), "%zu", strlen(payload));
@@ -783,6 +798,16 @@ static void test_dlq_limit_counts_recovered_down_chunks(void)
 
     cio_chunk_close(src, CIO_FALSE);
     test_cleanup_with_cio(ctx, root);
+}
+
+static void test_dlq_limit_counts_recovered_down_chunks(void)
+{
+    check_dlq_limit_counts_recovered_down_chunks(FLB_FALSE);
+}
+
+static void test_dlq_limit_counts_legacy_down_chunks(void)
+{
+    check_dlq_limit_counts_recovered_down_chunks(FLB_TRUE);
 }
 
 static void test_dlq_limit_uses_content_size_of_down_chunks(void)
@@ -900,6 +925,8 @@ TEST_LIST = {
     { "dlq_respects_size_limit", test_dlq_respects_size_limit },
     { "dlq_limit_counts_recovered_down_chunks",
       test_dlq_limit_counts_recovered_down_chunks },
+    { "dlq_limit_counts_legacy_down_chunks",
+      test_dlq_limit_counts_legacy_down_chunks },
     { "dlq_limit_uses_content_size_of_down_chunks",
       test_dlq_limit_uses_content_size_of_down_chunks },
     { NULL, NULL }
