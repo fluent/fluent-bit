@@ -211,4 +211,15 @@ void  winevtlog_request_cancel(struct winevtlog_channel *ch);
     "  SET bookmark_xml = excluded.bookmark_xml,"      \
     "      time_updated = excluded.time_updated"      \
 
+/*
+ * Runtime-test helpers for the EvtSubscribe manual-reset lost-wakeup fix.
+ */
+typedef void (*winevtlog_test_drain_hook_fn)(HANDLE signal_event, void *user_data);
+
+void winevtlog_test_set_drain_hook(HANDLE signal_event,
+                                   winevtlog_test_drain_hook_fn hook,
+                                   void *user_data);
+void winevtlog_test_clear_drain_hook(void);
+int winevtlog_test_lost_wakeup_signal_preserved(void);
+
 #endif

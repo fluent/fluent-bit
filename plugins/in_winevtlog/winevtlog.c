@@ -23,6 +23,7 @@
 #include <fluent-bit/flb_utils.h>
 #include <fluent-bit/flb_sqldb.h>
 #include <fluent-bit/flb_input.h>
+#include <fluent-bit/flb_log_event_encoder.h>
 #include <wchar.h>
 #include "winevtlog.h"
 
@@ -1735,6 +1736,34 @@ cleanup:
     return succeeded;
 }
 
+/* Test hook state (winevtlog_test_* API); lost-wakeup regression only. */
+static winevtlog_test_drain_hook_fn test_drain_hook;
+static void *test_drain_hook_user;
+static HANDLE test_drain_hook_signal;
+
+void winevtlog_test_set_drain_hook(HANDLE signal_event,
+                                   winevtlog_test_drain_hook_fn hook,
+                                   void *user_data)
+{
+    test_drain_hook_signal = signal_event;
+    test_drain_hook = hook;
+    test_drain_hook_user = user_data;
+}
+
+void winevtlog_test_clear_drain_hook(void)
+{
+    test_drain_hook_signal = NULL;
+    test_drain_hook = NULL;
+    test_drain_hook_user = NULL;
+}
+
+static void winevtlog_rearm_signal(struct winevtlog_channel *ch)
+{
+    if (ch != NULL && ch->signal_event != NULL) {
+        SetEvent(ch->signal_event);
+    }
+}
+
 static int winevtlog_next(struct winevtlog_channel *ch, int hit_threshold)
 {
     EVT_HANDLE events[SUBSCRIBE_ARRAY_SIZE];
@@ -1763,8 +1792,23 @@ static int winevtlog_next(struct winevtlog_channel *ch, int hit_threshold)
         return FLB_FALSE;
     }
 
+    /*
+     * EvtSubscribe uses a manual-reset event: Windows calls SetEvent when new
+     * records are available. Reset it before EvtNext drains the batch so any
+     * SetEvent that arrives during the drain stays signaled for the next
+     * winevtlog_next call. Resetting only after ERROR_NO_MORE_ITEMS can clear
+     * that wakeup and leave the channel idle while events still arrive.
+     */
+    ResetEvent(ch->signal_event);
+
     has_next = EvtNext(ch->subscription, SUBSCRIBE_ARRAY_SIZE,
                        events, INFINITE, 0, &count);
+
+    if (test_drain_hook != NULL && ch->signal_event != NULL &&
+        (test_drain_hook_signal == NULL ||
+         test_drain_hook_signal == ch->signal_event)) {
+        test_drain_hook(ch->signal_event, test_drain_hook_user);
+    }
 
     if (!has_next) {
         status = GetLastError();
@@ -1777,16 +1821,16 @@ static int winevtlog_next(struct winevtlog_channel *ch, int hit_threshold)
             ch->reconnect_needed = TRUE;
             ch->last_error = status;
             flb_warn("[in_winevtlog] subscription cancelled unexpectedly (err=%lu), will reconnect", status);
+            winevtlog_rearm_signal(ch);
             return FLB_FALSE;
         }
         if (status != ERROR_NO_MORE_ITEMS) {
             ch->reconnect_needed = TRUE;
             ch->last_error = status;
             flb_warn("[in_winevtlog] EvtNext failed (err=%lu), will reconnect", status);
+            winevtlog_rearm_signal(ch);
             return FLB_FALSE;
         }
-
-        ResetEvent(ch->signal_event);
     }
 
     if (status == ERROR_SUCCESS) {
@@ -2120,7 +2164,14 @@ int winevtlog_read(struct winevtlog_channel *ch, struct winevtlog_config *ctx,
 
         if (read_size > ctx->total_size_threshold) {
             hit_threshold = FLB_TRUE;
-            /* hit reading threshold on read, then break. */
+            /*
+             * read limit per cycle: re-arm after the pre-drain ResetEvent in
+             * winevtlog_next so the next collect revisits this channel without
+             * waiting for a fresh OS signal (vectordotdev/vector#25195).
+             */
+            if (ch->subscription != NULL && !ch->reconnect_needed) {
+                winevtlog_rearm_signal(ch);
+            }
             break;
         }
     }
@@ -2421,4 +2472,85 @@ int winevtlog_sqlite_save(struct winevtlog_channel *ch, struct winevtlog_config 
     flb_free(bookmark_xml);
 
     return 0;
+}
+
+static void winevtlog_test_simulate_setevent_during_drain(HANDLE signal_event,
+                                                          void *user_data)
+{
+    int *fired;
+
+    if (user_data == NULL) {
+        return;
+    }
+
+    fired = user_data;
+    if (*fired != 0) {
+        return;
+    }
+
+    *fired = 1;
+    SetEvent(signal_event);
+}
+
+/*
+ * Regression for the manual-reset subscription lost-wakeup race
+ * (vectordotdev/vector#25194). See tests/runtime/in_winevtlog.c.
+ *
+ * Returns 0 when a SetEvent during the EvtNext drain is preserved for the
+ * next WaitForSingleObject peek; -1 on failure.
+ */
+int winevtlog_test_lost_wakeup_signal_preserved(void)
+{
+    struct winevtlog_config ctx;
+    struct winevtlog_channel *ch;
+    unsigned int read;
+    int fired;
+    DWORD wait;
+    int ret;
+
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.read_existing_events = FLB_TRUE;
+    ctx.render_event_as_xml = FLB_TRUE;
+    ctx.total_size_threshold = (unsigned int) 0xFFFFFFFFU;
+
+    ctx.log_encoder = flb_log_event_encoder_create(FLB_LOG_EVENT_FORMAT_DEFAULT);
+    if (ctx.log_encoder == NULL) {
+        return -1;
+    }
+
+    ch = winevtlog_subscribe("Application", &ctx, NULL, NULL, NULL);
+    if (ch == NULL) {
+        flb_log_event_encoder_destroy(ctx.log_encoder);
+        return -1;
+    }
+
+    fired = 0;
+    winevtlog_test_set_drain_hook(ch->signal_event,
+                                winevtlog_test_simulate_setevent_during_drain,
+                                &fired);
+
+    read = 0;
+    winevtlog_read(ch, &ctx, &read);
+
+    winevtlog_test_clear_drain_hook();
+
+    ret = -1;
+    if (fired == 0) {
+        flb_error("[in_winevtlog] lost-wakeup test: drain hook did not run");
+    }
+    else {
+        wait = WaitForSingleObject(ch->signal_event, 0);
+        if (wait == WAIT_OBJECT_0) {
+            ret = 0;
+        }
+        else {
+            flb_error("[in_winevtlog] lost-wakeup test: signal cleared after "
+                      "drain (wait=%lu err=%lu)",
+                      (unsigned long) wait, (unsigned long) GetLastError());
+        }
+    }
+
+    winevtlog_close(ch);
+    flb_log_event_encoder_destroy(ctx.log_encoder);
+    return ret;
 }
