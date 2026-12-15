@@ -1056,14 +1056,48 @@ void test_http_server_hs_buf_push_during_read_keeps_payload()
 static int count_http1_authorizations(struct flb_http_request *request,
                                       struct flb_http_response *response)
 {
+    struct flb_http_server_session *session;
     int *calls;
 
+    session = request->stream->parent;
     calls = request->stream->user_data;
     (*calls)++;
+    TEST_CHECK(session->http1.inner_parser.chunk_total_size_received == 0);
     TEST_CHECK(request->body == NULL);
     TEST_CHECK(strcmp(request->path, "/logs") == 0);
     TEST_CHECK(strcmp(flb_http_request_get_header(request, "authorization"), "test") == 0);
     return 0;
+}
+
+void test_http1_coalesced_chunked_body(void)
+{
+    struct flb_http_server server;
+    struct flb_http_server_options options;
+    struct flb_http_server_session *session;
+    struct flb_connection connection;
+    unsigned char request[] = "POST /logs HTTP/1.1\r\nHost: local\r\nAuthorization: test\r\n"
+                              "Transfer-Encoding: chunked\r\n\r\n"
+                              "3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
+    int calls = 0;
+
+    memset(&connection, 0, sizeof(connection));
+    connection.fd = FLB_INVALID_SOCKET;
+    flb_http_server_options_init(&options);
+    options.authorization_callback = count_http1_authorizations;
+    options.user_data = &calls;
+    TEST_ASSERT(flb_http_server_init_with_options(&server, &options) == 0);
+    session = flb_http_server_session_create(HTTP_PROTOCOL_VERSION_AUTODETECT);
+    TEST_ASSERT(session != NULL);
+    session->parent = &server;
+    session->connection = &connection;
+
+    /* Force both chunks into the same read as the headers. */
+    TEST_ASSERT(flb_http_server_session_ingest(session, request, sizeof(request) - 1) == 0);
+    TEST_CHECK(calls == 1);
+    TEST_CHECK(!cfl_list_is_empty(&session->request_queue));
+    TEST_ASSERT(session->http1.stream.request.body != NULL);
+    TEST_CHECK(strcmp(session->http1.stream.request.body, "abcde") == 0);
+    flb_http_server_session_destroy(session);
 }
 
 void test_http1_body_ownership(void)
@@ -1564,6 +1598,7 @@ TEST_LIST = {
     { "http_body_inflation_limit", test_http_body_inflation_limit },
     { "http_body_inflation_budget", test_http_body_inflation_budget },
     { "http1_rejects_invalid_partial_request_line", test_http1_rejects_invalid_partial_request_line },
+    { "http1_coalesced_chunked_body", test_http1_coalesced_chunked_body },
     { "http1_body_ownership", test_http1_body_ownership },
     { "http1_buffer_limit", test_http1_buffer_limit },
     { "http1_header_limit_binary_units", test_http1_header_limit_binary_units },
