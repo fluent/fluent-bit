@@ -167,3 +167,15 @@ def test_http1_invalid_request_line_releases_slot(listener, fragment):
             with socket.create_connection(("127.0.0.1", listener), timeout=5) as sock:
                 sock.sendall(good_request)
                 assert response(sock) == 200
+                # Wait for the server to release this successful probe's slot
+                # before the next iteration tries to acquire it.
+                sock.shutdown(socket.SHUT_WR)
+                assert sock.recv(1) == b""
+
+
+def test_http1_health_rejects_chunked_at_headers(listener):
+    with socket.create_connection(("127.0.0.1", listener), timeout=5) as sock:
+        sock.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n"
+                     b"Transfer-Encoding: chunked\r\n\r\n")
+        assert response(sock) == 400
+        assert sock.recv(1) == b""
