@@ -157,6 +157,11 @@ falls back to numeric identifiers if the textual metadata cannot be matched. Thi
 ensures that chunks continue to flow to the intended destinations even when the
 output configuration is re-ordered.
 
+Chunk metadata has a 65,535-byte limit. If the tag and direct routes do not fit
+together, Fluent Bit logs a warning and writes the full tag in a legacy header.
+The live chunk still goes only to its direct outputs. After a restart, the
+backlog routes that chunk by tag, so additional matching outputs can receive it.
+
 **Routing Payload Structure**: The routing payload begins immediately after the tag
 terminator and extends for the number of bytes specified by the Routing Length
 field. The Routing Length field stores the total size of all routing data (excluding
