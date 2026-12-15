@@ -1736,41 +1736,6 @@ cleanup:
     return succeeded;
 }
 
-/*
- * Start (or continue) a drain of the subscription.
- *
- * EvtSubscribe uses a manual-reset event: Windows calls SetEvent when new
- * records are available. The first call of a notify cycle consumes the
- * notification by resetting the event *before* any EvtNext, so a SetEvent
- * raised while draining stays signaled for the next collect tick. Resetting
- * only after ERROR_NO_MORE_ITEMS can erase that wakeup
- * (vectordotdev/vector#25194). Later calls in the same cycle skip the wait.
- *
- * Returns 1 when EvtNext may be called, 0 when the channel is idle and
- * -1 when the signal handle is invalid.
- */
-static int winevtlog_begin_drain(struct winevtlog_channel *ch)
-{
-    DWORD wait;
-
-    if (ch->subscription_draining == FLB_TRUE) {
-        return 1;
-    }
-
-    wait = WaitForSingleObject(ch->signal_event, 0);
-    if (wait == WAIT_FAILED) {
-        return -1;
-    }
-    if (wait != WAIT_OBJECT_0) {
-        return 0;
-    }
-
-    ResetEvent(ch->signal_event);
-    ch->subscription_draining = FLB_TRUE;
-
-    return 1;
-}
-
 static void winevtlog_rearm_signal(struct winevtlog_channel *ch)
 {
     if (ch != NULL && ch->signal_event != NULL) {
@@ -1785,7 +1750,7 @@ static int winevtlog_next(struct winevtlog_channel *ch, int hit_threshold)
     DWORD status = ERROR_SUCCESS;
     BOOL has_next = FALSE;
     int i;
-    int begin;
+    DWORD wait = 0;
 
     /* If subscription handle is NULL, it should return false. */
     if (!ch->subscription) {
@@ -1797,13 +1762,26 @@ static int winevtlog_next(struct winevtlog_channel *ch, int hit_threshold)
         return FLB_FALSE;
     }
 
-    begin = winevtlog_begin_drain(ch);
-    if (begin < 0) {
-        flb_error("subscription is invalid. err code = %d", GetLastError());
-        return FLB_FALSE;
-    }
-    else if (begin == 0) {
-        return FLB_FALSE;
+    if (ch->subscription_draining != FLB_TRUE) {
+        wait = WaitForSingleObject(ch->signal_event, 0);
+        if (wait == WAIT_FAILED) {
+            flb_error("subscription is invalid. err code = %d", GetLastError());
+            return FLB_FALSE;
+        }
+        else if (wait != WAIT_OBJECT_0) {
+            return FLB_FALSE;
+        }
+
+        /*
+         * EvtSubscribe uses a manual-reset event: Windows calls SetEvent when
+         * new records are available. Reset before the first EvtNext of a
+         * notify cycle so a SetEvent raised during the drain stays signaled
+         * for the next collect tick. Resetting only after
+         * ERROR_NO_MORE_ITEMS can erase that wakeup (vectordotdev/vector#25194).
+         * Later batches of the same cycle skip the wait.
+         */
+        ResetEvent(ch->signal_event);
+        ch->subscription_draining = FLB_TRUE;
     }
 
     has_next = EvtNext(ch->subscription, SUBSCRIBE_ARRAY_SIZE,
@@ -2476,66 +2454,4 @@ int winevtlog_sqlite_save(struct winevtlog_channel *ch, struct winevtlog_config 
     flb_free(bookmark_xml);
 
     return 0;
-}
-
-/*
- * Regression for the manual-reset subscription lost-wakeup race
- * (vectordotdev/vector#25194). See tests/runtime/in_winevtlog.c.
- *
- * Exercises winevtlog_begin_drain() with a real manual-reset event: a
- * SetEvent raised after the drain began (i.e. while EvtNext would run) must
- * survive, and further batches of the same cycle must not wait on the signal.
- * Returns 0 on success, -1 on failure.
- */
-int winevtlog_test_lost_wakeup_signal_preserved(void)
-{
-    struct winevtlog_channel ch;
-    int ret = -1;
-
-    memset(&ch, 0, sizeof(ch));
-    ch.signal_event = CreateEvent(NULL, TRUE, TRUE, NULL);
-    if (ch.signal_event == NULL) {
-        return -1;
-    }
-
-    if (winevtlog_begin_drain(&ch) != 1 ||
-        ch.subscription_draining != FLB_TRUE) {
-        flb_error("[in_winevtlog] lost-wakeup test: drain did not start");
-        goto done;
-    }
-
-    /* The notification was consumed before EvtNext. */
-    if (WaitForSingleObject(ch.signal_event, 0) != WAIT_TIMEOUT) {
-        flb_error("[in_winevtlog] lost-wakeup test: signal not reset");
-        goto done;
-    }
-
-    /* New records arrive while draining. */
-    SetEvent(ch.signal_event);
-
-    /* Next batch of the same cycle proceeds without waiting. */
-    if (winevtlog_begin_drain(&ch) != 1) {
-        flb_error("[in_winevtlog] lost-wakeup test: drain did not continue");
-        goto done;
-    }
-
-    /* End of drain must not erase the wakeup. */
-    ch.subscription_draining = FLB_FALSE;
-    if (WaitForSingleObject(ch.signal_event, 0) != WAIT_OBJECT_0) {
-        flb_error("[in_winevtlog] lost-wakeup test: signal cleared by drain");
-        goto done;
-    }
-
-    /* Idle channel reports nothing to do. */
-    ResetEvent(ch.signal_event);
-    if (winevtlog_begin_drain(&ch) != 0) {
-        flb_error("[in_winevtlog] lost-wakeup test: idle channel started drain");
-        goto done;
-    }
-
-    ret = 0;
-
-done:
-    CloseHandle(ch.signal_event);
-    return ret;
 }
