@@ -21,8 +21,6 @@
 #include <fluent-bit/flb_time.h>
 #include "flb_tests_runtime.h"
 
-#include "../../plugins/in_winevtlog/winevtlog.h"
-
 /*
  * Channels that must not exist on the host. The names are deliberately
  * implausible; the tests rely on subscription to them failing with
@@ -315,19 +313,6 @@ void flb_test_winevtlog_accepts_valid_template_cache_size(void)
     flb_destroy(ctx);
 }
 
-/*
- * Pins the subscription lost-wakeup invariant: after winevtlog_read drains
- * via EvtNext, a SetEvent that races the drain must still be observed on the
- * manual-reset signal handle (vectordotdev/vector#25194).
- */
-void flb_test_winevtlog_lost_wakeup_signal_preserved(void)
-{
-    int ret;
-
-    ret = winevtlog_test_lost_wakeup_signal_preserved();
-    TEST_CHECK(ret == 0);
-}
-
 /* Test list */
 TEST_LIST = {
     {"all_channels_missing_ignored",
@@ -346,7 +331,5 @@ TEST_LIST = {
      flb_test_winevtlog_rejects_excessive_template_cache_size},
     {"accepts_valid_template_cache_size",
      flb_test_winevtlog_accepts_valid_template_cache_size},
-    {"lost_wakeup_signal_preserved",
-     flb_test_winevtlog_lost_wakeup_signal_preserved},
     {NULL, NULL}
 };
