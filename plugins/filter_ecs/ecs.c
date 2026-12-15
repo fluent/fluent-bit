@@ -249,6 +249,7 @@ static struct flb_http_client *mock_http_call(char *error_env_var, char *api)
     /* create an http client so that we can set the response */
     struct flb_http_client *c = NULL;
     char *error = mock_error_response(error_env_var);
+    char *response;
 
     c = flb_calloc(1, sizeof(struct flb_http_client));
     if (!c) {
@@ -271,6 +272,12 @@ static struct flb_http_client *mock_http_call(char *error_env_var, char *api)
             /* mocked success response */
             c->resp.payload = "{\"Cluster\": \"cluster_name\",\"ContainerInstanceArn\": \"arn:aws:ecs:region:aws_account_id:container-instance/cluster_name/container_instance_id\",\"Version\": \"Amazon ECS Agent - v1.30.0 (02ff320c)\"}";
             c->resp.payload_size = strlen(c->resp.payload);
+        }
+        else if ((response = mock_error_response("TEST_TASK_RESPONSE")) != NULL) {
+            /* a test provided its own task response; freed on destroy */
+            c->resp.data = response;
+            c->resp.payload = c->resp.data;
+            c->resp.payload_size = strlen(response);
         }
         else {
             c->resp.payload = "{\"Arn\": \"arn:aws:ecs:us-west-2:012345678910:task/default/e01d58a8-151b-40e8-bc01-22647b9ecfec\",\"Containers\": [{\"DockerId\": \"79c796ed2a7f864f485c76f83f3165488097279d296a7c05bd5201a1c69b2920\",\"DockerName\": \"ecs-nginx-efs-2-nginx-9ac0808dd0afa495f001\",\"Name\": \"nginx\"}],\"DesiredStatus\": \"RUNNING\",\"Family\": \"nginx-efs\",\"KnownStatus\": \"RUNNING\",\"Version\": \"2\"}";
@@ -743,6 +750,21 @@ static int process_container_response(struct flb_filter_ecs *ctx,
                     flb_sds_destroy(short_id);
                 }
                 return -1;
+            }
+
+            if (val.via.str.size < 12) {
+                flb_plg_error(ctx->ins, "metadata parsing: 'DockerId' is shorter than "
+                              "the 12 character container short ID, size=%u",
+                              (unsigned int) val.via.str.size);
+                msgpack_sbuffer_destroy(&tmp_sbuf);
+                if (short_id != NULL) {
+                    flb_sds_destroy(short_id);
+                }
+                return -1;
+            }
+
+            if (short_id != NULL) {
+                flb_sds_destroy(short_id);
             }
 
             /* save the short ID for hash table key */
