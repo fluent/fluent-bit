@@ -1356,8 +1356,16 @@ jobs:
           token: ${{ secrets.GH_PA_TOKEN }}
           ref: '5.1'
 
-      - name: Release 5.2 and latest
-        if: startsWith(inputs.version, '5.2')
+      - name: Release 5.2 - not latest
+        if: startsWith(inputs.version, '5.2.')
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: fluent/fluent-bit-docs
+          token: ${{ secrets.GH_PA_TOKEN }}
+          ref: '5.2'
+
+      - name: Release 6.0 and latest
+        if: startsWith(inputs.version, '6.0.')
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: fluent/fluent-bit-docs
@@ -1375,7 +1383,7 @@ jobs:
             exit 1
           fi
           release_branch="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
-          if [[ "$release_branch" == "5.2" ]]; then
+          if [[ "$release_branch" == "6.0" ]]; then
             release_branch=master
           fi
           if [[ "$(git branch --show-current)" != "$release_branch" ]]; then
@@ -1507,11 +1515,17 @@ jobs:
           ref: '5.1'
 
       - name: Release 5.2
-        if: startsWith(inputs.version, '5.2')
+        if: startsWith(inputs.version, '5.2.')
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: '5.2'
+
+      - name: Release 6.0
+        if: startsWith(inputs.version, '6.0.')
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: master
-          
+
       - name: Verify release branch
         id: release-branch
         shell: bash
@@ -1523,7 +1537,7 @@ jobs:
             exit 1
           fi
           release_branch="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
-          if [[ "$release_branch" == "5.2" ]]; then
+          if [[ "$release_branch" == "6.0" ]]; then
             release_branch=master
           fi
           if [[ "$(git branch --show-current)" != "$release_branch" ]]; then
@@ -1544,6 +1558,7 @@ jobs:
         shell: bash
         env:
           NEW_VERSION: ${{ steps.semvers.outputs.patch }}
+          BITBAKE_VERSION: ${{ inputs.version }}
           # Ensure we use the PR action to do the work
           DISABLE_COMMIT: 'yes'
 
