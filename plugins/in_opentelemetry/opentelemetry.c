@@ -24,10 +24,40 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <string.h>
 
 #include "opentelemetry.h"
 #include "opentelemetry_prot.h"
 #include "opentelemetry_config.h"
+
+static int valid_count_limit(struct flb_input_instance *ins, const char *key, int limit)
+{
+    struct mk_list *head;
+    struct flb_kv *kv;
+    int key_len = strlen(key);
+    char *end;
+    long count;
+
+    if (limit <= 0) {
+        return FLB_FALSE;
+    }
+
+    /* The config map applies every case-insensitive match in order. */
+    mk_list_foreach(head, &ins->properties) {
+        kv = mk_list_entry(head, struct flb_kv, _head);
+        if (kv->val == NULL || flb_sds_casecmp(kv->key, key, key_len) != 0) {
+            continue;
+        }
+
+        errno = 0;
+        count = strtol(kv->val, &end, 10);
+        if (errno == ERANGE || *end != '\0' || count <= 0 || count > INT_MAX) {
+            return FLB_FALSE;
+        }
+    }
+
+    return FLB_TRUE;
+}
 
 static int in_opentelemetry_init(struct flb_input_instance *ins,
                                  struct flb_config *config, void *data)
@@ -35,10 +65,6 @@ static int in_opentelemetry_init(struct flb_input_instance *ins,
     int                       ret;
     int64_t                   logs_max_size_bytes;
     const char               *logs_max_size;
-    const char               *grpc_max_frames;
-    char                     *end;
-    long                      count;
-    int                       valid_frame_limit;
     int64_t                   decode_max_size_bytes;
     const char               *decode_max_size;
     struct flb_opentelemetry *ctx;
@@ -61,15 +87,14 @@ static int in_opentelemetry_init(struct flb_input_instance *ins,
         return -1;
     }
 
-    grpc_max_frames = flb_input_get_property("grpc_max_frames", ins);
-    valid_frame_limit = ctx->grpc_max_frames > 0;
-    if (valid_frame_limit && grpc_max_frames != NULL) {
-        errno = 0;
-        count = strtol(grpc_max_frames, &end, 10);
-        valid_frame_limit = errno != ERANGE && *end == '\0' && count > 0 && count <= INT_MAX;
-    }
-    if (!valid_frame_limit) {
+    if (!valid_count_limit(ins, "grpc_max_frames", ctx->grpc_max_frames)) {
         flb_plg_error(ins, "grpc_max_frames must be a positive integer");
+        opentelemetry_config_destroy(ctx);
+        return -1;
+    }
+
+    if (!valid_count_limit(ins, "json_max_tokens", ctx->json_max_tokens)) {
+        flb_plg_error(ins, "json_max_tokens must be a positive integer");
         opentelemetry_config_destroy(ctx);
         return -1;
     }
@@ -275,6 +300,11 @@ static struct flb_config_map config_map[] = {
      FLB_CONFIG_MAP_INT, "grpc_max_frames", "1024",
      0, FLB_TRUE, offsetof(struct flb_opentelemetry, grpc_max_frames),
      "Maximum number of gRPC message frames per request. Must be a positive integer."
+    },
+    {
+     FLB_CONFIG_MAP_INT, "json_max_tokens", "2097152",
+     0, FLB_TRUE, offsetof(struct flb_opentelemetry, json_max_tokens),
+     "Maximum JSON tokens per request. Each object, array, key and scalar counts once."
     },
     {
      FLB_CONFIG_MAP_SIZE, "protobuf_decode_max_size", "134217728",

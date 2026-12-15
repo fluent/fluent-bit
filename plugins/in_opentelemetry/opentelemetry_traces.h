@@ -30,7 +30,7 @@ int opentelemetry_traces_process_protobuf(struct flb_opentelemetry *ctx,
 int opentelemetry_traces_process_raw_traces(struct flb_opentelemetry *ctx,
                                             flb_sds_t tag,
                                             size_t tag_len,
-                                            void *data, size_t size);
+                                            void *data, size_t size, int parse_json);
 
 int opentelemetry_process_traces(struct flb_opentelemetry *ctx,
                                  flb_sds_t content_type,
