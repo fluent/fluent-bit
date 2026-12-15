@@ -58,6 +58,7 @@
 static void test_timer_shutdown(void);
 #ifdef FLB_RT_LOG_TO_METRICS_MULTILINE
 static void test_timer_shutdown_late_batch(void);
+static void test_timer_shutdown_mixed_batches(void);
 #endif
 static void test_timer_shutdown_after_flush(void);
 void flb_test_log_to_metrics_counter_k8s(void);
@@ -123,6 +124,7 @@ void flb_test_log_to_metrics_label(void);
 TEST_LIST = {
 #ifdef FLB_RT_LOG_TO_METRICS_MULTILINE
     {"timer_shutdown_late_batch", test_timer_shutdown_late_batch},
+    {"timer_shutdown_mixed_batches", test_timer_shutdown_mixed_batches},
 #endif
     {"timer_shutdown", test_timer_shutdown},
     {"timer_shutdown_after_flush", test_timer_shutdown_after_flush},
@@ -240,10 +242,10 @@ void wait_with_timeout(uint32_t timeout_ms, char *out_result)
 }
 
 #ifdef FLB_RT_LOG_TO_METRICS_MULTILINE
-/* The multiline emitter is paused after the metric emitter. Only the
- * reassembled record matches the counter, and it arrives during shutdown.
+/* The multiline emitter is paused after the metric emitter. The joined
+ * record arrives during shutdown, after any earlier count was published.
  */
-static void test_timer_shutdown_late_batch(void)
+static void check_timer_shutdown_late_batch(int count_barrier)
 {
     int i;
     int input;
@@ -259,6 +261,8 @@ static void test_timer_shutdown_late_batch(void)
         "[3,{\"log\":\"barrier\"}]";
     const char *metric = "\"name\":\"late_count\"";
     char *first;
+    char *second;
+    char *value;
     struct flb_lib_out_cb cb = {callback_test, NULL};
     flb_ctx_t *ctx;
 
@@ -277,7 +281,7 @@ static void test_timer_shutdown_late_batch(void)
                                "metric_mode", "counter",
                                "metric_name", "late_count",
                                "metric_description", "Counts joined messages",
-                               "regex", "log ^leftright$",
+                               "regex", count_barrier ? "log ^(barrier|leftright)$" : "log ^leftright$",
                                "flush_interval_sec", "60", NULL) == 0);
     filter = flb_filter(ctx, "multiline", NULL);
     TEST_ASSERT(filter >= 0);
@@ -306,10 +310,31 @@ static void test_timer_shutdown_late_batch(void)
     TEST_CHECK(buffer_contains(result, size, "leftright"));
     first = strstr(result, metric);
     if (TEST_CHECK(first != NULL)) {
-        TEST_CHECK(strstr(first + strlen(metric), metric) == NULL);
-        TEST_CHECK(strstr(first, "\"value\":1.0") != NULL);
+        second = strstr(first + strlen(metric), metric);
+        value = strstr(first, "\"value\":1.0");
+        TEST_CHECK(value != NULL);
+        if (count_barrier) {
+            if (TEST_CHECK(second != NULL)) {
+                TEST_CHECK(value != NULL && value < second);
+                TEST_CHECK(strstr(second, "\"value\":2.0") != NULL);
+                TEST_CHECK(strstr(second + strlen(metric), metric) == NULL);
+            }
+        }
+        else {
+            TEST_CHECK(second == NULL);
+        }
     }
     flb_destroy(ctx);
+}
+
+static void test_timer_shutdown_late_batch(void)
+{
+    check_timer_shutdown_late_batch(FLB_FALSE);
+}
+
+static void test_timer_shutdown_mixed_batches(void)
+{
+    check_timer_shutdown_late_batch(FLB_TRUE);
 }
 #endif
 
