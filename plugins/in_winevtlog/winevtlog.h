@@ -216,8 +216,6 @@ void  winevtlog_request_cancel(struct winevtlog_channel *ch);
     "  SET bookmark_xml = excluded.bookmark_xml,"      \
     "      time_updated = excluded.time_updated"      \
 
-int winevtlog_begin_drain(struct winevtlog_channel *ch);
-
 /* Runtime-test entry point for the manual-reset lost-wakeup fix. */
 int winevtlog_test_lost_wakeup_signal_preserved(void);
 

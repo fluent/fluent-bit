@@ -1749,7 +1749,7 @@ cleanup:
  * Returns 1 when EvtNext may be called, 0 when the channel is idle and
  * -1 when the signal handle is invalid.
  */
-int winevtlog_begin_drain(struct winevtlog_channel *ch)
+static int winevtlog_begin_drain(struct winevtlog_channel *ch)
 {
     DWORD wait;
 
