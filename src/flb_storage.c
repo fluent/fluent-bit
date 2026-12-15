@@ -918,6 +918,12 @@ static ssize_t dlq_chunk_content_size(struct cio_chunk *ch)
      * legacy files without a stored length: it inspects content bytes.
      */
     size = cio_file_st_get_content_len(header, sizeof(header), 0, CIO_TRUE);
+    if (size <= 0) {
+        /* DLQ copies are non-empty. A legacy header without a length must
+         * still count against the limit without mapping the chunk.
+         */
+        return cio_chunk_get_real_size(ch);
+    }
 
     return size;
 }
