@@ -27,6 +27,28 @@
 #include <fluent-bit/flb_upstream_node.h>
 
 /* Create a new Upstream Node context */
+/* Release the arguments that a node takes ownership of */
+static void upstream_node_args_destroy(flb_sds_t name, flb_sds_t host,
+                                       flb_sds_t port,
+                                       struct flb_hash_table *ht)
+{
+    flb_sds_destroy(name);
+    flb_sds_destroy(host);
+    flb_sds_destroy(port);
+
+    if (ht) {
+        flb_hash_table_destroy(ht);
+    }
+}
+
+/*
+ * Create an upstream node.
+ *
+ * The node takes ownership of 'name', 'host', 'port' and 'ht' on every
+ * path: on success they are released by flb_upstream_node_destroy(), and
+ * on failure they are released before returning NULL. The caller must not
+ * use or release them after this call.
+ */
 struct flb_upstream_node *flb_upstream_node_create(flb_sds_t name, flb_sds_t host,
                                                    flb_sds_t port,
                                                    int tls, int tls_verify,
@@ -48,6 +70,7 @@ struct flb_upstream_node *flb_upstream_node_create(flb_sds_t name, flb_sds_t hos
     struct flb_upstream_node *node;
 
     if (!host || !port) {
+        upstream_node_args_destroy(name, host, port, ht);
         return NULL;
     }
 
@@ -58,8 +81,15 @@ struct flb_upstream_node *flb_upstream_node_create(flb_sds_t name, flb_sds_t hos
     node = flb_calloc(1, sizeof(struct flb_upstream_node));
     if (!node) {
         flb_errno();
+        upstream_node_args_destroy(name, host, port, ht);
         return NULL;
     }
+
+    /*
+     * From this point the node owns the hash table, so every exit path
+     * that destroys the node releases it too.
+     */
+    node->ht = ht;
 
     /* Set node name */
     if (!name) {
@@ -122,9 +152,6 @@ struct flb_upstream_node *flb_upstream_node_create(flb_sds_t name, flb_sds_t hos
         return NULL;
     }
 #endif
-
-    /* hash table */
-    node->ht = ht;
 
 #ifdef FLB_HAVE_TLS
     /* TLS setup */
@@ -204,7 +231,9 @@ void flb_upstream_node_destroy(struct flb_upstream_node *node)
     flb_sds_destroy(node->host);
     flb_sds_destroy(node->port);
 
-    flb_hash_table_destroy(node->ht);
+    if (node->ht) {
+        flb_hash_table_destroy(node->ht);
+    }
     if (node->u) {
         flb_upstream_destroy(node->u);
     }

@@ -640,7 +640,13 @@ struct tcp_conn *tcp_conn_add(struct flb_connection *connection,
 
     /* Initialize JSON parser */
     if (ctx->format == FLB_TCP_FMT_JSON) {
-        flb_pack_state_init(&conn->pack_state);
+        if (flb_pack_state_init(&conn->pack_state) == -1) {
+            flb_plg_error(ctx->ins, "could not initialize JSON parser state");
+            flb_free(conn->buf_data);
+            flb_free(conn);
+
+            return NULL;
+        }
         conn->pack_state.multiple = FLB_TRUE;
     }
 

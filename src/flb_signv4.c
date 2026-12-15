@@ -189,7 +189,7 @@ flb_sds_t flb_signv4_uri_normalize_path(char *uri, size_t len)
         memcpy(p, entry->value, entry->len);
         p += entry->len;
 
-        if (head->next != split) {
+        if (entry != mk_list_entry_last(split, struct flb_split_entry, _head)) {
             *p++ = '/';
         }
     }

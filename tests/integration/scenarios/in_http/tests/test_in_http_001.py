@@ -1,3 +1,4 @@
+import gzip
 import http.client
 import json
 import os
@@ -520,7 +521,7 @@ def test_in_http_timeout_log_error_can_be_disabled():
     ), timeout_log
 
 
-def test_in_http_accepts_empty_connection_and_transfer_encoding():
+def test_in_http_accepts_empty_connection():
     service = Service("in_http_config")
     body = b'{"message":"empty-semantic-headers"}'
     request = (
@@ -529,7 +530,6 @@ def test_in_http_accepts_empty_connection_and_transfer_encoding():
         b"Content-Type: application/json\r\n"
         + f"Content-Length: {len(body)}\r\n".encode()
         + b"Connection:\r\n"
-        b"Transfer-Encoding: \t\r\n"
         b"Connection: close\r\n"
         b"\r\n"
         + body
@@ -545,6 +545,33 @@ def test_in_http_accepts_empty_connection_and_transfer_encoding():
     assert b"HTTP/1.1 201" in response
     assert len(forwarded_payloads) == 1
     assert forwarded_payloads[0][0]["message"] == "empty-semantic-headers"
+
+
+@pytest.mark.parametrize("header_value", [b"", b" \t"], ids=["empty", "whitespace"])
+def test_in_http_rejects_empty_transfer_encoding_with_content_length(header_value):
+    service = Service("in_http_config")
+    body = b'{"message":"empty-transfer-encoding"}'
+    request = (
+        b"POST / HTTP/1.1\r\n"
+        b"Host: localhost\r\n"
+        b"Content-Type: application/json\r\n"
+        + f"Content-Length: {len(body)}\r\n".encode()
+        + b"Transfer-Encoding:" + header_value + b"\r\n"
+        b"Connection: close\r\n"
+        b"\r\n"
+        + body
+    )
+
+    try:
+        service.start()
+        response = send_raw_http1_request(service.flb_listener_port, request)
+        service.assert_no_forwarded_payloads_for()
+    finally:
+        service.stop()
+
+    forwarded_payloads = list(data_storage["payloads"])
+    assert response == b"" or b"HTTP/1.1 400" in response
+    assert forwarded_payloads == []
 
 
 @pytest.mark.parametrize("header_value", [b"", b" \t"], ids=["empty", "whitespace"])
@@ -739,6 +766,31 @@ def test_oauth2_audience_startup(tmp_path, plugin, policy, error):
     assert error in Path(service.flb.log_file).read_text()
 
 
+@pytest.mark.parametrize("plugin", ["http", "opentelemetry"])
+@pytest.mark.parametrize("settings", [
+    {"oauth2.issuer": "issuer"},
+    {"oauth2.jwks_url": "http://127.0.0.1/keys"},
+    {"oauth2.allowed_audience": "audience"},
+    {"oauth2.issuer": "issuer", "oauth2.jwks_url": "http://127.0.0.1/keys",
+     "oauth2.allowed_audience": "audience"},
+])
+def test_oauth2_settings_need_validate(tmp_path, plugin, settings):
+    config = {
+        "pipeline": {
+            "inputs": [{"name": plugin, **settings}],
+            "outputs": [{"name": "null", "match": "*"}],
+        },
+    }
+    path = tmp_path / "oauth.yaml"
+    path.write_text(yaml.safe_dump(config))
+    service = FluentBitTestService(str(path))
+    with pytest.raises(FluentBitStartupError, match=r"exited early with code [1-9][0-9]*\."):
+        service.start()
+    log = Path(service.flb.log_file).read_text()
+    assert "is set but oauth2.validate is not enabled" in log
+    assert any(f"'{key}' is set" in log for key in settings)
+
+
 @pytest.mark.parametrize("policy,expected_status", [
     ({"oauth2.allowed_audience": "different-service"}, 401),
     ({"oauth2.allow_any_audience": True}, 201),
@@ -798,6 +850,40 @@ def test_in_http_oauth2_health_endpoint_does_not_require_token():
 
     assert result["status_code"] == 200
     assert payload["status"] == "ok"
+    assert data_storage["payloads"] == []
+
+
+@pytest.mark.parametrize("config_file,http_mode", [
+    ("in_http_oauth2.yaml", "http1.1"),
+    ("in_http_http1_cleartext.yaml", "http1.1"),
+    ("in_http_http2_cleartext.yaml", "http2-prior-knowledge"),
+])
+@pytest.mark.parametrize("body,encoding", [
+    (gzip.compress(b'{"message":"health"}' * 64), "gzip"),
+    (b"not a gzip stream", "gzip"),
+    (b'{"message":"health"}', None),
+], ids=["gzip_body", "undecodable_gzip_body", "plain_body"])
+def test_in_http_health_endpoint_rejects_request_body(config_file, http_mode, body, encoding):
+    headers = ["Content-Type: application/json"]
+    if encoding is not None:
+        headers.append(f"Content-Encoding: {encoding}")
+
+    service = Service(config_file)
+    service.start()
+    try:
+        url = f"http://localhost:{service.flb_listener_port}/health"
+        rejected = run_curl_request(url, body, method="GET", headers=headers,
+                                    http_mode=http_mode)
+        plain = run_curl_request(url, None, method="GET", http_mode=http_mode)
+    finally:
+        service.stop()
+
+    # The endpoint answers before the body is decoded, so an undecodable body
+    # gets the same response as a valid one.
+    assert rejected["status_code"] == 400
+    assert rejected["body"] == "error: health endpoint does not accept a request body\n"
+    assert plain["status_code"] == 200
+    assert json.loads(plain["body"])["status"] == "ok"
     assert data_storage["payloads"] == []
 
 

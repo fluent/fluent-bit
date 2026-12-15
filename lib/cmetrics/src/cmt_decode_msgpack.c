@@ -431,6 +431,12 @@ static int unpack_static_label(mpack_reader_t *reader,
                                     unpack_static_label_component,
                                     new_static_label);
 
+    /* a static label is made of exactly two strings: key and value */
+    if (CMT_DECODE_MSGPACK_SUCCESS == result &&
+        (new_static_label->key == NULL || new_static_label->val == NULL)) {
+        result = CMT_DECODE_MSGPACK_CORRUPT_INPUT_DATA_ERROR;
+    }
+
     if (CMT_DECODE_MSGPACK_SUCCESS != result) {
         if (new_static_label->key != NULL) {
             cfl_sds_destroy(new_static_label->key);

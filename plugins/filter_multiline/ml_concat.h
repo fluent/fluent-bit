@@ -29,6 +29,8 @@
 #define FLB_MULTILINE_METRIC_EMITTED         200
 /* docker logs are split at 16KB */
 #define FLB_MULTILINE_PARTIAL_BUF_SIZE       24000
+/* default number of partial messages that can be pending at the same time */
+#define FLB_MULTILINE_PARTIAL_MAX_PENDING    "1024"
 
 /* 
  * Long term these keys could be made user configurable
@@ -74,6 +76,11 @@ struct split_message_packer *ml_create_packer(const char *tag, char *input_name,
                                               struct flb_time *tm);
 int ml_split_message_packer_write(struct split_message_packer *packer, 
                                   msgpack_object *map, char *multiline_key_content);
+int ml_split_message_packer_exceeds(struct split_message_packer *packer,
+                                    msgpack_object *map,
+                                    char *multiline_key_content,
+                                    size_t limit);
+void ml_split_message_packer_truncated(struct split_message_packer *packer);
 void ml_split_message_packer_complete(struct split_message_packer *packer);
 void ml_split_message_packer_destroy(struct split_message_packer *packer);
 void ml_append_complete_record(struct split_message_packer *packer,

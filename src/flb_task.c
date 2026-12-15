@@ -519,7 +519,7 @@ int flb_task_running_count(struct flb_config *config)
         mk_list_foreach(t_head, &ins->tasks) {
             task = mk_list_entry(t_head, struct flb_task, _head);
             if (task->users > 0 || task->deferred_routes > 0 ||
-                mk_list_size(&task->retries) > 0) {
+                mk_list_is_empty(&task->retries) != 0) {
                 count++;
             }
         }
@@ -816,7 +816,7 @@ struct flb_task *flb_task_create(uint64_t ref_id,
         direct_routes = NULL;
     }
 
-    if (cfl_list_size(&i_ins->routes_direct) > 0) {
+    if (!cfl_list_is_empty(&i_ins->routes_direct)) {
         direct_count = 0;
 
         cfl_list_foreach(i_head, &i_ins->routes_direct) {

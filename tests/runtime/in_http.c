@@ -33,6 +33,8 @@
 #include <fluent-bit/flb_time.h>
 #include <fluent-bit/flb_pack.h>
 #include <fluent-bit/flb_http_client.h>
+#include <fluent-bit/flb_gzip.h>
+#include <fluent-bit/flb_zstd.h>
 #include <fluent-bit/flb_network.h>
 #include <monkey/mk_core.h>
 #include "flb_tests_runtime.h"
@@ -1301,6 +1303,293 @@ void flb_test_http_remote_addr_array(void)
     test_http_add_remote_addr("[{\"test\":\"msg\"}]", "1.2.3.4, 5.6.7.8", "1.2.3.4", "false");
 }
 
+/* HTTP server properties, and their aliases, are rejected when they are empty */
+void flb_test_http_server_empty_property(void)
+{
+    int i;
+    int ret;
+    int in_ffd;
+    flb_ctx_t *ctx;
+    char *keys[] = {"http_server.workers", "http_server.http2",
+                    "http_server.buffer_max_size", "http_server.max_connections",
+                    "http_server.idle_timeout", "buffer_max_size", "workers", "http2",
+                    NULL};
+
+    ctx = flb_create();
+    TEST_CHECK(ctx != NULL);
+
+    in_ffd = flb_input(ctx, (char *) "http", NULL);
+    TEST_CHECK(in_ffd >= 0);
+
+    for (i = 0; keys[i] != NULL; i++) {
+        ret = flb_input_set(ctx, in_ffd, keys[i], "", NULL);
+        if (!TEST_CHECK(ret == -1)) {
+            TEST_MSG("property '%s' accepted an empty value", keys[i]);
+        }
+
+        ret = flb_input_set(ctx, in_ffd, keys[i], "${FLB_RT_UNSET_VARIABLE}", NULL);
+        if (!TEST_CHECK(ret == -1)) {
+            TEST_MSG("property '%s' accepted an unset variable", keys[i]);
+        }
+    }
+
+    /* a property owned by the plugin keeps accepting an empty value */
+    ret = flb_input_set(ctx, in_ffd, "tag_key", "", NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_input_set(ctx, in_ffd, "http_server.workers", "2", NULL);
+    TEST_CHECK(ret == 0);
+
+    flb_destroy(ctx);
+}
+
+/*
+ * Start a http input with a set of oauth2 properties and report whether the
+ * engine started. The oauth2 settings only apply with oauth2.validate enabled.
+ */
+static int oauth2_settings_start(const char *validate, const char *issuer,
+                                 const char *jwks_url, const char *audience)
+{
+    int ret;
+    int in_ffd;
+    int out_ffd;
+    flb_ctx_t *ctx;
+
+    ctx = flb_create();
+    if (!TEST_CHECK(ctx != NULL)) {
+        return -1;
+    }
+
+    flb_service_set(ctx, "Flush", "0.2", "Grace", "1", "Log_Level", "off", NULL);
+
+    in_ffd = flb_input(ctx, (char *) "http", NULL);
+    TEST_CHECK(in_ffd >= 0);
+
+    ret = flb_input_set(ctx, in_ffd, "listen", "127.0.0.1", "port", "19880", NULL);
+    TEST_CHECK(ret == 0);
+
+    if (validate != NULL) {
+        ret = flb_input_set(ctx, in_ffd, "oauth2.validate", validate, NULL);
+        TEST_CHECK(ret == 0);
+    }
+    if (issuer != NULL) {
+        ret = flb_input_set(ctx, in_ffd, "oauth2.issuer", issuer, NULL);
+        TEST_CHECK(ret == 0);
+    }
+    if (jwks_url != NULL) {
+        ret = flb_input_set(ctx, in_ffd, "oauth2.jwks_url", jwks_url, NULL);
+        TEST_CHECK(ret == 0);
+    }
+    if (audience != NULL) {
+        ret = flb_input_set(ctx, in_ffd, "oauth2.allowed_audience", audience, NULL);
+        TEST_CHECK(ret == 0);
+    }
+
+    out_ffd = flb_output(ctx, (char *) "null", NULL);
+    TEST_CHECK(out_ffd >= 0);
+    flb_output_set(ctx, out_ffd, "match", "*", NULL);
+
+    ret = flb_start(ctx);
+    if (ret == 0) {
+        flb_stop(ctx);
+    }
+    flb_destroy(ctx);
+
+    return ret;
+}
+
+void flb_test_http_oauth2_settings_need_validate(void)
+{
+    const char *jwks_url = "http://127.0.0.1:1/jwks";
+
+    /* no oauth2 settings: starts as before */
+    TEST_CHECK(oauth2_settings_start(NULL, NULL, NULL, NULL) == 0);
+
+    /* settings without oauth2.validate describe a validation that never runs */
+    TEST_CHECK(oauth2_settings_start(NULL, "issuer", NULL, NULL) != 0);
+    TEST_CHECK(oauth2_settings_start(NULL, NULL, jwks_url, NULL) != 0);
+    TEST_CHECK(oauth2_settings_start(NULL, NULL, NULL, "audience") != 0);
+    TEST_CHECK(oauth2_settings_start(NULL, "issuer", jwks_url, "audience") != 0);
+
+    /* an explicit oauth2.validate decides: disabled keeps them inactive */
+    TEST_CHECK(oauth2_settings_start("false", "issuer", jwks_url, "audience") == 0);
+    TEST_CHECK(oauth2_settings_start("false", NULL, NULL, NULL) == 0);
+
+    /* enabled with the full set starts */
+    TEST_CHECK(oauth2_settings_start("true", "issuer", jwks_url, "audience") == 0);
+}
+
+/* Repeat a payload until the buffer holds at least 'size' bytes */
+static char *http_repeat_payload(const char *unit, size_t unit_len, size_t size, size_t *out_len)
+{
+    char *buf;
+    size_t count;
+    size_t i;
+
+    count = (size / unit_len) + 1;
+    buf = flb_malloc(count * unit_len);
+    if (!TEST_CHECK(buf != NULL)) {
+        exit(EXIT_FAILURE);
+    }
+
+    for (i = 0; i < count; i++) {
+        memcpy(buf + (i * unit_len), unit, unit_len);
+    }
+    *out_len = count * unit_len;
+
+    return buf;
+}
+
+/* Send one encoded request on its own connection and check the status */
+static void http_check_encoded_request(struct test_ctx *ctx, char *encoding,
+                                       void *body, size_t body_len, int expected_status)
+{
+    struct flb_connection *u_conn;
+    struct flb_http_client *c;
+    size_t b_sent;
+    int ret;
+
+    u_conn = flb_upstream_conn_get(ctx->httpc->u);
+    if (!TEST_CHECK(u_conn != NULL)) {
+        TEST_MSG("could not connect");
+        return;
+    }
+
+    c = flb_http_client(u_conn, FLB_HTTP_POST, "/", body, body_len,
+                        "127.0.0.1", 9880, NULL, 0);
+    if (!TEST_CHECK(c != NULL)) {
+        TEST_MSG("http_client failed");
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_http_add_header(c, FLB_HTTP_HEADER_CONTENT_TYPE,
+                              strlen(FLB_HTTP_HEADER_CONTENT_TYPE),
+                              JSON_CONTENT_TYPE, strlen(JSON_CONTENT_TYPE));
+    TEST_CHECK(ret == 0);
+    ret = flb_http_add_header(c, "Content-Encoding", 16, encoding, strlen(encoding));
+    TEST_CHECK(ret == 0);
+
+    ret = flb_http_do(c, &b_sent);
+    if (!TEST_CHECK(ret == 0)) {
+        TEST_MSG("ret error. ret=%d\n", ret);
+    }
+    else if (!TEST_CHECK(c->resp.status == expected_status)) {
+        TEST_MSG("%s: expect: %d, got: %d\n", encoding, expected_status, c->resp.status);
+    }
+
+    flb_http_client_destroy(c);
+    flb_upstream_conn_release(u_conn);
+}
+
+/*
+ * When http_server.max_decoded_body_size is not set, a decoded body is limited
+ * to four times http_server.buffer_max_size. An explicit value replaces it.
+ */
+static void flb_test_http_decoded_body_limit(char *limit, int expected_status)
+{
+    struct flb_lib_out_cb cb_data;
+    struct test_ctx *ctx;
+    int ret;
+    int num;
+    char *unit = "{\"test\":\"msg\"}\n";
+    char *large;
+    size_t large_size;
+    void *gz_large;
+    size_t gz_large_size;
+    void *zstd_large;
+    size_t zstd_large_size;
+    void *gz_small;
+    size_t gz_small_size;
+
+    clear_output_num();
+
+    cb_data.cb = cb_check_result_json;
+    cb_data.data = "\"test\":\"msg\"";
+
+    ctx = test_ctx_create(&cb_data);
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("test_ctx_create failed");
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                        "http_server.buffer_chunk_size", "16K",
+                        "http_server.buffer_max_size", "64K",
+                        NULL);
+    TEST_CHECK(ret == 0);
+    if (limit != NULL) {
+        ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                            "http_server.max_decoded_body_size", limit,
+                            NULL);
+        TEST_CHECK(ret == 0);
+    }
+
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "match", "*",
+                         "format", "json",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(ctx->flb);
+    TEST_CHECK(ret == 0);
+
+    ctx->httpc = http_client_ctx_create();
+    TEST_CHECK(ctx->httpc != NULL);
+
+    /* 300000 decoded bytes: above 4 * 64K, a few hundred bytes once encoded */
+    large = http_repeat_payload(unit, strlen(unit), 300000, &large_size);
+    ret = flb_gzip_compress(large, large_size, &gz_large, &gz_large_size);
+    TEST_CHECK(ret != -1);
+    ret = flb_zstd_compress(large, large_size, &zstd_large, &zstd_large_size);
+    TEST_CHECK(ret != -1);
+    ret = flb_gzip_compress(unit, strlen(unit), &gz_small, &gz_small_size);
+    TEST_CHECK(ret != -1);
+    TEST_CHECK(gz_large_size < 64000 && zstd_large_size < 64000);
+
+    http_check_encoded_request(ctx, "gzip", gz_large, gz_large_size, expected_status);
+    http_check_encoded_request(ctx, "zstd", zstd_large, zstd_large_size, expected_status);
+
+    flb_time_msleep(1500);
+
+    num = get_output_num();
+    if (expected_status == 413) {
+        if (!TEST_CHECK(num == 0)) {
+            TEST_MSG("rejected requests were ingested: %d", num);
+        }
+    }
+    else if (!TEST_CHECK(num > 0)) {
+        TEST_MSG("no outputs");
+    }
+
+    /* A body within the limit is accepted */
+    clear_output_num();
+    http_check_encoded_request(ctx, "gzip", gz_small, gz_small_size, 201);
+
+    flb_time_msleep(1500);
+
+    num = get_output_num();
+    if (!TEST_CHECK(num > 0)) {
+        TEST_MSG("no outputs");
+    }
+
+    flb_free(large);
+    flb_free(gz_large);
+    flb_free(zstd_large);
+    flb_free(gz_small);
+    flb_upstream_conn_release(ctx->httpc->u_conn);
+    test_ctx_destroy(ctx);
+}
+
+void flb_test_http_decoded_body_limit_default(void)
+{
+    flb_test_http_decoded_body_limit(NULL, 413);
+}
+
+void flb_test_http_decoded_body_limit_explicit(void)
+{
+    flb_test_http_decoded_body_limit("1M", 201);
+}
+
 TEST_LIST = {
     {"http", flb_test_http},
     {"successful_response_code_200", flb_test_http_successful_response_code_200},
@@ -1316,5 +1605,9 @@ TEST_LIST = {
     {"add_remote_addr_array_ng", flb_test_http_remote_addr_array_ng},
     {"add_remote_addr_map", flb_test_http_remote_addr_map},
     {"add_remote_addr_array", flb_test_http_remote_addr_array},
+    {"http_server_empty_property", flb_test_http_server_empty_property},
+    {"oauth2_settings_need_validate", flb_test_http_oauth2_settings_need_validate},
+    {"decoded_body_limit_default", flb_test_http_decoded_body_limit_default},
+    {"decoded_body_limit_explicit", flb_test_http_decoded_body_limit_explicit},
     {NULL, NULL}
 };

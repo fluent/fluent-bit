@@ -1330,6 +1330,16 @@ static int http_server_header_size_is_valid(const char *value)
            strcasecmp(suffix, "GiB") == 0;
 }
 
+/* Without an explicit limit, scale the decoded body budget with the wire limit. */
+static size_t http_server_derived_decoded_body_size(size_t buffer_max_size)
+{
+    if (buffer_max_size >= SIZE_MAX / HTTP_SERVER_DECODED_BODY_SIZE_FACTOR) {
+        return SIZE_MAX - 1;
+    }
+
+    return buffer_max_size * HTTP_SERVER_DECODED_BODY_SIZE_FACTOR;
+}
+
 int flb_input_http_server_options_init(struct flb_http_server_options *options,
                                        struct flb_input_instance *input_instance,
                                        uint64_t flags,
@@ -1376,7 +1386,14 @@ int flb_input_http_server_options_init(struct flb_http_server_options *options,
 
     if (server_config != NULL) {
         options->idle_timeout = server_config->idle_timeout;
-        options->max_decoded_body_size = server_config->max_decoded_body_size;
+        if (flb_kv_get_key_value("http_server.max_decoded_body_size",
+                                 &input_instance->http_server_properties) != NULL) {
+            options->max_decoded_body_size = server_config->max_decoded_body_size;
+        }
+        else {
+            options->max_decoded_body_size =
+                http_server_derived_decoded_body_size(buffer_max_size);
+        }
         if (server_config->http1_max_header_size != NULL) {
             if (!http_server_header_size_is_valid(server_config->http1_max_header_size)) {
                 flb_error("[http_server] invalid http_server.http1_max_header_size");

@@ -839,12 +839,12 @@ static struct flb_config_map config_map[] = {
     },
     {
      FLB_CONFIG_MAP_STR, "http_user", NULL,
-     0, FLB_TRUE, offsetof(struct flb_out_http, http_user),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_out_http, http_user),
      "Set HTTP auth user"
     },
     {
      FLB_CONFIG_MAP_STR, "http_passwd", "",
-     0, FLB_TRUE, offsetof(struct flb_out_http, http_passwd),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_out_http, http_passwd),
      "Set HTTP auth password"
     },
     {
@@ -864,7 +864,7 @@ static struct flb_config_map config_map[] = {
     },
     {
      FLB_CONFIG_MAP_STR, "oauth2.client_secret", NULL,
-     0, FLB_TRUE, offsetof(struct flb_out_http, oauth2_config.client_secret),
+     FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_out_http, oauth2_config.client_secret),
      "OAuth2 client_secret"
     },
     {
@@ -979,7 +979,7 @@ static struct flb_config_map config_map[] = {
     },
     {
      FLB_CONFIG_MAP_SLIST_1, "header", NULL,
-     FLB_CONFIG_MAP_MULT, FLB_TRUE, offsetof(struct flb_out_http, headers),
+     FLB_CONFIG_MAP_MULT | FLB_CONFIG_MAP_SENSITIVE, FLB_TRUE, offsetof(struct flb_out_http, headers),
      "Add a HTTP header key/value pair. Multiple headers can be set"
     },
     {
