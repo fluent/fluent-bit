@@ -45,6 +45,7 @@
 #define HTTP_SERVER_PROVIDER_ERROR            -1
 #define HTTP_SERVER_ALLOCATION_ERROR          -2
 #define HTTP_SERVER_BUFFER_LIMIT_EXCEEDED     -3
+#define HTTP_SERVER_BUFFER_BUDGET_EXCEEDED    -4
 
 #define HTTP_SERVER_UNINITIALIZED              0
 #define HTTP_SERVER_INITIALIZED                1
@@ -82,6 +83,7 @@ struct flb_http_server_options {
     int                                  idle_timeout; /* seconds */
     size_t                               buffer_max_size;
     size_t                               http1_max_header_size;
+    size_t                               http1_buffer_limit;
     size_t                               max_decoded_body_size;
     size_t                               buffer_chunk_size;
     size_t                               max_connections;
@@ -135,6 +137,9 @@ struct flb_http_server {
     void                               *user_data;
     size_t                              buffer_max_size;
     size_t                              http1_max_header_size;
+    size_t                              http1_buffer_limit;
+    uint64_t                            http1_buffered_bytes;
+    uint64_t                           *http1_buffer_counter;
     size_t                              max_decoded_body_size;
     size_t                              buffer_chunk_size;
     size_t                              max_connections;
@@ -165,6 +170,7 @@ struct flb_http_server_session {
     cfl_sds_t                       outgoing_data;
     unsigned char                  *read_buffer;
     size_t                          read_buffer_size;
+    size_t                          http1_reserved_bytes;
 
     int                             releasable;
     int                             drop_pending;
