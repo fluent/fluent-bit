@@ -94,6 +94,11 @@ struct winevtlog_channel {
     int count;
     struct winevtlog_session *session;
 
+    /* TRUE between the first Wait/Reset of a notify and ERROR_NO_MORE_ITEMS;
+     * further EvtNext calls in that cycle skip Wait (MS pull-subscription
+     * drain semantics; see winevtlog_next). */
+    BOOL   subscription_draining;
+
     /* reconnect */
     BOOL   cancelled_by_us;
     BOOL   reconnect_needed;
