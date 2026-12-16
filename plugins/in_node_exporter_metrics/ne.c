@@ -156,14 +156,6 @@ static int activate_collector(struct flb_ne *ctx, struct flb_config *config,
         if (interval < 0) {
             return -1;
         }
-        ret = flb_input_set_collector_time(ctx->ins,
-                                           coll->cb_update,
-                                           interval, 0, config);
-        if (ret < 0) {
-            flb_plg_error(ctx->ins, "flb_input_set_collector_time failed");
-            return -1;
-        }
-        coll->coll_fd = ret;
     }
 
     ret = coll->cb_init(ctx);
@@ -174,6 +166,18 @@ static int activate_collector(struct flb_ne *ctx, struct flb_config *config,
     coll->activated = FLB_TRUE;
 
     if (coll->cb_update) {
+        ret = flb_input_set_collector_time(ctx->ins,
+                                           coll->cb_update,
+                                           interval, 0, config);
+        if (ret < 0) {
+            flb_plg_error(ctx->ins, "flb_input_set_collector_time failed");
+            if (coll->cb_exit) {
+                coll->cb_exit(ctx);
+            }
+            coll->activated = FLB_FALSE;
+            return -1;
+        }
+        coll->coll_fd = ret;
         coll->cb_update(ctx->ins, config, ctx);
     }
 

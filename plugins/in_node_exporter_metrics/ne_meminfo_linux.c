@@ -55,11 +55,14 @@ static int meminfo_configure(struct flb_ne *ctx)
 
     ret = ne_utils_file_read_lines(ctx, ctx->path_procfs, "/meminfo", &list);
     if (ret == -1) {
+        flb_hash_table_destroy(ctx->meminfo_ht);
+        ctx->meminfo_ht = NULL;
         return -1;
     }
     metric_name = flb_sds_create_size(128);
     if (!metric_name) {
         flb_hash_table_destroy(ctx->meminfo_ht);
+        ctx->meminfo_ht = NULL;
         flb_slist_destroy(&list);
         return -1;
     }
@@ -67,6 +70,8 @@ static int meminfo_configure(struct flb_ne *ctx)
     metric_desc = flb_sds_create_size(256);
     if (!metric_desc) {
         flb_hash_table_destroy(ctx->meminfo_ht);
+        ctx->meminfo_ht = NULL;
+        flb_sds_destroy(metric_name);
         flb_slist_destroy(&list);
         return -1;
     }
@@ -183,6 +188,8 @@ static int meminfo_configure(struct flb_ne *ctx)
     flb_sds_destroy(metric_name);
     flb_sds_destroy(metric_desc);
     flb_slist_destroy(&list);
+    flb_hash_table_destroy(ctx->meminfo_ht);
+    ctx->meminfo_ht = NULL;
     return -1;
 }
 
@@ -310,8 +317,7 @@ static int meminfo_update(struct flb_ne *ctx)
 
 static int ne_meminfo_init(struct flb_ne *ctx)
 {
-    meminfo_configure(ctx);
-    return 0;
+    return meminfo_configure(ctx);
 }
 
 static int ne_meminfo_update(struct flb_input_instance *ins, struct flb_config *config, void *in_context)

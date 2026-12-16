@@ -320,6 +320,16 @@ static int setup(struct filter_modify_ctx *ctx,
                                   condition->a);
                     condition->a_regex =
                         flb_regex_create(condition->a);
+                    if (condition->a_regex == NULL) {
+                        flb_plg_error(ctx->ins, "Unable to create regex "
+                                      "\"%s\" for condition %s %s",
+                                      condition->a, condition->raw_k,
+                                      condition->raw_v);
+                        teardown(ctx);
+                        condition_free(condition);
+                        flb_utils_split_free(split);
+                        return -1;
+                    }
                 }
             }
 
@@ -339,6 +349,16 @@ static int setup(struct filter_modify_ctx *ctx,
                                   condition->raw_k, condition->raw_v, condition->b);
                     condition->b_regex =
                         flb_regex_create(condition->b);
+                    if (condition->b_regex == NULL) {
+                        flb_plg_error(ctx->ins, "Unable to create regex "
+                                      "\"%s\" for condition %s %s",
+                                      condition->b, condition->raw_k,
+                                      condition->raw_v);
+                        teardown(ctx);
+                        condition_free(condition);
+                        flb_utils_split_free(split);
+                        return -1;
+                    }
                 }
             }
 
