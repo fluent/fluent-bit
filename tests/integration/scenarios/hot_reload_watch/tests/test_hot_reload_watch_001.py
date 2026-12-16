@@ -31,6 +31,7 @@ from src.utils.fluent_bit_manager import (
     FluentBitManager,
     fluent_bit_binary_supports_config_property,
 )
+from src.utils.memory_check import memory_check_enabled
 from src.utils.network import find_available_port
 
 logger = logging.getLogger(__name__)
@@ -164,6 +165,31 @@ def test_hot_reload_sighup_yaml_config_change():
         service.flb.wait_for_hot_reload_count(1)
         assert_reload_result(service)
     finally:
+        service.stop()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="SIGHUP reload requires POSIX; Windows uses HTTP reload")
+def test_hot_reload_sighup_aborted_when_new_config_cannot_start():
+    service = Service("fluent-bit-manual-before.yaml", "fluent-bit-manual-start-failure.yaml")
+
+    try:
+        service.start()
+        service.wait_for_log_count(1)
+        assert service.read_message(0) == "before"
+
+        service.replace_config()
+        service.flb.send_sighup()
+
+        # Neither context is left at this point, so the process has to exit
+        timeout = 60 if memory_check_enabled() else 20
+        assert service.flb.process.wait(timeout=timeout) != 0
+
+        with open(service.flb.log_file, encoding="utf-8", errors="replace") as log:
+            output = log.read()
+        assert "Reloading is aborted" in output
+        assert "reloading is aborted and exit" in output
+    finally:
+        # Checks the memory checker log, which reports any use of a freed context
         service.stop()
 
 
