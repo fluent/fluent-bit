@@ -260,10 +260,22 @@ int flb_io_net_connect(struct flb_connection *connection,
     return 0;
 }
 
-static void net_io_propagate_critical_error(
-                struct flb_connection *connection)
+static void net_io_propagate_critical_error(struct flb_connection *connection, int error)
 {
-    switch (errno) {
+    switch (error) {
+#ifdef FLB_SYSTEM_WINDOWS
+    case WSAENOTSOCK:
+    case WSAETIMEDOUT:
+    case WSAECONNRESET:
+    case WSAECONNABORTED:
+    case WSAENETRESET:
+    case WSAEDESTADDRREQ:
+    case WSAENOTCONN:
+    case WSAESHUTDOWN:
+    case WSAEACCES:
+    case WSAENETDOWN:
+    case WSAENETUNREACH:
+#else
     case EBADF:
     case ETIMEDOUT:
     case ECONNRESET:
@@ -274,7 +286,8 @@ static void net_io_propagate_critical_error(
     case ENOTTY:
     case ENETDOWN:
     case ENETUNREACH:
-        connection->net_error = errno;
+#endif
+        connection->net_error = error;
     }
 }
 
@@ -311,7 +324,7 @@ static int net_io_write(struct flb_connection *connection,
     ret = fd_io_write(connection->fd, address, data, len, out_len);
 
     if (ret == -1) {
-        net_io_propagate_critical_error(connection);
+        net_io_propagate_critical_error(connection, FLB_SOCKET_ERRNO());
     }
 
     return ret;
@@ -446,8 +459,6 @@ static FLB_INLINE int net_io_write_async(struct flb_coro *co,
     net_io_backup_event(connection, &event_backup);
 
 retry:
-    error = 0;
-
     if (len - total > 524288) {
         to_send = 524288;
     }
@@ -456,6 +467,9 @@ retry:
     }
 
     bytes = send(connection->fd, (char *) data + total, to_send, 0);
+    if (bytes == -1) {
+        error = FLB_SOCKET_ERRNO();
+    }
 
 #ifdef FLB_HAVE_TRACE
     if (bytes > 0) {
@@ -469,7 +483,7 @@ retry:
 #endif
 
     if (bytes == -1) {
-        if (FLB_WOULDBLOCK()) {
+        if (FLB_ERR_WOULDBLOCK(error)) {
             event_restore_needed = FLB_TRUE;
 
             ret = mk_event_add(connection->evl,
@@ -528,10 +542,11 @@ retry:
 
             /* Check the connection status */
             if (mask & MK_EVENT_WRITE) {
-                error = flb_socket_error(connection->fd);
+                error = flb_socket_pending_error(connection->fd);
 
-                if (error != 0) {
+                if (error != 0 && !FLB_ERR_WOULDBLOCK(error)) {
                     /* Connection is broken, not much to do here */
+                    connection->net_error = error;
                     strerror_r(error, so_error_buf, sizeof(so_error_buf) - 1);
 
                     flb_error("[io fd=%i] error sending data to: %s (%s)",
@@ -562,8 +577,8 @@ retry:
         else {
             *out_len = total;
 
+            net_io_propagate_critical_error(connection, error);
             net_io_restore_event(connection, &event_backup);
-            net_io_propagate_critical_error(connection);
 
             return -1;
         }
@@ -646,6 +661,7 @@ static ssize_t net_io_read(struct flb_connection *connection,
 {
     struct sockaddr_storage *address;
     int                      ret;
+    int                      error;
 
     address = NULL;
 
@@ -659,8 +675,8 @@ static ssize_t net_io_read(struct flb_connection *connection,
     ret = fd_io_read(connection->fd, address, buf, len);
 
     if (ret == -1) {
-        ret = FLB_WOULDBLOCK();
-        if (ret) {
+        error = FLB_SOCKET_ERRNO();
+        if (FLB_ERR_WOULDBLOCK(error)) {
             /* timeout caused error */
             flb_warn("[net] sync io_read #%i timeout after %i seconds from: %s",
                      connection->fd,
@@ -668,7 +684,7 @@ static ssize_t net_io_read(struct flb_connection *connection,
                      flb_connection_get_remote_address(connection));
         }
         else {
-            net_io_propagate_critical_error(connection);
+            net_io_propagate_critical_error(connection, error);
         }
 
         return -1;
@@ -706,6 +722,7 @@ static FLB_INLINE ssize_t net_io_read_async(struct flb_coro *co,
 {
     struct mk_event event_backup;
     int event_restore_needed;
+    int error;
     int ret;
 
     event_restore_needed = FLB_FALSE;
@@ -716,7 +733,8 @@ static FLB_INLINE ssize_t net_io_read_async(struct flb_coro *co,
     ret = recv(connection->fd, buf, len, 0);
 
     if (ret == -1) {
-        if (FLB_WOULDBLOCK()) {
+        error = FLB_SOCKET_ERRNO();
+        if (FLB_ERR_WOULDBLOCK(error)) {
             event_restore_needed = FLB_TRUE;
 
             ret = mk_event_add(connection->evl,
@@ -755,7 +773,7 @@ static FLB_INLINE ssize_t net_io_read_async(struct flb_coro *co,
             goto retry_read;
         }
         else {
-            net_io_propagate_critical_error(connection);
+            net_io_propagate_critical_error(connection, error);
         }
 
         ret = -1;
