@@ -964,6 +964,56 @@ void test_flb_utils_split_quoted_errors()
     TEST_CHECK(split == NULL);
 }
 
+void test_flb_utils_read_machine_id()
+{
+    int i;
+    int ret;
+    FILE *fp;
+    char *id;
+    size_t size;
+    char *path = "flb_test_machine_id";
+    struct {
+        char *content;
+        char *id;
+    } checks[] = {
+        { "",               "" },
+        { "\n",             "" },
+        { " \n \n",         "" },
+        { "0123abcd",       "0123abcd" },
+        { "0123abcd\n",     "0123abcd" },
+        { "0123abcd \n\n",  "0123abcd" },
+        { NULL, NULL }
+    };
+
+    /* An access out of bounds is only reported with a sanitizer or Valgrind */
+    for (i = 0; checks[i].content != NULL; i++) {
+        TEST_CASE_("content #%i", i);
+
+        fp = fopen(path, "wb");
+        if (!TEST_CHECK(fp != NULL)) {
+            return;
+        }
+        fputs(checks[i].content, fp);
+        fclose(fp);
+
+        id = NULL;
+        size = 1234;
+        ret = flb_utils_read_machine_id(path, &id, &size);
+        if (TEST_CHECK(ret == 0 && id != NULL)) {
+            TEST_CHECK(size == strlen(checks[i].id));
+            TEST_CHECK(strcmp(id, checks[i].id) == 0);
+            TEST_MSG("got '%s', size %zu", id, size);
+        }
+        flb_free(id);
+    }
+
+    remove(path);
+
+    id = NULL;
+    TEST_CHECK(flb_utils_read_machine_id(path, &id, &size) == -1);
+    TEST_CHECK(id == NULL);
+}
+
 void test_flb_utils_get_machine_id()
 {
     int ret;
@@ -1129,6 +1179,7 @@ TEST_LIST = {
     { "test_flb_utils_split", test_flb_utils_split },
     { "test_flb_utils_split_quoted", test_flb_utils_split_quoted},
     { "test_flb_utils_split_quoted_errors", test_flb_utils_split_quoted_errors},
+    { "test_flb_utils_read_machine_id", test_flb_utils_read_machine_id },
     { "test_flb_utils_get_machine_id", test_flb_utils_get_machine_id },
     { "test_size_to_bytes", test_size_to_bytes },
     { "test_size_to_bianry_bytes", test_size_to_binary_bytes },
