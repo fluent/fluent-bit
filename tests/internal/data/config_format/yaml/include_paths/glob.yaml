@@ -1,0 +1,6 @@
+includes:
+  - sub/a.yaml
+  - 'p*.yaml'
+pipeline:
+  inputs:
+    - {name: dummy, tag: root}
