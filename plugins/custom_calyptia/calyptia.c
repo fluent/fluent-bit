@@ -20,6 +20,7 @@
 #include <fluent-bit/flb_custom_plugin.h>
 #include <fluent-bit/flb_kv.h>
 #include <fluent-bit/flb_env.h>
+#include <fluent-bit/flb_time.h>
 #include <fluent-bit/flb_utils.h>
 #include <fluent-bit/flb_router.h>
 
@@ -34,17 +35,17 @@
 #include <fluent-bit/flb_hash.h>
 
 #include <fluent-bit/calyptia/calyptia_constants.h>
+#include <fluent-bit/calyptia/calyptia_cache.h>
+
+#ifdef FLB_SYSTEM_LINUX
+#include <sys/syscall.h>
+#include <linux/fs.h>
+#endif
 
 #include "calyptia.h"
 
 #define UUID_BUFFER_SIZE 38 /* Maximum length of UUID string + null terminator */
-
-/* Function wrappers to enable mocking for unit test filesystem access */
-int (*flb_access)(const char *pathname, int mode) = access;
-int (*flb_open)(const char *pathname, int flags, ...) = open;
-ssize_t (*flb_write)(int fd, const void *buf, size_t count) = write;
-int (*flb_close)(int fd) = close;
-int (*flb_utils_read_file_wrapper)(char *path, char **out_buf, size_t *out_size) = flb_utils_read_file;
+#define FLEET_UUID_LEN 36
 
 /* Registration may run before all instance config maps have been created. */
 static int pipeline_property_is_sensitive(const struct flb_config_map *map, const char *key)
@@ -428,69 +429,338 @@ flb_sds_t agent_config_filename(struct calyptia *ctx, char *fname)
     return cfgname;
 }
 
-static char* generate_uuid() {
-    char* uuid = flb_malloc(UUID_BUFFER_SIZE);
-    if (!uuid) {
-        flb_errno();
-        return NULL;
-    }
+#ifndef FLB_SYSTEM_WINDOWS
+#define FLEET_MACHINE_ID_NAME "machine-id.conf"
+#define FLEET_MACHINE_ID_STAGE ".machine-id."
+#define FLEET_MACHINE_ID_LOCK_RETRIES 100
+#define FLEET_MACHINE_ID_LOCK_DELAY_MS 10
 
-    /* create new UUID for fleet */
-    if (flb_utils_uuid_v4_gen(uuid) != 0 || strlen(uuid) == 0) {
-        flb_free(uuid);
-        return NULL;
-    }
-    return uuid;
-}
-
-static int write_uuid_to_file(flb_sds_t fleet_machine_id, char* uuid) {
-    int fd;
-    size_t uuid_len;
-
-    if (fleet_machine_id == NULL || uuid == NULL) {
-        return FLB_FALSE;
-    }
-
-    /* write uuid to file */
-    fd = flb_open(fleet_machine_id, O_CREAT | O_WRONLY | O_TRUNC, 0666);
-    if (fd == -1) {
-        return FLB_FALSE;
-    }
-
-    uuid_len = strlen(uuid);
-
-    if (flb_write(fd, uuid, uuid_len) != uuid_len) {
-        flb_close(fd);
-        return FLB_FALSE;
-    }
-
-    flb_close(fd);
-    return FLB_TRUE;
-}
-
-static int create_agent_directory(struct calyptia *ctx)
+static int machine_id_lock_timeout(struct calyptia *ctx)
 {
-    if( ctx == NULL ) {
+    flb_plg_error(ctx->ins, "timed out waiting for machine_id publication, retry startup");
+    errno = EAGAIN;
+    return -1;
+}
+
+/* A stopped publisher must not block startup indefinitely. Only recover a
+ * staging link after the publisher has released its lock. */
+static int wait_for_machine_id_publisher(struct calyptia *ctx, int fd, int retries)
+{
+    int attempt;
+    int notified = FLB_FALSE;
+
+    for (attempt = 0; attempt <= retries; attempt++) {
+        if (calyptia_machine_id_try_lock(fd, FLB_FALSE) == 0) {
+            return 0;
+        }
+        if (errno == EINTR) {
+            if (attempt == retries) {
+                return -1;
+            }
+            continue;
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EACCES) {
+            return -1;
+        }
+        if (!notified && ctx->on_machine_id_wait) {
+            ctx->on_machine_id_wait(ctx->ins->data);
+            notified = FLB_TRUE;
+        }
+        if (attempt < retries) {
+            flb_time_msleep(FLEET_MACHINE_ID_LOCK_DELAY_MS);
+        }
+    }
+
+    return machine_id_lock_timeout(ctx);
+}
+
+static int unlink_machine_id_stage(int dir_fd, const char *temp_name)
+{
+    int ret;
+
+    do {
+        ret = unlinkat(dir_fd, temp_name, 0);
+    } while (ret != 0 && errno == EINTR);
+    return ret;
+}
+
+static int check_machine_id_file(struct calyptia *ctx, int fd, struct stat *st)
+{
+    if (fstat(fd, st) != 0) {
         return -1;
     }
-
-    /* If it exists just return */
-    if (access(ctx->fleet_config_dir, F_OK) == 0) {
-        return 0;
-    }
-
-    /* Create the directory if it does not exist */
-    if (flb_utils_mkdir(ctx->fleet_config_dir, 0700) != 0) {
-        flb_plg_error(ctx->ins, "failed to create directory: %s", ctx->fleet_config_dir);
+    if (!S_ISREG(st->st_mode)) {
+        errno = EINVAL;
         return -1;
     }
-
+    if (st->st_uid != geteuid()) {
+        errno = EACCES;
+        return -1;
+    }
+    if (st->st_mode & (S_IWGRP | S_IWOTH)) {
+        flb_plg_error(ctx->ins, "%s/" FLEET_MACHINE_ID_NAME " is writable by group or others. "
+                      "Restore a known-good copy owned by the service account with mode 0600 "
+                      "before restarting", ctx->fleet_config_dir);
+        errno = EACCES;
+        return -1;
+    }
+    if (st->st_size != FLEET_UUID_LEN || st->st_nlink < 1 || st->st_nlink > 2) {
+        errno = EINVAL;
+        return -1;
+    }
     return 0;
 }
+
+static int read_machine_id_file(int fd, char *uuid)
+{
+    ssize_t bytes;
+
+    bytes = pread(fd, uuid, FLEET_UUID_LEN, 0);
+    if (bytes < 0) {
+        return -1;
+    }
+    if (bytes != FLEET_UUID_LEN) {
+        errno = EIO;
+        return -1;
+    }
+    uuid[FLEET_UUID_LEN] = '\0';
+    return 0;
+}
+
+/* A publisher may have exited between linkat and unlinkat. Only its exact
+ * UUIDv4 staging name can be removed, and both names must still identify
+ * the regular file we locked. Another reader may already have recovered it. */
+static int recover_machine_id_stage(int dir_fd, int fd, const struct stat *st)
+{
+    char uuid[FLEET_UUID_LEN + 1];
+    char temp_name[sizeof(FLEET_MACHINE_ID_STAGE) + FLEET_UUID_LEN];
+    struct stat entry;
+    size_t i;
+
+    if ((st->st_mode & 07777) != 0600) {
+        errno = EACCES;
+        return -1;
+    }
+    if (read_machine_id_file(fd, uuid) != 0) {
+        return -1;
+    }
+    for (i = 0; i < FLEET_UUID_LEN; i++) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (uuid[i] != '-') {
+                goto invalid;
+            }
+        }
+        else if (uuid[i] == '\0' || strchr("0123456789abcdef", uuid[i]) == NULL) {
+            goto invalid;
+        }
+    }
+    if (uuid[14] != '4' || strchr("89ab", uuid[19]) == NULL) {
+        goto invalid;
+    }
+
+    snprintf(temp_name, sizeof(temp_name), FLEET_MACHINE_ID_STAGE "%s", uuid);
+    if (fstatat(dir_fd, FLEET_MACHINE_ID_NAME, &entry, AT_SYMLINK_NOFOLLOW) != 0) {
+        return -1;
+    }
+    if (entry.st_dev != st->st_dev || entry.st_ino != st->st_ino) {
+        goto invalid;
+    }
+    if (fstatat(dir_fd, temp_name, &entry, AT_SYMLINK_NOFOLLOW) != 0) {
+        return errno == ENOENT ? 0 : -1;
+    }
+    if (entry.st_dev != st->st_dev || entry.st_ino != st->st_ino || entry.st_nlink != 2) {
+        goto invalid;
+    }
+    if (unlink_machine_id_stage(dir_fd, temp_name) != 0 && errno != ENOENT) {
+        return -1;
+    }
+    return 0;
+
+invalid:
+    errno = EINVAL;
+    return -1;
+}
+
+/* An exclusive rename keeps the link count at one for concurrent readers. */
+static int publish_fleet_machine_id(int dir_fd, const char *temp_name, const char *name)
+{
+    int fd;
+    int error = 0;
+
+#if defined(FLB_SYSTEM_LINUX) && defined(SYS_renameat2) && defined(RENAME_NOREPLACE)
+    if (syscall(SYS_renameat2, dir_fd, temp_name, dir_fd, name, RENAME_NOREPLACE) == 0) {
+        return 0;
+    }
+#elif defined(FLB_SYSTEM_MACOS) && defined(RENAME_EXCL)
+    if (renameatx_np(dir_fd, temp_name, dir_fd, name, RENAME_EXCL) == 0) {
+        return 0;
+    }
+#endif
+
+    /* On systems without exclusive rename, hold the inode lock across both
+     * operations so readers can wait for the temporary link to disappear. */
+    fd = openat(dir_fd, temp_name, O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0 || calyptia_machine_id_try_lock(fd, FLB_TRUE) != 0 ||
+        (linkat(dir_fd, temp_name, dir_fd, name, 0) != 0 && errno != EEXIST)) {
+        error = errno;
+    }
+    if (unlink_machine_id_stage(dir_fd, temp_name) != 0 && error == 0) {
+        error = errno;
+    }
+    if (fd >= 0 && close(fd) != 0 && error == 0) {
+        error = errno;
+    }
+    if (error != 0) {
+        errno = error;
+        return -1;
+    }
+    return 0;
+}
+
+/* Publish only a complete, closed UUID file. A concurrent creator may win. */
+static int create_fleet_machine_id(int dir_fd, const char *name)
+{
+    char uuid[UUID_BUFFER_SIZE];
+    char temp_name[sizeof(FLEET_MACHINE_ID_STAGE) + UUID_BUFFER_SIZE];
+    struct stat st;
+    int fd;
+    int error = 0;
+    ssize_t written;
+
+    if (flb_utils_uuid_v4_gen(uuid) != 0 || strlen(uuid) != FLEET_UUID_LEN) {
+        errno = EIO;
+        return -1;
+    }
+    snprintf(temp_name, sizeof(temp_name), FLEET_MACHINE_ID_STAGE "%s", uuid);
+
+    fd = openat(dir_fd, temp_name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        return -1;
+    }
+
+    /* A restrictive umask can remove owner access even after open succeeds. */
+    if (fchmod(fd, 0600) != 0 || fstat(fd, &st) != 0) {
+        error = errno;
+    }
+    else if ((st.st_mode & 07777) != 0600) {
+        error = EACCES;
+    }
+    else {
+        written = write(fd, uuid, FLEET_UUID_LEN);
+        if (written != FLEET_UUID_LEN) {
+            error = written < 0 ? errno : EIO;
+        }
+    }
+    if (close(fd) != 0 && error == 0) {
+        error = errno;
+    }
+    if (error != 0) {
+        unlink_machine_id_stage(dir_fd, temp_name);
+        errno = error;
+        return -1;
+    }
+    return publish_fleet_machine_id(dir_fd, temp_name, name);
+}
+
+static int fleet_machine_id(struct calyptia *ctx, char **buf, size_t *len)
+{
+#ifndef CALYPTIA_HAVE_FLOCK
+    static pthread_mutex_t local_lock = PTHREAD_MUTEX_INITIALIZER;
+    int lock_status;
+#endif
+    const char *name = FLEET_MACHINE_ID_NAME;
+    struct stat st;
+    char *uuid;
+    int flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+    int dir_fd;
+    int fd;
+    int saved_errno;
+    int retries = FLEET_MACHINE_ID_LOCK_RETRIES;
+    int ret = -1;
+
+    dir_fd = calyptia_cache_open_directory(ctx->fleet_config_dir, FLB_TRUE);
+    if (dir_fd < 0) {
+        saved_errno = errno;
+        flb_plg_error(ctx->ins, "cannot use private fleet cache: %s", ctx->fleet_config_dir);
+        errno = saved_errno;
+        return -1;
+    }
+
+    uuid = flb_malloc(UUID_BUFFER_SIZE);
+    if (uuid == NULL) {
+        close(dir_fd);
+        errno = ENOMEM;
+        return -1;
+    }
+#ifndef CALYPTIA_HAVE_FLOCK
+    /* POSIX record locks are process-owned. Even closing another descriptor
+     * for this inode releases them, so serialize local opens through close. */
+    lock_status = pthread_mutex_trylock(&local_lock);
+    while (lock_status == EBUSY && retries > 0) {
+        /* Share the wait budget with the cross-process lock below. */
+        retries--;
+        flb_time_msleep(FLEET_MACHINE_ID_LOCK_DELAY_MS);
+        lock_status = pthread_mutex_trylock(&local_lock);
+    }
+    if (lock_status != 0) {
+        close(dir_fd);
+        flb_free(uuid);
+        if (lock_status == EBUSY) {
+            return machine_id_lock_timeout(ctx);
+        }
+        errno = lock_status;
+        return -1;
+    }
+#endif
+    fd = openat(dir_fd, name, flags);
+    if (fd < 0 && errno == ENOENT && create_fleet_machine_id(dir_fd, name) == 0) {
+        fd = openat(dir_fd, name, flags);
+    }
+    if (fd < 0 || check_machine_id_file(ctx, fd, &st) != 0) {
+        goto done;
+    }
+    if (st.st_nlink == 2) {
+        if (wait_for_machine_id_publisher(ctx, fd, retries) != 0 ||
+            check_machine_id_file(ctx, fd, &st) != 0) {
+            goto done;
+        }
+        if (st.st_nlink == 2 &&
+            (recover_machine_id_stage(dir_fd, fd, &st) != 0 ||
+             check_machine_id_file(ctx, fd, &st) != 0)) {
+            goto done;
+        }
+    }
+    if (st.st_nlink != 1) {
+        errno = EINVAL;
+        goto done;
+    }
+    ret = read_machine_id_file(fd, uuid);
+
+done:
+    saved_errno = errno;
+    close(dir_fd);
+    if (fd >= 0 && close(fd) != 0 && ret == 0) {
+        saved_errno = errno;
+        ret = -1;
+    }
+#ifndef CALYPTIA_HAVE_FLOCK
+    pthread_mutex_unlock(&local_lock);
+#endif
+    if (ret != 0) {
+        flb_free(uuid);
+        errno = saved_errno;
+        return -1;
+    }
+    *buf = uuid;
+    *len = FLEET_UUID_LEN;
+    return 0;
+}
+#endif
 
 flb_sds_t get_machine_id(struct calyptia *ctx)
 {
     int ret = -1;
+    int saved_errno;
     char *buf = NULL;
     size_t blen = 0;
     unsigned char sha256_buf[64] = {0};
@@ -499,68 +769,13 @@ flb_sds_t get_machine_id(struct calyptia *ctx)
     /* retrieve raw machine id */
     ret = flb_utils_get_machine_id(&buf, &blen);
 #else
-    /* /etc/machine-id is not guaranteed to be unique so we generate one */
-    flb_sds_t fleet_machine_id = NULL;
-
-    /** ensure we have the directory created */
-    if (create_agent_directory(ctx) != 0) {
-        return NULL;
-    }
-
-    /** now get the agent filename */
-    fleet_machine_id = machine_id_fleet_config_filename(ctx);
-    if (fleet_machine_id == NULL) {
-        flb_plg_error(ctx->ins, "unable to allocate machine id file");
-        return NULL;
-    }
-
-    /* check if the file exists first, if it does not we generate a UUID */
-    if (flb_access(fleet_machine_id, F_OK) != 0) {
-
-        /* create new UUID for fleet */
-        buf = generate_uuid();
-        if( buf == NULL ) {
-            flb_plg_error(ctx->ins, "failed to create uuid for fleet machine id");
-            flb_sds_destroy(fleet_machine_id);
-            return NULL;
-        }
-        flb_plg_info(ctx->ins, "generated UUID for machine ID: %s", buf);
-
-        /* write uuid to file */
-        if (write_uuid_to_file(fleet_machine_id, buf ) != FLB_TRUE) {
-            flb_plg_error(ctx->ins, "failed to write fleet machine id file: %s", fleet_machine_id);
-            flb_free(buf);
-            flb_sds_destroy(fleet_machine_id);
-            return NULL;
-        }
-
-        flb_free(buf);
-        buf = NULL;
-
-        flb_plg_info(ctx->ins, "written machine ID to file: %s", fleet_machine_id);
-    }
-
-    /* now check file exists (it always should) and read from it */
-    if (flb_access(fleet_machine_id, F_OK) == 0) {
-        ret = flb_utils_read_file_wrapper(fleet_machine_id, &buf, &blen);
-        if (ret != 0) {
-            flb_plg_error(ctx->ins, "failed to read fleet machine id file: %s", fleet_machine_id);
-            flb_sds_destroy(fleet_machine_id);
-            return NULL;
-        }
-        flb_plg_info(ctx->ins, "read UUID (%s) from file: %s", buf, fleet_machine_id);
-    }
-    else { /* fall back to machine-id */
-        flb_plg_warn(ctx->ins, "unable to get uuid from file (%s) so falling back to machine id", fleet_machine_id);
-        ret = flb_utils_get_machine_id(&buf, &blen);
-    }
-
-    /* Clean up no longer required filename */
-    flb_sds_destroy(fleet_machine_id);
+    ret = fleet_machine_id(ctx, &buf, &blen);
 #endif
 
     if (ret == -1) {
+        saved_errno = errno;
         flb_plg_error(ctx->ins, "could not obtain machine id");
+        errno = saved_errno;
         return NULL;
     }
 
@@ -584,6 +799,7 @@ static int cb_calyptia_init(struct flb_custom_instance *ins,
                          void *data)
 {
     int ret;
+    int saved_errno;
     struct calyptia *ctx;
     (void) data;
 
@@ -608,8 +824,11 @@ static int cb_calyptia_init(struct flb_custom_instance *ins,
     if (!ctx->machine_id) {
         ctx->machine_id = get_machine_id(ctx);
         if (ctx->machine_id == NULL) {
-            flb_plg_error(ctx->ins, "unable to retrieve machine_id");
+            saved_errno = errno;
+            flb_plg_error(ins, "unable to retrieve machine_id");
+            flb_custom_set_context(ins, NULL);
             flb_free(ctx);
+            errno = saved_errno;
             return -1;
         }
         ctx->machine_id_auto_configured = FLB_TRUE;
@@ -741,7 +960,9 @@ static struct flb_config_map config_map[] = {
     {
      FLB_CONFIG_MAP_STR, "fleet.config_dir", FLEET_DEFAULT_CONFIG_DIR,
      0, FLB_TRUE, offsetof(struct calyptia, fleet_config_dir),
-     "Base path for the configuration directory."
+     "Fleet cache directory. On POSIX, if machine-id.conf is writable by group or others, "
+     "stop the agent and restore a trusted backup owned by the service account with mode "
+     "0600 before restarting."
     },
     {
       FLB_CONFIG_MAP_STR, "fleet.interval_sec", "-1",
