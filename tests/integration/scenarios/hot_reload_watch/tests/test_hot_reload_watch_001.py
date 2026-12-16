@@ -185,7 +185,7 @@ def test_hot_reload_sighup_aborted_when_new_config_cannot_start():
         return_code = service.flb.process.wait(timeout=timeout)
         # Under leaks this is the status of the leaks command, which stop() checks
         if not leaks_enabled():
-            assert return_code != 0
+            assert return_code > 0  # negative means killed by a signal
 
         with open(service.flb.log_file, encoding="utf-8", errors="replace") as log:
             output = log.read()
