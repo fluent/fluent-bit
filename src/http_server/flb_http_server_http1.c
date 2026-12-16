@@ -137,8 +137,18 @@ static int http1_evict_request(struct flb_http1_server_session *session)
     session_buffer_length = cfl_sds_len(session_buffer);
 
     if (!mk_http_parser_is_content_chunked(&session->inner_parser) &&
-        session->inner_request.data.data != NULL &&
-        session->inner_request.data.data >= session_buffer) {
+        session->inner_parser.header_content_length <= 0 &&
+        session->inner_parser.i >= 0) {
+        /*
+         * A request without a body, such as a GET, ends at the blank line
+         * after its headers, and the parser stops on that final LF. Keep
+         * whatever follows it, which is the next pipelined request.
+         */
+        request_length = (size_t) session->inner_parser.i + 1;
+    }
+    else if (!mk_http_parser_is_content_chunked(&session->inner_parser) &&
+             session->inner_request.data.data != NULL &&
+             session->inner_request.data.data >= session_buffer) {
         /*
          * The request ends where its Content-Length body ends. The bytes
          * after it belong to the next request and stay in the buffer.
