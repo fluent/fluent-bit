@@ -108,6 +108,50 @@ struct flb_upstream_node *flb_upstream_ha_node_get(struct flb_upstream_ha *ctx)
     return node;
 }
 
+/*
+ * Read a 'tls.spiffe.*' key of a node into 'out', which stays NULL if the
+ * node does not have the key. Returns -1 if the key is there but has no
+ * usable value, or if a list ('is_list') is given more than once: going on
+ * without it would create the node with less restrictions than configured.
+ */
+static int node_spiffe_property_get(struct flb_cf *cf, struct flb_cf_section *s,
+                                    char *key, int is_list, int id, char **out)
+{
+    int count;
+    struct cfl_list *head;
+    struct cfl_kvpair *entry;
+
+    *out = NULL;
+
+    count = 0;
+    cfl_list_foreach(head, &s->properties->list) {
+        entry = cfl_list_entry(head, struct cfl_kvpair, _head);
+        if (strcasecmp(entry->key, key) == 0) {
+            count++;
+        }
+    }
+
+    if (count == 0) {
+        return 0;
+    }
+
+    if (is_list == FLB_TRUE && count > 1) {
+        flb_error("[upstream_ha] '%s' is set more than once on node #%i, "
+                  "write it as one comma separated list", key, id + 1);
+        return -1;
+    }
+
+    /* NULL here is not "not set": the value is not a string, or no memory */
+    *out = flb_cf_section_property_get_string(cf, s, key);
+    if (*out == NULL) {
+        flb_error("[upstream_ha] could not read the value of '%s' on node #%i",
+                  key, id + 1);
+        return -1;
+    }
+
+    return 0;
+}
+
 static struct flb_upstream_node *create_node(int id,
                                              struct flb_cf *cf,
                                              struct flb_cf_section *s,
@@ -131,17 +175,24 @@ static struct flb_upstream_node *create_node(int id,
     char *tls_crt_file = NULL;
     char *tls_key_file = NULL;
     char *tls_key_passwd = NULL;
+    char *tls_spiffe_fd_path = NULL;
+    char *tls_spiffe_allowed_ids = NULL;
+    char *tls_spiffe_allowed_id_prefixes = NULL;
     flb_sds_t translated_value;
     struct cfl_list *head;
     struct cfl_kvpair *entry;
     struct flb_hash_table *ht = NULL;
     flb_sds_t *properties[] = {&name, &host, &port, &tls_vhost, &tls_ca_path, &tls_ca_file,
-                               &tls_crt_file, &tls_key_file, &tls_key_passwd, NULL};
+                               &tls_crt_file, &tls_key_file, &tls_key_passwd,
+                               &tls_spiffe_fd_path, &tls_spiffe_allowed_ids,
+                               &tls_spiffe_allowed_id_prefixes, NULL};
     const char *known_keys[] = {"name", "host", "port",
                                 "tls", "tls.vhost", "tls.verify", "tls.debug",
                                 "tls.ca_path", "tls.ca_file", "tls.crt_file",
                                 "tls.key_file", "tls.key_passwd",
-                                "tls.verify_hostname", NULL};
+                                "tls.verify_hostname", "tls.spiffe.fd_path",
+                                "tls.spiffe.allowed_ids",
+                                "tls.spiffe.allowed_id_prefixes", NULL};
 
     struct flb_upstream_node *node = NULL;
 
@@ -214,6 +265,25 @@ static struct flb_upstream_node *create_node(int id,
 
     /* tls.key_file */
     tls_key_passwd = flb_cf_section_property_get_string(cf, s, "tls.key_passwd");
+
+    /* tls.spiffe.fd_path */
+    if (node_spiffe_property_get(cf, s, "tls.spiffe.fd_path", FLB_FALSE, id,
+                                 &tls_spiffe_fd_path) != 0) {
+        goto error;
+    }
+
+    /* tls.spiffe.allowed_ids */
+    if (node_spiffe_property_get(cf, s, "tls.spiffe.allowed_ids", FLB_TRUE, id,
+                                 &tls_spiffe_allowed_ids) != 0) {
+        goto error;
+    }
+
+    /* tls.spiffe.allowed_id_prefixes */
+    if (node_spiffe_property_get(cf, s, "tls.spiffe.allowed_id_prefixes",
+                                 FLB_TRUE, id,
+                                 &tls_spiffe_allowed_id_prefixes) != 0) {
+        goto error;
+    }
 
     for (i = 0; properties[i] != NULL; i++) {
         if (*properties[i] != NULL) {
@@ -290,11 +360,13 @@ static struct flb_upstream_node *create_node(int id,
         }
     }
 
-    node = flb_upstream_node_create(name, host, port, tls, tls_verify,
-                                    tls_verify_hostname,
-                                    tls_debug, tls_vhost, tls_ca_path, tls_ca_file,
-                                    tls_crt_file, tls_key_file,
-                                    tls_key_passwd, ht, config);
+    node = flb_upstream_node_create_ext(name, host, port, tls, tls_verify,
+                                        tls_verify_hostname,
+                                        tls_debug, tls_vhost, tls_ca_path, tls_ca_file,
+                                        tls_crt_file, tls_key_file,
+                                        tls_key_passwd, tls_spiffe_fd_path,
+                                        tls_spiffe_allowed_ids,
+                                        tls_spiffe_allowed_id_prefixes, ht, config);
 
     /* The constructor consumes name, host, port and ht even on failure. */
     goto cleanup_tls;
@@ -314,6 +386,9 @@ cleanup_tls:
     flb_sds_destroy(tls_crt_file);
     flb_sds_destroy(tls_key_file);
     flb_sds_destroy(tls_key_passwd);
+    flb_sds_destroy(tls_spiffe_fd_path);
+    flb_sds_destroy(tls_spiffe_allowed_ids);
+    flb_sds_destroy(tls_spiffe_allowed_id_prefixes);
 
     return node;
 }

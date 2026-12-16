@@ -1,0 +1,8 @@
+[Unit]
+Description=Fluent Bit SPIFFE test receiver
+
+[Service]
+ExecStart=/usr/libexec/flb-spiffe-test/fluent-bit -c /etc/flb-spiffe-test/receiver.yaml
+# The credential may not be delivered yet on the first start
+Restart=on-failure
+RestartSec=2
