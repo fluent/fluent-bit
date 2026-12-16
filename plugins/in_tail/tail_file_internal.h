@@ -99,6 +99,10 @@ struct flb_tail_file {
     size_t buf_len;
     size_t buf_size;
     char *buf_data;
+    int retry_content;          /* retry buffered data before reading more, including at EOF */
+#ifdef FLB_HAVE_UNICODE_ENCODER
+    int input_encoding;         /* resolved separately for each file */
+#endif
 
     struct flb_decompression_context *decompression_context;
 
