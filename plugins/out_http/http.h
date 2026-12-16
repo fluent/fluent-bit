@@ -41,6 +41,7 @@ struct flb_out_http {
     /* HTTP Auth */
     char *http_user;
     char *http_passwd;
+    int has_output_authorization;
 
     /* AWS Auth */
 #ifdef FLB_HAVE_SIGNV4

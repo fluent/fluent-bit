@@ -34,6 +34,33 @@
 #include "http.h"
 #include "http_conf.h"
 
+static int output_sets_authorization(struct flb_out_http *ctx)
+{
+    struct mk_list *head;
+    struct flb_config_map_val *mv;
+    struct flb_slist_entry *key;
+
+    if ((ctx->http_user && ctx->http_passwd) || ctx->oauth2_ctx) {
+        return FLB_TRUE;
+    }
+#if defined(FLB_HAVE_SIGNV4) && defined(FLB_HAVE_AWS)
+    if (ctx->has_aws_auth) {
+        return FLB_TRUE;
+    }
+#endif
+    if (ctx->header_tag && strcasecmp(ctx->header_tag, "Authorization") == 0) {
+        return FLB_TRUE;
+    }
+    flb_config_map_foreach(head, mv, ctx->headers) {
+        key = mk_list_entry_first(mv->val.list, struct flb_slist_entry, _head);
+        if (strcasecmp(key->str, "Authorization") == 0) {
+            return FLB_TRUE;
+        }
+    }
+
+    return FLB_FALSE;
+}
+
 struct flb_out_http *flb_http_conf_create(struct flb_output_instance *ins,
                                           struct flb_config *config)
 {
@@ -390,6 +417,8 @@ struct flb_out_http *flb_http_conf_create(struct flb_output_instance *ins,
             return NULL;
         }
     }
+
+    ctx->has_output_authorization = output_sets_authorization(ctx);
 
     /* Set instance flags into upstream */
     flb_output_upstream_set(ctx->u, ins);
