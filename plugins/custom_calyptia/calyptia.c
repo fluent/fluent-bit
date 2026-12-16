@@ -213,6 +213,9 @@ int set_fleet_input_properties(struct calyptia *ctx, struct flb_input_instance *
     flb_input_set_property(fleet, "host", ctx->cloud_host);
     flb_input_set_property(fleet, "port", ctx->cloud_port);
     flb_input_set_property(fleet, "config_dir", ctx->fleet_config_dir);
+    if (ctx->fleet_external_config_dir) {
+        flb_input_set_property(fleet, "external_config_dir", ctx->fleet_external_config_dir);
+    }
     flb_input_set_property(fleet, "follow_symlinks", ctx->fleet_follow_symlinks ? "true" : "false");
     flb_input_set_property(fleet, "fleet_config_legacy_format", ctx->fleet_config_legacy_format == 1 ? "on" : "off");
 
@@ -803,6 +806,12 @@ static int cb_calyptia_init(struct flb_custom_instance *ins,
     struct calyptia *ctx;
     (void) data;
 
+    if (calyptia_cache_resolve_property(&ins->properties, "fleet.config_dir") != 0 ||
+        calyptia_cache_resolve_property(&ins->properties, "fleet.external_config_dir") != 0) {
+        flb_plg_error(ins, "unable to resolve Fleet configuration directories");
+        return -1;
+    }
+
     ctx = flb_calloc(1, sizeof(struct calyptia));
     if (!ctx) {
         flb_errno();
@@ -903,8 +912,13 @@ static struct flb_config_map config_map[] = {
     {
      FLB_CONFIG_MAP_BOOL, "fleet.follow_symlinks", "true",
      0, FLB_TRUE, offsetof(struct calyptia, fleet_follow_symlinks),
-     "Follow symbolic links in Fleet file operations. Set false to reject symbolic links "
-     "and Windows reparse points in file paths."
+     "Follow file symlinks for Fleet configurations and attachments. Set false to "
+     "reject them. Cache directories, metadata and cleanup never follow links."
+    },
+    {
+     FLB_CONFIG_MAP_STR, "fleet.external_config_dir", NULL,
+     0, FLB_TRUE, offsetof(struct calyptia, fleet_external_config_dir),
+     "Trusted directory for read-only external Fleet configuration references."
     },
     {
      FLB_CONFIG_MAP_STR, "api_key", NULL,

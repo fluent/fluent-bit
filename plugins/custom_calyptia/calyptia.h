@@ -74,6 +74,7 @@ struct calyptia {
     int fleet_follow_symlinks;
     flb_sds_t fleet_id;                   /* fleet-id  */
     flb_sds_t fleet_name;
+    flb_sds_t fleet_external_config_dir;
     flb_sds_t fleet_config_dir;           /* fleet configuration directory */
     flb_sds_t fleet_max_http_buffer_size;
     flb_sds_t fleet_interval_sec;
