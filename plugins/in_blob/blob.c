@@ -604,9 +604,21 @@ static int cb_scan_path(struct flb_input_instance *ins,
                         struct flb_config *config, void *in_context)
 {
     ssize_t          result;
-    struct blob_ctx *ctx;;
+    struct blob_ctx *ctx;
 
     ctx = (struct blob_ctx *) in_context;
+
+#ifdef FLB_HAVE_SQLDB
+    if (ctx->db) {
+        blob_file_retry_history(ctx);
+        blob_db_retry_pending(ctx);
+        /* A previous process may have accepted files whose history is
+         * still in the fallback database. Recover it before discovery. */
+        if (ctx->pending_spool) {
+            return 0;
+        }
+    }
+#endif
 
     flb_plg_debug(ctx->ins, "scanning path %s", ctx->path);
 
@@ -621,12 +633,52 @@ static int cb_scan_path(struct flb_input_instance *ins,
     return 0;
 }
 
+#ifndef FLB_SYSTEM_WINDOWS
+/* Probe literal files directly. Missing paths and transient open failures
+ * remain eligible for the recurring scan. */
+static int check_identity_support(struct blob_ctx *ctx)
+{
+    struct flb_blob_identity identity;
+    struct stat st;
+    int ret;
+    int saved_errno;
+
+    /* A basename glob can match a bind-mounted file on another filesystem.
+     * Check each match on its own descriptor during registration. */
+    if (strpbrk(ctx->path, "*?[")) {
+        return 0;
+    }
+    ret = flb_blob_file_open(ctx->path, ctx->follow_symlinks, &st, &identity);
+    if (ret >= 0) {
+        close(ret);
+        return 0;
+    }
+    saved_errno = errno;
+#ifdef __linux__
+    if (saved_errno == EPERM) {
+        flb_plg_error(ctx->ins, "cannot capture stable file IDs for '%s': operation denied. "
+                      "Check that the runtime profile allows name_to_handle_at", ctx->path);
+        return -1;
+    }
+#endif
+    if (saved_errno == ENOTSUP) {
+        flb_plg_error(ctx->ins, "cannot monitor '%s': filesystem does not provide stable file IDs",
+                      ctx->path);
+        return -1;
+    }
+    return 0;
+}
+#endif
+
 /* Initialize plugin */
 static int in_blob_init(struct flb_input_instance *ins,
                         struct flb_config *config, void *data)
 {
     int ret;
     struct blob_ctx *ctx;
+#if defined(FLB_HAVE_SQLDB) && !defined(FLB_SYSTEM_WINDOWS)
+    const char *filename;
+#endif
 
     /* Allocate space for the configuration context */
     ctx = flb_calloc(1, sizeof(struct blob_ctx));
@@ -644,9 +696,6 @@ static int in_blob_init(struct flb_input_instance *ins,
         return -1;
     }
 
-    /* associate the context with the instance */
-    flb_input_set_context(ins, ctx);
-
     /* 'path' must be set */
     if (!ctx->path) {
         flb_plg_error(ins, "'path' configuration property is not set");
@@ -654,12 +703,10 @@ static int in_blob_init(struct flb_input_instance *ins,
         return -1;
     }
 
-#ifdef FLB_HAVE_SQLDB
-    if (ctx->database_file) {
-        ctx->db = blob_db_open(ctx, ctx->database_file);
-        if (!ctx->db) {
-            return -1;
-        }
+#ifndef FLB_SYSTEM_WINDOWS
+    if (check_identity_support(ctx) != 0) {
+        flb_free(ctx);
+        return -1;
     }
 #endif
 
@@ -680,12 +727,6 @@ static int in_blob_init(struct flb_input_instance *ins,
                 flb_plg_error(ins,
                               "'upload_success_suffix' configuration " \
                               "property is not set");
-#ifdef FLB_HAVE_SQLDB
-                if (ctx->db != NULL) {
-                    blob_db_close(ctx);
-                    ctx->db = NULL;
-                }
-#endif
                 flb_free(ctx);
 
                 return -1;
@@ -711,12 +752,6 @@ static int in_blob_init(struct flb_input_instance *ins,
                 flb_plg_error(ins,
                               "'upload_failure_suffix' configuration " \
                               "property is not set");
-#ifdef FLB_HAVE_SQLDB
-                if (ctx->db != NULL) {
-                    blob_db_close(ctx);
-                    ctx->db = NULL;
-                }
-#endif
                 flb_free(ctx);
 
                 return -1;
@@ -724,6 +759,35 @@ static int in_blob_init(struct flb_input_instance *ins,
             ctx->upload_failure_action = POST_UPLOAD_ACTION_ADD_SUFFIX;
         }
     }
+
+#ifdef FLB_HAVE_SQLDB
+    if (ctx->database_file) {
+        ctx->db = blob_db_open(ctx, ctx->database_file);
+        if (!ctx->db) {
+            flb_free(ctx);
+            return -1;
+        }
+    }
+#ifndef FLB_SYSTEM_WINDOWS
+    /* A POSIX cleanup can span multiple filesystem operations. The journal
+     * must survive a stop between staging and publication or deletion. */
+    if (ctx->upload_success_action == POST_UPLOAD_ACTION_DELETE ||
+        ctx->upload_success_action == POST_UPLOAD_ACTION_ADD_SUFFIX ||
+        ctx->upload_failure_action == POST_UPLOAD_ACTION_DELETE ||
+        ctx->upload_failure_action == POST_UPLOAD_ACTION_ADD_SUFFIX) {
+        filename = ctx->db ? sqlite3_db_filename(ctx->db->handler, "main") : NULL;
+
+        if (!filename || !*filename) {
+            flb_plg_error(ins, "delete and add_suffix require a persistent database_file on POSIX");
+            blob_db_close(ctx);
+            flb_free(ctx);
+            return -1;
+        }
+    }
+#endif
+#endif
+
+    flb_input_set_context(ins, ctx);
 
     /* create a collector to scan the path of files */
     ret = flb_input_set_collector_time(ins,
@@ -755,7 +819,13 @@ static int in_blob_exit(void *in_context, struct flb_config *config)
         return 0;
     }
 
+#ifdef FLB_HAVE_SQLDB
+    blob_file_retry_history(ctx);
+    if (ctx->retry_history) {
+        flb_plg_error(ctx->ins, "could not persist outstanding blob scan history during shutdown");
+    }
     blob_db_close(ctx);
+#endif
     blob_file_list_remove_all(ctx);
     flb_log_event_encoder_destroy(ctx->log_encoder);
     flb_free(ctx);
@@ -769,10 +839,12 @@ static int in_blob_notification(struct flb_input_instance *in_context,
                                 void *untyped_notification)
 {
     struct flb_blob_delivery_notification *notification;
-    cfl_sds_t                              new_filename;
-    cfl_sds_t                              sds_result;
-    struct blob_ctx                       *context;
-    int                                    result;
+    struct flb_blob_identity identity;
+    struct blob_ctx *context;
+    const char *suffix;
+    char *message;
+    int action;
+    int result;
 
     context = (struct blob_ctx *) in_context;
 
@@ -787,231 +859,76 @@ static int in_blob_notification(struct flb_input_instance *in_context,
         return -1;
     }
 
-    if (notification->success == FLB_TRUE) {
-        switch (context->upload_success_action) {
-        case POST_UPLOAD_ACTION_DELETE:
-            if (context->follow_symlinks) {
-                result = unlink(notification->path);
-            }
-            else {
-                result = flb_file_unlink_safe(notification->path);
-            }
-
-            if (result == -1) {
-                flb_errno();
-
-                flb_plg_error(context->ins,
-                              "successfully uploaded file \"%s\" could not be deleted",
-                              notification->path);
-            }
-
-            break;
-
-        case POST_UPLOAD_ACTION_EMIT_LOG:
-            flb_log_event_encoder_begin_record(context->log_encoder);
-
-            flb_log_event_encoder_set_current_timestamp(context->log_encoder);
-
-            result = flb_log_event_encoder_append_metadata_values(
-                        context->log_encoder,
-                        FLB_LOG_EVENT_CSTRING_VALUE("path"),
-                        FLB_LOG_EVENT_CSTRING_VALUE(notification->path));
-
-            if (result != FLB_EVENT_ENCODER_SUCCESS) {
-                flb_log_event_encoder_rollback_record(context->log_encoder);
-
-                break;
-            }
-
-            result = flb_log_event_encoder_append_body_values(
-                        context->log_encoder,
-                        FLB_LOG_EVENT_CSTRING_VALUE("message"),
-                        FLB_LOG_EVENT_CSTRING_VALUE(context->upload_success_message));
-
-            if (result != FLB_EVENT_ENCODER_SUCCESS) {
-                flb_log_event_encoder_rollback_record(context->log_encoder);
-
-                break;
-            }
-
-            result = flb_log_event_encoder_commit_record(context->log_encoder);
-
-            if (result != FLB_EVENT_ENCODER_SUCCESS) {
-                flb_log_event_encoder_rollback_record(context->log_encoder);
-
-                break;
-            }
-
-            flb_input_log_append(context->ins, NULL, 0,
-                                 context->log_encoder->output_buffer,
-                                 context->log_encoder->output_length);
-
-            flb_log_event_encoder_reset_record(context->log_encoder);
-
-            break;
-
-        case POST_UPLOAD_ACTION_ADD_SUFFIX:
-            new_filename = cfl_sds_create(notification->path);
-
-            if (new_filename == NULL) {
-                flb_plg_error(context->ins,
-                              "successfully uploaded file \"%s\" could not be renamed " \
-                              "(new filename buffer allocation error)",
-                              notification->path);
-
-                break;
-            }
-
-            sds_result = cfl_sds_cat(new_filename,
-                                     context->upload_success_suffix,
-                                     strlen(context->upload_success_suffix));
-
-            if (sds_result == NULL) {
-                flb_plg_error(context->ins,
-                              "successfully uploaded file \"%s\" could not be renamed " \
-                              "(filename suffix concatentation error)",
-                              notification->path);
-
-                cfl_sds_destroy(new_filename);
-
-                break;
-            }
-
-            new_filename = sds_result;
-
-            if (context->follow_symlinks) {
-                result = rename(notification->path, new_filename);
-            }
-            else {
-                result = flb_file_rename_safe(notification->path, new_filename);
-            }
-
-            if (result == -1) {
-                flb_errno();
-
-                flb_plg_error(context->ins,
-                              "successfully uploaded file \"%s\" could not be renamed " \
-                              "(rename operation error)",
-                              notification->path);
-            }
-
-            cfl_sds_destroy(new_filename);
-
-            break;
-        }
+    if (notification->path == NULL) {
+        return -1;
     }
-    else if (notification->success == FLB_FALSE) {
-        switch (context->upload_failure_action) {
-        case POST_UPLOAD_ACTION_DELETE:
-            if (context->follow_symlinks) {
-                result = unlink(notification->path);
+
+    action = notification->success ? context->upload_success_action : context->upload_failure_action;
+    if (action == POST_UPLOAD_ACTION_DELETE || action == POST_UPLOAD_ACTION_ADD_SUFFIX) {
+        identity = notification->identity;
+        identity.follow_symlinks = identity.follow_symlinks && context->follow_symlinks;
+        suffix = NULL;
+        if (action == POST_UPLOAD_ACTION_ADD_SUFFIX) {
+            suffix = notification->success ? context->upload_success_suffix :
+                                             context->upload_failure_suffix;
+            if (!suffix || !*suffix) {
+                return -1;
             }
-            else {
-                result = flb_file_unlink_safe(notification->path);
-            }
-
-            if (result == -1) {
-                flb_errno();
-
-                flb_plg_error(context->ins,
-                              "failed to upload file \"%s\" could not be deleted",
-                              notification->path);
-            }
-
-            break;
-
-        case POST_UPLOAD_ACTION_EMIT_LOG:
-            flb_log_event_encoder_begin_record(context->log_encoder);
-
-            flb_log_event_encoder_set_current_timestamp(context->log_encoder);
-
-            result = flb_log_event_encoder_append_metadata_values(
-                        context->log_encoder,
-                        FLB_LOG_EVENT_CSTRING_VALUE("path"),
-                        FLB_LOG_EVENT_CSTRING_VALUE(notification->path));
-
-            if (result != FLB_EVENT_ENCODER_SUCCESS) {
-                flb_log_event_encoder_rollback_record(context->log_encoder);
-
-                break;
-            }
-
-            result = flb_log_event_encoder_append_body_values(
-                        context->log_encoder,
-                        FLB_LOG_EVENT_CSTRING_VALUE("message"),
-                        FLB_LOG_EVENT_CSTRING_VALUE(context->upload_failure_message));
-
-            if (result != FLB_EVENT_ENCODER_SUCCESS) {
-                flb_log_event_encoder_rollback_record(context->log_encoder);
-
-                break;
-            }
-
-            result = flb_log_event_encoder_commit_record(context->log_encoder);
-
-            if (result != FLB_EVENT_ENCODER_SUCCESS) {
-                flb_log_event_encoder_rollback_record(context->log_encoder);
-
-                break;
-            }
-
-            flb_input_log_append(context->ins, NULL, 0,
-                                 context->log_encoder->output_buffer,
-                                 context->log_encoder->output_length);
-
-            flb_log_event_encoder_reset_record(context->log_encoder);
-
-            break;
-
-        case POST_UPLOAD_ACTION_ADD_SUFFIX:
-            new_filename = cfl_sds_create(notification->path);
-
-            if (new_filename == NULL) {
-                flb_plg_error(context->ins,
-                              "failed to upload file \"%s\" could not be renamed " \
-                              "(new filename buffer allocation error)",
-                              notification->path);
-
-                break;
-            }
-
-            sds_result = cfl_sds_cat(new_filename,
-                                     context->upload_failure_suffix,
-                                     strlen(context->upload_failure_suffix));
-
-            if (sds_result == NULL) {
-                flb_plg_error(context->ins,
-                              "failed to upload file \"%s\" could not be renamed " \
-                              "(filename suffix concatentation error)",
-                              notification->path);
-
-                cfl_sds_destroy(new_filename);
-
-                break;
-            }
-
-            new_filename = sds_result;
-
-            if (context->follow_symlinks) {
-                result = rename(notification->path, new_filename);
-            }
-            else {
-                result = flb_file_rename_safe(notification->path, new_filename);
-            }
-
-            if (result == -1) {
-                flb_errno();
-
-                flb_plg_error(context->ins,
-                              "failed to upload file \"%s\" could not be renamed " \
-                              "(rename operation error)",
-                              notification->path);
-            }
-
-            cfl_sds_destroy(new_filename);
-
-            break;
         }
+#ifdef FLB_SYSTEM_WINDOWS
+        result = flb_blob_file_cleanup(notification->path, suffix, &identity);
+#else
+        result = blob_db_cleanup(context, notification->path, suffix, &identity);
+#endif
+        if (result != 0) {
+            flb_plg_error(context->ins, "cannot safely %s registered blob '%s'",
+                          suffix ? "rename" : "delete", notification->path);
+        }
+        return result;
+    }
+
+    if (action == POST_UPLOAD_ACTION_EMIT_LOG) {
+        message = notification->success ? context->upload_success_message :
+                                          context->upload_failure_message;
+        flb_log_event_encoder_begin_record(context->log_encoder);
+
+        flb_log_event_encoder_set_current_timestamp(context->log_encoder);
+
+        result = flb_log_event_encoder_append_metadata_values(
+                    context->log_encoder,
+                    FLB_LOG_EVENT_CSTRING_VALUE("path"),
+                    FLB_LOG_EVENT_CSTRING_VALUE(notification->path));
+
+        if (result != FLB_EVENT_ENCODER_SUCCESS) {
+            flb_log_event_encoder_rollback_record(context->log_encoder);
+
+            return -1;
+        }
+
+        result = flb_log_event_encoder_append_body_values(
+                    context->log_encoder,
+                    FLB_LOG_EVENT_CSTRING_VALUE("message"),
+                    FLB_LOG_EVENT_CSTRING_VALUE(message));
+
+        if (result != FLB_EVENT_ENCODER_SUCCESS) {
+            flb_log_event_encoder_rollback_record(context->log_encoder);
+
+            return -1;
+        }
+
+        result = flb_log_event_encoder_commit_record(context->log_encoder);
+
+        if (result != FLB_EVENT_ENCODER_SUCCESS) {
+            flb_log_event_encoder_rollback_record(context->log_encoder);
+
+            return -1;
+        }
+
+        flb_input_log_append(context->ins, NULL, 0,
+                             context->log_encoder->output_buffer,
+                             context->log_encoder->output_length);
+
+        flb_log_event_encoder_reset(context->log_encoder);
     }
 
     return 0;
@@ -1022,7 +939,8 @@ static struct flb_config_map config_map[] = {
      FLB_CONFIG_MAP_BOOL, "follow_symlinks", "true",
      0, FLB_TRUE, offsetof(struct blob_ctx, follow_symlinks),
      "Follow symbolic links when accessing files. Set false to reject symbolic links "
-     "and Windows reparse points in file paths."
+     "and Windows reparse points in file paths. Delete and suffix actions require "
+     "a regular file at the final path component."
     },
     {
      FLB_CONFIG_MAP_STR, "path", NULL,
@@ -1040,7 +958,8 @@ static struct flb_config_map config_map[] = {
     {
      FLB_CONFIG_MAP_STR, "database_file", NULL,
      0, FLB_TRUE, offsetof(struct blob_ctx, database_file),
-     "SQLite database file path to track processed files"
+     "SQLite database file path to track processed files. A persistent file is required "
+     "for delete and add_suffix on POSIX."
     },
 #endif
 
@@ -1063,7 +982,7 @@ static struct flb_config_map config_map[] = {
     },
 
     {
-     FLB_CONFIG_MAP_STR, "upload_success_message", NULL,
+     FLB_CONFIG_MAP_STR, "upload_success_message", "Blob upload succeeded",
      0, FLB_TRUE, offsetof(struct blob_ctx, upload_success_message),
      "Message to emit as log when upload_success_action is \"emit_log\""
     },
@@ -1081,7 +1000,7 @@ static struct flb_config_map config_map[] = {
     },
 
     {
-     FLB_CONFIG_MAP_STR, "upload_failure_message", NULL,
+     FLB_CONFIG_MAP_STR, "upload_failure_message", "Blob upload failed",
      0, FLB_TRUE, offsetof(struct blob_ctx, upload_failure_message),
      "Message to emit as log when upload_failure_action is \"emit_log\""
     },
