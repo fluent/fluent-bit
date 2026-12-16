@@ -1071,6 +1071,45 @@ void test_parse_accepts_max_expires_in(void)
     destroy_parse_ctx(&ctx);
 }
 
+void test_parse_rejects_non_string_tokens(void)
+{
+    int index;
+    int ret;
+    struct flb_oauth2 ctx;
+    const char *payloads[] = {
+        "{\"access_token\":null,\"token_type\":\"Bearer\",\"expires_in\":3600}",
+        "{\"access_token\":\"\",\"token_type\":\"Bearer\",\"expires_in\":3600}",
+        "{\"access_token\":12345,\"token_type\":\"Bearer\",\"expires_in\":3600}",
+        "{\"access_token\":true,\"token_type\":\"Bearer\",\"expires_in\":3600}",
+        "{\"access_token\":{\"v\":\"t\"},\"token_type\":\"Bearer\","
+        "\"expires_in\":3600}",
+        "{\"access_token\":[\"t\"],\"token_type\":\"Bearer\",\"expires_in\":3600}",
+        "{\"access_token\":\"t\",\"token_type\":null,\"expires_in\":3600}",
+        "{\"access_token\":\"t\",\"token_type\":\"\",\"expires_in\":3600}",
+        /* a later invalid duplicate must not keep the earlier token */
+        "{\"access_token\":\"t\",\"token_type\":\"Bearer\",\"expires_in\":3600,"
+        "\"access_token\":null}"
+    };
+
+    for (index = 0; index < (int) (sizeof(payloads) / sizeof(payloads[0])); index++) {
+        memset(&ctx, 0, sizeof(ctx));
+        populate_parse_ctx(&ctx, "old-token", "OldBearer", 1200);
+        ctx.refresh_skew = FLB_OAUTH2_DEFAULT_SKEW_SECS;
+
+        ret = flb_oauth2_parse_json_response(payloads[index],
+                                             strlen(payloads[index]),
+                                             &ctx);
+
+        TEST_CHECK(ret == -1);
+        TEST_MSG("payload %d", index);
+        TEST_CHECK(strcmp(ctx.access_token, "old-token") == 0);
+        TEST_CHECK(strcmp(ctx.token_type, "OldBearer") == 0);
+        TEST_CHECK(ctx.expires_in == 1200);
+
+        destroy_parse_ctx(&ctx);
+    }
+}
+
 void test_caching_and_refresh(void)
 {
     int ret;
@@ -1371,6 +1410,7 @@ TEST_LIST = {
      test_parse_rejects_missing_required_fields},
     {"parse_rejects_invalid_expires_in", test_parse_rejects_invalid_expires_in},
     {"parse_accepts_max_expires_in", test_parse_accepts_max_expires_in},
+    {"parse_rejects_non_string_tokens", test_parse_rejects_non_string_tokens},
     {"caching_and_refresh", test_caching_and_refresh},
     {"user_agent_header_optional", test_user_agent_header_optional},
     {"legacy_create_manual_payload_flow", test_legacy_create_manual_payload_flow},
