@@ -24,6 +24,7 @@
 #include <fluent-bit/flb_plugin.h>
 #include <fluent-bit/flb_output_plugin.h>
 #include <fluent-bit/flb_time.h>
+#include <fluent-bit/flb_time_utils.h>
 #include <signal.h>
 #include <string.h>
 #include <time.h>
@@ -352,10 +353,107 @@ void flb_test_stop_waits_for_cleanup(void)
     flb_destroy(ctx);
 }
 
+static int stuck_flush_started;
+
+/* Keep a task running for longer than the grace period. */
+static void stuck_flush(struct flb_event_chunk *event_chunk,
+                        struct flb_output_flush *out_flush,
+                        struct flb_input_instance *i_ins,
+                        void *out_context,
+                        struct flb_config *config)
+{
+    (void) event_chunk;
+    (void) i_ins;
+    (void) out_context;
+
+    __atomic_store_n(&stuck_flush_started, 1, __ATOMIC_SEQ_CST);
+    flb_time_sleep(30000);
+
+    FLB_OUTPUT_RETURN(FLB_OK);
+}
+
+static int64_t monotonic_ms(void)
+{
+    struct timespec now;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t) now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+/*
+ * Regression: the first tick of an epoll timer is rounded down to a whole
+ * second. A stop requested late in a second must still get its full grace.
+ */
+void flb_test_grace_period_is_not_shortened(void)
+{
+    int i;
+    int ret;
+    int in_ffd;
+    int out_ffd;
+    int64_t start;
+    int64_t elapsed;
+    char *record = "[0, {\"key\": \"value\"}]";
+    flb_ctx_t *ctx;
+    struct sigaction sa;
+    struct flb_output_plugin plugin;
+    struct flb_output_instance *output;
+
+    stuck_flush_started = 0;
+    ctx = flb_create();
+    TEST_ASSERT(ctx != NULL);
+    TEST_ASSERT(flb_service_set(ctx, "Flush", "0.2", "Grace", "1",
+                                "Log_Level", "error", NULL) == 0);
+
+    in_ffd = flb_input(ctx, "lib", NULL);
+    TEST_ASSERT(in_ffd >= 0);
+    TEST_ASSERT(flb_input_set(ctx, in_ffd, "tag", "test", NULL) == 0);
+    out_ffd = flb_output(ctx, "null", NULL);
+    TEST_ASSERT(out_ffd >= 0);
+    /* Worker threads wait for their own flushes, so use the engine thread. */
+    TEST_ASSERT(flb_output_set(ctx, out_ffd, "match", "*", "workers", "0", NULL) == 0);
+
+    output = mk_list_entry_first(&ctx->config->outputs, struct flb_output_instance, _head);
+    plugin = *output->p;
+    plugin.cb_flush = stuck_flush;
+    output->p = &plugin;
+
+    TEST_ASSERT(flb_start(ctx) == 0);
+    TEST_ASSERT(flb_lib_push(ctx, in_ffd, record, strlen(record)) > 0);
+
+    for (i = 0; i < 500; i++) {
+        if (__atomic_load_n(&stuck_flush_started, __ATOMIC_SEQ_CST) != 0) {
+            break;
+        }
+        flb_time_msleep(10);
+    }
+    TEST_ASSERT(__atomic_load_n(&stuck_flush_started, __ATOMIC_SEQ_CST) != 0);
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = timeout_abort;
+    sigaction(SIGALRM, &sa, NULL);
+    alarm(SHUTDOWN_WATCHDOG_SEC);
+
+    /* Stop 800ms into a second, where rounding removes most of the grace. */
+    flb_time_msleep((1800 - monotonic_ms() % 1000) % 1000);
+    start = monotonic_ms();
+    ret = flb_stop(ctx);
+    elapsed = monotonic_ms() - start;
+
+    alarm(0);
+    TEST_CHECK_(ret == 0, "flb_stop returned %d", ret);
+    TEST_CHECK_(elapsed >= 1000, "stopped after %lldms with a grace of 1s",
+                (long long) elapsed);
+    TEST_CHECK_(elapsed < 1800, "took %lldms to stop with a grace of 1s",
+                (long long) elapsed);
+
+    flb_destroy(ctx);
+}
+
 /* Test list */
 TEST_LIST = {
     {"duplicate_stop_no_spin", flb_test_duplicate_stop_no_spin},
     {"stop_waits_for_output_workers", flb_test_stop_waits_for_output_workers},
     {"stop_waits_for_cleanup", flb_test_stop_waits_for_cleanup},
+    {"grace_period_is_not_shortened", flb_test_grace_period_is_not_shortened},
     {NULL, NULL}
 };
