@@ -214,7 +214,7 @@ static void test_ctx_destroy(struct test_ctx *ctx)
     flb_free(ctx);
 }
 
-void flb_test_splunk_health()
+void flb_test_splunk_health_endpoint(int port, char *endpoint)
 {
     struct flb_lib_out_cb cb_data;
     struct test_ctx *ctx;
@@ -223,7 +223,6 @@ void flb_test_splunk_health()
     size_t b_sent;
     char *expected = "{\"text\":\"Success\",\"code\":200}";
     char *buf = NULL;
-    int port = 8808;
     char sport[16];
 
     snprintf(sport, 16, "%d", port);
@@ -252,7 +251,7 @@ void flb_test_splunk_health()
     ctx->httpc = splunk_client_ctx_create(port);
     TEST_CHECK(ctx->httpc != NULL);
 
-    c = flb_http_client(ctx->httpc->u_conn, FLB_HTTP_GET, "/services/collector/health", NULL, 0,
+    c = flb_http_client(ctx->httpc->u_conn, FLB_HTTP_GET, endpoint, NULL, 0,
                         "127.0.0.1", port, NULL, 0);
     if (!TEST_CHECK(c != NULL)) {
         TEST_MSG("splunk_client failed");
@@ -280,6 +279,11 @@ void flb_test_splunk_health()
     flb_http_client_destroy(c);
     flb_upstream_conn_release(ctx->httpc->u_conn);
     test_ctx_destroy(ctx);
+}
+
+void flb_test_splunk_health()
+{
+    flb_test_splunk_health_endpoint(8808, "/services/collector/health");
 }
 
 void flb_test_splunk(int port, char *endpoint)
@@ -923,6 +927,11 @@ void flb_test_splunk_collector_raw_1_0()
 void flb_test_splunk_collector_event_1_0()
 {
     flb_test_splunk(8819, "/services/collector/event/1.0");
+}
+
+void flb_test_splunk_health_1_0()
+{
+    flb_test_splunk_health_endpoint(8825, "/services/collector/health/1.0");
 }
 
 void flb_test_splunk_xff_extract()
@@ -1635,6 +1644,7 @@ void flb_test_splunk_decoded_body_limit_explicit()
 
 TEST_LIST = {
     {"health", flb_test_splunk_health},
+    {"health_1.0", flb_test_splunk_health_1_0},
     {"collector", flb_test_splunk_collector},
     {"collector_event", flb_test_splunk_collector_event},
     {"collector_event_1.0", flb_test_splunk_collector_event_1_0},
