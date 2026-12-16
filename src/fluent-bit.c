@@ -2004,7 +2004,11 @@ static int flb_main_run(int argc, char **argv)
      }
 #endif
 
-     if (flb_bin_restarting == FLB_RELOAD_ABORTED) {
+     /*
+      * An aborted reload leaves no context. Do not check flb_bin_restarting
+      * here: on Windows the console handler thread can reset it.
+      */
+     if (ctx == NULL) {
          fprintf(stderr, "reloading is aborted and exit\n");
      }
      else {
