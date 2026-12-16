@@ -20,13 +20,16 @@
 
 #include <stddef.h>
 
-#define HTTP_SERVER_INITIAL_BUFFER_SIZE        (10 * 1024)
+#define HTTP_SERVER_INITIAL_BUFFER_SIZE        10240
 #define HTTP_SERVER_MAXIMUM_BUFFER_SIZE        (10 * (1000 * 1024))
 #define HTTP_SERVER_DEFAULT_MAX_DECODED_BODY_SIZE (100 * 1000 * 1000)
 /* Inputs derive their decoded body limit from the request buffer limit. */
 #define HTTP_SERVER_DECODED_BODY_SIZE_FACTOR   4
 #define HTTP_SERVER_DEFAULT_HTTP1_MAX_HEADER_SIZE (32 * 1024)
 #define HTTP_SERVER_DEFAULT_HTTP1_MAX_HEADER_SIZE_STR "32KiB"
+#define HTTP_SERVER_DEFAULT_MAX_CONNECTIONS    64
+#define HTTP_SERVER_DEFAULT_BUFFER_BUDGET      268435456
+#define HTTP_SERVER_DEFAULT_REQUEST_TIMEOUT    60
 #define HTTP_SERVER_DEFAULT_IDLE_TIMEOUT       10  /* seconds */
 
 #define FLB_HTTP_SERVER_INGRESS_QUEUE_EVENT_LIMIT 8192
@@ -40,6 +43,8 @@ struct flb_http_server_config {
     char  *http1_max_header_size;
     size_t buffer_chunk_size;
     size_t max_connections;
+    size_t buffer_budget;
+    int    request_timeout;
     int    workers;
     size_t ingress_queue_event_limit;
     size_t ingress_queue_byte_limit;

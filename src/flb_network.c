@@ -2027,6 +2027,7 @@ int flb_net_bind_udp(flb_sockfd_t fd, const struct sockaddr *addr,
 
 flb_sockfd_t flb_net_accept(flb_sockfd_t server_fd)
 {
+    int error;
     flb_sockfd_t remote_fd;
     struct sockaddr_storage sock_addr = { 0 };
     socklen_t socket_size = sizeof(sock_addr);
@@ -2052,7 +2053,15 @@ flb_sockfd_t flb_net_accept(flb_sockfd_t server_fd)
 
     if (remote_fd == FLB_INVALID_SOCKET &&
         !FLB_WOULDBLOCK()) {
+#ifdef _WIN32
+        error = WSAGetLastError();
         perror("accept4");
+        WSASetLastError(error);
+#else
+        error = errno;
+        perror("accept4");
+        errno = error;
+#endif
     }
 
     return remote_fd;

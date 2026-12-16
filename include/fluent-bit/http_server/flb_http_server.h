@@ -40,11 +40,13 @@
 #define FLB_HTTP_SERVER_FLAG_KEEPALIVE         (((uint64_t) 1) << 0)
 #define FLB_HTTP_SERVER_FLAG_AUTO_DEFLATE      (((uint64_t) 1) << 1)
 #define FLB_HTTP_SERVER_FLAG_AUTO_INFLATE      (((uint64_t) 1) << 2)
+#define FLB_HTTP_SERVER_FLAG_ADAPTIVE_READ     (((uint64_t) 1) << 3)
 
 #define HTTP_SERVER_SUCCESS                    0
 #define HTTP_SERVER_PROVIDER_ERROR            -1
 #define HTTP_SERVER_ALLOCATION_ERROR          -2
 #define HTTP_SERVER_BUFFER_LIMIT_EXCEEDED     -3
+#define HTTP_SERVER_BUFFER_BUDGET_EXCEEDED    -4
 
 #define HTTP_SERVER_UNINITIALIZED              0
 #define HTTP_SERVER_INITIALIZED                1
@@ -85,6 +87,9 @@ struct flb_http_server_options {
     size_t                               max_decoded_body_size;
     size_t                               buffer_chunk_size;
     size_t                               max_connections;
+    size_t                               buffer_budget;
+    int                                  request_timeout;
+    uint64_t                            *buffer_counter;
     uint64_t                            *connection_counter;
 
     /* Total number of worker listeners to spawn. */
@@ -113,6 +118,7 @@ struct flb_http_server_handoff;
 struct flb_http_server {
     /* Internal */
     struct mk_event        listener_event;
+    struct mk_event        maintenance_event;
     char                  *address;
     unsigned short int     port;
     struct flb_tls        *tls_provider;
@@ -138,7 +144,13 @@ struct flb_http_server {
     size_t                              max_decoded_body_size;
     size_t                              buffer_chunk_size;
     size_t                              max_connections;
+    size_t                              buffer_budget;
+    int                                 request_timeout;
+    uint64_t                           *buffer_counter;
     uint64_t                            active_connections;
+    uint64_t                            buffered_bytes;
+    unsigned char                      *large_read_buffer;
+    int                                 large_read_in_use;
     uint64_t                           *connection_counter;
     int                                 workers;
     int                                 worker_id;
@@ -166,6 +178,7 @@ struct flb_http_server_session {
     unsigned char                  *read_buffer;
     size_t                          read_buffer_size;
 
+    time_t                          request_started;
     int                             releasable;
     int                             drop_pending;
     int                             destroying;

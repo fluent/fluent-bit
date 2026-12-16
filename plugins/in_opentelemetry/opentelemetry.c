@@ -132,6 +132,10 @@ static int in_opentelemetry_init(struct flb_input_instance *ins,
             flb_kv_get_key_value("buffer_max_size", &ins->http_server_properties) == NULL) {
             http_server_options.buffer_max_size = FLB_OTEL_REQUEST_MAX_SIZE;
         }
+        if (flb_kv_get_key_value("http_server.buffer_chunk_size", &ins->http_server_properties) == NULL &&
+            flb_kv_get_key_value("buffer_chunk_size", &ins->http_server_properties) == NULL) {
+            http_server_options.flags |= FLB_HTTP_SERVER_FLAG_ADAPTIVE_READ;
+        }
         ctx->request_max_size = http_server_options.buffer_max_size;
         if (flb_kv_get_key_value("http_server.max_decoded_body_size",
                                  &ins->http_server_properties) == NULL) {

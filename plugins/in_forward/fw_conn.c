@@ -37,6 +37,7 @@ static int fw_conn_event_internal(struct flb_connection *connection)
     size_t read_bytes;
     size_t available;
     size_t size;
+    size_t target;
     char *tmp;
     struct fw_conn *conn;
     struct mk_event *event;
@@ -83,7 +84,14 @@ static int fw_conn_event_internal(struct flb_connection *connection)
                 fw_conn_del(conn);
                 return -1;
             }
-            else if (conn->buf_size + ctx->buffer_chunk_size > ctx->buffer_max_size) {
+            else if (conn->buf_size == 0) {
+                /* Start small until the peer supplies a full buffer. */
+                size = ctx->buffer_chunk_size < 4096 ? ctx->buffer_chunk_size : 4096;
+                if (size > ctx->buffer_max_size) {
+                    size = ctx->buffer_max_size;
+                }
+            }
+            else if (ctx->buffer_chunk_size > ctx->buffer_max_size - conn->buf_size) {
                 /* no space to add buffer_chunk_size */
                 /* set maximum size */
                 size = ctx->buffer_max_size;
@@ -119,6 +127,25 @@ static int fw_conn_event_internal(struct flb_connection *connection)
             if (ret == -1) {
                 fw_conn_del(conn);
                 return -1;
+            }
+            /*
+             * Complete records may have drained the buffer even though the read
+             * filled it. Grow active streams toward the configured chunk size.
+             */
+            target = ctx->buffer_chunk_size;
+            if (target > ctx->buffer_max_size) {
+                target = ctx->buffer_max_size;
+            }
+            if (read_bytes == available && conn->buf_size < target) {
+                size = conn->buf_size;
+                if (size > target - conn->buf_size) {
+                    size = target - conn->buf_size;
+                }
+                tmp = flb_realloc(conn->buf, conn->buf_size + size);
+                if (tmp != NULL) {
+                    conn->buf = tmp;
+                    conn->buf_size += size;
+                }
             }
             return bytes;
         }
@@ -237,17 +264,6 @@ struct fw_conn *fw_conn_add(struct flb_connection *connection, struct flb_in_fw_
     conn->rest    = 0;
     conn->status  = FW_NEW;
 
-    /* Allocate read buffer */
-    conn->buf = flb_malloc(ctx->buffer_chunk_size);
-    if (!conn->buf) {
-        flb_errno();
-        if (conn->helo != NULL) {
-            flb_free(conn->helo);
-        }
-        flb_free(conn);
-        return NULL;
-    }
-    conn->buf_size = ctx->buffer_chunk_size;
     conn->in       = ctx->ins;
 
     conn->compression_type = FLB_COMPRESSION_ALGORITHM_NONE;
