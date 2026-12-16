@@ -2289,12 +2289,11 @@ int flb_utils_read_file_offset_safe(char *path, off_t offset_start, off_t offset
     return read_file_offset(path, offset_start, offset_end, out_buf, out_size, FLB_TRUE);
 }
 
-static int machine_id_read_and_sanitize(char *path,
-                                        char **out_buf, size_t *out_size)
+/* Read a machine id without trailing blanks, the size is zero if there is none */
+int flb_utils_read_machine_id(char *path, char **out_id, size_t *out_size)
 {
     int ret;
     size_t s;
-    char *p;
     char *buf;
     size_t bytes;
 
@@ -2303,17 +2302,15 @@ static int machine_id_read_and_sanitize(char *path,
         return -1;
     }
 
-    p = buf + bytes - 1;
-    while (*p == ' ' || *p == '\n') {
-        p--;
+    /* set new size: the file can be empty, as it is in most container images */
+    s = bytes;
+    while (s > 0 && (buf[s - 1] == ' ' || buf[s - 1] == '\n')) {
+        s--;
     }
-
-    /* set new size */
-    s = p - buf + 1;
 
     buf[s] = '\0';
     *out_size = s;
-    *out_buf = buf;
+    *out_id = buf;
 
     return 0;
 }
@@ -2332,10 +2329,11 @@ int flb_utils_get_machine_id(char **out_id, size_t *out_size)
 
     /* dbus */
     if (access(dbus_var, F_OK) == 0) { /* check if the file exists first */
-        ret = machine_id_read_and_sanitize(dbus_var, &id, &bytes);
+        ret = flb_utils_read_machine_id(dbus_var, &id, &bytes);
         if (ret == 0) {
             if (bytes == 0) {
                 /* guid is somewhat corrupted */
+                flb_free(id);
                 fallback = FLB_TRUE;
                 goto fallback;
             }
@@ -2347,10 +2345,11 @@ int flb_utils_get_machine_id(char **out_id, size_t *out_size)
 
     /* etc */
     if (access(dbus_etc, F_OK) == 0) { /* check if the file exists first */
-        ret = machine_id_read_and_sanitize(dbus_etc, &id, &bytes);
+        ret = flb_utils_read_machine_id(dbus_etc, &id, &bytes);
         if (ret == 0) {
             if (bytes == 0) {
                 /* guid is somewhat corrupted */
+                flb_free(id);
                 fallback = FLB_TRUE;
                 goto fallback;
             }
@@ -2365,8 +2364,14 @@ int flb_utils_get_machine_id(char **out_id, size_t *out_size)
     char *hostid = "/etc/hostid";
 
     /* hostid */
-    ret = machine_id_read_and_sanitize(hostid, &id, &bytes);
+    ret = flb_utils_read_machine_id(hostid, &id, &bytes);
     if (ret == 0) {
+        if (bytes == 0) {
+            /* guid is somewhat corrupted */
+            flb_free(id);
+            fallback = FLB_TRUE;
+            goto fallback;
+        }
         *out_id = id;
         *out_size = bytes;
         return 0;
