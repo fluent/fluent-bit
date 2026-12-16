@@ -186,10 +186,24 @@ static void test_ctx_destroy(struct test_ctx *ctx)
 {
     TEST_CHECK(ctx != NULL);
 
-    sleep(1);
     flb_stop(ctx->flb);
     flb_destroy(ctx->flb);
     flb_free(ctx);
+}
+
+/* Both formatter callbacks publish the result after checking the record. */
+static void wait_for_output_and_destroy(struct test_ctx *ctx)
+{
+    int i;
+
+    for (i = 0; i < 500 && get_output_num() == 0; i++) {
+        flb_time_msleep(10);
+    }
+    if (!TEST_CHECK(get_output_num() > 0)) {
+        TEST_MSG("no syslog formatter output within 5 seconds");
+    }
+
+    test_ctx_destroy(ctx);
 }
 
 static void run_exact_formatter_test(const char *input,
@@ -204,7 +218,6 @@ static void run_exact_formatter_test(const char *input,
                                      size_t expected_size)
 {
     int ret;
-    int num;
     struct test_ctx *ctx;
     struct exact_result result;
 
@@ -269,14 +282,7 @@ static void run_exact_formatter_test(const char *input,
                        (char *) input, strlen(input));
     TEST_CHECK(ret >= 0);
 
-    flb_time_msleep(500);
-
-    num = get_output_num();
-    if (!TEST_CHECK(num > 0)) {
-        TEST_MSG("no outputs");
-    }
-
-    test_ctx_destroy(ctx);
+    wait_for_output_and_destroy(ctx);
 }
 
 static void run_invalid_configuration_test(const char *mode,
@@ -312,7 +318,6 @@ void flb_test_syslog_rfc5424()
 {
     struct test_ctx *ctx;
     int ret;
-    int num;
 
     char *buf = "[1, {\"msg\":\"hello world\"}]";
     size_t size = strlen(buf);
@@ -351,22 +356,13 @@ void flb_test_syslog_rfc5424()
     ret = flb_lib_push(ctx->flb, ctx->i_ffd, (char *) buf, size);
     TEST_CHECK(ret >= 0);
 
-    /* waiting to flush */
-    flb_time_msleep(500);
-
-    num = get_output_num();
-    if (!TEST_CHECK(num > 0))  {
-        TEST_MSG("no outputs");
-    }
-
-    test_ctx_destroy(ctx);
+    wait_for_output_and_destroy(ctx);
 }
 
 void flb_test_severity_key_rfc5424()
 {
     struct test_ctx *ctx;
     int ret;
-    int num;
 
     char *buf = "[1, {\"msg\":\"hello world\", \"s_key\":\"5\"}]";
     size_t size = strlen(buf);
@@ -407,15 +403,7 @@ void flb_test_severity_key_rfc5424()
     ret = flb_lib_push(ctx->flb, ctx->i_ffd, (char *) buf, size);
     TEST_CHECK(ret >= 0);
 
-    /* waiting to flush */
-    flb_time_msleep(500);
-
-    num = get_output_num();
-    if (!TEST_CHECK(num > 0))  {
-        TEST_MSG("no outputs");
-    }
-
-    test_ctx_destroy(ctx);
+    wait_for_output_and_destroy(ctx);
 }
 
 
@@ -423,7 +411,6 @@ void flb_test_severity_preset_rfc5424()
 {
     struct test_ctx *ctx;
     int ret;
-    int num;
 
     char *buf = "[1, {\"msg\":\"hello world\", \"s_key\":\"5\"}]";
     size_t size = strlen(buf);
@@ -464,22 +451,13 @@ void flb_test_severity_preset_rfc5424()
     ret = flb_lib_push(ctx->flb, ctx->i_ffd, (char *) buf, size);
     TEST_CHECK(ret >= 0);
 
-    /* waiting to flush */
-    flb_time_msleep(500);
-
-    num = get_output_num();
-    if (!TEST_CHECK(num > 0))  {
-        TEST_MSG("no outputs");
-    }
-
-    test_ctx_destroy(ctx);
+    wait_for_output_and_destroy(ctx);
 }
 
 void flb_test_severity_key_rfc3164()
 {
     struct test_ctx *ctx;
     int ret;
-    int num;
 
     char *buf = "[1, {\"msg\":\"hello world\", \"s_key\":\"5\"}]";
     size_t size = strlen(buf);
@@ -520,22 +498,13 @@ void flb_test_severity_key_rfc3164()
     ret = flb_lib_push(ctx->flb, ctx->i_ffd, (char *) buf, size);
     TEST_CHECK(ret >= 0);
 
-    /* waiting to flush */
-    flb_time_msleep(500);
-
-    num = get_output_num();
-    if (!TEST_CHECK(num > 0))  {
-        TEST_MSG("no outputs");
-    }
-
-    test_ctx_destroy(ctx);
+    wait_for_output_and_destroy(ctx);
 }
 
 void flb_test_severity_preset_rfc3164()
 {
     struct test_ctx *ctx;
     int ret;
-    int num;
 
     char *buf = "[1, {\"msg\":\"hello world\", \"s_key\":\"5\"}]";
     size_t size = strlen(buf);
@@ -576,22 +545,13 @@ void flb_test_severity_preset_rfc3164()
     ret = flb_lib_push(ctx->flb, ctx->i_ffd, (char *) buf, size);
     TEST_CHECK(ret >= 0);
 
-    /* waiting to flush */
-    flb_time_msleep(500);
-
-    num = get_output_num();
-    if (!TEST_CHECK(num > 0))  {
-        TEST_MSG("no outputs");
-    }
-
-    test_ctx_destroy(ctx);
+    wait_for_output_and_destroy(ctx);
 }
 
 void flb_test_facility_key_rfc5424()
 {
     struct test_ctx *ctx;
     int ret;
-    int num;
 
     char *buf = "[1, {\"msg\":\"hello world\", \"f_key\":\"13\"}]";
     size_t size = strlen(buf);
@@ -632,22 +592,13 @@ void flb_test_facility_key_rfc5424()
     ret = flb_lib_push(ctx->flb, ctx->i_ffd, (char *) buf, size);
     TEST_CHECK(ret >= 0);
 
-    /* waiting to flush */
-    flb_time_msleep(500);
-
-    num = get_output_num();
-    if (!TEST_CHECK(num > 0))  {
-        TEST_MSG("no outputs");
-    }
-
-    test_ctx_destroy(ctx);
+    wait_for_output_and_destroy(ctx);
 }
 
 void flb_test_facility_preset_rfc5424()
 {
     struct test_ctx *ctx;
     int ret;
-    int num;
 
     char *buf = "[1, {\"msg\":\"hello world\", \"f_key\":\"13\"}]";
     size_t size = strlen(buf);
@@ -688,22 +639,13 @@ void flb_test_facility_preset_rfc5424()
     ret = flb_lib_push(ctx->flb, ctx->i_ffd, (char *) buf, size);
     TEST_CHECK(ret >= 0);
 
-    /* waiting to flush */
-    flb_time_msleep(500);
-
-    num = get_output_num();
-    if (!TEST_CHECK(num > 0))  {
-        TEST_MSG("no outputs");
-    }
-
-    test_ctx_destroy(ctx);
+    wait_for_output_and_destroy(ctx);
 }
 
 void flb_test_facility_key_rfc3164()
 {
     struct test_ctx *ctx;
     int ret;
-    int num;
 
     char *buf = "[1, {\"msg\":\"hello world\", \"f_key\":\"13\"}]";
     size_t size = strlen(buf);
@@ -744,22 +686,13 @@ void flb_test_facility_key_rfc3164()
     ret = flb_lib_push(ctx->flb, ctx->i_ffd, (char *) buf, size);
     TEST_CHECK(ret >= 0);
 
-    /* waiting to flush */
-    flb_time_msleep(500);
-
-    num = get_output_num();
-    if (!TEST_CHECK(num > 0))  {
-        TEST_MSG("no outputs");
-    }
-
-    test_ctx_destroy(ctx);
+    wait_for_output_and_destroy(ctx);
 }
 
 void flb_test_facility_preset_rfc3164()
 {
     struct test_ctx *ctx;
     int ret;
-    int num;
 
     char *buf = "[1, {\"msg\":\"hello world\", \"f_key\":\"13\"}]";
     size_t size = strlen(buf);
@@ -800,22 +733,13 @@ void flb_test_facility_preset_rfc3164()
     ret = flb_lib_push(ctx->flb, ctx->i_ffd, (char *) buf, size);
     TEST_CHECK(ret >= 0);
 
-    /* waiting to flush */
-    flb_time_msleep(500);
-
-    num = get_output_num();
-    if (!TEST_CHECK(num > 0))  {
-        TEST_MSG("no outputs");
-    }
-
-    test_ctx_destroy(ctx);
+    wait_for_output_and_destroy(ctx);
 }
 
 void flb_test_severity_facility_key_rfc5424()
 {
     struct test_ctx *ctx;
     int ret;
-    int num;
 
     char *buf = "[1, {\"msg\":\"hello world\", \"f_key\":\"13\", \"s_key\":\"5\"}]";
     size_t size = strlen(buf);
@@ -857,22 +781,13 @@ void flb_test_severity_facility_key_rfc5424()
     ret = flb_lib_push(ctx->flb, ctx->i_ffd, (char *) buf, size);
     TEST_CHECK(ret >= 0);
 
-    /* waiting to flush */
-    flb_time_msleep(500);
-
-    num = get_output_num();
-    if (!TEST_CHECK(num > 0))  {
-        TEST_MSG("no outputs");
-    }
-
-    test_ctx_destroy(ctx);
+    wait_for_output_and_destroy(ctx);
 }
 
 void flb_test_severity_facility_key_rfc3164()
 {
     struct test_ctx *ctx;
     int ret;
-    int num;
 
     char *buf = "[1, {\"msg\":\"hello world\", \"f_key\":\"13\", \"s_key\":\"5\"}]";
     size_t size = strlen(buf);
@@ -914,22 +829,13 @@ void flb_test_severity_facility_key_rfc3164()
     ret = flb_lib_push(ctx->flb, ctx->i_ffd, (char *) buf, size);
     TEST_CHECK(ret >= 0);
 
-    /* waiting to flush */
-    flb_time_msleep(500);
-
-    num = get_output_num();
-    if (!TEST_CHECK(num > 0))  {
-        TEST_MSG("no outputs");
-    }
-
-    test_ctx_destroy(ctx);
+    wait_for_output_and_destroy(ctx);
 }
 
 void flb_test_hostname_key_rfc5424()
 {
     struct test_ctx *ctx;
     int ret;
-    int num;
 
     char *buf = "[1, {\"msg\":\"hello world\", \"h_key\":\"localhost\"}]";
     size_t size = strlen(buf);
@@ -970,22 +876,13 @@ void flb_test_hostname_key_rfc5424()
     ret = flb_lib_push(ctx->flb, ctx->i_ffd, (char *) buf, size);
     TEST_CHECK(ret >= 0);
 
-    /* waiting to flush */
-    flb_time_msleep(500);
-
-    num = get_output_num();
-    if (!TEST_CHECK(num > 0))  {
-        TEST_MSG("no outputs");
-    }
-
-    test_ctx_destroy(ctx);
+    wait_for_output_and_destroy(ctx);
 }
 
 void flb_test_hostname_preset_rfc5424()
 {
     struct test_ctx *ctx;
     int ret;
-    int num;
 
     char *buf = "[1, {\"msg\":\"hello world\", \"h_key\":\"localhost\"}]";
     size_t size = strlen(buf);
@@ -1026,22 +923,13 @@ void flb_test_hostname_preset_rfc5424()
     ret = flb_lib_push(ctx->flb, ctx->i_ffd, (char *) buf, size);
     TEST_CHECK(ret >= 0);
 
-    /* waiting to flush */
-    flb_time_msleep(500);
-
-    num = get_output_num();
-    if (!TEST_CHECK(num > 0))  {
-        TEST_MSG("no outputs");
-    }
-
-    test_ctx_destroy(ctx);
+    wait_for_output_and_destroy(ctx);
 }
 
 void flb_test_hostname_key_rfc3164()
 {
     struct test_ctx *ctx;
     int ret;
-    int num;
 
     char *buf = "[1, {\"msg\":\"hello world\", \"h_key\":\"localhost\"}]";
     size_t size = strlen(buf);
@@ -1082,22 +970,13 @@ void flb_test_hostname_key_rfc3164()
     ret = flb_lib_push(ctx->flb, ctx->i_ffd, (char *) buf, size);
     TEST_CHECK(ret >= 0);
 
-    /* waiting to flush */
-    flb_time_msleep(500);
-
-    num = get_output_num();
-    if (!TEST_CHECK(num > 0))  {
-        TEST_MSG("no outputs");
-    }
-
-    test_ctx_destroy(ctx);
+    wait_for_output_and_destroy(ctx);
 }
 
 void flb_test_hostname_preset_rfc3164()
 {
     struct test_ctx *ctx;
     int ret;
-    int num;
 
     char *buf = "[1, {\"msg\":\"hello world\", \"h_key\":\"localhost\"}]";
     size_t size = strlen(buf);
@@ -1138,22 +1017,13 @@ void flb_test_hostname_preset_rfc3164()
     ret = flb_lib_push(ctx->flb, ctx->i_ffd, (char *) buf, size);
     TEST_CHECK(ret >= 0);
 
-    /* waiting to flush */
-    flb_time_msleep(500);
-
-    num = get_output_num();
-    if (!TEST_CHECK(num > 0))  {
-        TEST_MSG("no outputs");
-    }
-
-    test_ctx_destroy(ctx);
+    wait_for_output_and_destroy(ctx);
 }
 
 void flb_test_appname_key_rfc5424()
 {
     struct test_ctx *ctx;
     int ret;
-    int num;
 
     char *buf = "[1, {\"msg\":\"hello world\", \"a_key\":\"fluent-bit\"}]";
     size_t size = strlen(buf);
@@ -1194,22 +1064,13 @@ void flb_test_appname_key_rfc5424()
     ret = flb_lib_push(ctx->flb, ctx->i_ffd, (char *) buf, size);
     TEST_CHECK(ret >= 0);
 
-    /* waiting to flush */
-    flb_time_msleep(500);
-
-    num = get_output_num();
-    if (!TEST_CHECK(num > 0))  {
-        TEST_MSG("no outputs");
-    }
-
-    test_ctx_destroy(ctx);
+    wait_for_output_and_destroy(ctx);
 }
 
 void flb_test_appname_preset_rfc5424()
 {
     struct test_ctx *ctx;
     int ret;
-    int num;
 
     char *buf = "[1, {\"msg\":\"hello world\", \"a_key\":\"fluent-bit\"}]";
     size_t size = strlen(buf);
@@ -1250,22 +1111,13 @@ void flb_test_appname_preset_rfc5424()
     ret = flb_lib_push(ctx->flb, ctx->i_ffd, (char *) buf, size);
     TEST_CHECK(ret >= 0);
 
-    /* waiting to flush */
-    flb_time_msleep(500);
-
-    num = get_output_num();
-    if (!TEST_CHECK(num > 0))  {
-        TEST_MSG("no outputs");
-    }
-
-    test_ctx_destroy(ctx);
+    wait_for_output_and_destroy(ctx);
 }
 
 void flb_test_appname_key_rfc3164()
 {
     struct test_ctx *ctx;
     int ret;
-    int num;
 
     char *buf = "[1, {\"msg\":\"hello world\", \"a_key\":\"fluent-bit\"}]";
     size_t size = strlen(buf);
@@ -1306,22 +1158,13 @@ void flb_test_appname_key_rfc3164()
     ret = flb_lib_push(ctx->flb, ctx->i_ffd, (char *) buf, size);
     TEST_CHECK(ret >= 0);
 
-    /* waiting to flush */
-    flb_time_msleep(500);
-
-    num = get_output_num();
-    if (!TEST_CHECK(num > 0))  {
-        TEST_MSG("no outputs");
-    }
-
-    test_ctx_destroy(ctx);
+    wait_for_output_and_destroy(ctx);
 }
 
 void flb_test_appname_preset_rfc3164()
 {
     struct test_ctx *ctx;
     int ret;
-    int num;
 
     char *buf = "[1, {\"msg\":\"hello world\", \"a_key\":\"fluent-bit\"}]";
     size_t size = strlen(buf);
@@ -1362,22 +1205,13 @@ void flb_test_appname_preset_rfc3164()
     ret = flb_lib_push(ctx->flb, ctx->i_ffd, (char *) buf, size);
     TEST_CHECK(ret >= 0);
 
-    /* waiting to flush */
-    flb_time_msleep(500);
-
-    num = get_output_num();
-    if (!TEST_CHECK(num > 0))  {
-        TEST_MSG("no outputs");
-    }
-
-    test_ctx_destroy(ctx);
+    wait_for_output_and_destroy(ctx);
 }
 
 void flb_test_procid_key_rfc5424()
 {
     struct test_ctx *ctx;
     int ret;
-    int num;
 
     char *buf = "[1, {\"msg\":\"hello world\", \"p_key\":\"1234\"}]";
     size_t size = strlen(buf);
@@ -1418,22 +1252,13 @@ void flb_test_procid_key_rfc5424()
     ret = flb_lib_push(ctx->flb, ctx->i_ffd, (char *) buf, size);
     TEST_CHECK(ret >= 0);
 
-    /* waiting to flush */
-    flb_time_msleep(500);
-
-    num = get_output_num();
-    if (!TEST_CHECK(num > 0))  {
-        TEST_MSG("no outputs");
-    }
-
-    test_ctx_destroy(ctx);
+    wait_for_output_and_destroy(ctx);
 }
 
 void flb_test_procid_preset_rfc5424()
 {
     struct test_ctx *ctx;
     int ret;
-    int num;
 
     char *buf = "[1, {\"msg\":\"hello world\", \"p_key\":\"1234\"}]";
     size_t size = strlen(buf);
@@ -1474,22 +1299,13 @@ void flb_test_procid_preset_rfc5424()
     ret = flb_lib_push(ctx->flb, ctx->i_ffd, (char *) buf, size);
     TEST_CHECK(ret >= 0);
 
-    /* waiting to flush */
-    flb_time_msleep(500);
-
-    num = get_output_num();
-    if (!TEST_CHECK(num > 0))  {
-        TEST_MSG("no outputs");
-    }
-
-    test_ctx_destroy(ctx);
+    wait_for_output_and_destroy(ctx);
 }
 
 void flb_test_msgid_key_rfc5424()
 {
     struct test_ctx *ctx;
     int ret;
-    int num;
 
     char *buf = "[1, {\"msg\":\"hello world\", \"m_key\":\"TCPIN\"}]";
     size_t size = strlen(buf);
@@ -1530,22 +1346,13 @@ void flb_test_msgid_key_rfc5424()
     ret = flb_lib_push(ctx->flb, ctx->i_ffd, (char *) buf, size);
     TEST_CHECK(ret >= 0);
 
-    /* waiting to flush */
-    flb_time_msleep(500);
-
-    num = get_output_num();
-    if (!TEST_CHECK(num > 0))  {
-        TEST_MSG("no outputs");
-    }
-
-    test_ctx_destroy(ctx);
+    wait_for_output_and_destroy(ctx);
 }
 
 void flb_test_msgid_preset_rfc5424()
 {
     struct test_ctx *ctx;
     int ret;
-    int num;
 
     char *buf = "[1, {\"msg\":\"hello world\", \"m_key\":\"TCPIN\"}]";
     size_t size = strlen(buf);
@@ -1586,22 +1393,13 @@ void flb_test_msgid_preset_rfc5424()
     ret = flb_lib_push(ctx->flb, ctx->i_ffd, (char *) buf, size);
     TEST_CHECK(ret >= 0);
 
-    /* waiting to flush */
-    flb_time_msleep(500);
-
-    num = get_output_num();
-    if (!TEST_CHECK(num > 0))  {
-        TEST_MSG("no outputs");
-    }
-
-    test_ctx_destroy(ctx);
+    wait_for_output_and_destroy(ctx);
 }
 
 void flb_test_sd_key_rfc5424()
 {
     struct test_ctx *ctx;
     int ret;
-    int num;
 
     char *buf = "[1, {\"msg\":\"hello world\", \"sd_key\": {\"logtype\": \"access\",\"clustername\": \"mycluster\",\"namespace\": \"mynamespace\"}}]";
     size_t size = strlen(buf);
@@ -1642,22 +1440,13 @@ void flb_test_sd_key_rfc5424()
     ret = flb_lib_push(ctx->flb, ctx->i_ffd, (char *) buf, size);
     TEST_CHECK(ret >= 0);
 
-    /* waiting to flush */
-    flb_time_msleep(500);
-
-    num = get_output_num();
-    if (!TEST_CHECK(num > 0))  {
-        TEST_MSG("no outputs");
-    }
-
-    test_ctx_destroy(ctx);
+    wait_for_output_and_destroy(ctx);
 }
 
 void flb_test_allow_longer_sd_id_rfc5424()
 {
     struct test_ctx *ctx;
     int ret;
-    int num;
 
     char *buf = "[1, {\"msg\":\"hello world\", \"sd_key_that_is_longer_than_32_characters\": {\"logtype_that_is_longer_than_32_characters\": \"access\",\"clustername\": \"mycluster\",\"namespace\": \"mynamespace\"}}]";
     size_t size = strlen(buf);
@@ -1699,22 +1488,13 @@ void flb_test_allow_longer_sd_id_rfc5424()
     ret = flb_lib_push(ctx->flb, ctx->i_ffd, (char *) buf, size);
     TEST_CHECK(ret >= 0);
 
-    /* waiting to flush */
-    flb_time_msleep(500);
-
-    num = get_output_num();
-    if (!TEST_CHECK(num > 0))  {
-        TEST_MSG("no outputs");
-    }
-
-    test_ctx_destroy(ctx);
+    wait_for_output_and_destroy(ctx);
 }
 
 void flb_test_malformed_longer_sd_id_rfc5424()
 {
     struct test_ctx *ctx;
     int ret;
-    int num;
 
     char *buf = "[1, {\"msg\":\"hello world\", \"sd_key_that_is_longer_than_32_characters\": {\"logtype_that_is_longer_than_32_characters\": \"access\",\"clustername\": \"mycluster\",\"namespace\": \"mynamespace\"}}]";
     size_t size = strlen(buf);
@@ -1756,15 +1536,7 @@ void flb_test_malformed_longer_sd_id_rfc5424()
     ret = flb_lib_push(ctx->flb, ctx->i_ffd, (char *) buf, size);
     TEST_CHECK(ret >= 0);
 
-    /* waiting to flush */
-    flb_time_msleep(500);
-
-    num = get_output_num();
-    if (!TEST_CHECK(num > 0))  {
-        TEST_MSG("no outputs");
-    }
-
-    test_ctx_destroy(ctx);
+    wait_for_output_and_destroy(ctx);
 }
 
 void flb_test_octet_counting_rfc5424_multiline_utf8()
