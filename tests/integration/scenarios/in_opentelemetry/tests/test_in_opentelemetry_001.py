@@ -21,6 +21,7 @@ import time
 import base64
 import gzip
 import http.client
+import socket
 from concurrent.futures import ThreadPoolExecutor
 import grpc
 import requests
@@ -1648,6 +1649,53 @@ def test_in_opentelemetry_stdout_otlp_json_pretty_traces():
     assert span_entry["span"]["name"] == "checkout-span"
     assert "\n  \"resourceSpans\": [" in output_text
     assert "\n          \"spans\": [" in output_text
+
+
+def test_in_opentelemetry_http1_authorizes_before_body():
+    service = Service("otlp_http1_cleartext_oauth2.yaml", use_auth_server=True)
+    service.start()
+    try:
+        address = ("127.0.0.1", service.flb_listener_port)
+        headers = (b"POST /v1/logs HTTP/1.1\r\nHost: localhost\r\n"
+                   b"Content-Type: application/x-protobuf\r\n")
+        # Rejection must neither wait for a body nor parse an oversized
+        # chunk-size field sent in the same write as the headers.
+        for framing, prefix in (
+            (b"Content-Length: 1048576", b""),
+            (b"Transfer-Encoding: chunked", b""),
+            (b"Transfer-Encoding: chunked", b"f" * 32 + b"\r\n"),
+        ):
+            with socket.create_connection(address, timeout=5) as sock:
+                sock.sendall(headers + b"Authorization: Bearer invalid\r\n"
+                             + framing + b"\r\n\r\n" + prefix)
+                response = http.client.HTTPResponse(sock)
+                response.begin()
+                assert response.status == 401
+                assert response.getheader("Connection") == "close"
+                response.read()
+                assert sock.recv(1) == b""
+
+        assert not data_storage["logs"]
+        payload = service.build_otel_payload("test_logs_001.in.json", "logs")
+        with socket.create_connection(address, timeout=5) as sock:
+            sock.sendall(headers + f"Authorization: Bearer {MOCK_VALID_JWT}\r\n".encode()
+                         + f"Content-Length: {len(payload)}\r\n\r\n".encode())
+            sock.sendall(payload)
+            response = http.client.HTTPResponse(sock)
+            response.begin()
+            assert response.status == 201
+            response.read()
+
+            # Authorization belongs to this request, not the connection.
+            sock.sendall(headers + b"Content-Length: 1024\r\n\r\n")
+            response = http.client.HTTPResponse(sock)
+            response.begin()
+            assert response.status == 401
+            response.read()
+            assert sock.recv(1) == b""
+        assert service.read_response("logs")["resourceLogs"]
+    finally:
+        service.stop()
 
 
 @pytest.mark.parametrize("case", PROTOCOL_CASES, ids=[case["id"] for case in PROTOCOL_CASES])

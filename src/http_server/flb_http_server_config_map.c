@@ -74,6 +74,12 @@ struct flb_config_map flb_http_server_config_map[] = {
      "0 selects the 32 KiB (32768 byte) default. The request buffer limit still applies."
     },
     {
+     FLB_CONFIG_MAP_STR, "http_server.http1_buffer_limit", "0",
+     0, FLB_TRUE, offsetof(struct flb_http_server_config, http1_buffer_limit),
+     "Limit in-flight HTTP/1 request bytes across connections and workers using binary units. "
+     "0 selects the larger of 256 MiB and the per-request buffer limit."
+    },
+    {
      FLB_CONFIG_MAP_SIZE, "http_server.buffer_chunk_size", "512K",
      0, FLB_TRUE, offsetof(struct flb_http_server_config, buffer_chunk_size),
      "Set the buffer chunk size used for HTTP requests"
