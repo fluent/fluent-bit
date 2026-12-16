@@ -32,6 +32,9 @@
 
 #include <sys/types.h>
 #include <sys/stat.h>
+#ifdef FLB_HAVE_KUBE_TOKEN_COMMAND
+#include <sys/wait.h>
+#endif
 #include <fcntl.h>
 #include <msgpack.h>
 
@@ -106,6 +109,7 @@ static int get_token_with_command(const char *command,
     char buf[FLB_KUBE_TOKEN_BUF_SIZE];
     char *temp;
     char *res;
+    int status;
     size_t capacity = FLB_KUBE_TOKEN_BUF_SIZE;
     size_t required_size;
     size_t new_capacity;
@@ -164,7 +168,12 @@ static int get_token_with_command(const char *command,
         return -1;
     }
 
-    pclose(fp);
+    /* Check the exit status so a failed command's output isn't used as token */
+    status = pclose(fp);
+    if (status == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        flb_free(res);
+        return -1;
+    }
 
     *out_buf = res;
     *out_size = size;
@@ -194,7 +203,7 @@ int flb_kube_get_http_auth_header(struct flb_kube *ctx)
     else {
         ret = file_to_buffer(ctx->token_file, &tk, &tk_size);
         if (ret == -1) {
-            flb_plg_warn(ctx->ins, "cannot open %s", FLB_KUBE_TOKEN);
+            flb_plg_warn(ctx->ins, "cannot open %s", ctx->token_file);
         }
     }
 
