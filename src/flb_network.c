@@ -515,7 +515,7 @@ static int net_connect_sync(int fd, const struct sockaddr *addr, socklen_t addrl
         }
 
         /* check the connection status */
-        socket_errno = flb_socket_error(fd);
+        socket_errno = flb_socket_pending_error(fd);
         if (socket_errno != 0) {
             goto exit_error;
         }
@@ -659,7 +659,7 @@ static int net_connect_async(int fd,
 
     /* Check the connection status */
     if (mask & MK_EVENT_WRITE) {
-        error = flb_socket_error(u_conn->fd);
+        error = flb_socket_pending_error(u_conn->fd);
 
         /* Check the exception */
         if (error != 0) {
