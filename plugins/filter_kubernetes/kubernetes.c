@@ -602,28 +602,14 @@ static int pack_map_content(struct flb_log_event_encoder *log_encoder,
                 log_encoder,
                 "kubernetes");
 
-        off = 0;
-        msgpack_unpacked_init(&result);
-        msgpack_unpack_next(&result, kube_buf, kube_size, &off);
-
-        if (kube_size != off) {
-            /* This buffer should contain a single map and we shouldn't
-             * have to unpack it in order to ensure that we are appending
-             * a single map but considering that the current code only
-             * appends the first entry without taking any actions I think
-             * we should warn the user if there is more than one entry in
-             * it so in the future we can remove the unpack code and just
-             * use flb_log_event_encoder_append_body_raw_msgpack with
-             * kube_size.
-             */
-        }
-
+        /*
+         * kube_buf holds a single serialized map: the metadata lookup
+         * already limited kube_size to the first object of the cache entry.
+         */
         if (ret == FLB_EVENT_ENCODER_SUCCESS) {
             ret = flb_log_event_encoder_append_body_raw_msgpack(log_encoder,
-                    (char *) kube_buf, off);
+                    (char *) kube_buf, kube_size);
         }
-
-        msgpack_unpacked_destroy(&result);
     }
 
     if (ret != FLB_EVENT_ENCODER_SUCCESS) {
@@ -636,17 +622,11 @@ static int pack_map_content(struct flb_log_event_encoder *log_encoder,
                 log_encoder,
                 "kubernetes_namespace");
 
-        off = 0;
-        msgpack_unpacked_init(&result);
-        msgpack_unpack_next(&result, namespace_kube_buf,
-                            namespace_kube_size, &off);
-
+        /* Same as above: a single map, sized by the metadata lookup */
         if (ret == FLB_EVENT_ENCODER_SUCCESS) {
             ret = flb_log_event_encoder_append_body_raw_msgpack(log_encoder,
-                    (char *) namespace_kube_buf, off);
+                    (char *) namespace_kube_buf, namespace_kube_size);
         }
-
-        msgpack_unpacked_destroy(&result);
     }
 
     if (ret != FLB_EVENT_ENCODER_SUCCESS) {
