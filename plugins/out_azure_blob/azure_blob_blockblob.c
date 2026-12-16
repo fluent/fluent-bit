@@ -46,33 +46,38 @@ static const char *azb_blob_extension(struct flb_azure_blob *ctx)
     return ".gz";
 }
 
-flb_sds_t azb_block_blob_blocklist_uri(struct flb_azure_blob *ctx,
-                                      const char *path_prefix,
-                                      const char *name)
+/* A file's blocks and block list must address the same object across
+ * workers and restarts. Only log chunks use generated object names. */
+static flb_sds_t file_blob_uri(struct flb_azure_blob *ctx, const char *path_prefix,
+                               const char *name, const char *encoded_blockid)
 {
     flb_sds_t uri;
-    const char *effective_path;
+    const char *prefix;
 
     uri = azb_uri_container(ctx);
     if (!uri) {
         return NULL;
     }
 
-    effective_path = azb_effective_path(ctx, path_prefix);
-
-    if (effective_path && effective_path[0] != '\0') {
-        flb_sds_printf(&uri, "/%s/%s?comp=blocklist",
-                       effective_path, name);
-    }
-    else {
-        flb_sds_printf(&uri, "/%s?comp=blocklist", name);
-    }
-
-    if (ctx->atype == AZURE_BLOB_AUTH_SAS && ctx->sas_token) {
-        flb_sds_printf(&uri, "&%s", ctx->sas_token);
+    prefix = azb_effective_path(ctx, path_prefix);
+    if ((prefix && *prefix && !flb_sds_printf(&uri, "/%s", prefix)) ||
+        !flb_sds_printf(&uri, "/%s?", name) ||
+        (encoded_blockid && !flb_sds_printf(&uri, "blockid=%s&", encoded_blockid)) ||
+        !flb_sds_printf(&uri, "comp=%s", encoded_blockid ? "block" : "blocklist") ||
+        (ctx->atype == AZURE_BLOB_AUTH_SAS && ctx->sas_token &&
+         !flb_sds_printf(&uri, "&%s", ctx->sas_token))) {
+        flb_sds_destroy(uri);
+        return NULL;
     }
 
     return uri;
+}
+
+flb_sds_t azb_block_blob_blocklist_uri(struct flb_azure_blob *ctx,
+                                       const char *path_prefix,
+                                       const char *name)
+{
+    return file_blob_uri(ctx, path_prefix, name, NULL);
 }
 
 flb_sds_t azb_block_blob_uri(struct flb_azure_blob *ctx,
@@ -94,6 +99,12 @@ flb_sds_t azb_block_blob_uri(struct flb_azure_blob *ctx,
         return NULL;
     }
 
+    if (ms == 0) {
+        uri = file_blob_uri(ctx, path_prefix, name, encoded_blockid);
+        flb_sds_destroy(encoded_blockid);
+        return uri;
+    }
+
     uri = azb_uri_container(ctx);
     if (!uri) {
         flb_sds_destroy(encoded_blockid);
@@ -105,24 +116,12 @@ flb_sds_t azb_block_blob_uri(struct flb_azure_blob *ctx,
     effective_path = azb_effective_path(ctx, path_prefix);
 
     if (effective_path && effective_path[0] != '\0') {
-        if (ms > 0) {
-            flb_sds_printf(&uri, "/%s/%s.%s.%" PRIu64 "%s?blockid=%s&comp=block",
-                    effective_path, name, random_str, ms, ext, encoded_blockid);
-        }
-        else {
-            flb_sds_printf(&uri, "/%s/%s.%s%s?blockid=%s&comp=block",
-                    effective_path, name, random_str, ext, encoded_blockid);
-        }
+        flb_sds_printf(&uri, "/%s/%s.%s.%" PRIu64 "%s?blockid=%s&comp=block",
+                       effective_path, name, random_str, ms, ext, encoded_blockid);
     }
     else {
-        if (ms > 0) {
-            flb_sds_printf(&uri, "/%s.%s.%" PRIu64 "%s?blockid=%s&comp=block",
-                    name, random_str, ms, ext, encoded_blockid);
-        }
-        else {
-            flb_sds_printf(&uri, "/%s.%s%s?blockid=%s&comp=block",
-                    name, random_str, ext, encoded_blockid);
-        }
+        flb_sds_printf(&uri, "/%s.%s.%" PRIu64 "%s?blockid=%s&comp=block",
+                       name, random_str, ms, ext, encoded_blockid);
     }
 
     if (ctx->atype == AZURE_BLOB_AUTH_SAS && ctx->sas_token) {
@@ -349,6 +348,8 @@ int azb_block_blob_put_block_list(struct flb_azure_blob *ctx, flb_sds_t uri, flb
     /* Validate HTTP status */
     if (ret == -1) {
         flb_plg_error(ctx->ins, "error sending block_blob");
+        flb_http_client_destroy(c);
+        flb_upstream_conn_release(u_conn);
         return FLB_RETRY;
     }
 
