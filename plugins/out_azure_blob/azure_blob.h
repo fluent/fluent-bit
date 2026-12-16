@@ -142,6 +142,7 @@ struct flb_azure_blob {
 
     /* database context */
     struct flb_sqldb *db;
+    struct flb_blob_db_owner *queue_owner;
 
     /* prepared statements: files  */
     sqlite3_stmt *stmt_insert_file;
