@@ -2366,6 +2366,12 @@ int flb_utils_get_machine_id(char **out_id, size_t *out_size)
     /* hostid */
     ret = flb_utils_read_machine_id(hostid, &id, &bytes);
     if (ret == 0) {
+        if (bytes == 0) {
+            /* guid is somewhat corrupted */
+            flb_free(id);
+            fallback = FLB_TRUE;
+            goto fallback;
+        }
         *out_id = id;
         *out_size = bytes;
         return 0;
