@@ -25,6 +25,9 @@
 #include <sys/statvfs.h>
 #include <sys/statfs.h>
 
+#include <cmetrics/cmt_gauge.h>
+#include <cmetrics/cmt_map.h>
+
 #include "ne.h"
 #include "ne_utils.h"
 
@@ -107,6 +110,11 @@ static cfl_sds_t greedy_read_file(char *path)
     }
     while (read_size > 0);
 
+    /* fread() returns 0 on a read error as well as at the end of file */
+    if (ferror(file_handle)) {
+        cfl_sds_set_len(contents, 0);
+    }
+
     fclose(file_handle);
 
     if (cfl_sds_len(contents) == 0) {
@@ -173,6 +181,8 @@ static int filesystem_update(struct flb_ne *ctx,
         return result;
     }
 
+    timestamp = cfl_time_now();
+
     mk_list_foreach(line_iterator, &lines) {
         line = mk_list_entry(line_iterator, struct flb_slist_entry, _head);
 
@@ -219,8 +229,6 @@ static int filesystem_update(struct flb_ne *ctx,
                                             strlen(field_values[1]));
 
                 if (!skip_flag) {
-                    timestamp = cfl_time_now();
-
                     result = statfs(field_values[1], &mount_point_info);
 
                     if (result == 0) {
@@ -283,6 +291,15 @@ static int filesystem_update(struct flb_ne *ctx,
     }
 
     flb_slist_destroy(&lines);
+
+    /* Remove label sets for mount points not observed during this scan. */
+    cmt_map_metrics_expire(ctx->fs_avail_bytes->map, timestamp);
+    cmt_map_metrics_expire(ctx->fs_device_error->map, timestamp);
+    cmt_map_metrics_expire(ctx->fs_files->map, timestamp);
+    cmt_map_metrics_expire(ctx->fs_files_free->map, timestamp);
+    cmt_map_metrics_expire(ctx->fs_free_bytes->map, timestamp);
+    cmt_map_metrics_expire(ctx->fs_readonly->map, timestamp);
+    cmt_map_metrics_expire(ctx->fs_size_bytes->map, timestamp);
 
     return NE_ERROR_MOUNT_POINT_LIST_FETCH_SUCCESS;
 }
