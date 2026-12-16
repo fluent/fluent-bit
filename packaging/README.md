@@ -71,6 +71,12 @@ Windows builds are carried out by the [dedicated workflow](../.github/workflows/
 This builds using the standard CMake process on a dedicated Windows runner within Github actions.
 The steps involved and additional requirements can all be found there.
 
+The release workflow publishes a SHA-256 checksum file alongside each Windows
+installer and ZIP archive by appending `.sha256` to the package filename. For
+example, the checksum for `fluent-bit-X.Y.Z-win64.msi` is
+`fluent-bit-X.Y.Z-win64.msi.sha256`. To verify a download, save the package and its
+checksum in the same directory and run `sha256sum --check <checksum-file>`.
+
 ## macOS
 
 macOS builds are carried out by the [dedicated workflow](../.github/workflows/call-build-macos.yaml) in CI.
