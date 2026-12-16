@@ -16,6 +16,10 @@ import pytest
 import requests
 import yaml
 
+from werkzeug.serving import make_server
+
+from server.http_server import app
+from utils.oauth2 import track_jwks_requests
 from utils.test_service import FluentBitTestService
 
 
@@ -43,7 +47,7 @@ def jwks_tls(tmp_path_factory):
     key = directory / "key.pem"
     subprocess.run([
         openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-        "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+        "-subj", "/CN=jwks.test", "-addext", "subjectAltName=IP:127.0.0.1",
         "-keyout", str(key), "-out", str(cert),
     ], check=True, capture_output=True)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -87,13 +91,10 @@ def test_jwks_timeout_releases_validation(tmp_path, request, plugin, path, stall
     environment = {}
     tls_context = None
     handshake = stall.startswith("handshake")
-    https = handshake or stall.startswith("https_") or stall == "receive_timeout_failure"
     response_timeout = 300 if stall == "handshake_long" else 4 if stall.startswith("https_") else 2
     marker = tmp_path / "inject-fault"
-    if stall.startswith("https_"):
+    if not handshake and stall != "receive_timeout_failure":
         tls_context, cert = request.getfixturevalue("jwks_tls")
-        environment["LD_PRELOAD"] = str(request.getfixturevalue("jwks_faults"))
-        environment["JWKS_TEST_CA"] = str(cert)
     if stall in ("https_want_write", "receive_timeout_failure"):
         environment["LD_PRELOAD"] = str(request.getfixturevalue("jwks_faults"))
         fault = "JWKS_WANT_WRITE_MARKER" if stall == "https_want_write" else "JWKS_RCV_FAILURE_MARKER"
@@ -150,14 +151,16 @@ def test_jwks_timeout_releases_validation(tmp_path, request, plugin, path, stall
                 "name": plugin, "port": "${FLUENT_BIT_TEST_LISTENER_PORT}",
                 "oauth2.validate": True, "oauth2.issuer": "issuer",
                 "oauth2.allowed_audience": "audience",
-                "oauth2.jwks_url": (
-                    f"{'https' if https else 'http'}://127.0.0.1:{listener.getsockname()[1]}/keys"
-                ),
+                "oauth2.jwks_url": f"https://127.0.0.1:{listener.getsockname()[1]}/keys",
                 "oauth2.jwks_response_timeout": f"{response_timeout}s",
+            }, {
+                "name": "http", "listen": "127.0.0.1", "port": "${TEST_SUITE_HTTP_PORT}",
             }],
             "outputs": [{"name": "null", "match": "*"}],
         },
     }
+    if tls_context:
+        config["pipeline"]["inputs"][0]["oauth2.jwks_ca_file"] = str(cert)
     config_path = tmp_path / "jwks.yaml"
     config_path.write_text(yaml.safe_dump(config))
     service = FluentBitTestService(str(config_path), extra_env=environment)
@@ -180,6 +183,10 @@ def test_jwks_timeout_releases_validation(tmp_path, request, plugin, path, stall
                 assert accepted.wait(10), "JWT validation did not connect to the JWKS endpoint"
                 if not handshake:
                     assert request_received.wait(10), f"JWKS request missing: {server_errors}"
+            if stall == "https_idle":
+                other = f"http://127.0.0.1:{service.test_suite_http_port}/"
+                assert requests.post(other, json={"message": "other input"}, timeout=2).status_code == 201
+                assert not stalled.done()
             waiting = pool.submit(post, "Bearer malformed")
             status, finished_at = stalled.result(timeout=20)
             assert status == 401
@@ -211,3 +218,44 @@ def test_jwks_timeout_releases_validation(tmp_path, request, plugin, path, stall
             f"limit={response_timeout}s)" in log
             or "[http_client] upstream I/O timeout reached while waiting for response" in log
         )
+
+
+@pytest.mark.parametrize("failure", ["untrusted", "hostname", "plaintext"])
+def test_jwks_requires_verified_tls(tmp_path, monkeypatch, jwks_tls, failure):
+    """Do not send a JWKS request unless the TLS peer and its identity are verified."""
+    context, cert = jwks_tls
+    requests_seen = track_jwks_requests(monkeypatch)
+    server = make_server("127.0.0.1", 0, app, threaded=True,
+                         ssl_context=None if failure == "plaintext" else context)
+    host = "localhost" if failure == "hostname" else "127.0.0.1"
+    settings = {
+        "name": "http", "port": "${FLUENT_BIT_TEST_LISTENER_PORT}",
+        "oauth2.validate": True, "oauth2.issuer": "issuer",
+        "oauth2.allowed_audience": "audience",
+        "oauth2.jwks_url": f"HtTpS://{host}:{server.server_port}/jwks",
+    }
+    if failure != "untrusted":
+        settings["oauth2.jwks_ca_file"] = str(cert)
+    config = {
+        "service": {"http_server": "on", "http_port": "${FLUENT_BIT_HTTP_MONITORING_PORT}"},
+        "pipeline": {"inputs": [settings], "outputs": [{"name": "null", "match": "*"}]},
+    }
+    path = tmp_path / "verify.yaml"
+    path.write_text(yaml.safe_dump(config))
+    service = FluentBitTestService(str(path))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        service.start()
+        response = requests.post(f"http://127.0.0.1:{service.flb_listener_port}/", json={},
+                                 headers={"Authorization": f"Bearer {jwt_requiring_jwks()}"},
+                                 timeout=10)
+        assert response.status_code == 401
+        assert not requests_seen
+    finally:
+        service.stop()
+        server.shutdown()
+        server.server_close()
+    log = Path(service.flb.log_file).read_text()
+    assert "failed to get upstream connection" in log
+    if failure != "plaintext":
+        assert "certificate verify failed" in log or "certificate verification failed" in log

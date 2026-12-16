@@ -59,7 +59,7 @@ struct flb_opentelemetry {
 static inline int opentelemetry_uses_worker_ingress_queue(
     struct flb_opentelemetry *ctx)
 {
-    return ctx->http_server.workers > 1;
+    return !ctx->http_server.use_caller_event_loop;
 }
 
 static inline int opentelemetry_ingest_logs(struct flb_opentelemetry *ctx,

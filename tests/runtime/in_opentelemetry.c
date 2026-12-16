@@ -881,7 +881,7 @@ static int oauth2_settings_start(const char *validate, const char *issuer,
 
 void flb_test_oauth2_settings_need_validate(void)
 {
-    const char *jwks_url = "http://127.0.0.1:1/jwks";
+    const char *jwks_url = "https://127.0.0.1:1/jwks";
 
     /* no oauth2 settings: starts as before */
     TEST_CHECK(oauth2_settings_start(NULL, NULL, NULL, NULL) == 0);
@@ -898,6 +898,9 @@ void flb_test_oauth2_settings_need_validate(void)
 
     /* enabled with the full set starts */
     TEST_CHECK(oauth2_settings_start("true", "issuer", jwks_url, "audience") == 0);
+    TEST_CHECK(oauth2_settings_start("true", "issuer", "HTTPS://idp.example/keys", "audience") == 0);
+    TEST_CHECK(oauth2_settings_start("true", "issuer", "http://127.0.0.1/keys", "audience") == 0);
+    TEST_CHECK(oauth2_settings_start("true", "issuer", "htps://idp:443/keys", "audience") != 0);
 }
 
 /* Send one encoded OTLP/HTTP JSON request on its own connection and check the status */

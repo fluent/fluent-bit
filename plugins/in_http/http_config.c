@@ -90,12 +90,13 @@ struct flb_http *http_config_create(struct flb_input_instance *ins)
 
 int http_config_destroy(struct flb_http *ctx)
 {
+    flb_http_server_destroy(&ctx->http_server);
+
     if (ctx->ra_tag_key) {
         flb_ra_destroy(ctx->ra_tag_key);
     }
 
     flb_log_event_encoder_destroy(&ctx->log_encoder);
-    flb_http_server_destroy(&ctx->http_server);
 
     if (ctx->oauth2_ctx) {
         flb_oauth2_jwt_context_destroy(ctx->oauth2_ctx);

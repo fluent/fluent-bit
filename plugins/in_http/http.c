@@ -82,7 +82,11 @@ static int in_http_init(struct flb_input_instance *ins,
         if (ctx->oauth2_ctx != NULL || ctx->enable_health_endpoint == FLB_TRUE) {
             http_server_options.authorization_callback = http_prot_authorize_ng;
         }
-        if (http_server_options.workers > 1) {
+        /* Synchronous JWKS I/O must never block the engine event loop. */
+        if (ctx->oauth2_ctx != NULL) {
+            http_server_options.use_caller_event_loop = FLB_FALSE;
+        }
+        if (http_server_options.workers > 1 || !http_server_options.use_caller_event_loop) {
             ret = flb_input_ingress_enable(ins);
         }
     }

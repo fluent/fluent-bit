@@ -441,6 +441,11 @@ foreach(source_file ${CHECK_PROGRAMS})
   endif()
 endforeach()
 
+if(TARGET flb-rt-in_http)
+  target_compile_definitions(flb-rt-in_http PRIVATE
+    JWKS_TLS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../integration/scenarios/in_splunk/certificate")
+endif()
+
 if(TARGET flb-rt-out_file AND FLB_IN_FORWARD)
   target_compile_definitions(flb-rt-out_file PRIVATE FLB_RT_OUT_FILE_IN_FORWARD)
 endif()

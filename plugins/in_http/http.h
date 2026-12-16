@@ -60,7 +60,7 @@ struct flb_http {
 
 static inline int http_uses_worker_ingress_queue(struct flb_http *ctx)
 {
-    return ctx->http_server.workers > 1;
+    return !ctx->http_server.use_caller_event_loop;
 }
 
 static inline int http_ingest_logs(struct flb_http *ctx,
