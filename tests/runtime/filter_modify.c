@@ -1629,6 +1629,52 @@ static void flb_test_issue_7368()
     }
 }
 
+static void flb_test_invalid_condition_key_regex()
+{
+    int ret;
+    struct flb_lib_out_cb cb_data;
+    struct filter_test *ctx;
+
+    ctx = filter_test_create((void *) &cb_data);
+    if (!ctx) {
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_filter_set(ctx->flb, ctx->f_ffd,
+                         "condition", "a_key_matches (unbalanced",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(ctx->flb);
+    TEST_CHECK(ret != 0);
+
+    flb_destroy(ctx->flb);
+    flb_free(ctx);
+}
+
+static void flb_test_invalid_condition_value_regex()
+{
+    int ret;
+    struct flb_lib_out_cb cb_data;
+    struct filter_test *ctx;
+
+    ctx = filter_test_create((void *) &cb_data);
+    if (!ctx) {
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_filter_set(ctx->flb, ctx->f_ffd,
+                         "condition", "key_value_matches a (unbalanced",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(ctx->flb);
+    TEST_CHECK(ret != 0);
+
+    flb_destroy(ctx->flb);
+    flb_free(ctx);
+}
+
 TEST_LIST = {
     /* Operations / Commands */
     {"op_set_append"            , flb_test_op_set_append },
@@ -1675,6 +1721,8 @@ TEST_LIST = {
     {"Key_value_matches and value is bool type", flb_test_issue_7075},
     {"operation_with_whitespace", flb_test_issue_1225 },
     {"invalid_wildcard", flb_test_issue_7368 },
+    {"invalid_condition_key_regex", flb_test_invalid_condition_key_regex },
+    {"invalid_condition_value_regex", flb_test_invalid_condition_value_regex },
 
     {NULL, NULL}
 };
