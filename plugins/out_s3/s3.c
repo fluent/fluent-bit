@@ -1171,6 +1171,10 @@ static void s3_context_destroy(struct flb_s3 *ctx)
         flb_tls_destroy(ctx->client_tls);
     }
 
+    flb_sds_destroy(ctx->blob_destination);
+    flb_sds_destroy(ctx->blob_pending_upload_id);
+    flb_sds_destroy(ctx->blob_pending_etag);
+
     if (ctx->free_endpoint == FLB_TRUE) {
         flb_free(ctx->endpoint);
     }
@@ -1232,6 +1236,67 @@ static int s3_init_user_agent(struct flb_config *config)
         value = "none";
     }
     return flb_env_set(config->env, "FLB_AWS_USER_AGENT", value);
+}
+
+/* Upload IDs, part ETags and outstanding refunds belong to the old endpoint.
+ * Reconcile before workers can select stale, aborted or completed uploads. */
+static int s3_blob_set_destination(struct flb_s3 *ctx)
+{
+    struct flb_sqldb *db = ctx->blob_db.db;
+    sqlite3_stmt *check;
+    const char *claims = "";
+    char *sql;
+    int ret;
+
+    ctx->blob_destination = flb_sds_create_size(strlen(ctx->endpoint) + 24);
+    if (!ctx->blob_destination ||
+        !flb_sds_printf(&ctx->blob_destination, "%s://%s:%d",
+                        ctx->insecure ? "http" : "https", ctx->endpoint, ctx->port)) {
+        return -1;
+    }
+    if (flb_blob_db_begin(db) != 0) {
+        return -1;
+    }
+    if (sqlite3_table_column_metadata(db->handler, NULL, "s3_blob_claims", "id",
+                                      NULL, NULL, NULL, NULL, NULL) == SQLITE_OK) {
+        claims = " OR EXISTS (SELECT 1 FROM s3_blob_claims WHERE id=blob_parts.id)";
+        sql = sqlite3_mprintf("DELETE FROM s3_blob_claims WHERE id IN "
+                              "(SELECT p.id FROM blob_parts p JOIN blob_files f ON f.id=p.file_id "
+                              "WHERE f.destination IS NOT %Q)", ctx->blob_destination);
+        ret = sql ? flb_sqldb_query(db, sql, NULL, NULL) : FLB_ERROR;
+        sqlite3_free(sql);
+        if (ret != FLB_OK) {
+            return flb_blob_db_finish(db, -1);
+        }
+    }
+    sql = sqlite3_mprintf(
+        "UPDATE blob_parts SET delivery_attempts=0, uploaded=0, in_progress=0, remote_id='' "
+        "WHERE file_id IN (SELECT id FROM blob_files WHERE destination IS NOT %Q);"
+        "UPDATE blob_files SET destination=%Q, remote_id='', last_delivery_attempt=0, "
+        "delivery_attempts=0, aborted=CASE WHEN aborted IN (1,3) THEN 0 ELSE aborted END "
+        "WHERE destination IS NOT %Q AND NOT EXISTS ("
+        "SELECT 1 FROM blob_parts WHERE file_id=blob_files.id AND "
+        "(delivery_attempts IS NOT 0 OR uploaded IS NOT 0 OR in_progress IS NOT 0 "
+        "OR remote_id IS NOT ''%s));",
+        ctx->blob_destination, ctx->blob_destination, ctx->blob_destination, claims);
+    ret = sql ? flb_sqldb_query(db, sql, NULL, NULL) : FLB_ERROR;
+    sqlite3_free(sql);
+    if (ret != FLB_OK) {
+        return flb_blob_db_finish(db, -1);
+    }
+
+    /* An ignored reset must not expose stale part IDs at the new endpoint. */
+    ret = sqlite3_prepare_v2(db->handler,
+                             "SELECT 1 FROM blob_files WHERE destination IS NOT ? LIMIT 1",
+                             -1, &check, NULL);
+    if (ret == SQLITE_OK) {
+        ret = sqlite3_bind_text(check, 1, ctx->blob_destination, -1, SQLITE_STATIC);
+    }
+    if (ret == SQLITE_OK) {
+        ret = sqlite3_step(check);
+    }
+    sqlite3_finalize(check);
+    return flb_blob_db_finish(db, ret == SQLITE_DONE ? 0 : -1);
 }
 
 static int cb_s3_init(struct flb_output_instance *ins,
@@ -1902,13 +1967,18 @@ skip_size_validation:
                                config,
                                ctx->blob_database_file);
 
-        if (ret != FLB_BLOB_DB_SUCCESS) {
+        if (ret != FLB_BLOB_DB_SUCCESS || s3_blob_set_destination(ctx) != 0) {
+            flb_blob_db_close(&ctx->blob_db);
+            s3_store_exit(ctx);
+            s3_context_destroy(ctx);
+            flb_output_set_context(ins, NULL);
             return -1;
         }
     }
 
     if (ctx->uploader_gate_initialized && ins->tp_workers == 0 &&
         s3_uploader_timer_create(ctx) < 0) {
+        flb_blob_db_close(&ctx->blob_db);
         return -1;
     }
     return 0;
@@ -3864,13 +3934,18 @@ static int put_blob_object(struct flb_s3 *ctx,
         }
 
         len = strlen(s3_key);
-        len += strlen(ctx->bucket + 1);
+        len += strlen(ctx->bucket) + 1;
 
         uri = flb_sds_create_size(len);
+        if (!uri) {
+            flb_sds_destroy(s3_key);
+            return -1;
+        }
 
         tmp = flb_sds_printf(&uri, "/%s%s", ctx->bucket, s3_key);
 
         if (!tmp) {
+            flb_sds_destroy(uri);
             flb_sds_destroy(s3_key);
             flb_plg_error(ctx->ins, "Failed to create PutObject URI");
             return -1;
@@ -3919,6 +3994,7 @@ static int put_blob_object(struct flb_s3 *ctx,
         flb_sds_destroy(uri);
         return S3_UPLOAD_DEFERRED;
     }
+    ret = -1;
     if (c) {
         flb_plg_debug(ctx->ins, "PutObject http status=%d", c->resp.status);
         if (c->resp.status == 200) {
@@ -3934,6 +4010,9 @@ static int put_blob_object(struct flb_s3 *ctx,
 
             return 0;
         }
+        if (c->resp.status >= 300) {
+            ret = S3_UPLOAD_REJECTED;
+        }
         flb_aws_print_xml_error(c->resp.payload, c->resp.payload_size,
                                 "PutObject", ctx->ins);
         if (c->resp.data != NULL) {
@@ -3945,7 +4024,7 @@ static int put_blob_object(struct flb_s3 *ctx,
     flb_plg_error(ctx->ins, "PutObject request failed");
     flb_sds_destroy(uri);
 
-    return -1;
+    return ret;
 }
 
 static int abort_blob_upload(struct flb_s3 *ctx,
@@ -4081,6 +4160,75 @@ static int s3_blob_refund(struct flb_s3 *ctx)
     return 0;
 }
 
+/* An accepted completion must not be sent again while its row is being removed. */
+static int s3_retire_blob(struct flb_s3 *ctx)
+{
+    if (flb_blob_db_file_delete(&ctx->blob_db, ctx->blob_completed_file) != 0) {
+        flb_plg_error(ctx->ins, "cannot delete completed blob id=%" PRIu64 ", will retry",
+                      ctx->blob_completed_file);
+        return -1;
+    }
+    ctx->blob_completed_file = 0;
+    return 0;
+}
+
+/* A successful request keeps the claim until its checkpoint commits.
+ * Retry the database write alone, even if another worker owns this tick. */
+static int s3_checkpoint_blob(struct flb_s3 *ctx)
+{
+    int ret;
+
+    if (ctx->blob_pending_upload_id) {
+        ret = flb_blob_db_resume_upload(&ctx->blob_db, ctx->blob_pending_file, ctx->blob_pending_part,
+                                        ctx->blob_pending_upload_id, ctx->blob_pending_file_attempts,
+                                        ctx->blob_pending_part_attempts);
+    }
+    else {
+        ret = flb_blob_db_file_part_uploaded(&ctx->blob_db, ctx->blob_pending_part,
+                                             ctx->blob_pending_etag);
+    }
+    if (ret != FLB_BLOB_DB_SUCCESS) {
+        flb_plg_error(ctx->ins, "cannot checkpoint blob part id=%" PRIu64 ", will retry",
+                      ctx->blob_pending_part);
+        return -1;
+    }
+
+    flb_sds_destroy(ctx->blob_pending_upload_id);
+    ctx->blob_pending_upload_id = NULL;
+    flb_sds_destroy(ctx->blob_pending_etag);
+    ctx->blob_pending_etag = NULL;
+    ctx->blob_pending_uploaded = FLB_FALSE;
+    ctx->blob_pending_part = 0;
+    return 0;
+}
+
+/* Keep ownership until both writes succeed. A later tick retries any unfinished write. */
+static int s3_release_part(struct flb_s3 *ctx)
+{
+    int ret;
+
+    if (ctx->blob_pending_uploaded || ctx->blob_pending_upload_id) {
+        return s3_checkpoint_blob(ctx);
+    }
+    if (ctx->blob_pending_abort) {
+        ret = flb_blob_db_file_set_aborted_state(&ctx->blob_db, ctx->blob_pending_file,
+                                                 ctx->blob_pending_abort);
+        if (ret != 0) {
+            flb_plg_error(ctx->ins, "cannot abort blob file id=%" PRIu64 ", will retry",
+                          ctx->blob_pending_file);
+            return -1;
+        }
+        ctx->blob_pending_abort = 0;
+    }
+    if (flb_blob_db_file_part_in_progress(&ctx->blob_db, 0, ctx->blob_pending_part) != 0) {
+        flb_plg_error(ctx->ins, "cannot release blob part id=%" PRIu64 ", will retry",
+                      ctx->blob_pending_part);
+        return -1;
+    }
+    ctx->blob_pending_part = 0;
+    return 0;
+}
+
 static int cb_s3_upload_blob(struct flb_config *config, void *data)
 {
     int ret;
@@ -4103,6 +4251,12 @@ static int cb_s3_upload_blob(struct flb_config *config, void *data)
     struct flb_s3 *ctx = data;
     struct worker_info *info;
     struct flb_blob_delivery_notification *notification;
+    struct flb_blob_identity identity;
+    int defer_local = FLB_FALSE;
+    int local_failure;
+    int reset_failed;
+    int abort_state = 0;
+    int rejected;
     struct multipart_upload *m_upload;
     int part_count;
     int put_object_required;
@@ -4122,6 +4276,12 @@ static int cb_s3_upload_blob(struct flb_config *config, void *data)
 
     if (s3_blob_refund(ctx) < 0) {
         return -1;
+    }
+    if (ctx->blob_completed_file && s3_retire_blob(ctx) != 0) {
+        return -1;
+    }
+    if (ctx->blob_local_retry_at > time(NULL)) {
+        return 0;
     }
     info->active_upload = FLB_TRUE;
     pre_signed_url = NULL;
@@ -4159,9 +4319,7 @@ static int cb_s3_upload_blob(struct flb_config *config, void *data)
                 }
             }
 
-            flb_blob_file_update_remote_id(&ctx->blob_db, file_id, "");
-            flb_blob_db_file_reset_upload_states(&ctx->blob_db, file_id);
-            flb_blob_db_file_set_aborted_state(&ctx->blob_db, file_id, 0);
+            reset_failed = flb_blob_db_file_reset_upload_states(&ctx->blob_db, file_id) != 0;
 
             cfl_sds_destroy(file_tag);
             cfl_sds_destroy(file_remote_id);
@@ -4172,13 +4330,27 @@ static int cb_s3_upload_blob(struct flb_config *config, void *data)
             file_remote_id = NULL;
             file_path = NULL;
             source = NULL;
+            if (reset_failed) {
+                /* A failed reset must not expose stale parts for completion. */
+                flb_plg_error(ctx->ins, "cannot reset stale blob id=%" PRIu64 ", will retry", file_id);
+                flb_blob_db_unlock(&ctx->blob_db);
+                return -1;
+            }
         }
         else {
             break;
         }
     }
 
+    /* Keep a deferred read claimed through stale selection. The original
+     * attempt count must survive even when the timer exceeds freshness. */
+    if (ctx->blob_pending_part && s3_release_part(ctx) != 0) {
+        flb_blob_db_unlock(&ctx->blob_db);
+        return -1;
+    }
+
     while (1) {
+        reset_failed = FLB_FALSE;
         ret = flb_blob_db_file_get_next_aborted(&ctx->blob_db,
                                                 &file_id,
                                                 &file_delivery_attempts,
@@ -4186,10 +4358,14 @@ static int cb_s3_upload_blob(struct flb_config *config, void *data)
                                                 &source,
                                                 &file_remote_id,
                                                 &file_tag,
-                                                &part_count);
+                                                &part_count, &identity, &rejected);
 
         if (ret == 1) {
-            if (part_count > 1) {
+            if (rejected && !identity.valid) {
+                flb_plg_warn(ctx->ins, "skipping queued blob '%s' without file identity", file_path);
+            }
+
+            if (part_count > 1 && cfl_sds_len(file_remote_id) > 0) {
                 ret = abort_blob_upload(ctx, file_tag, file_path, file_remote_id);
 
                 if (ret != 0) {
@@ -4205,15 +4381,25 @@ static int cb_s3_upload_blob(struct flb_config *config, void *data)
                 }
             }
 
-            if (ctx->file_delivery_attempt_limit != FLB_OUT_RETRY_UNLIMITED &&
-                file_delivery_attempts < ctx->file_delivery_attempt_limit) {
+            if (!rejected && (ctx->file_delivery_attempt_limit == FLB_OUT_RETRY_UNLIMITED ||
+                              file_delivery_attempts < ctx->file_delivery_attempt_limit)) {
 
-                flb_blob_file_update_remote_id(&ctx->blob_db, file_id, "");
-                flb_blob_db_file_reset_upload_states(&ctx->blob_db, file_id);
-                flb_blob_db_file_set_aborted_state(&ctx->blob_db, file_id, 0);
+                reset_failed = flb_blob_db_file_reset_upload_states(&ctx->blob_db, file_id) != 0;
             }
             else {
                 ret = flb_blob_db_file_delete(&ctx->blob_db, file_id);
+                if (ret != 0) {
+                    flb_plg_error(ctx->ins, "cannot delete queued blob '%s', will retry", file_path);
+                    cfl_sds_destroy(file_path);
+                    cfl_sds_destroy(source);
+                    cfl_sds_destroy(file_tag);
+                    cfl_sds_destroy(file_remote_id);
+                    file_tag = NULL;
+                    file_remote_id = NULL;
+                    file_path = NULL;
+                    source = NULL;
+                    break;
+                }
 
                 notification = flb_calloc(1,
                                           sizeof(
@@ -4223,6 +4409,10 @@ static int cb_s3_upload_blob(struct flb_config *config, void *data)
                     notification->base.dynamically_allocated = FLB_TRUE;
                     notification->base.notification_type = FLB_NOTIFICATION_TYPE_BLOB_DELIVERY;
                     notification->base.destructor = flb_input_blob_delivery_notification_destroy;
+                    notification->identity = identity;
+                    if (rejected) {
+                        notification->identity.valid = FLB_FALSE;
+                    }
                     notification->success = FLB_FALSE;
                     notification->path = cfl_sds_create(file_path);
 
@@ -4250,6 +4440,10 @@ static int cb_s3_upload_blob(struct flb_config *config, void *data)
             file_remote_id = NULL;
             file_path = NULL;
             source = NULL;
+            if (reset_failed) {
+                flb_plg_error(ctx->ins, "cannot reset queued blob id=%" PRIu64 ", will retry", file_id);
+                break;
+            }
         }
         else {
             break;
@@ -4263,7 +4457,7 @@ static int cb_s3_upload_blob(struct flb_config *config, void *data)
                                               &source,
                                               &file_remote_id,
                                               &file_tag,
-                                              &part_count);
+                                              &part_count, &identity);
 
     if (ret == 0) {
         flb_plg_trace(ctx->ins, "no blob files ready to commit");
@@ -4275,13 +4469,13 @@ static int cb_s3_upload_blob(struct flb_config *config, void *data)
         /* one file is ready to be committed */
         flb_plg_debug(ctx->ins, "blob file '%s' (id=%" PRIu64 ") ready to upload", file_path, file_id);
 
-        if (part_count > 1) {
+        /* A single part larger than the PUT threshold also has an upload ID. */
+        if (part_count > 1 || file_remote_id[0] != '\0') {
             m_upload = create_blob_upload(ctx, file_tag, cfl_sds_len(file_tag), file_path);
 
             if (m_upload == NULL) {
-                flb_blob_db_unlock(&ctx->blob_db);
-
-                return -1;
+                complete_failed = FLB_TRUE;
+                goto release_blob_metadata;
             }
 
             m_upload->upload_id = flb_sds_create(file_remote_id);
@@ -4292,15 +4486,14 @@ static int cb_s3_upload_blob(struct flb_config *config, void *data)
 
                 flb_plg_error(ctx->ins, "Could not allocate upload id copy");
 
-                flb_blob_db_unlock(&ctx->blob_db);
-
-                return -4;
+                complete_failed = FLB_TRUE;
+                goto release_blob_metadata;
             }
 
-            ret =  flb_blob_db_file_fetch_part_ids(&ctx->blob_db,
+            ret = flb_blob_db_file_fetch_part_ids(&ctx->blob_db,
                                                     file_id,
                                                     m_upload->etags,
-                                                    1000,
+                                                    S3_MAX_PARTS,
                                                     &part_count);
 
             if (ret == -1) {
@@ -4309,9 +4502,8 @@ static int cb_s3_upload_blob(struct flb_config *config, void *data)
 
                 flb_plg_error(ctx->ins, "Could not retrieve part ids");
 
-                flb_blob_db_unlock(&ctx->blob_db);
-
-                return -5;
+                complete_failed = FLB_TRUE;
+                goto release_blob_metadata;
             }
 
             m_upload->part_number = part_count;
@@ -4327,9 +4519,8 @@ static int cb_s3_upload_blob(struct flb_config *config, void *data)
                 if (ret != 0) {
                     multipart_upload_destroy(m_upload);
 
-                    flb_blob_db_unlock(&ctx->blob_db);
-
-                    return -5;
+                    complete_failed = FLB_TRUE;
+                    goto release_blob_metadata;
                 }
             }
             else {
@@ -4377,6 +4568,7 @@ static int cb_s3_upload_blob(struct flb_config *config, void *data)
                 notification->base.dynamically_allocated = FLB_TRUE;
                 notification->base.notification_type = FLB_NOTIFICATION_TYPE_BLOB_DELIVERY;
                 notification->base.destructor = flb_input_blob_delivery_notification_destroy;
+                notification->identity = identity;
                 notification->success = FLB_TRUE;
                 notification->path = cfl_sds_create(file_path);
 
@@ -4394,12 +4586,8 @@ static int cb_s3_upload_blob(struct flb_config *config, void *data)
                 }
             }
 
-            /* remove the file entry from the database */
-            ret = flb_blob_db_file_delete(&ctx->blob_db, file_id);
-            if (ret == -1) {
-                flb_plg_error(ctx->ins, "cannot delete blob file '%s' (id=%" PRIu64 ") from the database",
-                                file_path, file_id);
-            }
+            ctx->blob_completed_file = file_id;
+            complete_failed = s3_retire_blob(ctx) != 0;
         }
     }
 
@@ -4444,7 +4632,7 @@ release_blob_metadata:
                                          &file_destination,
                                          &file_remote_id,
                                          &file_tag,
-                                         &part_count);
+                                         &part_count, &identity);
 
     if (ret == -1) {
         flb_plg_error(ctx->ins, "cannot get next blob file part");
@@ -4462,57 +4650,33 @@ release_blob_metadata:
         /* just continue, the row info was retrieved */
     }
 
-    if (strcmp(file_destination, ctx->endpoint) != 0) {
-        flb_plg_info(ctx->ins,
-                     "endpoint change detected, restarting file : %s\n%s\n%s",
-                     file_path,
-                     file_destination,
-                     ctx->endpoint);
-
-        info->active_upload = FLB_FALSE;
-
-        /* we need to set the aborted state flag to wait for existing uploads
-         * to finish and then wipe the slate and start again but we don't want
-         * to increment the failure count in this case.
-         */
-        flb_blob_db_file_set_aborted_state(&ctx->blob_db, file_id, 1);
-
-        cfl_sds_destroy(file_tag);
-        cfl_sds_destroy(file_path);
-        cfl_sds_destroy(file_remote_id);
-        cfl_sds_destroy(file_destination);
-
-        return 0;
+    if (strcmp(file_destination, ctx->blob_destination) != 0) {
+        /* Startup already reconciled this queue. Never abort an upload
+         * against a different endpoint if another writer changed it. */
+        flb_plg_error(ctx->ins, "unexpected destination for queued blob '%s'", file_path);
+        goto release_part;
     }
 
-    /* since this is the first part we want to increment the files
-     * delivery attempt counter.
-     */
-    if (part_id == 0) {
-        flb_blob_db_file_delivery_attempts(&ctx->blob_db, file_id, ++file_delivery_attempts);
+    ret = flb_blob_file_read(file_path, &identity, ctx->follow_symlinks,
+                             offset_start, offset_end, &out_buf, &out_size);
+    if (ret == FLB_BLOB_READ_REJECTED) {
+        flb_plg_error(ctx->ins, "cannot verify or read registered blob part %s", file_path);
+        abort_state = FLB_BLOB_FILE_REJECTED;
+        goto release_part;
     }
 
-    /* read the file content */
-    if (ctx->follow_symlinks) {
-        ret = flb_utils_read_file_offset(file_path, offset_start, offset_end, &out_buf, &out_size);
+    if (flb_blob_db_record_attempt(&ctx->blob_db, file_id, part_id, file_delivery_attempts,
+                                   part_delivery_attempts) != 0) {
+        flb_plg_error(ctx->ins, "cannot record blob attempt for '%s', will retry", file_path);
+        goto release_part;
     }
-    else {
-        ret = flb_utils_read_file_offset_safe(file_path, offset_start, offset_end, &out_buf, &out_size);
+    part_delivery_attempts++;
+    if (ret == FLB_BLOB_READ_RETRY) {
+        flb_plg_warn(ctx->ins, "cannot read blob part %s on attempt %" PRIu64,
+                     file_path, part_delivery_attempts);
+        ret = FLB_RETRY;
+        goto blob_send_result;
     }
-    if (ret == -1) {
-        flb_plg_error(ctx->ins, "cannot read file part %s", file_path);
-
-        info->active_upload = FLB_FALSE;
-
-        cfl_sds_destroy(file_tag);
-        cfl_sds_destroy(file_path);
-        cfl_sds_destroy(file_remote_id);
-        cfl_sds_destroy(file_destination);
-
-        return 0;
-    }
-
-    flb_blob_db_file_part_update_delivery_attempt_counter(&ctx->blob_db, file_id, part_id, ++part_delivery_attempts);
 
     flb_plg_debug(ctx->ins, "sending part file %s (id=%" PRIu64 " part_id=%" PRIu64 ")", file_path, id, part_id);
 
@@ -4528,42 +4692,18 @@ release_blob_metadata:
     }
 
     if (put_object_required == FLB_TRUE) {
-        ret = put_blob_object(ctx,
-                        file_tag,
-                        file_path,
-                        out_buf,
-                        out_size);
-
-        if (ctx->uploader_gate_initialized) {
-            goto blob_send_result;
-        }
-        if (ret != 0) {
-            flb_free(out_buf);
-
-            cfl_sds_destroy(file_tag);
-            cfl_sds_destroy(file_path);
-            cfl_sds_destroy(file_remote_id);
-            cfl_sds_destroy(file_destination);
-
-            return -1;
-        }
+        /* Release the part claim and notify the input on failure in both modes. */
+        ret = put_blob_object(ctx, file_tag, file_path, out_buf, out_size);
     }
     else {
         m_upload = create_blob_upload(ctx, file_tag, cfl_sds_len(file_tag), file_path);
 
         if (m_upload == NULL) {
-            flb_free(out_buf);
-
-            cfl_sds_destroy(file_tag);
-            cfl_sds_destroy(file_path);
-            cfl_sds_destroy(file_remote_id);
-            cfl_sds_destroy(file_destination);
-
-            return -1;
+            ret = -1;
+            goto blob_send_result;
         }
 
-        if (part_id == 0 && (!ctx->uploader_gate_initialized || file_remote_id == NULL ||
-                             file_remote_id[0] == '\0')) {
+        if (part_id == 0 && (!file_remote_id || !file_remote_id[0])) {
             if (ctx->authorization_endpoint_url != NULL) {
                 ret = blob_fetch_create_multipart_upload_pre_signed_url(ctx,
                                                                         &pre_signed_url,
@@ -4572,17 +4712,11 @@ release_blob_metadata:
                                                                         file_path);
 
                 if (ret != 0) {
-                    flb_free(out_buf);
-
-                    cfl_sds_destroy(file_tag);
-                    cfl_sds_destroy(file_path);
-                    cfl_sds_destroy(file_remote_id);
-                    cfl_sds_destroy(file_destination);
-
                     m_upload->part_number = 0;
                     multipart_upload_destroy(m_upload);
 
-                    return -1;
+                    ret = -1;
+                    goto blob_send_result;
                 }
             }
             else {
@@ -4600,62 +4734,35 @@ release_blob_metadata:
             }
 
             if (ret < 0) {
-                if (ctx->uploader_gate_initialized) {
-                    m_upload->part_number = 0;
-                    multipart_upload_destroy(m_upload);
-                    goto blob_send_result;
-                }
-                flb_free(out_buf);
-
-                cfl_sds_destroy(file_tag);
-                cfl_sds_destroy(file_path);
-                cfl_sds_destroy(file_remote_id);
-                cfl_sds_destroy(file_destination);
-
-
-                m_upload->part_number = 0;
                 multipart_upload_destroy(m_upload);
-
-                flb_plg_error(ctx->ins, "Could not initiate multipart upload");
-
-                return -2;
+                goto blob_send_result;
             }
 
             ret = flb_blob_file_update_remote_id(&ctx->blob_db, file_id, m_upload->upload_id);
-
             if (ret != FLB_BLOB_DB_SUCCESS) {
-                flb_free(out_buf);
-
-                cfl_sds_destroy(file_tag);
-                cfl_sds_destroy(file_path);
-                cfl_sds_destroy(file_remote_id);
-                cfl_sds_destroy(file_destination);
-
-                m_upload->part_number = 0;
+                /* Retain the accepted ID, not the potentially large part buffer. */
+                ctx->blob_pending_upload_id = m_upload->upload_id;
+                m_upload->upload_id = NULL;
+                ctx->blob_pending_file = file_id;
+                ctx->blob_pending_part = id;
+                ctx->blob_pending_file_attempts = file_delivery_attempts;
+                ctx->blob_pending_part_attempts = part_delivery_attempts - 1;
                 multipart_upload_destroy(m_upload);
-
-                flb_plg_error(ctx->ins, "Could not save upload id");
-
-                return -3;
+                flb_plg_error(ctx->ins, "cannot checkpoint blob upload id, will retry");
+                goto blob_cleanup;
             }
         }
         else {
             m_upload->upload_id = flb_sds_create(file_remote_id);
 
             if (m_upload->upload_id == NULL) {
-                flb_free(out_buf);
-
-                cfl_sds_destroy(file_tag);
-                cfl_sds_destroy(file_path);
-                cfl_sds_destroy(file_remote_id);
-                cfl_sds_destroy(file_destination);
-
                 m_upload->part_number = 0;
                 multipart_upload_destroy(m_upload);
 
                 flb_plg_error(ctx->ins, "Could not allocate upload id copy");
 
-                return -4;
+                ret = -1;
+                goto blob_send_result;
             }
         }
 
@@ -4671,17 +4778,11 @@ release_blob_metadata:
                                                              m_upload->part_number);
 
             if (ret != 0) {
-                flb_free(out_buf);
-
-                cfl_sds_destroy(file_tag);
-                cfl_sds_destroy(file_path);
-                cfl_sds_destroy(file_remote_id);
-                cfl_sds_destroy(file_destination);
-
                 m_upload->part_number = 0;
                 multipart_upload_destroy(m_upload);
 
-                return -1;
+                ret = -1;
+                goto blob_send_result;
             }
         }
         else {
@@ -4699,14 +4800,9 @@ release_blob_metadata:
         }
 
         if (ret == 0) {
-            ret = flb_blob_db_file_part_update_remote_id(&ctx->blob_db,
-                                                        id,
-                                                        m_upload->etags[m_upload->part_number - 1]);
-
-            flb_sds_destroy(m_upload->etags[m_upload->part_number - 1]);
+            ctx->blob_pending_etag = m_upload->etags[m_upload->part_number - 1];
+            m_upload->etags[m_upload->part_number - 1] = NULL;
         }
-
-
         m_upload->part_number = 0;
         multipart_upload_destroy(m_upload);
     }
@@ -4717,17 +4813,38 @@ blob_send_result:
         ret = s3_blob_refund(ctx);
     }
     else if (ret == 0) {
-        ret = flb_blob_db_file_part_uploaded(&ctx->blob_db, id);
+        ctx->blob_pending_part = id;
+        ctx->blob_pending_uploaded = FLB_TRUE;
+        ret = s3_checkpoint_blob(ctx);
     }
     else {
-        ret = flb_blob_db_file_part_in_progress(&ctx->blob_db, 0, id);
-
-        if (ctx->part_delivery_attempt_limit != FLB_OUT_RETRY_UNLIMITED &&
+        /* Only an explicit S3 rejection can authorize failure cleanup.
+         * Retry local preparation and read errors even at the default limit. */
+        local_failure = ret != S3_UPLOAD_REJECTED;
+        if (local_failure && ret != FLB_RETRY) {
+            flb_plg_warn(ctx->ins, "cannot prepare blob upload for '%s'", file_path);
+        }
+        defer_local = local_failure && part_delivery_attempts == 1;
+        if (!defer_local && ctx->part_delivery_attempt_limit != FLB_OUT_RETRY_UNLIMITED &&
             part_delivery_attempts >= ctx->part_delivery_attempt_limit) {
-            flb_blob_db_file_set_aborted_state(&ctx->blob_db, file_id, 1);
+            abort_state = local_failure ? FLB_BLOB_FILE_READ_FAILED : 1;
+        }
+
+release_part:
+        ctx->blob_pending_file = file_id;
+        ctx->blob_pending_part = id;
+        ctx->blob_pending_abort = abort_state;
+        if (defer_local) {
+            /* Timers on other workers can fire in the same second. */
+            ctx->blob_local_retry_at = time(NULL) + 1;
+            ret = 0;
+        }
+        else {
+            ret = s3_release_part(ctx);
         }
     }
 
+blob_cleanup:
     info->active_upload = FLB_FALSE;
 
     flb_free(out_buf);
@@ -5573,7 +5690,7 @@ static int blob_chunk_register_parts(struct flb_s3 *ctx, uint64_t file_id, size_
 
         /* insert part */
         ret = flb_blob_db_file_part_insert(&ctx->blob_db, file_id, parts, offset_start, offset_end, &id);
-        if (ret == -1) {
+        if (ret != 0) {
             flb_plg_error(ctx->ins, "cannot insert blob file part into database");
             return -1;
         }
@@ -5585,23 +5702,18 @@ static int blob_chunk_register_parts(struct flb_s3 *ctx, uint64_t file_id, size_
     return parts;
 }
 
-static int process_blob_chunk(struct flb_s3 *ctx, struct flb_event_chunk *event_chunk)
+static int enqueue_blob_chunk(struct flb_s3 *ctx, struct flb_event_chunk *event_chunk)
 {
     int64_t ret;
     int64_t file_id;
     cfl_sds_t file_path = NULL;
     cfl_sds_t source = NULL;
     size_t file_size;
+    struct flb_blob_identity identity;
     msgpack_object map;
 
     struct flb_log_event_decoder log_decoder;
     struct flb_log_event         log_event;
-
-    if (ctx->blob_db.db == NULL) {
-        flb_plg_error(ctx->ins, "Cannot process blob because this operation requires a database.");
-
-        return -1;
-    }
 
     ret = flb_log_event_decoder_init(&log_decoder,
                                     (char *) event_chunk->data,
@@ -5616,7 +5728,7 @@ static int process_blob_chunk(struct flb_s3 *ctx, struct flb_event_chunk *event_
 
     while (flb_log_event_decoder_next(&log_decoder, &log_event) == FLB_EVENT_DECODER_SUCCESS) {
         map = *log_event.body;
-        ret = flb_input_blob_file_get_info(map, &source, &file_path, &file_size);
+        ret = flb_input_blob_file_get_info(map, &source, &file_path, &file_size, &identity);
         if (ret == -1) {
             flb_plg_error(ctx->ins, "cannot get file info from blob record, skipping");
             continue;
@@ -5625,31 +5737,31 @@ static int process_blob_chunk(struct flb_s3 *ctx, struct flb_event_chunk *event_
         ret = flb_blob_db_file_insert(&ctx->blob_db,
                                       event_chunk->tag,
                                       source,
-                                      ctx->endpoint,
+                                      ctx->blob_destination,
                                       file_path,
-                                      file_size);
+                                      file_size, &identity);
 
-        if (ret == -1) {
+        if (ret < 0) {
             flb_plg_error(ctx->ins, "cannot insert blob file into database: %s (size=%lu)",
                           file_path, file_size);
 
             cfl_sds_destroy(file_path);
             cfl_sds_destroy(source);
 
-            continue;
+            goto error;
         }
 
         /* generate the parts by using the newest id created (ret) */
         file_id = ret;
-        ret = blob_chunk_register_parts(ctx, file_id, file_size);
+        /* Legacy records are inserted as rejected, without uploadable parts. */
+        ret = identity.valid ? blob_chunk_register_parts(ctx, file_id, file_size) : 0;
         if (ret == -1) {
-            flb_plg_error(ctx->ins, "cannot register blob file '%s 'parts into database",
-                            file_path);
+            flb_plg_error(ctx->ins, "cannot register parts for blob file '%s'", file_path);
 
             cfl_sds_destroy(file_path);
             cfl_sds_destroy(source);
 
-            return -1;
+            goto error;
         }
 
         flb_plg_debug(ctx->ins, "blob file '%s' (id=%zu) registered with %zu parts",
@@ -5660,9 +5772,30 @@ static int process_blob_chunk(struct flb_s3 *ctx, struct flb_event_chunk *event_
         cfl_sds_destroy(source);
     }
 
+    ret = flb_log_event_decoder_get_last_result(&log_decoder);
     flb_log_event_decoder_destroy(&log_decoder);
+    return ret == FLB_EVENT_DECODER_SUCCESS ? 0 : -1;
 
-    return 0;
+error:
+    flb_log_event_decoder_destroy(&log_decoder);
+    return -1;
+}
+
+static int process_blob_chunk(struct flb_s3 *ctx, struct flb_event_chunk *event_chunk)
+{
+    int ret;
+
+    if (ctx->blob_db.db == NULL) {
+        flb_plg_error(ctx->ins, "Cannot process blob because this operation requires a database.");
+
+        return -1;
+    }
+
+    if (flb_blob_db_begin(ctx->blob_db.db) != 0) {
+        return -1;
+    }
+    ret = enqueue_blob_chunk(ctx, event_chunk);
+    return flb_blob_db_finish(ctx->blob_db.db, ret);
 }
 
 static void cb_s3_blob_file_upload(struct flb_config *config, void *out_context)
@@ -6043,7 +6176,9 @@ static int cb_s3_exit(void *data, struct flb_config *config)
     if (ctx->blob_database_file != NULL &&
         ctx->blob_db.db != NULL) {
 
-        if (ctx->blob_refund_pending && s3_blob_refund(ctx) < 0 && config->exit_status_code == 0) {
+        if (((ctx->blob_completed_file && s3_retire_blob(ctx) != 0) ||
+             ((ctx->blob_pending_uploaded || ctx->blob_pending_upload_id) && s3_checkpoint_blob(ctx) != 0) ||
+             (ctx->blob_refund_pending && s3_blob_refund(ctx) < 0)) && config->exit_status_code == 0) {
             config->exit_status_code = EXIT_FAILURE;
         }
         flb_blob_db_close(&ctx->blob_db);
