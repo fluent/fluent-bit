@@ -25,6 +25,9 @@
 #include "blob.h"
 
 int blob_file_append(struct blob_ctx *ctx, char *path, struct stat *st);
+#ifdef FLB_HAVE_SQLDB
+void blob_file_retry_history(struct blob_ctx *ctx);
+#endif
 void blob_file_list_remove(struct blob_file *bfile);
 void blob_file_list_remove_all(struct blob_ctx *ctx);
 
