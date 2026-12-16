@@ -34,6 +34,22 @@
 #define FLB_WOULDBLOCK()     (WSAGetLastError() == WSAEWOULDBLOCK)
 
 #define FLB_INVALID_SOCKET   ((flb_sockfd_t) -1)
+
+/*
+ * Return the pending error of the socket. flb_socket_error() returns the last
+ * error of the thread, which a previous and unrelated call can have left behind.
+ */
+static inline int flb_socket_pending_error(flb_sockfd_t fd)
+{
+    int error;
+    int len = sizeof(error);
+
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *) &error, &len) == SOCKET_ERROR) {
+        return WSAGetLastError();
+    }
+
+    return error;
+}
 #else
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -48,6 +64,7 @@
 #define FLB_INVALID_SOCKET   ((flb_sockfd_t) -1)
 
 int flb_socket_error(int fd);
+#define flb_socket_pending_error(fd) flb_socket_error(fd)
 
 #endif
 

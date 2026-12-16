@@ -426,7 +426,34 @@ static void test_nonblocking_send_retry(void)
 
 #endif
 
+#ifdef FLB_SYSTEM_WINDOWS
+static void test_socket_pending_error_ignores_thread_error(void)
+{
+    WSADATA wsa;
+    flb_sockfd_t fd;
+
+    TEST_ASSERT(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    TEST_ASSERT(fd != FLB_INVALID_SOCKET);
+
+    /* An error left by another call is not an error of this socket */
+    WSASetLastError(WSAECONNABORTED);
+    TEST_CHECK(flb_socket_error(fd) == WSAECONNABORTED);
+    TEST_CHECK(flb_socket_pending_error(fd) == 0);
+
+    WSASetLastError(WSAEWOULDBLOCK);
+    TEST_CHECK(flb_socket_pending_error(fd) == 0);
+
+    flb_socket_close(fd);
+    WSACleanup();
+}
+#endif
+
 TEST_LIST = {
+#ifdef FLB_SYSTEM_WINDOWS
+    { "socket_pending_error_ignores_thread_error",
+      test_socket_pending_error_ignores_thread_error },
+#endif
 #ifndef FLB_SYSTEM_WINDOWS
     { "blocking_send_timeout", test_blocking_send_timeout },
     { "blocking_send_timeout_partial", test_blocking_send_timeout_partial },
