@@ -35,7 +35,11 @@
 #include <cmetrics/cmt_counter.h>
 #include <cmetrics/cmt_histogram.h>
 #include <msgpack.h>
+#include <ctype.h>
+#include <errno.h>
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/types.h>
 
 #include "log_to_metrics.h"
@@ -967,6 +971,40 @@ static int cb_log_to_metrics_init(struct flb_filter_instance *f_ins,
     return 0;
 }
 
+static int get_metric_value(struct flb_ra_value *field, double *value)
+{
+    char *end;
+    flb_sds_t str;
+
+    switch (field->type) {
+        case FLB_RA_INT:
+            *value = (double) field->val.i64;
+            break;
+        case FLB_RA_FLOAT:
+            *value = field->val.f64;
+            break;
+        case FLB_RA_STRING:
+            str = field->val.string;
+            errno = 0;
+            *value = strtod(str, &end);
+            if (end == str || errno == ERANGE) {
+                return -1;
+            }
+            while (isspace((unsigned char) *end)) {
+                end++;
+            }
+            /* Check the full field, including bytes after an embedded NUL. */
+            if (end != str + flb_sds_len(str)) {
+                return -1;
+            }
+            break;
+        default:
+            return -1;
+    }
+
+    return isfinite(*value) ? 0 : -1;
+}
+
 static int cb_log_to_metrics_filter(const void *data, size_t bytes,
                             const char *tag, int tag_len,
                             void **out_buf, size_t *out_size,
@@ -986,8 +1024,7 @@ static int cb_log_to_metrics_filter(const void *data, size_t bytes,
     struct log_to_metrics_ctx *ctx = context;
     struct flb_ra_value *rval = NULL;
     int i;
-    double gauge_value = 0;
-    double histogram_value = 0;
+    double value = 0.0;
     int label_count = ctx->label_counter;
 
     /* Create temporary msgpack buffer */
@@ -1008,6 +1045,22 @@ static int cb_log_to_metrics_filter(const void *data, size_t bytes,
 
         ret = grep_filter_data(map, context);
         if (ret == GREP_RET_KEEP) {
+            if (ctx->mode != FLB_LOG_TO_METRICS_COUNTER) {
+                rval = flb_ra_get_value_object(ctx->value_ra, map);
+                if (!rval) {
+                    flb_warn("given value field is empty or not existent");
+                    continue;
+                }
+
+                ret = get_metric_value(rval, &value);
+                flb_ra_key_value_destroy(rval);
+                rval = NULL;
+                if (ret != 0) {
+                    flb_plg_debug(f_ins, "skipping non-numeric value field");
+                    continue;
+                }
+            }
+
             ts = cfl_time_now();
 
             /* Fill label values using pre-created record accessors.
@@ -1056,63 +1109,12 @@ static int cb_log_to_metrics_filter(const void *data, size_t bytes,
                     break;
 
                 case FLB_LOG_TO_METRICS_GAUGE:
-                    rval = flb_ra_get_value_object(ctx->value_ra, map);
-
-                    if (!rval) {
-                        flb_warn("given value field is empty or not existent");
-                        break;
-                    }
-                    if (rval->type == FLB_RA_STRING) {
-                        sscanf(rval->val.string, "%lf", &gauge_value);
-                    }
-                    else if (rval->type == FLB_RA_FLOAT) {
-                        gauge_value = rval->val.f64;
-                    }
-                    else if (rval->type == FLB_RA_INT) {
-                        gauge_value = (double)rval->val.i64;
-                    }
-                    else {
-                        flb_plg_error(f_ins,
-                                    "cannot convert given value to metric");
-                        flb_ra_key_value_destroy(rval);
-                        rval = NULL;
-                        break;
-                    }
-
-                    ret = cmt_gauge_set(ctx->g, ts, gauge_value,
-                                    label_count, ctx->label_values);
-                    flb_ra_key_value_destroy(rval);
-                    rval = NULL;
+                    ret = cmt_gauge_set(ctx->g, ts, value, label_count, ctx->label_values);
                     break;
 
                 case FLB_LOG_TO_METRICS_HISTOGRAM:
-                    rval = flb_ra_get_value_object(ctx->value_ra, map);
-
-                    if (!rval) {
-                        flb_warn("given value field is empty or not existent");
-                        break;
-                    }
-                    if (rval->type == FLB_RA_STRING) {
-                        sscanf(rval->val.string, "%lf", &histogram_value);
-                    }
-                    else if (rval->type == FLB_RA_FLOAT) {
-                        histogram_value = rval->val.f64;
-                    }
-                    else if (rval->type == FLB_RA_INT) {
-                        histogram_value = (double)rval->val.i64;
-                    }
-                    else {
-                        flb_plg_error(f_ins,
-                                    "cannot convert given value to metric");
-                        flb_ra_key_value_destroy(rval);
-                        rval = NULL;
-                        break;
-                    }
-
-                    ret = cmt_histogram_observe(ctx->h, ts, histogram_value,
-                                    label_count, ctx->label_values);
-                    flb_ra_key_value_destroy(rval);
-                    rval = NULL;
+                    ret = cmt_histogram_observe(ctx->h, ts, value, label_count,
+                                                ctx->label_values);
                     break;
                 default:
                     flb_plg_error(f_ins, "unsupported mode");
