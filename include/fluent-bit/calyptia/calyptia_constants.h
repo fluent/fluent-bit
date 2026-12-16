@@ -51,10 +51,13 @@
 #define CALYPTIA_HEADERS_CTYPE_JSON    "application/json"
 #define CALYPTIA_HEADERS_CTYPE_MSGPACK "application/x-msgpack"
 
-#ifndef FLB_SYSTEM_WINDOWS
-#define FLEET_DEFAULT_CONFIG_DIR "/tmp/calyptia-fleet"
-#else
+#ifdef FLB_SYSTEM_WINDOWS
 #define FLEET_DEFAULT_CONFIG_DIR NULL
+#elif defined(FLB_SYSTEM_MACOS) || defined(__APPLE__)
+/* /tmp is a symlink on macOS. Walk its physical location without following links. */
+#define FLEET_DEFAULT_CONFIG_DIR "/private/tmp/calyptia-fleet"
+#else
+#define FLEET_DEFAULT_CONFIG_DIR "/tmp/calyptia-fleet"
 #endif
 
 #ifndef PATH_SEPARATOR
