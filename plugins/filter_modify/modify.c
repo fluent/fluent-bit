@@ -1513,6 +1513,8 @@ static int cb_modify_filter(const void *data, size_t bytes,
     int modifications = 0;
     int total_modifications = 0;
     int ret;
+    int32_t record_type;
+    size_t offset = 0;
 
     (void) f_ins;
     (void) i_ins;
@@ -1540,50 +1542,49 @@ static int cb_modify_filter(const void *data, size_t bytes,
         return FLB_FILTER_NOTOUCH;
     }
 
-    while ((ret = flb_log_event_decoder_next(
-                    &log_decoder,
-                    &log_event)) == FLB_EVENT_DECODER_SUCCESS) {
-        modifications =
-            apply_modifying_rules(&log_encoder, &log_event, ctx);
-
-        if (modifications < 0) {
-            flb_plg_error(ctx->ins, "Error applying modify rules");
-            ret = FLB_FILTER_NOTOUCH;
+    flb_log_event_decoder_read_groups(&log_decoder, FLB_TRUE);
+    while ((ret = flb_log_event_decoder_next(&log_decoder, &log_event)) ==
+           FLB_EVENT_DECODER_SUCCESS) {
+        ret = flb_log_event_decoder_get_record_type(&log_event, &record_type);
+        if (ret != 0) {
             break;
         }
-        else if (modifications == 0) {
-            /* not matched, so copy original event. */
-            ret = flb_log_event_encoder_emit_raw_record(
-                             &log_encoder,
-                             log_decoder.record_base,
-                             log_decoder.record_length);
+
+        modifications = 0;
+        if (record_type == FLB_LOG_EVENT_NORMAL) {
+            modifications = apply_modifying_rules(&log_encoder, &log_event, ctx);
+            if (modifications < 0) {
+                flb_plg_error(ctx->ins, "Error applying modify rules");
+                ret = modifications;
+                break;
+            }
+        }
+
+        if (modifications == 0) {
+            /* Keep unmatched events and group markers at their original positions. */
+            ret = flb_log_event_encoder_emit_raw_record(&log_encoder, log_decoder.record_base,
+                                                         log_decoder.record_length);
+            if (ret != FLB_EVENT_ENCODER_SUCCESS) {
+                break;
+            }
         }
 
         total_modifications += modifications;
+        offset = log_decoder.offset;
     }
 
-    if(total_modifications > 0) {
-        if (ret == FLB_EVENT_DECODER_ERROR_INSUFFICIENT_DATA &&
-            log_decoder.offset == bytes) {
-            ret = FLB_EVENT_ENCODER_SUCCESS;
-        }
+    if (total_modifications > 0 && offset == bytes &&
+        ret == FLB_EVENT_DECODER_ERROR_INSUFFICIENT_DATA) {
+        *out_buf = log_encoder.output_buffer;
+        *out_size = log_encoder.output_length;
 
-        if (ret == FLB_EVENT_ENCODER_SUCCESS) {
-            *out_buf  = log_encoder.output_buffer;
-            *out_size = log_encoder.output_length;
-
-            ret = FLB_FILTER_MODIFIED;
-
-            flb_log_event_encoder_claim_internal_buffer_ownership(&log_encoder);
-        }
-        else {
-            flb_plg_error(ctx->ins,
-                          "Log event encoder error : %d", ret);
-
-            ret = FLB_FILTER_NOTOUCH;
-        }
+        flb_log_event_encoder_claim_internal_buffer_ownership(&log_encoder);
+        ret = FLB_FILTER_MODIFIED;
     }
     else {
+        if (total_modifications > 0) {
+            flb_plg_error(ctx->ins, "Could not finish rewriting log events: %d", ret);
+        }
         ret = FLB_FILTER_NOTOUCH;
     }
 
