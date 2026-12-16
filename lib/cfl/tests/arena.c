@@ -1118,7 +1118,49 @@ static void reclaim_failed_variant_construction(void)
     cfl_arena_destroy(arena);
 }
 
+/*
+ * New chunks go to the end of the list, so the chunks a reset keeps are
+ * found again in order and no new memory is reserved for the same work.
+ */
+static void chunks_are_reused_in_order(void)
+{
+    int round;
+    int index;
+    size_t reserved;
+    char *block;
+    char *previous;
+    struct cfl_arena *arena;
+
+    arena = cfl_arena_create(256);
+    TEST_CHECK(arena != NULL);
+
+    reserved = 0;
+    for (round = 0; round < 3; round++) {
+        previous = NULL;
+        for (index = 0; index < 2000; index++) {
+            block = cfl_arena_malloc(arena, 100);
+            if (!TEST_CHECK(block != NULL)) {
+                break;
+            }
+            TEST_CHECK(block != previous);
+            memset(block, round, 100);
+            previous = block;
+        }
+        if (round == 0) {
+            reserved = cfl_arena_bytes_reserved(arena);
+        }
+        TEST_CHECK(cfl_arena_bytes_reserved(arena) == reserved);
+        TEST_MSG("round %d reserved %zu, first round %zu", round,
+                 cfl_arena_bytes_reserved(arena), reserved);
+        cfl_arena_reset(arena);
+        TEST_CHECK(cfl_arena_bytes_used(arena) == 0);
+    }
+
+    cfl_arena_destroy(arena);
+}
+
 TEST_LIST = {
+    {"chunks_are_reused_in_order", chunks_are_reused_in_order},
     {"public_raw_allocations", public_raw_allocations},
     {"public_raw_allocation_failures", public_raw_allocation_failures},
     {"options_growth_and_callbacks", options_growth_and_callbacks},

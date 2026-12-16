@@ -91,7 +91,45 @@ static void add()
     free(nodes);
 }
 
+/* Concatenating an empty list moves nothing and leaves both lists usable. */
+static void cat_empty(void)
+{
+    int count;
+    struct test first;
+    struct test second;
+    struct cfl_list source;
+    struct cfl_list target;
+    struct cfl_list *head;
+
+    cfl_list_init(&source);
+    cfl_list_init(&target);
+    cfl_list_add(&first._head, &target);
+
+    cfl_list_cat(&source, &target);
+    TEST_CHECK(cfl_list_is_empty(&source));
+    TEST_CHECK(source.prev == &source && source.next == &source);
+    TEST_CHECK(cfl_list_size(&target) == 1);
+
+    /* the source is still a list of its own */
+    cfl_list_add(&second._head, &source);
+    TEST_CHECK(cfl_list_size(&source) == 1);
+    count = 0;
+    cfl_list_foreach(head, &target) {
+        count++;
+        if (count > 2) {
+            break;
+        }
+    }
+    TEST_CHECK(count == 1);
+
+    /* and a list with entries still moves them */
+    cfl_list_cat(&source, &target);
+    TEST_CHECK(cfl_list_size(&target) == 2);
+    TEST_CHECK(target.prev == &second._head);
+}
+
 TEST_LIST = {
+    {"cat_empty", cat_empty},
     {"checks",  checks},
     {"add", 	add},
     { 0 }

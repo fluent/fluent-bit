@@ -181,6 +181,10 @@ int cfl_variant_print(FILE *fp, struct cfl_variant *val)
 
         size = val->size;
         ret = 0;
+        if (size == 0) {
+            /* nothing to print would leave a pair without a value */
+            ret = fputs("\"\"", fp);
+        }
         for (i = 0; i < size; i++) {
             ret = fprintf(fp, "%02x", (unsigned char)val->data.as_bytes[i]);
             if (ret < 0) {
@@ -193,10 +197,18 @@ int cfl_variant_print(FILE *fp, struct cfl_variant *val)
         ret = fputs("null", fp);
         break;
     case CFL_VARIANT_ARRAY:
+        if (val->data.as_array == NULL) {
+            ret = fputs("null", fp);
+            break;
+        }
         ret = cfl_array_print(fp, val->data.as_array);
         break;
 
     case CFL_VARIANT_KVLIST:
+        if (val->data.as_kvlist == NULL) {
+            ret = fputs("null", fp);
+            break;
+        }
         ret = cfl_kvlist_print(fp, val->data.as_kvlist);
         break;
 
@@ -355,6 +367,11 @@ struct cfl_variant *cfl_variant_create_from_array(struct cfl_array *value)
 {
     struct cfl_variant *instance;
 
+    /* a heap variant would outlive, or be attached without, the arena */
+    if (value != NULL && value->arena != NULL) {
+        return NULL;
+    }
+
     instance = cfl_variant_create();
     if (instance != NULL) {
         if (value != NULL &&
@@ -373,6 +390,10 @@ struct cfl_variant *cfl_variant_create_from_array(struct cfl_array *value)
 struct cfl_variant *cfl_variant_create_from_kvlist(struct cfl_kvlist *value)
 {
     struct cfl_variant *instance;
+
+    if (value != NULL && value->arena != NULL) {
+        return NULL;
+    }
 
     instance = cfl_variant_create();
     if (instance != NULL) {

@@ -81,6 +81,7 @@ struct cfl_array *cfl_array_create_in(struct cfl_arena *arena,
     array->parent_array = NULL;
     array->parent_kvlist = NULL;
     array->arena = arena;
+    array->nesting = 1;
 
     return array;
 }

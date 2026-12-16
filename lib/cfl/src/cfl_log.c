@@ -30,11 +30,25 @@
 int cfl_report_runtime_error_impl(int errnum, char *file, int line)
 {
     char buf[256];
+    const char *message;
 
-    strerror_r(errnum, buf, sizeof(buf) - 1);
+    buf[0] = '\0';
+    message = buf;
+
+#if defined(__GLIBC__) && defined(_GNU_SOURCE)
+    /* the GNU variant returns the text and may leave the buffer untouched */
+    message = strerror_r(errnum, buf, sizeof(buf) - 1);
+    if (message == NULL) {
+        message = buf;
+    }
+#else
+    if (strerror_r(errnum, buf, sizeof(buf) - 1) != 0) {
+        buf[0] = '\0';
+    }
+#endif
 
     fprintf(stderr, "[%s:%i errno=%i] %s\n",
-            file, line, errnum, buf);
+            file, line, errnum, message);
 
     return 0;
 }

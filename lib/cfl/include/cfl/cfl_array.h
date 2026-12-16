@@ -38,6 +38,13 @@ struct cfl_array {
     struct cfl_array    *parent_array;
     struct cfl_kvlist   *parent_kvlist;
     struct cfl_arena *arena;
+
+    /*
+     * Deepest chain of containers this one has held, itself included. It
+     * bounds how deep a graph can get, and it does not go down when a nested
+     * container is removed.
+     */
+    size_t               nesting;
 };
 
 struct cfl_array *cfl_array_create(size_t slot_count);

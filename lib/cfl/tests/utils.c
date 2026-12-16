@@ -168,7 +168,64 @@ void test_cfl_utils_null_inputs()
 }
 
 
+static void check_split(const char *input, int max_split, int quoted,
+                        size_t count, const char *first, const char *last)
+{
+    size_t found;
+    struct cfl_list *list;
+    struct cfl_list *head;
+    struct cfl_split_entry *entry;
+
+    if (quoted) {
+        list = cfl_utils_split_quoted(input, ' ', max_split);
+    }
+    else {
+        list = cfl_utils_split(input, ',', max_split);
+    }
+    if (!TEST_CHECK(list != NULL)) {
+        return;
+    }
+
+    found = 0;
+    entry = NULL;
+    cfl_list_foreach(head, list) {
+        entry = cfl_list_entry(head, struct cfl_split_entry, _head);
+        if (found == 0 && first != NULL) {
+            TEST_CHECK(strcmp(entry->value, first) == 0);
+            TEST_MSG("'%s': first is '%s', expected '%s'", input, entry->value, first);
+        }
+        found++;
+    }
+    TEST_CHECK(found == count);
+    TEST_MSG("'%s': %zu entries, expected %zu", input, found, count);
+    if (entry != NULL && last != NULL) {
+        TEST_CHECK(strcmp(entry->value, last) == 0);
+        TEST_MSG("'%s': last is '%s', expected '%s'", input, entry->value, last);
+        TEST_CHECK(entry->last_pos > 0);
+    }
+
+    cfl_utils_split_free(list);
+}
+
+/* Separators at the end of the input never produce an empty entry. */
+static void test_cfl_utils_split_edges(void)
+{
+    check_split("a,", -1, CFL_FALSE, 1, "a", "a");
+    check_split("a,,", -1, CFL_FALSE, 1, "a", "a");
+    check_split("a,,b,,,", -1, CFL_FALSE, 2, "a", "b");
+    check_split(",", -1, CFL_FALSE, 0, NULL, NULL);
+    check_split(",,,", -1, CFL_FALSE, 0, NULL, NULL);
+    check_split("", -1, CFL_FALSE, 0, NULL, NULL);
+
+    /* the rest of the line starts at its first byte */
+    check_split("a,b,c", 1, CFL_FALSE, 2, "a", "b,c");
+    check_split("a,,b,c", 1, CFL_FALSE, 2, "a", "b,c");
+    check_split("a,,", 1, CFL_FALSE, 1, "a", "a");
+    check_split("\"a\" b c", 1, CFL_TRUE, 2, "a", "b c");
+}
+
 TEST_LIST = {
+    {"test_cfl_utils_split_edges", test_cfl_utils_split_edges},
     { "test_flb_utils_split", test_cfl_utils_split },
     { "test_flb_utils_split_quoted", test_cfl_utils_split_quoted},
     { "test_flb_utils_split_quoted_errors", test_cfl_utils_split_quoted_errors},
