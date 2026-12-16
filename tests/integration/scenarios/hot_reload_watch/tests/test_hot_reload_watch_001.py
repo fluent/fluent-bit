@@ -31,7 +31,7 @@ from src.utils.fluent_bit_manager import (
     FluentBitManager,
     fluent_bit_binary_supports_config_property,
 )
-from src.utils.memory_check import memory_check_enabled
+from src.utils.memory_check import leaks_enabled, memory_check_enabled
 from src.utils.network import find_available_port
 
 logger = logging.getLogger(__name__)
@@ -181,8 +181,11 @@ def test_hot_reload_sighup_aborted_when_new_config_cannot_start():
         service.flb.send_sighup()
 
         # Neither context is left at this point, so the process has to exit
-        timeout = 60 if memory_check_enabled() else 20
-        assert service.flb.process.wait(timeout=timeout) != 0
+        timeout = 120 if memory_check_enabled() else 20
+        return_code = service.flb.process.wait(timeout=timeout)
+        # Under leaks this is the status of the leaks command, which stop() checks
+        if not leaks_enabled():
+            assert return_code != 0
 
         with open(service.flb.log_file, encoding="utf-8", errors="replace") as log:
             output = log.read()
