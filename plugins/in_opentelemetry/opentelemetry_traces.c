@@ -100,9 +100,9 @@ static int opentelemetry_traces_process_json(struct flb_opentelemetry *ctx,
 int opentelemetry_traces_process_raw_traces(struct flb_opentelemetry *ctx,
                                             flb_sds_t tag,
                                             size_t tag_len,
-                                            void *data, size_t size)
+                                            void *data, size_t size, int parse_json)
 {
-    int ret;
+    int ret = -1;
     int root_type;
     int records = 0;
     char *out_buf = NULL;
@@ -117,9 +117,9 @@ int opentelemetry_traces_process_raw_traces(struct flb_opentelemetry *ctx,
     msgpack_pack_array(&mp_pck, 2);
     flb_pack_time_now(&mp_pck);
 
-    /* Check if the incoming payload is a valid  message and convert it to msgpack */
-    ret = flb_pack_json_recs(data, size,
-                             &out_buf, &out_size, &root_type, &records, NULL);
+    if (parse_json) {
+        ret = flb_pack_json_recs(data, size, &out_buf, &out_size, &root_type, &records, NULL);
+    }
 
     /*
      * The packed buffer becomes the body of a single record, so it must be
@@ -193,7 +193,7 @@ int opentelemetry_process_traces(struct flb_opentelemetry *ctx,
         if (ctx->raw_traces) {
             ret = opentelemetry_traces_process_raw_traces(ctx,
                                                           tag, tag_len,
-                                                          payload, payload_size);
+                                                          payload, payload_size, FLB_TRUE);
         }
         else {
             /* The content is likely OTel JSON */

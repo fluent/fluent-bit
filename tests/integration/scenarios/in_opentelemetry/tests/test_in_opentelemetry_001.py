@@ -38,6 +38,7 @@ from google.protobuf import json_format
 # local imports
 from utils.data_utils import read_json_file
 from utils.fluent_bit_manager import FluentBitStartupError
+from utils.memory_check import memory_check_enabled
 from utils.http_matrix import PROTOCOL_CASES, curl_supports_http2, run_curl_request
 from utils.oauth2 import duplicate_header_token, track_jwks_requests
 from utils.input_pause_resume import (
@@ -2921,7 +2922,7 @@ def build_direct_cfl_sentinel_payload(keep="yes"):
 
 def direct_cfl_service(tmp_path, direct, processors, *, body_key=None, workers=1,
                        logs_max_size=None, threaded=False, conditional_routes=False,
-                       protobuf_decode_max_size=None, grpc_max_frames=None):
+                       protobuf_decode_max_size=None, grpc_max_frames=None, json_max_tokens=None):
     name = f"direct-cfl-{'on' if direct else 'off'}.yaml"
     if not direct:
         processors = [MSGPACK_REFERENCE_FILTER] + (processors or [])
@@ -2932,6 +2933,8 @@ def direct_cfl_service(tmp_path, direct, processors, *, body_key=None, workers=1
         options.append(f"logs_max_size: {logs_max_size}")
     if grpc_max_frames is not None:
         options.append(f"grpc_max_frames: {json.dumps(grpc_max_frames)}")
+    if json_max_tokens is not None:
+        options.append(f"json_max_tokens: {json.dumps(json_max_tokens)}")
     if protobuf_decode_max_size is not None:
         options.append(f"protobuf_decode_max_size: {protobuf_decode_max_size}")
     if threaded:
@@ -3741,6 +3744,160 @@ def test_in_opentelemetry_configurable_decode_budget_invalid(tmp_path, limit):
             service.start()
         with open(service.service.flb.log_file, encoding="utf-8", errors="replace") as log:
             assert "protobuf_decode_max_size must be a valid positive size" in log.read()
+    finally:
+        service.stop()
+
+
+@pytest.mark.parametrize("workers", HTTP_WORKER_COUNTS)
+def test_in_opentelemetry_json_token_budget(tmp_path, workers):
+    service = direct_cfl_service(tmp_path, True, None, workers=workers, json_max_tokens=16)
+    try:
+        service.start()
+        for signal, export in [
+            ("logs", {"resourceLogs": [{"scopeLogs": [{"logRecords": []}]}]}),
+            ("metrics", {"resourceMetrics": [{"scopeMetrics": [{"metrics": []}]}]}),
+            ("traces", {"resourceSpans": [{"scopeSpans": [{"spans": []}]}]}),
+        ]:
+            url = f"http://127.0.0.1:{service.flb_listener_port}/v1/{signal}"
+            # Three objects, four keys, four arrays and five scalars. Punctuation
+            # and escaped quotes inside a string must not consume the budget.
+            values = [1.5e-10, True, False, None, '"\\[{},:]' * 100]
+            payload = {**export, "extra": values}
+            headers = {"Content-Type": "application/json; charset=utf-8"}
+            assert requests.post(url, json=payload, timeout=5).status_code == 201
+            values.append({})
+            body = json.dumps(payload).encode()
+            assert requests.post(url, data=body, headers=headers, timeout=5).status_code == 413
+            if signal != "metrics":
+                # Logs and traces default to JSON without a Content-Type.
+                assert requests.post(url, data=body, timeout=5).status_code == 413
+            headers["Content-Encoding"] = "gzip"
+            response = requests.post(url, data=gzip.compress(body), headers=headers, timeout=5)
+            assert response.status_code == 413
+            assert requests.post(url, json=export, timeout=5).status_code == 201
+        # A valid record before an over-budget field must never be appended.
+        record = {"body": {"stringValue": "rejected"}}
+        export = {"resourceLogs": [{"scopeLogs": [{"logRecords": [record]}]}]}
+        body = json.dumps({**export, "extra": [1]}).encode()
+        assert service.send_raw_request("/v1/logs", body, "application/json").status_code == 413
+        record["body"]["stringValue"] = "recovery"
+        body = json.dumps(export).encode()
+        assert service.send_raw_request("/v1/logs", body, "application/json").status_code == 201
+        service.wait_for_signal_count("logs", 1)
+        assert [r.body.string_value for r in received_grpc_log_records()] == ["recovery"]
+        assert service.send_raw_request("/v1/logs", b"\x0a\x00").status_code == 201
+    finally:
+        service.stop()
+
+
+def test_in_opentelemetry_raw_traces_json_fallback(tmp_path):
+    config = tmp_path / "raw-traces.yaml"
+    config.write_text("""
+service:
+  flush: 0.2
+  grace: 1
+  http_server: on
+  http_port: ${FLUENT_BIT_HTTP_MONITORING_PORT}
+pipeline:
+  inputs:
+    - name: opentelemetry
+      listen: 127.0.0.1
+      port: ${FLUENT_BIT_TEST_LISTENER_PORT}
+      raw_traces: true
+      json_max_tokens: 3
+  outputs:
+    - name: stdout
+      match: '*'
+      format: json_lines
+      json_date_key: false
+""", encoding="utf-8")
+    service = Service(str(config))
+    try:
+        service.start()
+        url = f"http://127.0.0.1:{service.flb_listener_port}/v1/traces"
+        # No Content-Type. Plain text and malformed objects are wrapped verbatim.
+        for body in [b"span failed]", b'{"x":1:2}']:
+            assert requests.post(url, data=body, timeout=5).status_code == 201
+        for headers in [{}, {"Content-Type": "application/json"}]:
+            response = requests.post(url, data=b'{"x":[1]}', headers=headers, timeout=5)
+            assert response.status_code == 413
+        assert requests.post(url, data=b'{"x":1}', timeout=5).status_code == 201
+        service.wait_for_log_message('"x":1')
+    finally:
+        service.stop()
+
+    records = [json.loads(line) for line in read_fluent_bit_log(service).splitlines()
+               if line.startswith("{")]
+    assert records == [{"trace": "span failed]"}, {"trace": '{"x":1:2}'}, {"x": 1}]
+
+
+def native_peak_rss_kib(service):
+    # Only compare native Linux high-water marks. Instrumentation adds its
+    # own allocations, so the status and recovery checks run on every host.
+    path = f"/proc/{service.flb.process.pid}/status"
+    if not memory_check_enabled() and os.path.isfile(path):
+        with open(path, encoding="ascii", errors="replace") as status:
+            for line in status:
+                if line.startswith("VmHWM:"):
+                    return int(line.split()[1])
+    return None
+
+
+def test_in_opentelemetry_json_structure_limits():
+    service = Service("otlp_http2_cleartext.yaml")
+    try:
+        service.start()
+        # The root occupies one level. System MessagePack defaults to 32
+        # levels while the bundled build configures 64.
+        statuses = []
+        for levels in (31, 32, 63, 64):
+            body = b'{"resourceLogs":[],"extra":' + b'[' * levels + b']' * levels + b'}'
+            response = service.send_raw_request("/v1/logs", body, "application/json")
+            statuses.append(response.status_code)
+        assert statuses in ([201, 413, 413, 413], [201, 201, 201, 413])
+        for body, status in [(b'{"a":[', 400), (b'{"a":' + b'[' * 64, 413),
+                             (br'{"resourceLogs":[],"extra":"\u12\"}', 400)]:
+            assert service.send_raw_request("/v1/logs", body, "application/json").status_code == status
+
+        # Allow ample room for the 8 MiB inflated body and HTTP buffers,
+        # while catching a regression that materializes the entire tree.
+        body = b'{"resourceMetrics":[' + b'1,' * (4 * 1024 * 1024) + b'1]}'
+        url = f"http://127.0.0.1:{service.flb_listener_port}/v1/metrics"
+        before = native_peak_rss_kib(service)
+        response = requests.post(url, data=gzip.compress(body), timeout=30, headers={
+            "Content-Type": "application/json", "Content-Encoding": "gzip",
+        })
+        assert response.status_code == 413
+        if before is not None:
+            assert native_peak_rss_kib(service) - before < 64 * 1024
+        assert requests.post(url, json={"resourceMetrics": []}, timeout=5).status_code == 201
+    finally:
+        service.stop()
+
+
+@pytest.mark.parametrize("limit", ["0", "-1", "2tokens", "4294967297"])
+def test_in_opentelemetry_json_token_budget_invalid(tmp_path, limit):
+    service = direct_cfl_service(tmp_path, True, None, json_max_tokens=limit)
+    try:
+        with pytest.raises(FluentBitStartupError):
+            service.start()
+        with open(service.service.flb.log_file, encoding="utf-8") as log:
+            assert "json_max_tokens must be a positive integer" in log.read()
+    finally:
+        service.stop()
+
+
+@pytest.mark.parametrize("option", ["json_max_tokens", "grpc_max_frames"])
+@pytest.mark.parametrize("first,second", [("16", "2tokens"), ("2tokens", "16")])
+def test_in_opentelemetry_mixed_case_count_limit_invalid(tmp_path, option, first, second):
+    service = direct_cfl_service(tmp_path, True, None)
+    config = tmp_path / "direct-cfl-on.yaml"
+    limits = f"      {option}: {first}\n      {option.upper()}: {second}"
+    config.write_text(config.read_text().replace("      http2: on", f"      http2: on\n{limits}"))
+    try:
+        with pytest.raises(FluentBitStartupError):
+            service.start()
+        assert f"{option} must be a positive integer" in read_fluent_bit_log(service.service)
     finally:
         service.stop()
 
