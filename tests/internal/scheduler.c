@@ -29,6 +29,9 @@ static void test_scheduler_event_channel_cleanup(void)
     char data = '\0';
     flb_pipefd_t read_fd[2];
     flb_pipefd_t write_fd[2];
+    int destroyed;
+    struct flb_sched_timer_coro *pending;
+    struct flb_sched_timer_coro *completed;
     struct flb_sched *sched[2];
     struct flb_config *config;
     struct mk_event_loop *evl;
@@ -77,10 +80,18 @@ static void test_scheduler_event_channel_cleanup(void)
     read_fd[1] = sched[1]->ch_events[0];
     write_fd[1] = sched[1]->ch_events[1];
 
-    flb_sched_destroy(sched[1]);
+    /* Stop with one unprocessed return and one coroutine awaiting cleanup. */
+    pending = flb_calloc(1, sizeof(*pending));
+    completed = flb_calloc(1, sizeof(*completed));
+    TEST_ASSERT(pending != NULL && completed != NULL);
+    cfl_list_add(&pending->_head, &sched[1]->timer_coro_list);
+    cfl_list_add(&completed->_head, &sched[1]->timer_coro_list_drop);
+
+    destroyed = flb_sched_destroy(sched[1]);
     mk_event_loop_destroy(evl);
 
-    flb_sched_destroy(sched[0]);
+    ret = flb_sched_destroy(sched[0]);
+    TEST_CHECK(destroyed == ret + 2);
     config->sched = NULL;
 
     ret = flb_pipe_w(write_fd[0], &data, sizeof(data));

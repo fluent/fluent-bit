@@ -1276,6 +1276,188 @@ def _assert_rotating_credentials_signature(request):
     assert fields["Signature"] == hmac.new(key, string_to_sign.encode(), hashlib.sha256).hexdigest()
 
 
+def _publish_blob(path, body):
+    pending = path.with_suffix(".pending")
+    pending.write_bytes(body)
+    pending.replace(path)
+
+
+def _wait_for_blob_queue_cleanup(service, database):
+    # Failure notification handling can still be pending after deletion.
+    with sqlite3.connect(database) as db:
+        service.service.wait_for_condition(
+            lambda: db.execute("SELECT count(*) FROM blob_files").fetchone() == (0,),
+            timeout=10, interval=0.1, description="blob queue cleanup")
+        assert db.execute("SELECT count(*) FROM blob_parts").fetchone() == (0,)
+
+
+def _hold_first_blob_part(database):
+    # Reserve the row upon insertion. Value 2 is test-only so the S3 throttle
+    # journal does not mistake it for a worker claim (0 -> 1).
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TRIGGER hold_part AFTER INSERT ON blob_parts BEGIN "
+                   "UPDATE blob_parts SET in_progress=2 WHERE id=NEW.id; END")
+
+
+def _wait_for_held_part(service, database):
+    with sqlite3.connect(database) as db:
+        service.service.wait_for_condition(
+            lambda: db.execute("SELECT in_progress FROM blob_parts").fetchall() == [(2,)],
+            interval=0.05, timeout=20, description="S3 part held before the first read")
+
+
+def _release_first_blob_part(database):
+    with sqlite3.connect(database) as db:
+        db.execute("DROP TRIGGER hold_part")
+        assert db.execute("UPDATE blob_parts SET in_progress=0 WHERE in_progress=2").rowcount == 1
+
+
+@pytest.mark.parametrize("case", [
+    "unchanged", "regular", "nofollow", "symlink", "directory", "retry",
+    "after_upload", "after_failure", "after_directory", "linked_parent", "blocked_release",
+])
+def test_out_s3_blob_file_identity(tmp_path, case):
+    folder = tmp_path / "watched"
+    folder.mkdir()
+    payload = folder / "event.bin"
+    other = tmp_path / "other"
+    other.mkdir()
+    if case == "linked_parent":
+        folder.rename(tmp_path / "actual")
+        folder.symlink_to(tmp_path / "actual", target_is_directory=True)
+    replacement = other / payload.name
+    replacement.write_bytes(b"replaced")
+    original = b"original"
+    config = _s3_throttle_config(tmp_path, workers=1)
+    settings = yaml.safe_load(config.read_text())
+    settings["service"].update(log_level="debug")
+    settings["pipeline"]["inputs"] = [{
+        "name": "blob", "tag": "routed", "path": str(payload),
+        "database_file": str(tmp_path / "input.db"), "scan_refresh_interval": "1s",
+        "upload_success_action": "add_suffix", "upload_success_suffix": ".sent",
+        "upload_failure_action": "delete",
+    }]
+    output = settings["pipeline"]["outputs"][0]
+    output.update(blob_database_file=str(tmp_path / "output.db"), upload_parts_timeout="1s",
+                  part_delivery_attempt_limit=2 if case == "retry" else 1)
+    if case == "nofollow":
+        settings["pipeline"]["inputs"][0]["follow_symlinks"] = False
+        output["follow_symlinks"] = False
+    if case != "retry":
+        for key in ("throttle", "throttle.base", "throttle.cap"):
+            output.pop(key)
+    if case == "after_directory":
+        settings["pipeline"]["inputs"][0].update(
+            upload_success_action="delete", upload_failure_action="add_suffix",
+            upload_failure_suffix=".failed")
+    settings["pipeline"]["outputs"] = [output]
+    config.write_text(yaml.safe_dump(settings))
+
+    def before_response(request):
+        if request["method"] == "PUT" and replacement.exists():
+            if case == "after_directory":
+                folder.rename(tmp_path / "previous")
+                folder.symlink_to(other, target_is_directory=True)
+            elif case in ("retry", "after_upload", "after_failure"):
+                replacement.replace(payload)
+                if case == "retry":
+                    return _s3_slow_down(delay=1)
+                if case == "after_failure":
+                    return 403, b"<Error><Code>AccessDenied</Code></Error>", []
+
+    service = Service(str(config), response_override=before_response)
+    try:
+        service.start()
+        log = Path(service.service.flb.log_file)
+        database = tmp_path / "output.db"
+        _hold_first_blob_part(database)
+        _publish_blob(payload, original)
+        registered = payload.stat()
+        _wait_for_held_part(service, database)
+        if case == "blocked_release":
+            with sqlite3.connect(tmp_path / "output.db") as db:
+                db.execute("CREATE TRIGGER block_claim BEFORE UPDATE OF in_progress ON blob_parts "
+                           "WHEN NEW.in_progress=1 BEGIN SELECT RAISE(ABORT, 'claim blocked'); END")
+                db.execute("CREATE TRIGGER block_abort BEFORE UPDATE OF aborted ON blob_files "
+                           "WHEN NEW.aborted=2 BEGIN SELECT RAISE(ABORT, 'abort blocked'); END")
+                db.execute("CREATE TRIGGER block_release BEFORE UPDATE OF in_progress ON blob_parts "
+                           "WHEN OLD.in_progress=1 AND NEW.in_progress=0 "
+                           "BEGIN SELECT RAISE(ABORT, 'release blocked'); END")
+            replacement.replace(payload)
+            _release_first_blob_part(database)
+            service.service.wait_for_condition(
+                lambda: "cannot get next blob file part" in log.read_text(errors="replace"),
+                interval=0.05, timeout=15, description="failed claim skipped safely")
+            with sqlite3.connect(database) as db:
+                db.execute("DROP TRIGGER block_claim")
+            service.service.wait_for_condition(
+                lambda: "cannot abort blob file" in log.read_text(errors="replace"),
+                interval=0.05, timeout=15, description="failed rejection retained for retry")
+            with sqlite3.connect(tmp_path / "output.db") as db:
+                assert db.execute("SELECT aborted,in_progress FROM blob_files f JOIN blob_parts p "
+                                  "ON f.id=p.file_id").fetchall() == [(0, 1)]
+                db.execute("DROP TRIGGER block_abort")
+            service.service.wait_for_condition(
+                lambda: "cannot release blob part" in log.read_text(errors="replace"),
+                interval=0.05, timeout=15, description="failed release retained for retry")
+            with sqlite3.connect(tmp_path / "output.db") as db:
+                assert db.execute("SELECT aborted,in_progress FROM blob_files f JOIN blob_parts p "
+                                  "ON f.id=p.file_id").fetchall() == [(2, 1)]
+                db.execute("CREATE TRIGGER block_delete BEFORE DELETE ON blob_files "
+                           "BEGIN SELECT RAISE(ABORT, 'delete blocked'); END")
+                db.execute("DROP TRIGGER block_release")
+            service.service.wait_for_condition(
+                lambda: "cannot delete queued blob" in log.read_text(errors="replace"),
+                interval=0.05, timeout=15, description="failed deletion retained for retry")
+            assert "cannot safely delete" not in log.read_text(errors="replace")
+            with sqlite3.connect(database) as db:
+                assert db.execute("SELECT aborted FROM blob_files").fetchall() == [(2,)]
+                db.execute("DROP TRIGGER block_delete")
+        elif case == "regular":
+            replacement.replace(payload)
+        elif case == "nofollow":
+            folder.rename(tmp_path / "actual")
+            folder.symlink_to(tmp_path / "actual", target_is_directory=True)
+            assert payload.stat().st_ino == registered.st_ino
+        elif case == "symlink":
+            payload.unlink()
+            payload.symlink_to(replacement)
+        elif case == "directory":
+            folder.rename(tmp_path / "previous")
+            folder.symlink_to(other, target_is_directory=True)
+
+        if case != "blocked_release":
+            _release_first_blob_part(database)
+
+        sent = folder / "event.bin.sent"
+        action = "rename" if case == "after_upload" else "delete"
+        expected = f"cannot safely {action} registered blob '{payload}'"
+        service.service.wait_for_condition(
+            lambda: sent.exists() if case in ("unchanged", "linked_parent") else
+            expected in log.read_text(errors="replace"),
+            timeout=40, description="input handled the delivery notification")
+        with sqlite3.connect(tmp_path / "input.db") as db:
+            assert db.execute("SELECT dev,ino,follow_symlinks FROM in_blob_files").fetchall() == [
+                (registered.st_dev, registered.st_ino, int(case != "nofollow"))]
+        _wait_for_blob_queue_cleanup(service, tmp_path / "output.db")
+        bodies = [r["body"] for r in data_storage["requests"] if r["method"] == "PUT"]
+        if case in ("unchanged", "linked_parent"):
+            assert sent.read_bytes() == original
+            assert not payload.exists()
+        else:
+            assert not sent.exists()
+            assert payload.read_bytes() == (original if case == "nofollow" else b"replaced")
+        if case in ("after_upload", "after_failure", "after_directory"):
+            put = _s3_completed_requests(service, lambda r: r["method"] == "PUT", 1)[0]
+            assert put["status"] == (403 if case == "after_failure" else 200)
+        before_upload = case in ("regular", "nofollow", "symlink", "directory", "blocked_release")
+        if before_upload or case == "retry":
+            assert "cannot verify or read registered blob part" in log.read_text(errors="replace")
+        assert bodies == ([] if before_upload else [original])
+    finally:
+        service.stop()
+
+
 @pytest.mark.parametrize("throttle", [False, True])
 def test_out_s3_blob_and_log_uploads_keep_separate_ownership(tmp_path, throttle):
     small_blob = tmp_path / "small.bin"
@@ -1336,7 +1518,7 @@ def test_out_s3_blob_and_log_uploads_keep_separate_ownership(tmp_path, throttle)
                            "VALUES(?,?,?,?)", [(file_id, 0, 0, 1), (file_id, 1, 1, 2)])
         abort = _s3_completed_requests(service, lambda r: r["method"] == "DELETE", 1)[0]
         assert abort["status"] == 403
-        (tmp_path / "after.bin").write_bytes(b"after denied abort")
+        _publish_blob(tmp_path / "after.bin", b"after denied abort")
         _s3_completed_requests(service, lambda r: r["body"] == b"after denied abort"
                                and r.get("status") == 200, 1)
 
@@ -1514,17 +1696,699 @@ def test_out_s3_blob_presigned_abort_uses_abort_endpoint(tmp_path, scheme, expli
             service.stop()
 
 
-def test_out_s3_blob_refund_survives_blocked_shutdown(tmp_path):
+@pytest.mark.skipif(os.name == "nt", reason="POSIX staging journal")
+def test_out_s3_blob_cleanup_parent_recovery(tmp_path):
+    folder = tmp_path / "watched"
+    folder.mkdir()
+    payload = folder / "file.bin"
+    sent = folder / "file.bin.sent"
+    database = tmp_path / "output.db"
+    input_db = tmp_path / "input.db"
+    config = _s3_throttle_config(tmp_path, workers=1)
+    settings = yaml.safe_load(config.read_text())
+    settings["pipeline"]["inputs"] = [{
+        "name": "blob", "tag": "routed", "path": str(payload),
+        "database_file": str(input_db), "scan_refresh_interval": "1s",
+        "upload_success_action": "add_suffix", "upload_success_suffix": ".sent",
+        "upload_failure_action": "delete",
+    }]
+    output = settings["pipeline"]["outputs"][0]
+    output.update(blob_database_file=str(database), upload_parts_timeout="1s")
+    settings["pipeline"]["outputs"] = [output]
+    config.write_text(yaml.safe_dump(settings))
+
+    # Start with the journal schema from before parent IDs were recorded.
+    with sqlite3.connect(input_db) as db:
+        db.execute("CREATE TABLE in_blob_cleanup(nonce INTEGER PRIMARY KEY, path TEXT, "
+                   "suffix TEXT, dev INTEGER, ino INTEGER, follow_symlinks INTEGER, generation BLOB)")
+        db.execute("CREATE TRIGGER retain_cleanup BEFORE DELETE ON in_blob_cleanup "
+                   "BEGIN SELECT RAISE(IGNORE); END")
+    service = Service(str(config))
+    try:
+        service.start()
+        _publish_blob(payload, b"queued")
+        service.service.wait_for_condition(sent.exists, timeout=20, description="published suffix")
+    finally:
+        service.stop()
+
+    with sqlite3.connect(input_db) as db:
+        db.execute("DROP TRIGGER retain_cleanup")
+        # The replacement stage below represents a legacy row without a stage ID.
+        db.execute("UPDATE in_blob_cleanup SET stage_id=NULL,phase=1")
+        nonce, parent_id, dev, ino, generation = db.execute(
+            "SELECT nonce,parent_id,dev,ino,generation FROM in_blob_cleanup").fetchone()
+        assert parent_id
+    # Recreate the interrupted move inside the recorded parent, then hide that parent.
+    stage = folder / f".flb-blob-{nonce % (1 << 64):016x}"
+    stage.mkdir(mode=0o700)
+    sent.rename(stage / payload.name)
+    original = tmp_path / "original"
+    folder.rename(original)
+    folder.mkdir()
+    service = Service(str(config))
+    try:
+        service.start()
+        with sqlite3.connect(input_db) as db:
+            assert db.execute("SELECT parent_id FROM in_blob_cleanup").fetchall() == [(parent_id,)]
+    finally:
+        service.stop()
+
+    folder.rmdir()
+    original.rename(folder)
+    settings["pipeline"]["inputs"][0]["follow_symlinks"] = False
+    config.write_text(yaml.safe_dump(settings))
+    service = Service(str(config))
+    try:
+        service.start()
+        assert sent.read_bytes() == b"queued"
+        assert not stage.exists()
+        with sqlite3.connect(input_db) as db:
+            assert db.execute("SELECT count(*) FROM in_blob_cleanup").fetchone() == (0,)
+
+        # A queued failure from the older, permissive policy must respect the new input.
+        alias = tmp_path / "alias"
+        alias.symlink_to(folder, target_is_directory=True)
+        with sqlite3.connect(database) as db:
+            db.execute("INSERT INTO blob_files(tag,source,destination,path,size,created,dev,ino,"
+                       "follow_symlinks,generation,delivery_attempts,aborted) "
+                       "VALUES('routed','blob.0','',?,6,1,?,?,1,?,99,1)",
+                       (str(alias / sent.name), dev, ino, generation))
+            db.execute("INSERT INTO blob_parts(file_id,part_id,offset_start,offset_end) "
+                       "VALUES(last_insert_rowid(),0,0,6)")
+        log = Path(service.service.flb.log_file)
+        service.service.wait_for_condition(
+            lambda: "cannot safely delete" in log.read_text(errors="replace"),
+            timeout=15, description="current input rejected cleanup through a linked parent")
+        assert sent.read_bytes() == b"queued"
+        _wait_for_blob_queue_cleanup(service, database)
+    finally:
+        service.stop()
+
+
+def test_out_s3_blob_legacy_queue_upgrades_automatically(tmp_path):
+    config = _s3_throttle_config(tmp_path, workers=1)
+    settings = yaml.safe_load(config.read_text())
+    database = tmp_path / "output.db"
+    input_database = tmp_path / "input.db"
+    settings["pipeline"]["inputs"] = [{
+        "name": "blob", "tag": "routed", "path": str(tmp_path / "*.bin"),
+        "database_file": str(input_database), "scan_refresh_interval": "1s",
+        "upload_failure_action": "delete",
+    }]
+    output = settings["pipeline"]["outputs"][0]
+    output.update(blob_database_file=str(database), upload_parts_timeout="1s")
+    settings["pipeline"]["outputs"] = [output]
+    config.write_text(yaml.safe_dump(settings))
+
+    # Scan history includes completed uploads as well as interrupted ones.
+    legacy = [tmp_path / name for name in ("claimed.bin", "partless.bin", "completed.bin")]
+    for path in legacy:
+        path.write_bytes(b"unchanged")
+    if os.name != "nt":
+        # Failure-only cleanup must not veto a successful upload through a link.
+        (tmp_path / "leaf.bin").symlink_to(legacy[-1])
+    with sqlite3.connect(input_database) as db:
+        db.execute("CREATE TABLE in_blob_files(id INTEGER PRIMARY KEY, path TEXT NOT NULL, "
+                   "size INTEGER, created INTEGER)")
+        db.executemany("INSERT INTO in_blob_files(path,size,created) VALUES(?,?,1)",
+                       [(str(path), path.stat().st_size) for path in legacy])
+
+    with sqlite3.connect(database) as db:
+        db.execute("CREATE TABLE blob_files(id INTEGER PRIMARY KEY, tag TEXT, source TEXT, "
+                   "destination TEXT, path TEXT, remote_id TEXT DEFAULT '', size INTEGER, "
+                   "created INTEGER, delivery_attempts INTEGER DEFAULT 0, "
+                   "aborted INTEGER DEFAULT 0, last_delivery_attempt INTEGER DEFAULT 0)")
+        db.execute("CREATE TABLE blob_parts(id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL, "
+                   "part_id INTEGER NOT NULL, remote_id TEXT DEFAULT '', uploaded INTEGER DEFAULT 0, "
+                   "in_progress INTEGER DEFAULT 0, offset_start INTEGER, offset_end INTEGER, "
+                   "delivery_attempts INTEGER DEFAULT 0, "
+                   "FOREIGN KEY(file_id) REFERENCES blob_files(id) ON DELETE CASCADE)")
+        db.executemany("INSERT INTO blob_files(tag,source,destination,path,size,created) "
+                       "VALUES('routed','blob.0','127.0.0.1',?,?,1)",
+                       [(str(path), path.stat().st_size) for path in legacy[:2]])
+        db.execute("INSERT INTO blob_parts(file_id,part_id,offset_start,offset_end,in_progress) "
+                   "VALUES(1,0,0,?,1)", (legacy[0].stat().st_size,))
+        # A renamed input cannot receive the retired row's failure notification.
+        db.execute("UPDATE blob_files SET source='retired-input' WHERE id=1")
+
+    # Reuse both databases across starts.
+    for index, body in enumerate((b"first upload", b"after restart")):
+        fresh = tmp_path / f"new-{index}.bin"
+        fresh.write_bytes(body)
+        service = Service(str(config))
+        try:
+            service.start()
+            include_link = index == 0 and os.name != "nt"
+            puts = _s3_completed_requests(service, lambda r: r["method"] == "PUT", 1 + include_link)
+            expected = [body, b"unchanged"] if include_link else [body]
+            assert sorted(r["body"] for r in puts) == sorted(expected)
+            _wait_for_blob_queue_cleanup(service, database)
+            with sqlite3.connect(input_database) as db:
+                rows = db.execute("SELECT path,dev,ino,follow_symlinks FROM in_blob_files "
+                                  "ORDER BY id").fetchall()
+                assert rows[:3] == [(str(path), None, None, None) for path in legacy]
+                assert len(rows) == len(legacy) + index + 1 + (os.name != "nt")
+                assert (str(fresh), fresh.stat().st_dev, fresh.stat().st_ino, 1) in rows
+            log = Path(service.service.flb.log_file).read_text(errors="replace")
+            assert log.count("skipping queued blob") == (2 if index == 0 else 0)
+            assert ('cannot enqueue notification for plugin "retired-input"' in log) == (index == 0)
+            if os.name != "nt":
+                assert (tmp_path / "leaf.bin").is_symlink()
+            assert "until reconciled" not in log
+            assert all(path.read_bytes() == b"unchanged" for path in legacy)
+            assert sorted(r["body"] for r in data_storage["requests"] if r["method"] == "PUT") == sorted(expected)
+        finally:
+            service.stop()
+
+        if index == 0 and os.name != "nt":
+            # Simulate a process stopping between the stage move and publication.
+            stage = tmp_path / ".flb-blob-000000000000002a"
+            stage.mkdir(mode=0o700)
+            with sqlite3.connect(input_database) as db:
+                db.execute("INSERT INTO in_blob_cleanup "
+                           "(nonce,path,suffix,dev,ino,follow_symlinks,generation) "
+                           "SELECT 42,path,'.sent',dev,ino,follow_symlinks,generation "
+                           "FROM in_blob_files WHERE path=?", (str(fresh),))
+            fresh.rename(stage / fresh.name)
+            fresh.write_bytes(b"successor")
+        elif os.name != "nt":
+            assert (tmp_path / "new-0.bin.sent").read_bytes() == b"first upload"
+            assert (tmp_path / "new-0.bin").read_bytes() == b"successor"
+            assert not stage.exists()
+            with sqlite3.connect(input_database) as db:
+                assert db.execute("SELECT count(*) FROM in_blob_cleanup").fetchone() == (0,)
+
+
+def test_out_s3_blob_default_delivery_messages(tmp_path):
+    config = _s3_throttle_config(tmp_path, workers=1)
+    settings = yaml.safe_load(config.read_text())
+    database = tmp_path / "output.db"
+    payload = tmp_path / "queued.bin"
+    messages = tmp_path / "messages.jsonl"
+    settings["pipeline"]["inputs"] = [{
+        "name": "blob", "tag": "routed", "path": str(payload), "scan_refresh_interval": "1s",
+        "database_file": str(tmp_path / "input.db"), "upload_success_action": "emit_log",
+        "upload_failure_action": "emit_log",
+    }]
+    output = settings["pipeline"]["outputs"][0]
+    output.update(blob_database_file=str(database), upload_parts_timeout="1s")
+    settings["pipeline"]["outputs"] = [
+        output, {"name": "file", "match": "routed", "path": str(tmp_path),
+                 "file": messages.name, "format": "plain"},
+    ]
+    config.write_text(yaml.safe_dump(settings))
+
+    service = Service(str(config))
+    try:
+        service.start()
+        _publish_blob(payload, b"emit once")
+        service.service.wait_for_condition(
+            lambda: messages.exists() and "Blob upload succeeded" in messages.read_text(),
+            timeout=20, description="input emitted default success message")
+        with sqlite3.connect(database) as db:
+            db.execute("INSERT INTO blob_files(tag,source,destination,path,size,created,aborted) "
+                       "VALUES('routed','blob.0','127.0.0.1',?,9,1,2)", (str(payload),))
+        service.service.wait_for_condition(
+            lambda: "Blob upload failed" in messages.read_text(),
+            timeout=20, description="input emitted default failure message")
+        assert [row["message"] for row in _parse_json_lines(messages.read_bytes())] == [
+            "Blob upload succeeded", "Blob upload failed"]
+    finally:
+        service.stop()
+
+
+@pytest.mark.parametrize("table", ["blob_files", "blob_parts"])
+def test_out_s3_blob_enqueue_retry(tmp_path, table):
+    config = _s3_throttle_config(tmp_path, workers=1)
+    settings = yaml.safe_load(config.read_text())
+    database = tmp_path / "output.db"
+    payload = tmp_path / "queued.bin"
+    settings["pipeline"]["inputs"] = [{
+        "name": "blob", "tag": "routed", "path": str(payload), "scan_refresh_interval": "1s",
+        "database_file": str(tmp_path / "input.db"), "upload_success_action": "delete",
+    }]
+    output = settings["pipeline"]["outputs"][0]
+    output.update(blob_database_file=str(database), upload_parts_timeout="1s", retry_limit=False)
+    settings["pipeline"]["outputs"] = [output]
+    config.write_text(yaml.safe_dump(settings))
+
+    service = Service(str(config))
+    try:
+        service.start()
+        log = Path(service.service.flb.log_file)
+        with sqlite3.connect(database) as db:
+            db.execute(f"CREATE TRIGGER block_insert BEFORE INSERT ON {table} "
+                       "BEGIN SELECT RAISE(ABORT, 'insert blocked'); END")
+        _publish_blob(payload, b"queue retry")
+        service.service.wait_for_condition(
+            lambda: "cannot insert blob file" in log.read_text(errors="replace"),
+            timeout=15, description="initial enqueue failed")
+        with sqlite3.connect(database) as db:
+            assert db.execute("SELECT count(*) FROM blob_files").fetchone() == (0,)
+            assert db.execute("SELECT count(*) FROM blob_parts").fetchone() == (0,)
+            db.execute("DROP TRIGGER block_insert")
+        service.service.wait_for_condition(
+            lambda: not payload.exists(), timeout=30, description="retried chunk delivered")
+        _wait_for_blob_queue_cleanup(service, database)
+        assert [r["body"] for r in data_storage["requests"] if r["method"] == "PUT"] == [b"queue retry"]
+    finally:
+        service.stop()
+
+
+def _blob_persistence_config(tmp_path, *, throttle=False, **options):
+    config = _s3_throttle_config(tmp_path, workers=2)
+    settings = yaml.safe_load(config.read_text())
+    settings["pipeline"]["inputs"] = [{
+        "name": "blob", "tag": "routed", "path": str(tmp_path / "*.bin"),
+        "scan_refresh_interval": "1s", "database_file": str(tmp_path / "input.db"),
+        **options,
+    }]
+    output = settings["pipeline"]["outputs"][0]
+    if not throttle:
+        for key in ("throttle", "throttle.base", "throttle.cap"):
+            output.pop(key)
+    output.update(blob_database_file=str(tmp_path / "output.db"), upload_parts_timeout="1s")
+    settings["pipeline"]["outputs"] = [output]
+    return config, settings
+
+
+@pytest.mark.parametrize("checkpoint", ["put", "upload_id", "etag", "completion"])
+def test_out_s3_blob_persistence_checkpoint(tmp_path, checkpoint):
+    config, settings = _blob_persistence_config(
+        tmp_path, throttle=checkpoint in ("upload_id", "etag"),
+        upload_success_action="add_suffix", upload_success_suffix=".sent",
+        upload_failure_action="delete")
+    output = settings["pipeline"]["outputs"][0]
+    if checkpoint != "completion":
+        output["part_size"] = "5242880"
+    config.write_text(yaml.safe_dump(settings))
+    database = tmp_path / "output.db"
+    payload = tmp_path / "queued.bin"
+    body = b"original" if checkpoint == "put" else b"b" * 6000000
+    blocked = {
+        "put": "UPDATE OF uploaded ON blob_parts WHEN NEW.uploaded=1",
+        "upload_id": "UPDATE OF remote_id ON blob_files WHEN NEW.remote_id!=''",
+        "etag": "UPDATE OF remote_id ON blob_parts WHEN NEW.remote_id!=''",
+        "completion": "DELETE ON blob_files",
+    }[checkpoint]
+    service = Service(str(config))
+    try:
+        service.start()
+        log = Path(service.service.flb.log_file)
+        with sqlite3.connect(database) as db:
+            db.execute(f"CREATE TRIGGER block_checkpoint BEFORE {blocked} "
+                       "BEGIN SELECT RAISE(IGNORE); END")
+        _publish_blob(payload, body)
+        expected = ("cannot delete completed blob" if checkpoint == "completion"
+                    else "cannot checkpoint blob")
+        service.service.wait_for_condition(
+            lambda: log.read_text(errors="replace").count(expected) >= 2, timeout=25,
+            description="retried checkpoint without replaying the accepted request")
+        with sqlite3.connect(database) as db:
+            if checkpoint != "completion":
+                assert db.execute("SELECT in_progress,uploaded FROM blob_parts "
+                                  "ORDER BY part_id LIMIT 1").fetchone() == (1, 0)
+            db.execute("DROP TRIGGER block_checkpoint")
+        sent = tmp_path / "queued.bin.sent"
+        service.service.wait_for_condition(sent.exists, timeout=25, description="blob delivered")
+        _wait_for_blob_queue_cleanup(service, database)
+        assert sent.read_bytes() == body
+        requests_seen = data_storage["requests"]
+        puts = [req["body"] for req in requests_seen if req["method"] == "PUT"]
+        assert b"".join(puts) == body
+        if checkpoint == "put":
+            assert len(requests_seen) == 1
+        else:
+            assert len(puts) == (1 if checkpoint == "completion" else 2)
+            posts = [req["path"] for req in requests_seen if req["method"] == "POST"]
+            assert len(posts) == 2
+            assert "uploads" in posts[0] and "uploadId=" in posts[1]
+    finally:
+        service.stop()
+
+
+def test_out_s3_blob_persistence_preparation(tmp_path):
+    # Failure to obtain a presigned URL is not a rejection by S3.
+    attempts = Queue()
+
+    class Unavailable(BaseHTTPRequestHandler):
+        def do_GET(self):
+            attempts.put(self.path)
+            self.send_error(503)
+
+    config, settings = _blob_persistence_config(tmp_path, upload_failure_action="delete")
+    with ThreadingHTTPServer(("127.0.0.1", 0), Unavailable) as receiver:
+        thread = Thread(target=receiver.serve_forever, daemon=True)
+        thread.start()
+        output = settings["pipeline"]["outputs"][0]
+        output["authorization_endpoint_url"] = f"http://127.0.0.1:{receiver.server_port}"
+        config.write_text(yaml.safe_dump(settings))
+        payload = tmp_path / "queued.bin"
+        body = b"b" * 6000000
+        service = Service(str(config))
+        try:
+            service.start()
+            log = Path(service.service.flb.log_file)
+            _publish_blob(payload, body)
+            service.service.wait_for_condition(
+                lambda: "cannot safely delete registered blob" in log.read_text(errors="replace"),
+                timeout=25, description="rejected cleanup after failed upload preparation")
+            _wait_for_blob_queue_cleanup(service, tmp_path / "output.db")
+            assert attempts.qsize() >= 2
+            assert not data_storage["requests"]
+            assert payload.read_bytes() == body
+        finally:
+            service.stop()
+            receiver.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_out_s3_blob_persistence_history(tmp_path, restart):
+    config, settings = _blob_persistence_config(tmp_path)
+    config.write_text(yaml.safe_dump(settings))
+    payload = tmp_path / "queued.bin"
+    database = tmp_path / "input.db"
+    reader = sqlite3.connect(database)
+    service = Service(str(config))
+    try:
+        service.start()
+        log = Path(service.service.flb.log_file)
+        # A reader permits BEGIN IMMEDIATE and INSERT but blocks COMMIT.
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT count(*) FROM in_blob_files").fetchone() == (0,)
+        _publish_blob(payload, b"original")
+        service.service.wait_for_condition(
+            lambda: "will retry scan history" in log.read_text(errors="replace"),
+            timeout=20, description="history commit blocked after registration")
+        _s3_completed_requests(service, lambda r: r["method"] == "PUT", 1)
+        _wait_for_blob_queue_cleanup(service, tmp_path / "output.db")
+
+        def recorded():
+            return reader.execute(
+                "SELECT count(*) FROM in_blob_files WHERE path=? AND dev IS NOT NULL "
+                "AND ino IS NOT NULL AND generation IS NOT NULL", (str(payload),)
+            ).fetchone() == (1,)
+
+        if not restart:
+            reader.rollback()
+            service.service.wait_for_condition(
+                recorded, timeout=15, description="retried scan history before shutdown")
+        assert [r["body"] for r in data_storage["requests"]] == [b"original"]
+        service.stop()
+        reader.rollback()
+        service = Service(str(config))
+        service.start()
+        assert recorded()
+        _publish_blob(tmp_path / "next.bin", b"next")
+        _s3_completed_requests(service, lambda r: r["method"] == "PUT", 1)
+        _wait_for_blob_queue_cleanup(service, tmp_path / "output.db")
+        assert [r["body"] for r in data_storage["requests"]] == [b"next"]
+        assert recorded()
+    finally:
+        reader.close()
+        service.stop()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX staging journal")
+@pytest.mark.parametrize("memory", [False, True])
+def test_out_s3_blob_persistence_requires_database(tmp_path, memory):
+    config, settings = _blob_persistence_config(tmp_path)
+    source = settings["pipeline"]["inputs"][0]
+    if memory:
+        source.update(database_file=":memory:", upload_failure_action="add_suffix",
+                      upload_failure_suffix=".failed")
+    else:
+        source.pop("database_file")
+        source["upload_success_action"] = "delete"
+    config.write_text(yaml.safe_dump(settings))
+    payload = tmp_path / "queued.bin"
+    _publish_blob(payload, b"original")
+    service = Service(str(config))
+    try:
+        with pytest.raises(FluentBitStartupError):
+            service.start()
+        log = Path(service.service.flb.log_file)
+        assert "require a persistent database_file" in log.read_text(errors="replace")
+        assert payload.read_bytes() == b"original"
+        assert not list(tmp_path.glob(".flb-blob-*"))
+    finally:
+        service.stop()
+
+
+@pytest.mark.parametrize("blocked", ["blob_files", "blob_parts", "reset", "stale"])
+def test_out_s3_blob_attempt_rollback(tmp_path, blocked):
+    config = _s3_throttle_config(tmp_path, workers=1)
+    settings = yaml.safe_load(config.read_text())
+    database = tmp_path / "output.db"
+    payload = tmp_path / "queued.bin"
+    settings["pipeline"]["inputs"] = [{
+        "name": "blob", "tag": "routed", "path": str(payload), "scan_refresh_interval": "1s",
+        "database_file": str(tmp_path / "input.db"), "upload_success_action": "delete",
+    }]
+    output = settings["pipeline"]["outputs"][0]
+    for key in ("throttle", "throttle.base", "throttle.cap"):
+        output.pop(key)
+    output.update(blob_database_file=str(database), upload_parts_timeout="1s",
+                  part_delivery_attempt_limit=1, file_delivery_attempt_limit=2)
+    settings["pipeline"]["outputs"] = [output]
+    config.write_text(yaml.safe_dump(settings))
+
+    statuses = []
+
+    def respond(request):
+        if request["method"] == "PUT":
+            if blocked == "reset" and not statuses:
+                statuses.append(403)
+                return 403, b"<Error><Code>AccessDenied</Code></Error>", []
+            statuses.append(200)
+
+    service = Service(str(config), response_override=respond)
+    try:
+        service.start()
+        log = Path(service.service.flb.log_file)
+        with sqlite3.connect(database) as db:
+            if blocked == "reset":
+                # Fail the last write after the part state has already been reset.
+                db.execute("CREATE TRIGGER block_write BEFORE UPDATE OF aborted ON blob_files "
+                           "WHEN OLD.aborted=1 AND NEW.aborted=0 BEGIN SELECT RAISE(IGNORE); END")
+                expected = "cannot reset queued blob"
+            elif blocked == "stale":
+                # A stale, fully staged row must not be committed if the reset fails.
+                db.execute("CREATE TRIGGER seed_stale AFTER INSERT ON blob_parts BEGIN "
+                           "UPDATE blob_files SET last_delivery_attempt=1, remote_id='old-upload', "
+                           "delivery_attempts=1 WHERE id=NEW.file_id; "
+                           "UPDATE blob_parts SET delivery_attempts=1, uploaded=1, remote_id='etag' "
+                           "WHERE id=NEW.id; END")
+                db.execute("CREATE TRIGGER block_write BEFORE UPDATE OF remote_id ON blob_files "
+                           "WHEN OLD.remote_id='old-upload' BEGIN SELECT RAISE(IGNORE); END")
+                expected = "cannot reset stale blob"
+            else:
+                db.execute(f"CREATE TRIGGER block_write BEFORE UPDATE OF delivery_attempts ON {blocked} "
+                           "BEGIN SELECT RAISE(ABORT, 'attempt blocked'); END")
+                expected = "cannot record blob attempt"
+        _publish_blob(payload, b"atomic attempts")
+        service.service.wait_for_condition(
+            lambda: expected in log.read_text(errors="replace"),
+            timeout=15, description="queue write failed and deferred")
+        with sqlite3.connect(database) as db:
+            counts = db.execute("SELECT f.delivery_attempts,p.delivery_attempts,f.aborted "
+                                "FROM blob_files f JOIN blob_parts p ON p.file_id=f.id").fetchall()
+            expected_counts = {"reset": (1, 1, 1), "stale": (1, 1, 0)}
+            assert counts == [expected_counts.get(blocked, (0, 0, 0))]
+            if blocked == "stale":
+                assert db.execute("SELECT uploaded,remote_id FROM blob_parts").fetchone() == (1, "etag")
+            assert statuses == ([403] if blocked == "reset" else [])
+            db.execute("DROP TRIGGER block_write")
+        service.service.wait_for_condition(
+            lambda: not payload.exists(), timeout=20, description="upload resumed after rollback")
+        _wait_for_blob_queue_cleanup(service, database)
+        assert statuses == ([403, 200] if blocked == "reset" else [200])
+    finally:
+        service.stop()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX staging journal")
+@pytest.mark.parametrize("case", ["unchanged", "rotated", "before_stage", "restart", "retire"])
+def test_out_s3_blob_cleanup_retry(tmp_path, case):
+    config = _s3_throttle_config(tmp_path, workers=1)
+    settings = yaml.safe_load(config.read_text())
+    input_db = tmp_path / "input.db"
+    payload = tmp_path / "queued.bin"
+    sent = tmp_path / "queued.bin.sent"
+    settings["pipeline"]["inputs"] = [{
+        "name": "blob", "tag": "routed", "path": str(payload), "scan_refresh_interval": "1s",
+        "database_file": str(input_db), "upload_success_action": "add_suffix",
+        "upload_success_suffix": ".sent",
+    }]
+    output = settings["pipeline"]["outputs"][0]
+    output.update(blob_database_file=str(tmp_path / "output.db"), upload_parts_timeout="1s")
+    settings["pipeline"]["outputs"] = [output]
+    config.write_text(yaml.safe_dump(settings))
+
+    writer = sqlite3.connect(input_db, check_same_thread=False)
+
+    def block_journal(request):
+        if request["method"] == "PUT" and case != "before_stage":
+            writer.execute("BEGIN IMMEDIATE")
+
+    service = Service(str(config), response_override=block_journal)
+    try:
+        service.start()
+        log = Path(service.service.flb.log_file)
+        if case == "before_stage":
+            writer.execute("CREATE TRIGGER block_stage BEFORE UPDATE OF stage_id ON in_blob_cleanup "
+                           "BEGIN SELECT RAISE(ABORT, 'stage unavailable'); END")
+        if case == "retire":
+            writer.execute("CREATE TRIGGER block_retire BEFORE DELETE ON in_blob_cleanup "
+                           "BEGIN SELECT RAISE(IGNORE); END")
+        _publish_blob(payload, b"original")
+        expected = "will retry cleanup of" if case == "before_stage" else "journal unavailable"
+        service.service.wait_for_condition(
+            lambda: expected in log.read_text(errors="replace"),
+            timeout=20, description="input retained the pending cleanup")
+        assert payload.read_bytes() == b"original"
+        assert not sent.exists()
+        if case == "before_stage":
+            service.stop()
+            assert writer.execute("SELECT phase,stage_id FROM in_blob_cleanup").fetchall() == [(2, None)]
+            writer.execute("DROP TRIGGER block_stage")
+            service = Service(str(config))
+            service.start()
+        elif case == "restart":
+            # Preserve the lock through shutdown, then recover without a new upload.
+            service.stop()
+            writer.rollback()
+            service = Service(str(config))
+            service.start()
+        else:
+            if case in ("rotated", "retire"):
+                _publish_blob(payload, b"successor")
+            writer.rollback()
+        if case in ("rotated", "retire"):
+            service.service.wait_for_condition(
+                lambda: "cannot safely rename" in log.read_text(errors="replace"),
+                timeout=10, description="refused to rename the successor")
+            if case == "retire":
+                assert writer.execute("SELECT phase,stage_id FROM in_blob_cleanup").fetchall() == [(4, None)]
+                assert not list(tmp_path.glob(".flb-blob-*"))
+                service.stop()
+                writer.execute("DROP TRIGGER block_retire")
+                service = Service(str(config))
+                service.start()
+            assert payload.read_bytes() == b"successor"
+            assert not sent.exists()
+        else:
+            service.service.wait_for_condition(
+                sent.exists, timeout=10, description="deferred suffix published")
+            assert sent.read_bytes() == b"original"
+            assert not payload.exists()
+        service.service.wait_for_condition(
+            lambda: writer.execute("SELECT count(*) FROM in_blob_cleanup").fetchone() == (0,),
+            timeout=10, description="finished cleanup removed from journal")
+        if case in ("restart", "retire"):
+            assert not data_storage["requests"]
+    finally:
+        writer.close()
+        service.stop()
+
+
+@pytest.mark.parametrize("part_limit,file_limit,failures", [
+    (None, None, 1), (None, None, 2), (2, 1, 1), (2, 2, 2), (1, -1, 1),
+])
+def test_out_s3_blob_transient_read_retry(tmp_path, part_limit, file_limit, failures):
+    config = _s3_throttle_config(tmp_path, workers=1)
+    settings = yaml.safe_load(config.read_text())
+    database = tmp_path / "output.db"
+    payload = tmp_path / "queued.bin"
+    held = tmp_path / "unavailable"
+    body = b"same file after a temporary open error"
+    settings["service"].update(log_level="debug")
+    settings["pipeline"]["inputs"] = [{
+        "name": "blob", "tag": "routed", "path": str(payload), "scan_refresh_interval": "1s",
+        "database_file": str(tmp_path / "input.db"), "upload_success_action": "add_suffix",
+        "upload_success_suffix": ".sent",
+    }]
+    output = settings["pipeline"]["outputs"][0]
+    output.update(blob_database_file=str(database), upload_parts_timeout="1s")
+    exhausted = part_limit is None and failures == 2
+    if exhausted:
+        # The timer interval exceeds freshness. A deferred read must still be bounded.
+        output.update(upload_parts_timeout="3s", upload_part_freshness_limit="1s")
+    if part_limit is not None:
+        output.update(part_delivery_attempt_limit=part_limit, file_delivery_attempt_limit=file_limit)
+    settings["pipeline"]["inputs"][0]["upload_failure_action"] = "delete"
+    settings["pipeline"]["outputs"] = [output]
+    config.write_text(yaml.safe_dump(settings))
+
+    service = Service(str(config))
+    try:
+        service.start()
+        log = Path(service.service.flb.log_file)
+        _hold_first_blob_part(database)
+        _publish_blob(payload, body)
+        registered = payload.stat()
+        _wait_for_held_part(service, database)
+        payload.rename(held)
+        if exhausted:
+            with sqlite3.connect(database) as db:
+                db.execute("CREATE TRIGGER hold_failure BEFORE DELETE ON blob_files "
+                           "BEGIN SELECT RAISE(ABORT, 'hold notification'); END")
+        else:
+            # Count claims across file-attempt resets. Block the next claim until
+            # Python restores the path, even if the log reader is descheduled.
+            with sqlite3.connect(database) as db:
+                db.execute("CREATE TABLE reads_left(n INTEGER)")
+                db.execute("INSERT INTO reads_left VALUES(?)", (failures,))
+                db.execute("CREATE TRIGGER hold_retry BEFORE UPDATE OF in_progress ON blob_parts "
+                           "WHEN NEW.in_progress=1 AND OLD.in_progress=0 BEGIN "
+                           "SELECT RAISE(ABORT, 'retry held') WHERE (SELECT n FROM reads_left)=0; "
+                           "UPDATE reads_left SET n=n-1; END")
+        _release_first_blob_part(database)
+        service.service.wait_for_condition(
+            lambda: log.read_text(errors="replace").count("cannot read blob part") >= failures,
+            interval=0.05, timeout=15, description="temporary read failure recorded")
+        assert not data_storage["requests"]
+        if exhausted:
+            # Bring the same file back before the failure notification. Exhausting
+            # the local read budget must never authorize deleting that file.
+            with sqlite3.connect(database) as db:
+                service.service.wait_for_condition(
+                    lambda: db.execute("SELECT aborted FROM blob_files").fetchone() == (3,),
+                    timeout=10, description="read budget exhausted")
+                held.rename(payload)
+                db.execute("DROP TRIGGER hold_failure")
+            _wait_for_blob_queue_cleanup(service, database)
+            service.service.wait_for_condition(
+                lambda: f"cannot safely delete registered blob '{payload}'" in log.read_text(errors="replace"),
+                timeout=10, description="input processed the terminal failure")
+            assert log.read_text(errors="replace").count("cannot read blob part") == 2
+            assert payload.read_bytes() == body
+            assert not data_storage["requests"]
+            return
+        held.rename(payload)
+        with sqlite3.connect(database) as db:
+            assert db.execute("SELECT n FROM reads_left").fetchone() == (0,)
+            db.execute("DROP TRIGGER hold_retry")
+        sent = tmp_path / "queued.bin.sent"
+        service.service.wait_for_condition(
+            sent.exists, timeout=20, description="original file delivered after retry")
+        assert sent.stat().st_ino == registered.st_ino
+        assert [r["body"] for r in data_storage["requests"] if r["method"] == "PUT"] == [body]
+        _wait_for_blob_queue_cleanup(service, database)
+    finally:
+        service.stop()
+
+
+@pytest.mark.parametrize("endpoint", ["same", "host_only", "port", "scheme"])
+def test_out_s3_blob_refund_survives_blocked_shutdown(tmp_path, endpoint):
     config = _s3_throttle_config(tmp_path)
     settings = yaml.safe_load(config.read_text())
     database = tmp_path / "blobs.db"
     payload = tmp_path / "refund.bin"
     body = b"refund after restart"
-    payload.write_bytes(body)
-    # The seeded row already owns refund.bin. Keep its notification recipient
-    # active without letting the scanner enqueue the same payload a second time.
     settings["pipeline"]["inputs"] = [{
-        "name": "blob", "tag": "routed", "path": str(tmp_path / "*.pending"),
+        "name": "blob", "tag": "routed", "path": str(payload), "scan_refresh_interval": "1s",
         "database_file": str(tmp_path / "input.db"), "upload_success_action": "delete",
     }]
     settings["pipeline"]["outputs"][0].update(blob_database_file=str(database), upload_parts_timeout="1s")
@@ -1537,12 +2401,11 @@ def test_out_s3_blob_refund_survives_blocked_shutdown(tmp_path):
             db.execute("CREATE TRIGGER block_refund BEFORE UPDATE OF in_progress ON blob_parts "
                        "WHEN OLD.in_progress=1 AND NEW.in_progress=0 "
                        "BEGIN SELECT RAISE(ABORT, 'refund blocked'); END")
-            file_id = db.execute(
-                "INSERT INTO blob_files(tag,source,destination,path,size,created,delivery_attempts) "
-                "VALUES(?,?,?,?,?,1,2)", ("routed", "blob.0", "127.0.0.1", str(payload), payload.stat().st_size),
-            ).lastrowid
-            db.execute("INSERT INTO blob_parts(file_id,part_id,offset_start,offset_end,delivery_attempts) "
-                       "VALUES(?,0,0,?,3)", (file_id, payload.stat().st_size))
+            # Seed attempt counters while keeping the real input registration.
+            db.execute("CREATE TRIGGER seed_attempts AFTER INSERT ON blob_parts BEGIN "
+                       "UPDATE blob_files SET delivery_attempts=2 WHERE id=NEW.file_id; "
+                       "UPDATE blob_parts SET delivery_attempts=3 WHERE id=NEW.id; END")
+        _publish_blob(payload, body)
         _s3_completed_requests(first, lambda r: r.get("status") == 503, 1)
         process = first.service.flb.process
         first.stop()
@@ -1551,6 +2414,11 @@ def test_out_s3_blob_refund_survives_blocked_shutdown(tmp_path):
             assert db.execute("SELECT part_attempts,file_attempts FROM s3_blob_claims").fetchall() == [(3, 2)]
             assert db.execute("SELECT in_progress,delivery_attempts FROM blob_parts").fetchall() == [(1, 4)]
             db.execute("DROP TRIGGER block_refund")
+            assert db.execute("SELECT destination FROM blob_files").fetchone() == (
+                f"http://127.0.0.1:{first.s3_port}",)
+            if endpoint != "same":
+                db.execute("UPDATE blob_files SET remote_id='old-upload'")
+                db.execute("UPDATE blob_parts SET remote_id='old-etag', uploaded=1")
     finally:
         first.stop()
 
@@ -1559,13 +2427,32 @@ def test_out_s3_blob_refund_survives_blocked_shutdown(tmp_path):
     def inspect_retry(req):
         with sqlite3.connect(database) as db:
             attempts.extend(db.execute("SELECT part_attempts,file_attempts FROM s3_blob_claims"))
+            if endpoint != "same":
+                attempts.extend(db.execute("SELECT destination,f.remote_id,p.remote_id FROM blob_files f "
+                                           "JOIN blob_parts p ON f.id=p.file_id"))
 
-    second = Service(str(config), response_override=inspect_retry)
+    class RestartService(Service):
+        def _start_receiver(self, service):
+            super()._start_receiver(service)
+            # The mock allocates a fresh port. Seed the exact prior destination
+            # before starting Fluent Bit so only the requested field differs.
+            self.destination = f"http://127.0.0.1:{self.s3_port}"
+            previous = {
+                "same": self.destination,
+                "host_only": "127.0.0.1",
+                "port": "http://127.0.0.1:1",
+                "scheme": f"https://127.0.0.1:{self.s3_port}",
+            }[endpoint]
+            with sqlite3.connect(database) as db:
+                db.execute("UPDATE blob_files SET destination=?", (previous,))
+
+    second = RestartService(str(config), response_override=inspect_retry)
     try:
         second.start()
         sent = _s3_completed_requests(second, lambda req: req["method"] == "PUT", 1)[0]
         assert sent["body"] == body
-        assert attempts == [(3, 2)]
+        expected = [(3, 2)] if endpoint == "same" else [(0, 0), (second.destination, "", "")]
+        assert attempts == expected
         second.service.wait_for_condition(lambda: not payload.exists(),
                                           description="blob input received the delivery notification")
         process = second.service.flb.process

@@ -15,6 +15,7 @@ from utils.test_service import FluentBitTestService
 class UploadHandler(BaseHTTPRequestHandler):
     def do_PUT(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        self.server.paths.append(self.path.partition("?")[0])
         self.server.uploads.append(body)
         self.send_response(201 if self.server.plugin == "azure_blob" else 200)
         self.send_header("ETag", '"test-etag"')
@@ -53,6 +54,7 @@ def test_blob_upload_file_policy(tmp_path, plugin, follow_symlinks, path_kind):
     server.daemon_threads = True
     server.plugin = plugin
     server.uploads = []
+    server.paths = []
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     output = {
@@ -91,6 +93,15 @@ def test_blob_upload_file_policy(tmp_path, plugin, follow_symlinks, path_kind):
             "outputs": [output],
         },
     }
+    rejected = follow_symlinks is False and path_kind != "regular"
+    if rejected:
+        messages = tmp_path / "notifications.jsonl"
+        config["pipeline"]["inputs"][0].update(
+            upload_failure_action="emit_log", upload_failure_message="Rejected by link policy")
+        config["pipeline"]["outputs"].append({
+            "name": "file", "match": "blob.test", "path": str(tmp_path),
+            "file": messages.name, "format": "plain",
+        })
     config_path = tmp_path / "test.yaml"
     config_path.write_text(yaml.safe_dump(config))
     service = FluentBitTestService(str(config_path), extra_env={
@@ -100,21 +111,41 @@ def test_blob_upload_file_policy(tmp_path, plugin, follow_symlinks, path_kind):
     })
     try:
         service.start()
-        if follow_symlinks is False and path_kind != "regular":
+        log = Path(service.flb.log_file)
+        done = Path(str(source) + ".done")
+        if rejected:
             service.wait_for_condition(
-                lambda: "cannot read file part" in Path(service.flb.log_file).read_text(),
-                timeout=30, description="hardened output rejecting a symlink",
+                lambda: messages.exists() and "Rejected by link policy" in messages.read_text(),
+                timeout=30, description="input handled the rejection notification",
             )
+            assert "cannot verify or read registered blob part" in log.read_text()
             assert payload not in server.uploads
+            assert target.read_bytes() == payload
+            assert not done.exists()
         else:
             service.wait_for_condition(
                 lambda: payload in server.uploads,
                 timeout=30, description="blob contents uploaded",
             )
-            service.wait_for_condition(
-                lambda: Path(str(source) + ".done").exists(),
-                timeout=30, description="input delivery notification processed",
-            )
+            if path_kind == "leaf":
+                # A permissive read follows the link, but renaming the link
+                # would act on a different file from the registered target.
+                service.wait_for_condition(
+                    lambda: "cannot safely rename registered blob" in log.read_text(),
+                    timeout=30, description="input preserved the leaf symlink",
+                )
+                assert source.is_symlink()
+                assert target.read_bytes() == payload
+                assert not done.exists()
+            else:
+                service.wait_for_condition(
+                    done.exists, timeout=30, description="input delivery notification processed",
+                )
+                assert done.read_bytes() == payload
+                assert not source.exists()
+            if plugin == "azure_blob":
+                assert len(server.paths) == 2
+                assert server.paths[0] == server.paths[1]
     finally:
         try:
             service.stop()

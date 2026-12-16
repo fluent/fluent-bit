@@ -794,6 +794,7 @@ struct flb_azure_blob *flb_azure_blob_conf_create(struct flb_output_instance *in
     if (ctx->database_file) {
         ctx->db = azb_db_open(ctx, ctx->database_file);
         if (!ctx->db) {
+            flb_azure_blob_conf_destroy(ctx);
             return NULL;
         }
     }

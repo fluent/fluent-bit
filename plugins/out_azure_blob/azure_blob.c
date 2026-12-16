@@ -53,11 +53,7 @@
 
 /* thread_local_storage for workers */
 
-struct worker_info {
-    int active_upload;
-};
-
-FLB_TLS_DEFINE(struct worker_info, worker_info);
+FLB_TLS_DEFINE(struct azb_worker_info, worker_info);
 
 static int create_blob(struct flb_azure_blob *ctx, const char *path_prefix, char *name);
 
@@ -775,85 +771,6 @@ cleanup_create:
     return status;
 }
 
-static int delete_blob(struct flb_azure_blob *ctx,
-                       const char *path_prefix,
-                       char *name)
-{
-    int ret;
-    int status = FLB_OK;
-    size_t b_sent;
-    flb_sds_t uri = NULL;
-    struct flb_http_client *c;
-    struct flb_connection *u_conn;
-
-    uri = azb_uri_create_blob(ctx, path_prefix, name);
-    if (!uri) {
-        return FLB_RETRY;
-    }
-
-    /* Get upstream connection */
-    u_conn = flb_upstream_conn_get(ctx->u);
-    if (!u_conn) {
-        flb_plg_error(ctx->ins,
-                      "cannot create upstream connection for create_append_blob");
-        flb_sds_destroy(uri);
-        return FLB_RETRY;
-    }
-
-    /* Create HTTP client context */
-    c = flb_http_client(u_conn, FLB_HTTP_DELETE,
-                        uri,
-                        NULL, 0, NULL, 0, NULL, 0);
-    if (!c) {
-        flb_plg_error(ctx->ins, "cannot create HTTP client context");
-        flb_upstream_conn_release(u_conn);
-        flb_sds_destroy(uri);
-        return FLB_RETRY;
-    }
-
-    /* Prepare headers and authentication */
-    azb_http_client_setup(ctx, c, -1, FLB_TRUE,
-                          AZURE_BLOB_CT_NONE, AZURE_BLOB_CE_NONE);
-
-    /* Send HTTP request */
-    ret = flb_http_do(c, &b_sent);
-
-    if (ret == -1) {
-        flb_plg_error(ctx->ins, "error sending append_blob");
-        status = FLB_RETRY;
-        goto cleanup_delete;
-    }
-
-    if (c->resp.status == 202) {
-        /* delete "&sig=..." in the c->uri for security */
-        char *p = strstr(c->uri, "&sig=");
-        if (p) {
-            *p = '\0';
-        }
-        flb_plg_info(ctx->ins, "blob deleted successfully: %s", c->uri);
-    }
-    else {
-        if (c->resp.payload_size > 0) {
-            flb_plg_error(ctx->ins, "http_status=%i cannot delete append blob\n%s",
-                          c->resp.status, c->resp.payload);
-        }
-        else {
-            flb_plg_error(ctx->ins, "http_status=%i cannot delete append blob",
-                          c->resp.status);
-        }
-        status = FLB_RETRY;
-        goto cleanup_delete;
-    }
-
-cleanup_delete:
-    flb_http_client_destroy(c);
-    flb_upstream_conn_release(u_conn);
-    if (uri) {
-        flb_sds_destroy(uri);
-    }
-    return status;
-}
-
 int azb_select_compression_strategy(struct flb_azure_blob *ctx,
                                     int *compression_algorithm,
                                     int *prefer_blob_compression)
@@ -1088,18 +1005,18 @@ static int send_blob(struct flb_config *config,
         uri = azb_append_blob_uri(ctx, path_prefix, tag);
     }
     else if (blob_type == AZURE_BLOB_BLOCKBLOB) {
-        generated_random_string = flb_malloc(ctx->blob_uri_length + 1);
-        if (!generated_random_string) {
-            flb_errno();
-            flb_plg_error(ctx->ins, "cannot allocate memory for random string");
-            flb_sds_destroy(ref_name);
-            if (tmp_path_prefix) {
-                flb_sds_destroy(tmp_path_prefix);
-            }
-            return FLB_RETRY;
-        }
-        generate_random_string_blob(generated_random_string, ctx->blob_uri_length); /* Generate the random string */
         if (event_type == FLB_EVENT_TYPE_LOGS) {
+            generated_random_string = flb_malloc(ctx->blob_uri_length + 1);
+            if (!generated_random_string) {
+                flb_errno();
+                flb_plg_error(ctx->ins, "cannot allocate memory for random string");
+                flb_sds_destroy(ref_name);
+                if (tmp_path_prefix) {
+                    flb_sds_destroy(tmp_path_prefix);
+                }
+                return FLB_RETRY;
+            }
+            generate_random_string_blob(generated_random_string, ctx->blob_uri_length);
             block_id = azb_block_blob_id_logs(&ms);
             if (!block_id) {
                 flb_plg_error(ctx->ins, "could not generate block id");
@@ -1119,16 +1036,13 @@ static int send_blob(struct flb_config *config,
             block_id = azb_block_blob_id_blob(ctx, name, part_id);
             if (!block_id) {
                 flb_plg_error(ctx->ins, "could not generate block id");
-                flb_free(generated_random_string);
-                generated_random_string = NULL;
                 flb_sds_destroy(ref_name);
                 if (tmp_path_prefix) {
                     flb_sds_destroy(tmp_path_prefix);
                 }
                 return FLB_RETRY;
             }
-            uri = azb_block_blob_uri(ctx, path_prefix, name,
-                                     block_id, 0, generated_random_string);
+            uri = azb_block_blob_uri(ctx, path_prefix, name, block_id, 0, NULL);
             ref_name = flb_sds_printf(&ref_name, "file=%s:%" PRIu64, name, part_id);
         }
     }
@@ -1450,23 +1364,20 @@ static int blob_chunk_register_parts(struct flb_azure_blob *ctx, uint64_t file_i
     return parts;
 }
 
-static int process_blob_chunk(struct flb_azure_blob *ctx, struct flb_event_chunk *event_chunk)
+static int enqueue_blob_chunk(struct flb_azure_blob *ctx, struct flb_event_chunk *event_chunk)
 {
     int64_t ret;
     int64_t file_id;
     cfl_sds_t file_path = NULL;
     cfl_sds_t source = NULL;
     size_t file_size;
+    struct flb_blob_identity identity;
     msgpack_object map;
+    flb_sds_t path_prefix;
+    int tag_len;
 
     struct flb_log_event_decoder log_decoder;
     struct flb_log_event         log_event;
-
-    if (ctx->db == NULL) {
-        flb_plg_error(ctx->ins, "Cannot process blob because this operation requires a database.");
-
-        return -1;
-    }
 
     ret = flb_log_event_decoder_init(&log_decoder,
                                     (char *) event_chunk->data,
@@ -1481,15 +1392,14 @@ static int process_blob_chunk(struct flb_azure_blob *ctx, struct flb_event_chunk
 
     while (flb_log_event_decoder_next(&log_decoder, &log_event) == FLB_EVENT_DECODER_SUCCESS) {
         map = *log_event.body;
-        ret = flb_input_blob_file_get_info(map, &source, &file_path, &file_size);
+        ret = flb_input_blob_file_get_info(map, &source, &file_path, &file_size, &identity);
         if (ret == -1) {
             flb_plg_error(ctx->ins, "cannot get file info from blob record, skipping");
             continue;
         }
 
-        flb_sds_t path_prefix = NULL;
-
-        int tag_len = 0;
+        path_prefix = NULL;
+        tag_len = 0;
 
         if (event_chunk->tag) {
             tag_len = flb_sds_len(event_chunk->tag);
@@ -1501,18 +1411,18 @@ static int process_blob_chunk(struct flb_azure_blob *ctx, struct flb_event_chunk
                                &log_event.timestamp,
                                &path_prefix);
         if (ret != 0) {
-            flb_plg_error(ctx->ins, "cannot resolve blob path prefix, skipping file %s",
+            flb_plg_error(ctx->ins, "cannot resolve blob path prefix for file %s",
                           file_path);
             if (path_prefix) {
                 flb_sds_destroy(path_prefix);
             }
             cfl_sds_destroy(file_path);
             cfl_sds_destroy(source);
-            continue;
+            goto error;
         }
 
         ret = azb_db_file_insert(ctx, source, ctx->real_endpoint, file_path,
-                                 path_prefix, file_size);
+                                 path_prefix, file_size, &identity);
 
         if (ret == -1) {
             flb_plg_error(ctx->ins, "cannot insert blob file into database: %s (size=%lu)",
@@ -1522,7 +1432,7 @@ static int process_blob_chunk(struct flb_azure_blob *ctx, struct flb_event_chunk
             if (path_prefix) {
                 flb_sds_destroy(path_prefix);
             }
-            continue;
+            goto error;
         }
         if (path_prefix) {
             flb_sds_destroy(path_prefix);
@@ -1531,13 +1441,12 @@ static int process_blob_chunk(struct flb_azure_blob *ctx, struct flb_event_chunk
 
         /* generate the parts by using the newest id created (ret) */
         file_id = ret;
-        ret = blob_chunk_register_parts(ctx, file_id, file_size);
+        /* Legacy records are inserted as rejected, without uploadable parts. */
+        ret = identity.valid ? blob_chunk_register_parts(ctx, file_id, file_size) : 0;
         if (ret == -1) {
-            flb_plg_error(ctx->ins, "cannot register blob file '%s 'parts into database",
-                            file_path);
+            flb_plg_error(ctx->ins, "cannot register parts for blob file '%s'", file_path);
             cfl_sds_destroy(file_path);
-            flb_log_event_decoder_destroy(&log_decoder);
-            return -1;
+            goto error;
         }
 
         flb_plg_debug(ctx->ins, "blob file '%s' (id=%zu) registered with %zu parts",
@@ -1545,7 +1454,78 @@ static int process_blob_chunk(struct flb_azure_blob *ctx, struct flb_event_chunk
         cfl_sds_destroy(file_path);
     }
 
+    ret = flb_log_event_decoder_get_last_result(&log_decoder);
     flb_log_event_decoder_destroy(&log_decoder);
+    return ret == FLB_EVENT_DECODER_SUCCESS ? 0 : -1;
+
+error:
+    flb_log_event_decoder_destroy(&log_decoder);
+    return -1;
+}
+
+static int process_blob_chunk(struct flb_azure_blob *ctx, struct flb_event_chunk *event_chunk)
+{
+    int ret;
+
+    if (ctx->db == NULL) {
+        flb_plg_error(ctx->ins, "Cannot process blob because this operation requires a database.");
+
+        return -1;
+    }
+
+    if (pthread_mutex_lock(&ctx->db_lock) != 0) {
+        return -1;
+    }
+    ret = flb_blob_db_begin(ctx->db);
+    if (ret == 0) {
+        ret = enqueue_blob_chunk(ctx, event_chunk);
+        ret = flb_blob_db_finish(ctx->db, ret);
+    }
+    pthread_mutex_unlock(&ctx->db_lock);
+    return ret;
+}
+
+/* All workers share the completion lock. Only retry the local DELETE
+ * after the block list has already been accepted. */
+static int azb_retire_blob(struct flb_azure_blob *ctx)
+{
+    if (azb_db_file_delete(ctx, ctx->completed_file, ctx->completed_path) != 0) {
+        flb_plg_error(ctx->ins, "cannot delete completed blob id=%" PRIu64 ", will retry",
+                      ctx->completed_file);
+        return -1;
+    }
+    cfl_sds_destroy(ctx->completed_path);
+    ctx->completed_path = NULL;
+    return 0;
+}
+
+/* Keep the claim until the upload checkpoint or the failure state is durable. */
+static int azb_release_part(struct flb_azure_blob *ctx, struct azb_worker_info *info)
+{
+    if (info->pending_uploaded) {
+        if (azb_db_file_part_uploaded(ctx, info->pending_part) != 0) {
+            flb_plg_error(ctx->ins, "cannot checkpoint blob part id=%" PRIu64 ", will retry",
+                          info->pending_part);
+            return -1;
+        }
+        info->pending_uploaded = FLB_FALSE;
+        info->pending_part = 0;
+        return 0;
+    }
+    if (info->pending_abort) {
+        if (azb_db_file_set_aborted_state(ctx, info->pending_file, info->pending_abort) != 0) {
+            flb_plg_error(ctx->ins, "cannot abort blob file id=%" PRIu64 ", will retry",
+                          info->pending_file);
+            return -1;
+        }
+        info->pending_abort = 0;
+    }
+    if (azb_db_file_part_in_progress(ctx, 0, info->pending_part) != 0) {
+        flb_plg_error(ctx->ins, "cannot release blob part id=%" PRIu64 ", will retry",
+                      info->pending_part);
+        return -1;
+    }
+    info->pending_part = 0;
     return 0;
 }
 
@@ -1567,13 +1547,17 @@ static void cb_azb_blob_file_upload(struct flb_config *config, void *out_context
     cfl_sds_t source = NULL;
     cfl_sds_t path_prefix = NULL;
     cfl_sds_t part_path_prefix = NULL;
-    cfl_sds_t stale_path_prefix = NULL;
-    cfl_sds_t aborted_path_prefix = NULL;
     struct flb_azure_blob *ctx = out_context;
-    struct worker_info *info;
+    struct azb_worker_info *info;
     struct flb_blob_delivery_notification *notification;
+    struct flb_blob_identity identity;
+    int defer_release = FLB_FALSE;
+    int abort_state = 0;
+    int queued_abort;
+    int retry_file;
+    int local_read_failed;
 
-    info = FLB_TLS_GET(worker_info);
+    info = ctx->ins->is_threaded ? FLB_TLS_GET(worker_info) : &ctx->main_worker;
 
     if (info->active_upload) {
         flb_plg_trace(ctx->ins, "[worker: file upload] upload already in progress...");
@@ -1585,58 +1569,60 @@ static void cb_azb_blob_file_upload(struct flb_config *config, void *out_context
     }
 
     info->active_upload = FLB_TRUE;
-
-    /*
-     * Check if is there any file which has been fully uploaded and we need to commit it with
-     * the Put Block List operation
-     */
-
     pthread_mutex_lock(&ctx->file_upload_commit_file_parts);
 
-    while (1) {
-        ret = azb_db_file_get_next_stale(ctx,
-                                         &file_id,
-                                         &file_path,
-                                         &stale_path_prefix);
+    if (ctx->completed_path && azb_retire_blob(ctx) != 0) {
+        pthread_mutex_unlock(&ctx->file_upload_commit_file_parts);
+        info->active_upload = FLB_FALSE;
+        flb_sched_timer_cb_coro_return();
+    }
 
-        if (ret == 1) {
-            delete_blob(ctx, stale_path_prefix, file_path);
-
-            azb_db_file_reset_upload_states(ctx, file_id, file_path);
-            azb_db_file_set_aborted_state(ctx, file_id, file_path, 0);
-
-            cfl_sds_destroy(file_path);
-            if (stale_path_prefix) {
-                cfl_sds_destroy(stale_path_prefix);
-                stale_path_prefix = NULL;
-            }
-
-            file_path = NULL;
-        }
-        else {
+    /* Staged blocks never establish ownership of a committed blob. Reset
+     * the local queue only, leaving Azure to expire uncommitted blocks. */
+    while ((ret = azb_db_file_get_next_stale(ctx, &file_id)) == 1) {
+        ret = azb_db_file_reset_upload_states(ctx, file_id);
+        if (ret != 0) {
+            flb_plg_error(ctx->ins, "cannot reset stale blob id=%" PRIu64 ", will retry", file_id);
             break;
         }
     }
 
+    /* Never commit stale parts after a failed reset. Keep pending reads
+     * claimed during the stale pass, even with a short freshness limit. */
+    if (ret != 0 || (info->pending_part && azb_release_part(ctx, info) != 0)) {
+        pthread_mutex_unlock(&ctx->file_upload_commit_file_parts);
+        info->active_upload = FLB_FALSE;
+        flb_sched_timer_cb_coro_return();
+    }
+
     while (1) {
-        ret = azb_db_file_get_next_aborted(ctx,
-                                           &file_id,
-                                           &file_delivery_attempts,
-                                           &file_path,
-                                           &source,
-                                           &aborted_path_prefix);
-
+        ret = azb_db_file_get_next_aborted(ctx, &file_id, &file_delivery_attempts, &file_path,
+                                           &source, &identity, &queued_abort);
         if (ret == 1) {
-            ret = delete_blob(ctx, aborted_path_prefix, file_path);
+            if (queued_abort == FLB_BLOB_FILE_REJECTED && !identity.valid) {
+                flb_plg_warn(ctx->ins, "skipping queued blob '%s' without file identity", file_path);
+            }
 
-            if (ctx->file_delivery_attempt_limit != FLB_OUT_RETRY_UNLIMITED &&
-                file_delivery_attempts < ctx->file_delivery_attempt_limit) {
-                azb_db_file_reset_upload_states(ctx, file_id, file_path);
-                azb_db_file_set_aborted_state(ctx, file_id, file_path, 0);
+            retry_file = queued_abort != FLB_BLOB_FILE_REJECTED &&
+                         (ctx->file_delivery_attempt_limit == FLB_OUT_RETRY_UNLIMITED ||
+                          file_delivery_attempts < ctx->file_delivery_attempt_limit);
+            if (retry_file) {
+                ret = azb_db_file_reset_upload_states(ctx, file_id);
             }
             else {
                 ret = azb_db_file_delete(ctx, file_id, file_path);
+            }
+            if (ret != 0) {
+                flb_plg_error(ctx->ins, "cannot %s queued blob '%s', will retry",
+                              retry_file ? "reset" : "delete", file_path);
+                cfl_sds_destroy(file_path);
+                cfl_sds_destroy(source);
+                file_path = NULL;
+                source = NULL;
+                break;
+            }
 
+            if (!retry_file) {
                 notification = flb_calloc(1,
                                         sizeof(
                                             struct flb_blob_delivery_notification));
@@ -1645,6 +1631,11 @@ static void cb_azb_blob_file_upload(struct flb_config *config, void *out_context
                     notification->base.dynamically_allocated = FLB_TRUE;
                     notification->base.notification_type = FLB_NOTIFICATION_TYPE_BLOB_DELIVERY;
                     notification->base.destructor = flb_input_blob_delivery_notification_destroy;
+                    notification->identity = identity;
+                    if (queued_abort == FLB_BLOB_FILE_REJECTED ||
+                        queued_abort == FLB_BLOB_FILE_READ_FAILED) {
+                        notification->identity.valid = FLB_FALSE;
+                    }
                     notification->success = FLB_FALSE;
                     notification->path = cfl_sds_create(file_path);
 
@@ -1665,10 +1656,6 @@ static void cb_azb_blob_file_upload(struct flb_config *config, void *out_context
 
             cfl_sds_destroy(file_path);
             cfl_sds_destroy(source);
-            if (aborted_path_prefix) {
-                cfl_sds_destroy(aborted_path_prefix);
-                aborted_path_prefix = NULL;
-            }
 
             file_path = NULL;
             source = NULL;
@@ -1679,7 +1666,7 @@ static void cb_azb_blob_file_upload(struct flb_config *config, void *out_context
     }
 
     ret = azb_db_file_oldest_ready(ctx, &file_id, &file_path, &part_ids, &source,
-                                   &path_prefix);
+                                   &path_prefix, &identity);
     if (ret == 0) {
         flb_plg_trace(ctx->ins, "no blob files ready to commit");
     }
@@ -1709,6 +1696,7 @@ static void cb_azb_blob_file_upload(struct flb_config *config, void *out_context
                 notification->base.dynamically_allocated = FLB_TRUE;
                 notification->base.notification_type = FLB_NOTIFICATION_TYPE_BLOB_DELIVERY;
                 notification->base.destructor = flb_input_blob_delivery_notification_destroy;
+                notification->identity = identity;
                 notification->success = FLB_TRUE;
                 notification->path = cfl_sds_create(file_path);
 
@@ -1726,15 +1714,12 @@ static void cb_azb_blob_file_upload(struct flb_config *config, void *out_context
                 }
             }
 
-            /* remove the file entry from the database */
-            ret = azb_db_file_delete(ctx, file_id, file_path);
-            if (ret == -1) {
-                flb_plg_error(ctx->ins, "cannot delete blob file '%s' (id=%" PRIu64 ") from the database",
-                              file_path, file_id);
-            }
+            ctx->completed_file = file_id;
+            ctx->completed_path = file_path;
+            file_path = NULL;
+            azb_retire_blob(ctx);
         }
     }
-    pthread_mutex_unlock(&ctx->file_upload_commit_file_parts);
 
     if (file_path) {
         cfl_sds_destroy(file_path);
@@ -1750,14 +1735,16 @@ static void cb_azb_blob_file_upload(struct flb_config *config, void *out_context
         path_prefix = NULL;
     }
 
-    /* check for a next part file and lock it */
+    /* Claim under the same mutex as stale selection and reset. A reset
+     * cannot race a new claim after observing no active workers. */
     ret = azb_db_file_part_get_next(ctx, &id, &file_id, &part_id,
                                     &offset_start, &offset_end,
                                     &part_delivery_attempts,
                                     &file_delivery_attempts,
                                     &file_path,
                                     &file_destination,
-                                    &part_path_prefix);
+                                    &part_path_prefix, &identity);
+    pthread_mutex_unlock(&ctx->file_upload_commit_file_parts);
     if (ret == -1) {
         flb_plg_error(ctx->ins, "cannot get next blob file part");
         info->active_upload = FLB_FALSE;
@@ -1774,89 +1761,62 @@ static void cb_azb_blob_file_upload(struct flb_config *config, void *out_context
 
 
     if (strcmp(file_destination, ctx->real_endpoint) != 0) {
-        flb_plg_info(ctx->ins,
-                     "endpoint change detected, restarting file : %s\n%s\n%s",
-                     file_path,
-                     file_destination,
-                     ctx->real_endpoint);
-
-        info->active_upload = FLB_FALSE;
-
-        /* we need to set the aborted state flag to wait for existing uploads
-         * to finish and then wipe the slate and start again but we don't want
-         * to increment the failure count in this case.
-         */
-        azb_db_file_set_aborted_state(ctx, file_id, file_path, 1);
-
-        cfl_sds_destroy(file_path);
-        cfl_sds_destroy(file_destination);
-        if (part_path_prefix) {
-            cfl_sds_destroy(part_path_prefix);
-            part_path_prefix = NULL;
-        }
-
-        flb_sched_timer_cb_coro_return();
+        /* Startup already reconciled this queue. Never abort an upload
+         * against a different endpoint if another writer changed it. */
+        flb_plg_error(ctx->ins, "unexpected destination for queued blob '%s'", file_path);
+        goto release_part;
     }
 
-    /* since this is the first part we want to increment the files
-     * delivery attempt counter.
-     */
-    if (part_id == 0) {
-        ret = azb_db_file_delivery_attempts(ctx, file_id, ++file_delivery_attempts);
+    ret = flb_blob_file_read(file_path, &identity, ctx->follow_symlinks,
+                             offset_start, offset_end, &out_buf, &out_size);
+    if (ret == FLB_BLOB_READ_REJECTED) {
+        flb_plg_error(ctx->ins, "cannot verify or read registered blob part %s", file_path);
+        abort_state = FLB_BLOB_FILE_REJECTED;
+        goto release_part;
     }
 
-    /* read the file content */
-    if (ctx->follow_symlinks) {
-        ret = flb_utils_read_file_offset(file_path, offset_start, offset_end, &out_buf, &out_size);
+    if (azb_db_record_attempt(ctx, file_id, part_id, part_delivery_attempts) != 0) {
+        flb_plg_error(ctx->ins, "cannot record blob attempt for '%s', will retry", file_path);
+        defer_release = FLB_TRUE;
+        goto release_part;
+    }
+    part_delivery_attempts++;
+    local_read_failed = ret == FLB_BLOB_READ_RETRY;
+
+    if (local_read_failed) {
+        flb_plg_warn(ctx->ins, "cannot read blob part %s on attempt %" PRIu64,
+                     file_path, part_delivery_attempts);
+        /* Give the first local read a second tick even with one delivery attempt. */
+        defer_release = part_delivery_attempts == 1;
+        ret = FLB_RETRY;
     }
     else {
-        ret = flb_utils_read_file_offset_safe(file_path, offset_start, offset_end, &out_buf, &out_size);
+        flb_plg_debug(ctx->ins, "sending part file %s (id=%" PRIu64 " part_id=%" PRIu64 ")",
+                      file_path, id, part_id);
+        ret = send_blob(config, NULL, ctx, FLB_EVENT_TYPE_BLOBS,
+                        AZURE_BLOB_BLOCKBLOB, file_path, part_id,
+                        NULL, 0, part_path_prefix, out_buf, out_size);
     }
-    if (ret == -1) {
-        flb_plg_error(ctx->ins, "cannot read file part %s", file_path);
-
-        info->active_upload = FLB_FALSE;
-
-        cfl_sds_destroy(file_path);
-        cfl_sds_destroy(file_destination);
-        if (part_path_prefix) {
-            cfl_sds_destroy(part_path_prefix);
-            part_path_prefix = NULL;
-        }
-
-        flb_sched_timer_cb_coro_return();
-    }
-
-    azb_db_file_part_delivery_attempts(ctx, file_id, part_id, ++part_delivery_attempts);
-
-    flb_plg_debug(ctx->ins, "sending part file %s (id=%" PRIu64 " part_id=%" PRIu64 ")", file_path, id, part_id);
-
-    ret = send_blob(config, NULL, ctx, FLB_EVENT_TYPE_BLOBS,
-                    AZURE_BLOB_BLOCKBLOB, file_path, part_id,
-                    NULL, 0, part_path_prefix, out_buf, out_size);
 
     if (ret == FLB_OK) {
-        ret = azb_db_file_part_uploaded(ctx, id);
-
-        if (ret == -1) {
-            info->active_upload = FLB_FALSE;
-
-            cfl_sds_destroy(file_path);
-            cfl_sds_destroy(file_destination);
-            if (part_path_prefix) {
-                cfl_sds_destroy(part_path_prefix);
-                part_path_prefix = NULL;
-            }
-
-            flb_sched_timer_cb_coro_return();
-        }
+        info->pending_part = id;
+        info->pending_uploaded = FLB_TRUE;
+        azb_release_part(ctx, info);
     }
-    else if (ret == FLB_RETRY) {
-        azb_db_file_part_in_progress(ctx, 0, id);
-
-        if (ctx->part_delivery_attempt_limit != FLB_OUT_RETRY_UNLIMITED &&
+    else {
+        if (!defer_release && ctx->part_delivery_attempt_limit != FLB_OUT_RETRY_UNLIMITED &&
             part_delivery_attempts >= ctx->part_delivery_attempt_limit) {
-            azb_db_file_set_aborted_state(ctx, file_id, file_path, 1);
+            abort_state = local_read_failed ? FLB_BLOB_FILE_READ_FAILED : 1;
+        }
+
+release_part:
+        info->pending_file = file_id;
+        info->pending_part = id;
+        info->pending_abort = abort_state;
+        /* Retry failed counter writes and the first temporary read failure
+         * on this worker's next timer tick. */
+        if (!defer_release) {
+            azb_release_part(ctx, info);
         }
     }
 
@@ -2401,9 +2361,7 @@ static void cb_azure_blob_flush(struct flb_event_chunk *event_chunk,
          * takes care of the rest like reading the file and uploading it to Azure.
          */
         ret = process_blob_chunk(ctx, event_chunk);
-        if (ret == -1) {
-            FLB_OUTPUT_RETURN(FLB_RETRY);
-        }
+        FLB_OUTPUT_RETURN(ret == 0 ? FLB_OK : FLB_RETRY);
     }
 
     if (json){
@@ -2443,6 +2401,13 @@ static int cb_azure_blob_exit(void *data, struct flb_config *config)
         ctx->u = NULL;
     }
 
+    if (ctx->main_worker.pending_uploaded && azb_release_part(ctx, &ctx->main_worker) != 0) {
+        config->exit_status_code = EXIT_FAILURE;
+    }
+    if (ctx->completed_path && azb_retire_blob(ctx) != 0) {
+        cfl_sds_destroy(ctx->completed_path);
+        config->exit_status_code = EXIT_FAILURE;
+    }
     pthread_mutex_destroy(&ctx->buffer_mutex);
     flb_azure_blob_conf_destroy(ctx);
     return 0;
@@ -2452,20 +2417,17 @@ static int cb_azure_blob_exit(void *data, struct flb_config *config)
 static int cb_worker_init(void *data, struct flb_config *config)
 {
     int ret;
-    struct worker_info *info;
+    struct azb_worker_info *info;
     struct flb_azure_blob *ctx = data;
 
     flb_plg_info(ctx->ins, "initializing worker");
 
-    info = FLB_TLS_GET(worker_info);
-    if (!info) {
-        /* initialize worker global info */
-        info = flb_malloc(sizeof(struct worker_info));
+    if (ctx->ins->is_threaded && !FLB_TLS_GET(worker_info)) {
+        info = flb_calloc(1, sizeof(struct azb_worker_info));
         if (!info) {
             flb_errno();
             return -1;
         }
-        info->active_upload = FLB_FALSE;
         FLB_TLS_SET(worker_info, info);
     }
 
@@ -2481,13 +2443,21 @@ static int cb_worker_init(void *data, struct flb_config *config)
 /* worker teardown */
 static int cb_worker_exit(void *data, struct flb_config *config)
 {
-    struct worker_info *info;
+    struct azb_worker_info *info;
     struct flb_azure_blob *ctx = data;
 
-    flb_plg_info(ctx->ins, "initializing worker");
+    /* Configuration validation can exit before worker initialization. */
+    if (!ctx || !ctx->ins->is_threaded) {
+        return 0;
+    }
+
+    flb_plg_info(ctx->ins, "terminating worker");
 
     info = FLB_TLS_GET(worker_info);
     if (info != NULL) {
+        if (info->pending_uploaded && azb_release_part(ctx, info) != 0) {
+            config->exit_status_code = EXIT_FAILURE;
+        }
         flb_free(info);
         FLB_TLS_SET(worker_info, NULL);
     }
