@@ -22,6 +22,9 @@
 
 #include <cmetrics/cmt_decode_msgpack.h>
 #include <cmetrics/cmt_encode_text.h>
+#include <cmetrics/cmt_gauge.h>
+#include <cmetrics/cmt_map.h>
+#include <cmetrics/cmt_metric.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -378,6 +381,146 @@ cleanup:
     rmdir(procfs_path);
 }
 
+/*
+ * sync_updates: every append carries a fresh sample of each collector at
+ * scrape_interval, so no two appends carry the same sample of node_load1.
+ */
+#define SYNC_APPENDS 4
+
+static uint64_t sync_load_ts[SYNC_APPENDS];
+static int sync_appends;
+static int sync_done;
+
+static int cb_record_load_ts(void *record, size_t size, void *data)
+{
+    int ret;
+    size_t offset;
+    uint64_t ts;
+    struct cmt *cmt;
+    struct cfl_list *head;
+    struct cmt_gauge *gauge;
+
+    (void) data;
+
+    offset = 0;
+    cmt = NULL;
+    ret = cmt_decode_msgpack_create(&cmt, (char *) record, size, &offset);
+    if (ret == 0) {
+        ts = 0;
+        cfl_list_foreach(head, &cmt->gauges) {
+            gauge = cfl_list_entry(head, struct cmt_gauge, _head);
+            if (strcmp(gauge->opts.fqname, "node_load1") == 0 &&
+                gauge->map->metric_static_set) {
+                ts = cmt_metric_get_timestamp(&gauge->map->metric);
+            }
+        }
+
+        pthread_mutex_lock(&result_mutex);
+        if (ts > 0 && sync_appends < SYNC_APPENDS) {
+            sync_load_ts[sync_appends++] = ts;
+            if (sync_appends == SYNC_APPENDS) {
+                sync_done = FLB_TRUE;
+            }
+        }
+        pthread_mutex_unlock(&result_mutex);
+        cmt_destroy(cmt);
+    }
+
+    flb_free(record);
+    return 0;
+}
+
+static void test_sync_updates(void)
+{
+    int i;
+    int ret;
+    int input_fd;
+    int output_fd;
+    FILE *stream;
+    char procfs_template[] = "/tmp/flb-node-exporter-XXXXXX";
+    char loadavg_path[sizeof(procfs_template) + 9];
+    char *procfs_path;
+    flb_ctx_t *flb;
+    struct flb_lib_out_cb callback;
+
+    procfs_path = mkdtemp(procfs_template);
+    TEST_CHECK(procfs_path != NULL);
+    if (procfs_path == NULL) {
+        return;
+    }
+
+    snprintf(loadavg_path, sizeof(loadavg_path), "%s/loadavg", procfs_path);
+    stream = fopen(loadavg_path, "w");
+    TEST_CHECK(stream != NULL);
+    if (stream == NULL) {
+        rmdir(procfs_path);
+        return;
+    }
+    fprintf(stream, "0.10 0.20 0.30 1/100 1000\n");
+    fclose(stream);
+
+    pthread_mutex_lock(&result_mutex);
+    memset(sync_load_ts, 0, sizeof(sync_load_ts));
+    sync_appends = 0;
+    sync_done = FLB_FALSE;
+    pthread_mutex_unlock(&result_mutex);
+
+    memset(&callback, 0, sizeof(callback));
+    callback.cb = cb_record_load_ts;
+
+    flb = flb_create();
+    TEST_CHECK(flb != NULL);
+    if (flb == NULL) {
+        goto cleanup;
+    }
+
+    ret = flb_service_set(flb,
+                          "Flush", "0.2",
+                          "Grace", "1",
+                          "Log_Level", "error",
+                          NULL);
+    TEST_CHECK(ret == 0);
+
+    input_fd = flb_input(flb, (char *) "node_exporter_metrics", NULL);
+    TEST_CHECK(input_fd >= 0);
+    ret = flb_input_set(flb, input_fd,
+                        "metrics", "loadavg",
+                        "path.procfs", procfs_path,
+                        "scrape_interval", "1",
+                        "sync_updates", "on",
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    output_fd = flb_output(flb, (char *) "lib", &callback);
+    TEST_CHECK(output_fd >= 0);
+    ret = flb_output_set(flb, output_fd, "match", "*", NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(flb);
+    TEST_CHECK(ret == 0);
+    if (ret != 0) {
+        flb_destroy(flb);
+        goto cleanup;
+    }
+
+    ret = wait_for_flag(&sync_done, (SYNC_APPENDS + 3) * 1000);
+    TEST_CHECK(ret == 0);
+
+    flb_stop(flb);
+    flb_destroy(flb);
+
+    pthread_mutex_lock(&result_mutex);
+    for (i = 1; i < sync_appends; i++) {
+        TEST_CHECK(sync_load_ts[i] > sync_load_ts[i - 1]);
+        TEST_MSG("append %d repeats the sample of append %d", i, i - 1);
+    }
+    pthread_mutex_unlock(&result_mutex);
+
+cleanup:
+    unlink(loadavg_path);
+    rmdir(procfs_path);
+}
+
 #endif
 
 TEST_LIST = {
@@ -386,6 +529,7 @@ TEST_LIST = {
     {"netdev_removes_stale_devices", test_netdev_removes_stale_devices},
     {"scrape_on_start", test_scrape_on_start},
     {"no_scrape_on_start", test_no_scrape_on_start},
+    {"sync_updates", test_sync_updates},
 #endif
     {NULL, NULL}
 };
