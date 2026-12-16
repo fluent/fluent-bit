@@ -14,6 +14,10 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 
+from types import SimpleNamespace
+
+import pytest
+
 from utils import fluent_bit_manager as manager_module
 from utils import test_service as service_module
 from utils.fluent_bit_manager import ENV_FLB_HTTP_MONITORING_PORT
@@ -50,3 +54,26 @@ def test_service_reserves_distinct_monitoring_port(monkeypatch):
         }
     finally:
         service.stop()
+
+
+def test_condition_timeout_reports_fluent_bit_log(tmp_path, caplog):
+    log_file = tmp_path / "fluent_bit.log"
+    log_file.write_text("first line\n" + "line\n" * service_module.LOG_TAIL_LINES, encoding="utf-8")
+    service = FluentBitTestService("/tmp/fluent-bit.yaml")
+    service.flb = SimpleNamespace(log_file=str(log_file))
+
+    with pytest.raises(TimeoutError, match="Timed out waiting for a record"):
+        service.wait_for_condition(lambda: False, timeout=0, description="a record")
+
+    assert f"last {service_module.LOG_TAIL_LINES} lines:\nline\n" in caplog.text
+    assert "first line" not in caplog.text
+
+
+def test_condition_timeout_without_log_file(tmp_path):
+    service = FluentBitTestService("/tmp/fluent-bit.yaml")
+
+    for flb in (None, SimpleNamespace(log_file=None),
+                SimpleNamespace(log_file=str(tmp_path / "missing.log"))):
+        service.flb = flb
+        with pytest.raises(TimeoutError):
+            service.wait_for_condition(lambda: False, timeout=0)

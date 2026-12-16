@@ -1,11 +1,17 @@
+import logging
 import os
 import time
+from pathlib import Path
 
 import requests
 
 from utils.fluent_bit_manager import FluentBitManager
 from utils.network import find_available_port
 
+
+logger = logging.getLogger(__name__)
+
+LOG_TAIL_LINES = 200
 
 _active_services = set()
 
@@ -127,6 +133,18 @@ class FluentBitTestService:
             time.sleep(interval)
         raise TimeoutError(f"Timed out waiting for endpoint {url}")
 
+    def _report_fluent_bit_log(self):
+        """Show the end of the Fluent Bit log, CI does not keep the file."""
+        if not self.flb or not self.flb.log_file:
+            return
+        try:
+            text = Path(self.flb.log_file).read_text(encoding="utf-8", errors="replace")
+        except OSError as error:
+            logger.error("Cannot read the Fluent Bit log: %s", error)
+            return
+        lines = text.splitlines()[-LOG_TAIL_LINES:]
+        logger.error("Fluent Bit log, last %d lines:\n%s", len(lines), "\n".join(lines))
+
     def wait_for_condition(self, predicate, *, timeout=10, interval=0.5, description="condition"):
         deadline = time.time() + timeout
         while time.time() < deadline:
@@ -134,4 +152,5 @@ class FluentBitTestService:
             if value:
                 return value
             time.sleep(interval)
+        self._report_fluent_bit_log()
         raise TimeoutError(f"Timed out waiting for {description}")
