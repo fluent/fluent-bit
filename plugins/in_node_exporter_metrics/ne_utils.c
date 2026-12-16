@@ -25,6 +25,8 @@
 /* required by stat(2), open(2) */
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <fcntl.h>
 
@@ -198,10 +200,11 @@ int ne_utils_file_read_uint64_at_level(struct flb_ne *ctx,
  */
 int ne_utils_file_read_lines(struct flb_ne *ctx, const char *mount, const char *path, struct mk_list *list)
 {
-    int len;
+    ssize_t len;
     int ret;
     FILE *f;
-    char line[2048];
+    char *line = NULL;
+    size_t line_size = 0;
     char real_path[2048];
 
     mk_list_init(list);
@@ -224,10 +227,13 @@ int ne_utils_file_read_lines(struct flb_ne *ctx, const char *mount, const char *
         return -1;
     }
 
-    /* Read the content */
-    while (fgets(line, sizeof(line) - 1, f)) {
-        len = strlen(line);
-        if (line[len - 1] == '\n') {
+    /*
+     * getline() grows the buffer to the longest line. A fixed buffer splits
+     * long lines such as the TcpExt header in /proc/net/netstat, which has
+     * more than 2048 characters on Linux 6.8.
+     */
+    while ((len = getline(&line, &line_size, f)) != -1) {
+        if (len > 0 && line[len - 1] == '\n') {
             line[--len] = 0;
             if (len && line[len - 1] == '\r') {
                 line[--len] = 0;
@@ -236,12 +242,25 @@ int ne_utils_file_read_lines(struct flb_ne *ctx, const char *mount, const char *
 
         ret = flb_slist_add(list, line);
         if (ret == -1) {
+            free(line);
             fclose(f);
             flb_slist_destroy(list);
             return -1;
         }
     }
 
+    /* getline() also returns -1 on a read or allocation error */
+    if (!feof(f)) {
+        if (ctx) {
+            flb_plg_error(ctx->ins, "could not read '%s'", real_path);
+        }
+        free(line);
+        fclose(f);
+        flb_slist_destroy(list);
+        return -1;
+    }
+
+    free(line);
     fclose(f);
     return 0;
 }
