@@ -33,7 +33,12 @@
 #include <fluent-bit/flb_utils.h>
 #include <fluent-bit/flb_plugin_proxy.h>
 #include <fluent-bit/flb_input_log.h>
+#include <fluent-bit/flb_input_metric.h>
+#include <fluent-bit/flb_input_trace.h>
+#include <fluent-bit/flb_input_event.h>
 #include <fluent-bit/flb_custom.h>
+#include <cmetrics/cmt_decode_msgpack.h>
+#include <ctraces/ctr_decode_msgpack.h>
 
 /* Proxies */
 #include "proxy/go/go.h"
@@ -71,12 +76,37 @@ static void proxy_cb_flush(struct flb_event_chunk *event_chunk,
     FLB_OUTPUT_RETURN(ret);
 }
 
+/*
+ * The proxy definition shares one event type convention for every plugin type:
+ * the FLB_OUTPUT_* flags, with 0 (unset) meaning logs. Translate it to the
+ * FLB_INPUT_* event type used to append the data of an input plugin. Return -1
+ * if the value is not a single event type an input plugin supports.
+ */
+static int proxy_input_event_type(int event_type)
+{
+    switch (event_type) {
+    case 0:
+    case FLB_OUTPUT_LOGS:
+        return FLB_INPUT_LOGS;
+    case FLB_OUTPUT_METRICS:
+        return FLB_INPUT_METRICS;
+    case FLB_OUTPUT_TRACES:
+        return FLB_INPUT_TRACES;
+    default:
+        return -1;
+    }
+}
+
 static int flb_proxy_input_cb_collect(struct flb_input_instance *ins,
                                       struct flb_config *config, void *in_context)
 {
     int ret = FLB_OK;
+    int event_type;
     size_t len = 0;
+    size_t offset = 0;
     void *data = NULL;
+    struct cmt *cmt = NULL;
+    struct ctrace *ctr = NULL;
     struct flb_plugin_input_proxy_context *ctx = (struct flb_plugin_input_proxy_context *) in_context;
 
 #ifdef FLB_HAVE_PROXY_GO
@@ -85,7 +115,7 @@ static int flb_proxy_input_cb_collect(struct flb_input_instance *ins,
         ret = proxy_go_input_collect(ctx, &data, &len);
 
         if (len == 0) {
-            flb_trace("[GO] No logs are ingested");
+            flb_trace("[GO] No data ingested");
             return -1;
         }
 
@@ -94,17 +124,58 @@ static int flb_proxy_input_cb_collect(struct flb_input_instance *ins,
             return -1;
         }
 
-        flb_input_log_append(ins, NULL, 0, data, len);
+        event_type = proxy_input_event_type(ctx->proxy->def->event_type);
 
-        ret = proxy_go_input_cleanup(ctx, data);
-        if (ret == -1) {
+        if (event_type == FLB_INPUT_METRICS) {
+            ret = cmt_decode_msgpack_create(&cmt, (char *) data, len, &offset);
+            if (ret != CMT_DECODE_MSGPACK_SUCCESS) {
+                flb_error("[proxy] failed to decode metrics msgpack (error %d)", ret);
+                proxy_go_input_cleanup(ctx, data);
+                return -1;
+            }
+            ret = flb_input_metrics_append(ins, NULL, 0, cmt);
+            if (ret != 0) {
+                flb_error("[proxy] could not append metrics, ret=%d", ret);
+                cmt_decode_msgpack_destroy(cmt);
+                proxy_go_input_cleanup(ctx, data);
+                return -1;
+            }
+            cmt_decode_msgpack_destroy(cmt);
+        }
+        else if (event_type == FLB_INPUT_TRACES) {
+            ret = ctr_decode_msgpack_create(&ctr, (char *) data, len, &offset);
+            if (ret != CTR_DECODE_MSGPACK_SUCCESS) {
+                flb_error("[proxy] failed to decode traces msgpack (error %d)", ret);
+                proxy_go_input_cleanup(ctx, data);
+                return -1;
+            }
+            ret = flb_input_trace_append(ins, NULL, 0, ctr);
+            if (ret != 0) {
+                flb_error("[proxy] could not append traces, ret=%d", ret);
+                ctr_decode_msgpack_destroy(ctr);
+                proxy_go_input_cleanup(ctx, data);
+                return -1;
+            }
+            /* flb_input_trace_append takes ownership of ctr and destroys it on success */
+        }
+        else if (event_type == FLB_INPUT_LOGS) {
+            ret = flb_input_log_append(ins, NULL, 0, data, len);
+        }
+        else {
+            flb_error("[proxy] unsupported event_type %d for input plugin '%s'",
+                      ctx->proxy->def->event_type, ins->name);
+            proxy_go_input_cleanup(ctx, data);
+            return -1;
+        }
+
+        if (proxy_go_input_cleanup(ctx, data) == -1) {
             flb_errno();
             return -1;
         }
     }
 #endif
 
-    return 0;
+    return ret;
 }
 
 static int flb_proxy_input_cb_init(struct flb_input_instance *ins,
@@ -393,6 +464,12 @@ static int flb_proxy_register_input(struct flb_plugin_proxy *proxy,
 {
     struct flb_input_plugin *in;
 
+    if (proxy_input_event_type(def->event_type) == -1) {
+        flb_error("[proxy] unsupported event_type %d for input plugin '%s'",
+                  def->event_type, def->name);
+        return -1;
+    }
+
     in = flb_calloc(1, sizeof(struct flb_input_plugin));
     if (!in) {
         flb_errno();
@@ -483,6 +560,7 @@ int flb_plugin_proxy_register(struct flb_plugin_proxy *proxy,
     int ret;
     int (*cb_register)(struct flb_plugin_proxy_def *);
     int (*cb_pre_register)(int);
+    void (*cb_unregister)(struct flb_plugin_proxy_def *);
     struct flb_plugin_proxy_def *def = proxy->def;
 
     /* Lookup the pre registration callback */
@@ -514,7 +592,6 @@ int flb_plugin_proxy_register(struct flb_plugin_proxy *proxy,
     /* Do the registration */
     ret = cb_register(def);
     if (ret == -1) {
-        flb_free(def);
         return -1;
     }
 
@@ -542,14 +619,38 @@ int flb_plugin_proxy_register(struct flb_plugin_proxy *proxy,
          * real link to the 'output' interface
          */
         if (def->type == FLB_PROXY_OUTPUT_PLUGIN) {
-            flb_proxy_register_output(proxy, def, config);
+            ret = flb_proxy_register_output(proxy, def, config);
         }
         else if (def->type == FLB_PROXY_INPUT_PLUGIN) {
-            flb_proxy_register_input(proxy, def, config);
+            ret = flb_proxy_register_input(proxy, def, config);
         }
         else if (def->type == FLB_PROXY_CUSTOM_PLUGIN) {
-            flb_proxy_register_custom(proxy, def, config);
+            ret = flb_proxy_register_custom(proxy, def, config);
         }
+
+        if (ret == -1) {
+            /* release the proxy handler data allocated above */
+#ifdef FLB_HAVE_PROXY_GO
+            if (def->type == FLB_PROXY_OUTPUT_PLUGIN) {
+                proxy_go_output_unregister(proxy->data);
+            }
+            else if (def->type == FLB_PROXY_INPUT_PLUGIN) {
+                proxy_go_input_unregister(proxy->data);
+            }
+            else if (def->type == FLB_PROXY_CUSTOM_PLUGIN) {
+                proxy_go_custom_unregister(proxy->data);
+            }
+#endif
+            proxy->data = NULL;
+        }
+    }
+
+    if (ret == -1) {
+        cb_unregister = flb_plugin_proxy_symbol(proxy, "FLBPluginUnregister");
+        if (cb_unregister != NULL) {
+            cb_unregister(def);
+        }
+        return -1;
     }
 
     return 0;
@@ -641,7 +742,10 @@ struct flb_plugin_proxy *flb_plugin_proxy_create(const char *dso_path, int type,
     mk_list_add(&proxy->_head, &config->proxies);
 
     /* Register plugin */
-    flb_plugin_proxy_register(proxy, config);
+    if (flb_plugin_proxy_register(proxy, config) == -1) {
+        flb_plugin_proxy_destroy(proxy);
+        return NULL;
+    }
 
     return proxy;
 }
