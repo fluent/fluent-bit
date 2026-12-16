@@ -31,6 +31,7 @@
 #include <fluent-bit/flb_input.h>
 #include <fluent-bit/flb_compat.h>
 #include <fluent-bit/flb_filter.h>
+#include <fluent-bit/flb_conditionals.h>
 #include <fluent-bit/flb_log_event_encoder.h>
 #include <fluent-bit/flb_log_event_decoder.h>
 #include <fluent-bit/flb_mp_chunk.h>
@@ -2140,7 +2141,73 @@ static void processor_filter_empty_allocated_result(void)
     flb_config_exit(config);
 }
 
+/* A decoder error after an exclusion must not replay the original batch. */
+static void processor_conditional_exclusion_on_error(void)
+{
+    int ret;
+    char *input;
+    char *group;
+    char *excluded;
+    size_t input_size;
+    size_t group_size;
+    size_t excluded_size;
+    void *output = NULL;
+    size_t output_size = 0;
+    struct flb_config *config;
+    struct flb_processor *processor;
+    struct flb_processor_unit *unit;
+    struct flb_filter_instance *filter;
+    struct flb_filter_plugin plugin;
+    struct flb_filter_plugin *original;
+
+    flb_init_env();
+    config = flb_config_init();
+    TEST_ASSERT(config != NULL);
+    processor = flb_processor_create(config, "conditional_exclusion", NULL, 0);
+    TEST_ASSERT(processor != NULL);
+    unit = flb_processor_unit_create(processor, FLB_PROCESSOR_LOGS, "stdout");
+    TEST_ASSERT(unit != NULL);
+    unit->condition = flb_condition_create(FLB_COND_OP_AND);
+    TEST_ASSERT(unit->condition != NULL);
+    TEST_ASSERT(flb_condition_add_rule(unit->condition, "$key2", FLB_RULE_OP_EQ,
+                                       "fluent bit", 0, RECORD_CONTEXT_BODY) == FLB_TRUE);
+    TEST_ASSERT(flb_processor_init(processor) == 0);
+
+    TEST_ASSERT(create_grouped_msgpack_records(&group, &group_size) == 0);
+    TEST_ASSERT(create_msgpack_records(&excluded, &excluded_size) == 0);
+    input_size = group_size + excluded_size + 1;
+    input = flb_malloc(input_size);
+    TEST_ASSERT(input != NULL);
+    memcpy(input, group, group_size);
+    memcpy(input + group_size, excluded, excluded_size);
+    input[input_size - 1] = (char) 0xc1;
+
+    filter = unit->ctx;
+    original = filter->p;
+    plugin = *original;
+    plugin.cb_filter = filter_empty_allocated_result;
+    filter->p = &plugin;
+    filter->track_log_groups = FLB_TRUE;
+    filter->enforce_exclusions = FLB_TRUE;
+    ret = flb_processor_run(processor, 0, FLB_PROCESSOR_LOGS, "test", 4,
+                            input, input_size, &output, &output_size);
+    filter->p = original;
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(output_size == group_size);
+    TEST_CHECK(output && output_size == group_size && memcmp(output, group, group_size) == 0);
+
+    if (output != input) {
+        flb_free(output);
+    }
+    flb_free(input);
+    flb_free(excluded);
+    flb_free(group);
+    flb_processor_destroy(processor);
+    flb_config_exit(config);
+}
+
 TEST_LIST = {
+    {"processor_conditional_exclusion_on_error", processor_conditional_exclusion_on_error},
     { "processor_filter_empty_allocated_result", processor_filter_empty_allocated_result },
     {"log_hold_bounds", test_log_hold_bounds},
     {"input_stop_idempotent_and_opt_in", test_input_stop_idempotent_and_opt_in},

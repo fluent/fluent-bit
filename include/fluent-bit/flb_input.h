@@ -549,6 +549,7 @@ struct flb_input_instance {
     int ingress_queue_enabled;
     int ingress_queue_collector_id;
     int ingress_queue_signal_pending;
+    int ingress_queue_waiting_for_ring;
     size_t ingress_queue_pending_events;
     size_t ingress_queue_pending_bytes;
     size_t ingress_queue_event_limit;
@@ -935,6 +936,25 @@ int flb_input_pause_all(struct flb_config *config);
 int flb_input_plugin_pause(struct flb_input_instance *ins);
 int flb_input_plugin_resume(struct flb_input_instance *ins);
 int flb_input_resume(struct flb_input_instance *ins);
+
+/* During shutdown the producer is already stopped. Flush to free queue capacity. */
+static inline void flb_input_pause_for_limit(struct flb_input_instance *ins)
+{
+    if (ins->config->is_shutting_down && ins->ingress_queue_enabled) {
+        ins->config->shutdown_flush_pending = FLB_TRUE;
+    }
+    else {
+        flb_input_pause(ins);
+    }
+}
+
+static inline int flb_input_can_resume(struct flb_input_instance *ins)
+{
+    return ins->config->is_running &&
+           (ins->config->is_ingestion_active ||
+            (ins->config->is_shutting_down && ins->ingress_queue_enabled));
+}
+
 #ifdef FLB_HAVE_METRICS
 void flb_input_rate_update(struct flb_input_instance *ins,
                            uint64_t timestamp,
@@ -958,6 +978,8 @@ int flb_input_downstream_set(struct flb_downstream *stream,
                              struct flb_input_instance *ins);
 void flb_input_ingress_destroy(struct flb_input_instance *ins);
 int flb_input_ingress_enable(struct flb_input_instance *ins);
+void flb_input_ingress_ring_drained(struct flb_input_instance *ins);
+int flb_input_ingress_pending(struct flb_config *config);
 /* Nonblocking resume: success transfers *buf and clears it. Every failure
  * preserves caller ownership. Call only while the input instance is alive. */
 int flb_input_ingress_try_resume_log(struct flb_input_instance *ins,

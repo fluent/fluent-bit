@@ -118,6 +118,10 @@ struct flb_filter_instance {
 
     /* Keep a reference to the original context this instance belongs to */
     struct flb_config *config;
+
+    int track_log_groups;          /* track group boundaries across appends */
+    int input_log_group_open;      /* an earlier append opened a group */
+    int enforce_exclusions;        /* never replay unfiltered records on error */
 };
 
 struct mk_list *flb_filter_get_global_config_map(struct flb_config *config);

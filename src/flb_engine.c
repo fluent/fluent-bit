@@ -63,6 +63,9 @@
 
 #ifdef __linux__
 #include <fcntl.h>
+#ifdef MK_HAVE_TIMERFD_CREATE
+#include <sys/timerfd.h>
+#endif
 
 /* F_GETPIPE_SZ is only exposed with _GNU_SOURCE */
 #ifdef F_GETPIPE_SZ
@@ -1253,6 +1256,35 @@ int sb_segregate_chunks(struct flb_config *config)
 }
 #endif
 
+/*
+ * The epoll backend aligns the first timeout to a whole monotonic second.
+ * When work is pending that can consume almost the entire first second of
+ * grace. Start the shutdown timer relative to STOP without changing idle
+ * shutdown, periodic flushes or any other event loop timer.
+ */
+static void engine_start_shutdown_grace(struct flb_config *config)
+{
+#if defined(__linux__) && defined(MK_HAVE_TIMERFD_CREATE)
+    struct itimerspec timer = {0};
+
+    if (config->grace <= 0 || strcmp(mk_event_backend(), "epoll") != 0) {
+        return;
+    }
+
+    if (!config->shutdown_ingress_pending && flb_task_running_count(config) == 0) {
+        return;
+    }
+
+    timer.it_value.tv_sec = 1;
+    timer.it_interval.tv_sec = 1;
+    if (timerfd_settime(config->shutdown_fd, 0, &timer, NULL) == -1) {
+        flb_errno();
+    }
+#else
+    (void) config;
+#endif
+}
+
 int flb_engine_start(struct flb_config *config)
 {
     int ret;
@@ -1262,6 +1294,7 @@ int flb_engine_start(struct flb_config *config)
     uint64_t ts;
     char tmp[16];
     int rb_flush_flag;
+    int ingress_pending;
     struct mk_event *event;
     struct mk_event_loop *evl;
     struct flb_bucket_queue *evl_bktq;
@@ -1611,6 +1644,7 @@ int flb_engine_start(struct flb_config *config)
 
                     /* mark the runtime as the ingestion is not active and that we are in shutting down mode */
                     flb_engine_stop_ingestion(config);
+                    config->shutdown_ingress_pending = flb_input_ingress_pending(config);
 
                     /*
                      * We are preparing to shutdown, we give a graceful time
@@ -1642,11 +1676,11 @@ int flb_engine_start(struct flb_config *config)
 #endif
                                                                       event);
 
-	                    if (config->shutdown_fd == -1) {
-	                        flb_error("[engine] could not create shutdown timer");
-	                        /* fail early so we don't silently skip scheduled shutdown */
-	                        return -1;
-	                    }
+                        if (config->shutdown_fd == -1) {
+                            flb_error("[engine] could not create shutdown timer");
+                            return -1;
+                        }
+                        engine_start_shutdown_grace(config);
                     }
                 }
                 else if (ret == FLB_ENGINE_SHUTDOWN) {
@@ -1677,7 +1711,7 @@ int flb_engine_start(struct flb_config *config)
                         flb_task_running_print(config);
                     }
 
-                    ret = tasks + mem_chunks + fs_chunks;
+                    ret = tasks + mem_chunks + fs_chunks + config->shutdown_ingress_pending;
                     if (ret > 0 && (config->grace_count < config->grace || config->grace == -1)) {
                         if (config->grace_count == 1) {
                             /*
@@ -1855,8 +1889,21 @@ int flb_engine_start(struct flb_config *config)
         }
 #endif
 
-        if (rb_flush_flag) {
+        if (rb_flush_flag || config->shutdown_ingress_pending) {
             flb_input_chunk_ring_buffer_collector(config, NULL);
+        }
+
+        /* A worker may finish a handoff after the initial STOP flush. */
+        if (config->is_shutting_down) {
+            ingress_pending = flb_input_ingress_pending(config);
+            if (config->shutdown_ingress_pending && !ingress_pending) {
+                config->shutdown_flush_pending = FLB_TRUE;
+            }
+            config->shutdown_ingress_pending = ingress_pending;
+            if (config->shutdown_flush_pending) {
+                config->shutdown_flush_pending = FLB_FALSE;
+                flb_engine_flush(config, NULL);
+            }
         }
 
         handle_dispatch_result_fallbacks(config);

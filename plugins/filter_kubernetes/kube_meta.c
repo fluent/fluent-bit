@@ -41,12 +41,7 @@
 #include "kubernetes_aws.h"
 #include "fluent-bit/flb_ra_key.h"
 
-#define FLB_KUBE_META_CONTAINER_STATUSES_KEY "containerStatuses"
-#define FLB_KUBE_META_CONTAINER_STATUSES_KEY_LEN \
-    (sizeof(FLB_KUBE_META_CONTAINER_STATUSES_KEY) - 1)
-#define FLB_KUBE_META_INIT_CONTAINER_STATUSES_KEY "initContainerStatuses"
-#define FLB_KUBE_META_INIT_CONTAINER_STATUSES_KEY_LEN \
-    (sizeof(FLB_KUBE_META_INIT_CONTAINER_STATUSES_KEY) - 1)
+#define KUBE_META_IDENTITY_MISMATCH -2
 #define FLB_KUBE_TOKEN_BUF_SIZE 8192       /* 8KB */
 #define FLB_KUBE_TOKEN_MAX_SIZE (1024 * 1024) /* 1MB */
 
@@ -676,6 +671,9 @@ static void cb_results(const char *name, const char *value,
         meta->podname_len = vlen;
         meta->fields++;
     }
+    else if (meta->pod_uid == NULL && strcmp(name, "pod_uid") == 0) {
+        meta->pod_uid = flb_sds_create_len(value, vlen);
+    }
     else if (meta->namespace == NULL &&
              strcmp(name, "namespace_name") == 0) {
         meta->namespace = flb_strndup(value, vlen);
@@ -704,6 +702,14 @@ static void cb_results(const char *name, const char *value,
     return;
 }
 
+/* Entries from different container restarts share the pod UID cache key. */
+static void cb_journal_results(const char *name, const char *value, size_t vlen, void *data)
+{
+    if (strcmp(name, "container_hash") != 0 && strcmp(name, "docker_id") != 0) {
+        cb_results(name, value, vlen, data);
+    }
+}
+
 static int extract_hash(const char * im, int sz, const char ** out, int * outsz)
 {
     char * colon = NULL;
@@ -722,7 +728,7 @@ static int extract_hash(const char * im, int sz, const char ** out, int * outsz)
         return -1;
     } else {
         slash = colon;
-        while ((im + sz - slash + 1) > 0 && *(slash + 1) == '/') {
+        while (slash + 1 < im + sz && slash[1] == '/') {
             slash++;
         }
         if (slash == colon) {
@@ -745,147 +751,133 @@ static int extract_hash(const char * im, int sz, const char ** out, int * outsz)
     return -1;
 }
 
-/*
- * As per Kubernetes Pod spec,
- * https://kubernetes.io/docs/concepts/workloads/pods/pod/, we look
- * for status.{initContainerStatuses, containerStatuses}.{containerID, imageID, image}
- * where status.{initContainerStatuses, containerStatus}.name == our container
- * name
- * status:
- *   ...
- *   containerStatuses:
- *   - containerID: XXX
- *     image: YYY
- *     imageID: ZZZ
- *     ...
- *     name: nginx-ingress-microk8s
-*/
-static void extract_container_hash(struct flb_kube_meta *meta,
-                                   msgpack_object status)
+static int terminated_container_id(msgpack_object *status, const char *state,
+                                   const char **id, int *length)
 {
-    int i;
-    msgpack_object k, v;
-    int docker_id_len = 0;
-    int container_hash_len = 0;
-    int container_image_len = 0;
-    const char *container_hash;
-    const char *docker_id;
-    const char *container_image;
-    const char *tmp;
-    int tmp_len = 0;
-    int name_found = FLB_FALSE;
+    msgpack_object *value;
 
-    if (status.type != MSGPACK_OBJECT_MAP) {
-        return;
+    value = flb_kube_meta_field(status, state);
+    value = flb_kube_meta_field(value, "terminated");
+    value = flb_kube_meta_field(value, "containerID");
+    if (!value || value->type != MSGPACK_OBJECT_STR) {
+        return -1;
     }
 
-    /* Process status/containerStatus map for docker_id, container_hash, container_image */
-    for (i = 0;
-         (meta->docker_id_len == 0 || meta->container_hash_len == 0 ||
-          meta->container_image_len == 0) &&
-         i < status.via.map.size; i++) {
-        k = status.via.map.ptr[i].key;
-        if ((k.via.str.size == FLB_KUBE_META_CONTAINER_STATUSES_KEY_LEN &&
-             strncmp(k.via.str.ptr,
-                     FLB_KUBE_META_CONTAINER_STATUSES_KEY,
-                     FLB_KUBE_META_CONTAINER_STATUSES_KEY_LEN) == 0) ||
-            (k.via.str.size == FLB_KUBE_META_INIT_CONTAINER_STATUSES_KEY_LEN &&
-             strncmp(k.via.str.ptr,
-                     FLB_KUBE_META_INIT_CONTAINER_STATUSES_KEY,
-                     FLB_KUBE_META_INIT_CONTAINER_STATUSES_KEY_LEN) == 0)) {
-            int j;
-            v = status.via.map.ptr[i].val;
+    return extract_hash(value->via.str.ptr, value->via.str.size, id, length);
+}
 
-            if (v.type != MSGPACK_OBJECT_ARRAY) {
-                continue;
-            }
+static msgpack_object *find_container_status(struct flb_kube_meta *meta, msgpack_object *list)
+{
+    size_t i;
+    msgpack_object *entry;
+    msgpack_object *name;
 
-            for (j = 0;
-                 (meta->docker_id_len == 0 ||
-                  meta->container_hash_len == 0 ||
-                  meta->container_image_len == 0) && j < v.via.array.size;
-                 j++) {
-                int l;
-                msgpack_object k1, k2;
-                msgpack_object_str v2;
-                k1 = v.via.array.ptr[j];
+    if (!list || list->type != MSGPACK_OBJECT_ARRAY || !meta->container_name) {
+        return NULL;
+    }
 
-                if (k1.type != MSGPACK_OBJECT_MAP) {
-                    continue;
-                }
-
-                for (l = 0;
-                     (meta->docker_id_len == 0 ||
-                      meta->container_hash_len == 0 ||
-                      meta->container_image_len == 0) &&
-                     l < k1.via.map.size; l++) {
-                    k2 = k1.via.map.ptr[l].key;
-
-                    if (k1.via.map.ptr[l].val.type != MSGPACK_OBJECT_STR) {
-                        continue;
-                    }
-
-                    v2 = k1.via.map.ptr[l].val.via.str;
-                    if (k2.via.str.size == sizeof("name") - 1 &&
-                        !strncmp(k2.via.str.ptr, "name", k2.via.str.size)) {
-                        if (v2.size == meta->container_name_len &&
-                            !strncmp(v2.ptr,
-                                     meta->container_name,
-                                     meta->container_name_len)) {
-                            name_found = FLB_TRUE;
-                        }
-                        else {
-                            break;
-                        }
-                    }
-                    else if (k2.via.str.size == sizeof("containerID") - 1 &&
-                        !strncmp(k2.via.str.ptr,
-                                 "containerID",
-                                 k2.via.str.size)) {
-                        if (extract_hash(v2.ptr, v2.size, &tmp, &tmp_len) == 0) {
-                            docker_id = tmp;
-                            docker_id_len = tmp_len;
-                        }
-                    }
-                    else if (k2.via.str.size == sizeof("imageID") - 1 &&
-                              !strncmp(k2.via.str.ptr,
-                                       "imageID",
-                                       k2.via.str.size)) {
-                        if (extract_hash(v2.ptr, v2.size, &tmp, &tmp_len) == 0) {
-                            container_hash = tmp;
-                            container_hash_len = tmp_len;
-                        }
-                    }
-                    else if (k2.via.str.size == sizeof("image") - 1 &&
-                              !strncmp(k2.via.str.ptr,
-                                       "image",
-                                       k2.via.str.size)) {
-                        container_image = v2.ptr;
-                        container_image_len = v2.size;
-                    }
-                }
-                if (name_found) {
-                    if (container_hash_len && !meta->container_hash_len) {
-                        meta->container_hash_len = container_hash_len;
-                        meta->container_hash = flb_strndup(container_hash,
-                                                           container_hash_len);
-                        meta->fields++;
-                    }
-                    if (docker_id_len && !meta->docker_id_len) {
-                        meta->docker_id_len = docker_id_len;
-                        meta->docker_id = flb_strndup(docker_id, docker_id_len);
-                        meta->fields++;
-                    }
-                    if (container_image_len && !meta->container_image_len) {
-                        meta->container_image_len = container_image_len;
-                        meta->container_image = flb_strndup(container_image, container_image_len);
-                        meta->fields++;
-                    }
-                    return;
-                }
-            }
+    for (i = 0; i < list->via.array.size; i++) {
+        entry = &list->via.array.ptr[i];
+        name = flb_kube_meta_field(entry, "name");
+        if (name && name->type == MSGPACK_OBJECT_STR &&
+            name->via.str.size == meta->container_name_len &&
+            memcmp(name->via.str.ptr, meta->container_name, name->via.str.size) == 0) {
+            return entry;
         }
     }
+
+    return NULL;
+}
+
+/* Only a named container can supply the image and ID for a log file. */
+static int extract_container_hash(struct flb_kube_meta *meta, msgpack_object *spec,
+                                  msgpack_object *status, int projection)
+{
+    int verify_id;
+    int id_len = 0;
+    int hash_len;
+    const char *id = NULL;
+    const char *hash;
+    msgpack_object *regular;
+    msgpack_object *init;
+    msgpack_object *ephemeral;
+    msgpack_object *entry;
+    msgpack_object *value;
+
+    verify_id = projection && meta->docker_id && meta->docker_id_len > 0;
+    regular = flb_kube_meta_field(status, "containerStatuses");
+    init = flb_kube_meta_field(status, "initContainerStatuses");
+    ephemeral = flb_kube_meta_field(status, "ephemeralContainerStatuses");
+
+    entry = find_container_status(meta, regular);
+    if (!entry) {
+        entry = find_container_status(meta, init);
+    }
+    if (!entry && projection) {
+        entry = find_container_status(meta, ephemeral);
+    }
+    if (!entry) {
+        /*
+         * A replacement Pod can be Pending before the kubelet reports any IDs.
+         * Never give an older file its UID or policy. Metadata-only snapshots
+         * with no container or lifecycle information still use the tag name.
+         */
+        if (verify_id && (regular || init || ephemeral || flb_kube_meta_field(status, "phase") ||
+                          flb_kube_meta_field(spec, "containers"))) {
+            return KUBE_META_IDENTITY_MISMATCH;
+        }
+        return 0;
+    }
+
+    value = flb_kube_meta_field(entry, "containerID");
+    if (value && value->type == MSGPACK_OBJECT_STR) {
+        extract_hash(value->via.str.ptr, value->via.str.size, &id, &id_len);
+    }
+    if (projection && id_len == 0) {
+        terminated_container_id(entry, "state", &id, &id_len);
+    }
+    if (verify_id && (id_len != meta->docker_id_len || memcmp(id, meta->docker_id, id_len) != 0)) {
+        /* The previous instance belongs to this pod but its image can differ. */
+        if (terminated_container_id(entry, "lastState", &id, &id_len) == 0 &&
+            id_len == meta->docker_id_len && memcmp(id, meta->docker_id, id_len) == 0) {
+            return 0;
+        }
+        return KUBE_META_IDENTITY_MISMATCH;
+    }
+
+    value = flb_kube_meta_field(entry, "imageID");
+    if (!meta->container_hash_len && value && value->type == MSGPACK_OBJECT_STR &&
+        extract_hash(value->via.str.ptr, value->via.str.size, &hash, &hash_len) == 0 &&
+        hash_len > 0) {
+        meta->container_hash = flb_strndup(hash, hash_len);
+        if (!meta->container_hash) {
+            return -1;
+        }
+        meta->container_hash_len = hash_len;
+        meta->fields++;
+    }
+
+    if (id_len > 0 && !meta->docker_id_len) {
+        meta->docker_id = flb_strndup(id, id_len);
+        if (!meta->docker_id) {
+            return -1;
+        }
+        meta->docker_id_len = id_len;
+        meta->fields++;
+    }
+
+    value = flb_kube_meta_field(entry, "image");
+    if (!meta->container_image_len && value && value->type == MSGPACK_OBJECT_STR &&
+        value->via.str.size > 0) {
+        meta->container_image = flb_strndup(value->via.str.ptr, value->via.str.size);
+        if (!meta->container_image) {
+            return -1;
+        }
+        meta->container_image_len = value->via.str.size;
+        meta->fields++;
+    }
+
+    return 0;
 }
 
 static void cb_results_workload(const char *name, const char *value,
@@ -1429,6 +1421,48 @@ static int merge_namespace_meta(struct flb_kube_meta *meta, struct flb_kube *ctx
     return 0;
 }
 
+msgpack_object *flb_kube_meta_field(msgpack_object *map, const char *field)
+{
+    size_t i;
+    size_t length;
+    msgpack_object_kv *entry;
+
+    if (field == NULL || map == NULL || map->type != MSGPACK_OBJECT_MAP) {
+        return NULL;
+    }
+
+    length = strlen(field);
+    for (i = 0; i < map->via.map.size; i++) {
+        entry = &map->via.map.ptr[i];
+        if (entry->key.type == MSGPACK_OBJECT_STR && entry->key.via.str.size == length &&
+            memcmp(entry->key.via.str.ptr, field, length) == 0) {
+            return &entry->val;
+        }
+    }
+
+    return NULL;
+}
+
+static int pod_uid_matches(struct flb_kube_meta *meta, msgpack_object *metadata)
+{
+    size_t length;
+    msgpack_object *uid;
+    msgpack_object *annotations;
+
+    length = flb_sds_len(meta->pod_uid);
+    uid = flb_kube_meta_field(metadata, "uid");
+    if (uid != NULL && uid->type == MSGPACK_OBJECT_STR && uid->via.str.size == length &&
+        memcmp(uid->via.str.ptr, meta->pod_uid, length) == 0) {
+        return FLB_TRUE;
+    }
+
+    /* The API server exposes the runtime identity of a static Pod on its mirror. */
+    annotations = flb_kube_meta_field(metadata, "annotations");
+    uid = flb_kube_meta_field(annotations, "kubernetes.io/config.mirror");
+    return uid != NULL && uid->type == MSGPACK_OBJECT_STR && uid->via.str.size == length &&
+           memcmp(uid->via.str.ptr, meta->pod_uid, length) == 0;
+}
+
 static int merge_pod_meta(struct flb_kube_meta *meta, struct flb_kube *ctx,
                       const char *api_buf, size_t api_size,
                       char **out_buf, size_t *out_size)
@@ -1522,9 +1556,6 @@ static int merge_pod_meta(struct flb_kube_meta *meta, struct flb_kube *ctx,
                 k = api_map.via.map.ptr[i].key;
                 if (k.via.str.size == 8 && !strncmp(k.via.str.ptr, "metadata", 8)) {
                     meta_val = api_map.via.map.ptr[i].val;
-                    if (ctx->aws_use_pod_association) {
-                        search_workload(meta, ctx, meta_val);
-                    }
                     if (meta_val.type == MSGPACK_OBJECT_MAP) {
                         meta_found = FLB_TRUE;
                     }
@@ -1543,7 +1574,25 @@ static int merge_pod_meta(struct flb_kube_meta *meta, struct flb_kube *ctx,
                 }
             }
 
+            ret = extract_container_hash(meta, spec_found ? &spec_val : NULL,
+                                         status_found ? &status_val : NULL,
+                                         ctx->otel_resource_attributes != NULL);
+            if (ret != 0) {
+                msgpack_unpacked_destroy(&api_result);
+                msgpack_sbuffer_destroy(&mp_sbuf);
+                return ret;
+            }
+
             if (meta_found == FLB_TRUE) {
+                if (ctx->otel_resource_attributes != NULL && ctx->use_journal && meta->pod_uid &&
+                    !pod_uid_matches(meta, &meta_val)) {
+                    msgpack_unpacked_destroy(&api_result);
+                    msgpack_sbuffer_destroy(&mp_sbuf);
+                    return KUBE_META_IDENTITY_MISMATCH;
+                }
+                if (ctx->aws_use_pod_association) {
+                    search_workload(meta, ctx, meta_val);
+                }
                 /* Process metadata map value */
                 msgpack_unpacked_init(&meta_result);
                 for (i = 0; i < meta_val.via.map.size; i++) {
@@ -1606,11 +1655,13 @@ static int merge_pod_meta(struct flb_kube_meta *meta, struct flb_kube *ctx,
                     }
                 }
             }
-
-            if ((!meta->container_hash || !meta->docker_id || !meta->container_image) && status_found) {
-                extract_container_hash(meta, status_val);
-            }
         }
+    }
+    /* A kubelet list can omit a newly created pod until its next update. */
+    if (api_buf != NULL && !meta_found && ctx->otel_resource_attributes != NULL) {
+        msgpack_unpacked_destroy(&api_result);
+        msgpack_sbuffer_destroy(&mp_sbuf);
+        return KUBE_META_IDENTITY_MISMATCH;
     }
     if (ctx->aws_use_pod_association) {
         pod_service_found = flb_hash_table_get(ctx->aws_pod_service_hash_table,
@@ -1779,7 +1830,8 @@ static int merge_pod_meta(struct flb_kube_meta *meta, struct flb_kube *ctx,
                 k = ann_map.via.map.ptr[i].key;
                 v = ann_map.via.map.ptr[i].val;
 
-                if (k.via.str.size > 13 && /* >= 'fluentbit.io/' */
+                if (k.type == MSGPACK_OBJECT_STR && v.type == MSGPACK_OBJECT_STR &&
+                    k.via.str.size > 13 &&
                     strncmp(k.via.str.ptr, "fluentbit.io/", 13) == 0) {
 
                     /* Validate and set the property */
@@ -1852,73 +1904,45 @@ static int kube_name_valid(const char *name, int len, int subdomain)
 }
 
 static inline int parse_regex_tag_data(struct flb_kube *ctx,
-                                const char *tag, int tag_len,
-                                const char *data, size_t data_size,
-                                struct flb_kube_meta *meta)
+                                       const char *tag, int tag_len,
+                                       const char *data, size_t data_size,
+                                       struct flb_kube_meta *meta)
 {
-    int i;
     size_t off = 0;
     ssize_t n;
     int kube_tag_len;
     const char *kube_tag_str;
-    const char *container = NULL;
-    int container_found = FLB_FALSE;
-    size_t container_length = 0;
     struct flb_regex_search result;
     msgpack_unpacked mp_result;
     msgpack_object root;
-    msgpack_object map;
-    msgpack_object key;
-    msgpack_object val;
+    msgpack_object *name;
 
     /* Journald */
     if (ctx->use_journal == FLB_TRUE) {
-        off = 0;
+        name = NULL;
         msgpack_unpacked_init(&mp_result);
         while (msgpack_unpack_next(&mp_result, data, data_size, &off) == MSGPACK_UNPACK_SUCCESS) {
             root = mp_result.data;
-            if (root.type != MSGPACK_OBJECT_ARRAY) {
+            if (root.type != MSGPACK_OBJECT_ARRAY || root.via.array.size < 2) {
                 continue;
             }
 
-            if (root.via.array.size < 2 ||
-                root.via.array.ptr[1].type != MSGPACK_OBJECT_MAP) {
-                continue;
+            /* The systemd input can lowercase journal field names. */
+            name = flb_kube_meta_field(&root.via.array.ptr[1], "CONTAINER_NAME");
+            if (name == NULL) {
+                name = flb_kube_meta_field(&root.via.array.ptr[1], "container_name");
             }
-
-            /* Lookup the CONTAINER_NAME key/value */
-            map = root.via.array.ptr[1];
-            for (i = 0; i < map.via.map.size; i++) {
-                key = map.via.map.ptr[i].key;
-                if (key.type != MSGPACK_OBJECT_STR || key.via.str.size != 14) {
-                    continue;
-                }
-
-                if (strncmp(key.via.str.ptr, "CONTAINER_NAME", 14) == 0) {
-                    val = map.via.map.ptr[i].val;
-                    if (val.type != MSGPACK_OBJECT_STR) {
-                        /* CONTAINER_NAME must be a string, skip the record */
-                        break;
-                    }
-                    container = val.via.str.ptr;
-                    container_length = val.via.str.size;
-                    container_found = FLB_TRUE;
-                    break;
-                }
-            }
-
-            if (container_found == FLB_TRUE) {
+            if (name != NULL && name->type == MSGPACK_OBJECT_STR) {
                 break;
             }
+            name = NULL;
         }
 
-        if (container_found == FLB_FALSE) {
+        if (name == NULL) {
             msgpack_unpacked_destroy(&mp_result);
             return -1;
         }
-        n = flb_regex_do(ctx->regex,
-                         container, container_length,
-                         &result);
+        n = flb_regex_do(ctx->regex, name->via.str.ptr, name->via.str.size, &result);
         msgpack_unpacked_destroy(&mp_result);
     }
     else {
@@ -1946,7 +1970,12 @@ static inline int parse_regex_tag_data(struct flb_kube *ctx,
     }
 
     /* Parse the regex results */
-    flb_regex_parse(ctx->regex, &result, cb_results, meta);
+    if (ctx->use_journal && ctx->otel_resource_attributes) {
+        flb_regex_parse(ctx->regex, &result, cb_journal_results, meta);
+    }
+    else {
+        flb_regex_parse(ctx->regex, &result, cb_results, meta);
+    }
 
     if ((meta->namespace && !kube_name_valid(meta->namespace, meta->namespace_len, FLB_FALSE)) ||
         (meta->podname && !kube_name_valid(meta->podname, meta->podname_len, FLB_TRUE))) {
@@ -1972,7 +2001,7 @@ static inline int extract_namespace_meta(struct flb_kube *ctx,
     memset(meta, '\0', sizeof(struct flb_kube_meta));
 
     ret = parse_regex_tag_data(ctx, tag, tag_len, data, data_size, meta);
-    if( ret != 0 ) {
+    if (ret != 0) {
         return ret;
     }
 
@@ -1993,8 +2022,7 @@ static inline int extract_namespace_meta(struct flb_kube *ctx,
         meta->cache_key_len = off;
     }
     else {
-        meta->cache_key = NULL;
-        meta->cache_key_len = 0;
+        return -1;
     }
 
     return 0;
@@ -2006,6 +2034,7 @@ static inline int extract_pod_meta(struct flb_kube *ctx,
                                struct flb_kube_meta *meta)
 {
     size_t off = 0;
+    size_t uid_length = 0;
     size_t tmp_service_attr_size = 0;
     ssize_t n;
     int ret;
@@ -2017,8 +2046,12 @@ static inline int extract_pod_meta(struct flb_kube *ctx,
     memset(meta, '\0', sizeof(struct flb_kube_meta));
 
     ret = parse_regex_tag_data(ctx, tag, tag_len, data, data_size, meta);
-    if( ret != 0 ) {
+    if (ret != 0) {
         return ret;
+    }
+
+    if (ctx->otel_resource_attributes != NULL && ctx->use_journal && meta->pod_uid) {
+        uid_length = flb_sds_len(meta->pod_uid);
     }
 
     /* Compose API server cache key */
@@ -2030,6 +2063,9 @@ static inline int extract_pod_meta(struct flb_kube *ctx,
         }
         if (ctx->cache_use_docker_id && meta->docker_id) {
             n += meta->docker_id_len + 1;
+        }
+        if (uid_length > 0) {
+            n += uid_length + 1;
         }
 
         pod_service_found = flb_hash_table_get(ctx->aws_pod_service_hash_table,
@@ -2080,6 +2116,12 @@ static inline int extract_pod_meta(struct flb_kube *ctx,
             off += meta->docker_id_len;
         }
 
+        if (uid_length > 0) {
+            meta->cache_key[off++] = ':';
+            memcpy(meta->cache_key + off, meta->pod_uid, uid_length);
+            off += uid_length;
+        }
+
         if (pod_service_found != -1 && tmp_service_attributes != NULL) {
             if (tmp_service_attributes->name[0] != '\0') {
                 meta->cache_key[off++] = ':';
@@ -2105,8 +2147,7 @@ static inline int extract_pod_meta(struct flb_kube *ctx,
         meta->cache_key_len = off;
     }
     else {
-        meta->cache_key = NULL;
-        meta->cache_key_len = 0;
+        return -1;
     }
 
     return 0;
@@ -2561,28 +2602,51 @@ static inline int lookup_pod_meta(struct flb_kube *ctx,
 {
     int id;
     int ret;
+    struct flb_hash_table *cache = ctx->hash_table;
     const char *hash_meta_buf;
     char *tmp_hash_meta_buf;
     size_t off = 0;
     size_t hash_meta_size;
     msgpack_unpacked result;
 
-    /* Check if we have some data associated to the cache key */
-    ret = flb_hash_table_get(ctx->hash_table,
-                             meta->cache_key, meta->cache_key_len,
-                             (void *) &hash_meta_buf, &hash_meta_size);
+    /* A custom journal parser may recognize the container without its pod UID. */
+    if (ctx->otel_resource_attributes != NULL && ctx->use_journal &&
+        !ctx->use_tag_for_meta && !meta->pod_uid) {
+        *out_buf = NULL;
+        *out_size = 0;
+        return 0;
+    }
+
+    ret = flb_hash_table_get(cache, meta->cache_key, meta->cache_key_len,
+                             (void **) &hash_meta_buf, &hash_meta_size);
+    if (ret == -1 && ctx->identity_rejections) {
+        ret = flb_hash_table_get(ctx->identity_rejections, meta->cache_key, meta->cache_key_len,
+                                 (void **) &hash_meta_buf, &hash_meta_size);
+        if (ret >= 0 && ctx->use_journal) {
+            *out_buf = NULL;
+            *out_size = 0;
+            return 0;
+        }
+    }
     if (ret == -1) {
-        /* Retrieve API server meta and merge with local meta */
-        ret = get_and_merge_pod_meta(ctx, meta,
-                                 &tmp_hash_meta_buf, &hash_meta_size);
-        if (ret == -1) {
+        ret = get_and_merge_pod_meta(ctx, meta, &tmp_hash_meta_buf, &hash_meta_size);
+        if (ret == KUBE_META_IDENTITY_MISMATCH && ctx->identity_rejections) {
+            /* Retry soon in case the API has not caught up with a new container. */
+            cache = ctx->identity_rejections;
+            if (ctx->use_journal) {
+                flb_hash_table_add(cache, meta->cache_key, meta->cache_key_len, "", 1);
+            }
+            else {
+                ret = merge_meta_from_tag(ctx, meta, &tmp_hash_meta_buf, &hash_meta_size);
+            }
+        }
+        if (ret != 0) {
             *out_buf = NULL;
             *out_size = 0;
             return 0;
         }
 
-        id = flb_hash_table_add(ctx->hash_table,
-                                meta->cache_key, meta->cache_key_len,
+        id = flb_hash_table_add(cache, meta->cache_key, meta->cache_key_len,
                                 tmp_hash_meta_buf, hash_meta_size);
         if (id >= 0) {
             /*
@@ -2591,8 +2655,7 @@ static inline int lookup_pod_meta(struct flb_kube *ctx,
              * the outgoing buffer and size.
              */
             flb_free(tmp_hash_meta_buf);
-            ret = flb_hash_table_get_by_id(ctx->hash_table, id,
-                                           meta->cache_key,
+            ret = flb_hash_table_get_by_id(cache, id, meta->cache_key,
                                            &hash_meta_buf, &hash_meta_size);
             if (ret == -1) {
                 *out_buf = NULL;
@@ -2630,6 +2693,12 @@ static inline int lookup_pod_meta(struct flb_kube *ctx,
     /* Set the pointer and proper size for the caller */
     *out_buf = hash_meta_buf;
     *out_size = off;
+
+    /* Reuse this map for resource attributes and any retained journal metadata. */
+    if (ctx->otel_resource_attributes) {
+        meta->pod_metadata.data = result.data;
+        meta->pod_metadata.zone = msgpack_unpacked_release_zone(&result);
+    }
 
     /* A new unpack_next() call will succeed If annotation properties exists */
     ret = msgpack_unpack_next(&result, hash_meta_buf, hash_meta_size, &off);
@@ -2880,9 +2949,15 @@ int flb_kube_meta_release(struct flb_kube_meta *meta)
 {
     int r = 0;
 
+    msgpack_unpacked_destroy(&meta->pod_metadata);
+
     if (meta->namespace) {
         flb_free(meta->namespace);
         r++;
+    }
+
+    if (meta->pod_uid) {
+        flb_sds_destroy(meta->pod_uid);
     }
 
     if (meta->podname) {

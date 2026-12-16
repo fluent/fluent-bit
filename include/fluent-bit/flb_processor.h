@@ -185,6 +185,7 @@ struct flb_processor {
     struct cmt_counter *cmt_items_held;
     struct cmt_gauge *cmt_items_held_current;
     struct cmt_counter *cmt_accounting_errors;
+    int track_input_log_groups;
 };
 
 struct flb_processor_plugin {

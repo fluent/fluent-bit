@@ -24,6 +24,8 @@
 #include <fluent-bit/flb_utils.h>
 #include <fluent-bit/flb_pack.h>
 #include <fluent-bit/flb_parser.h>
+#include <fluent-bit/flb_plugin.h>
+#include <fluent-bit/flb_processor.h>
 #include <fluent-bit/flb_unescape.h>
 #include <fluent-bit/flb_log_event_decoder.h>
 #include <fluent-bit/flb_log_event_encoder.h>
@@ -40,9 +42,8 @@
 #include <sys/stat.h>
 
 /* Merge status used by merge_log_handler() */
-#define MERGE_NONE        0 /* merge unescaped string in temporary buffer */
+#define MERGE_NONE        0 /* keep the original log value */
 #define MERGE_PARSED      1 /* merge parsed string (log_buf)             */
-#define MERGE_MAP         2 /* merge direct binary object (v)            */
 #define FLB_KUBE_LOCAL_LOGS_INPUT "fluentbit_logs"
 
 static int wait_for_pod_service_map_refresh(struct flb_kube *ctx)
@@ -109,34 +110,28 @@ static void *update_pod_service_map(void *arg)
     return NULL;
 }
 
-static int get_stream(msgpack_object_map map)
+static int get_stream(msgpack_object *body, int journal_mode)
 {
-    int i;
-    msgpack_object k;
-    msgpack_object v;
+    msgpack_object *stream;
 
-    for (i = 0; i < map.size; i++) {
-        k = map.ptr[i].key;
-        v = map.ptr[i].val;
+    stream = flb_kube_meta_field(body, "stream");
+    if (stream == NULL && journal_mode) {
+        stream = flb_kube_meta_field(body, "STREAM");
+    }
+    if (stream == NULL) {
+        return FLB_KUBE_PROP_NO_STREAM;
+    }
 
-        if (k.type == MSGPACK_OBJECT_STR &&
-            strncmp(k.via.str.ptr, "stream", k.via.str.size) == 0) {
-            if (v.type != MSGPACK_OBJECT_STR) {
-                return FLB_KUBE_PROP_STREAM_UNKNOWN;
-            }
-            if (strncmp(v.via.str.ptr, "stdout", v.via.str.size) == 0) {
-                return FLB_KUBE_PROP_STREAM_STDOUT;
-            }
-            else if (strncmp(v.via.str.ptr, "stderr", v.via.str.size) == 0) {
-                return FLB_KUBE_PROP_STREAM_STDERR;
-            }
-            else {
-               return FLB_KUBE_PROP_STREAM_UNKNOWN;
-            }
+    if (stream->type == MSGPACK_OBJECT_STR && stream->via.str.size == 6) {
+        if (memcmp(stream->via.str.ptr, "stdout", 6) == 0) {
+            return FLB_KUBE_PROP_STREAM_STDOUT;
+        }
+        if (memcmp(stream->via.str.ptr, "stderr", 6) == 0) {
+            return FLB_KUBE_PROP_STREAM_STDERR;
         }
     }
 
-    return FLB_KUBE_PROP_NO_STREAM;
+    return FLB_KUBE_PROP_STREAM_UNKNOWN;
 }
 
 static int should_exclude(int pod_property, int namespace_property)
@@ -179,7 +174,7 @@ static int merge_log_handler(msgpack_object o,
                              struct flb_kube *ctx)
 {
     int ret;
-    int new_size;
+    size_t new_size;
     int root_type = FLB_PACK_JSON_UNDEFINED;
     int records = 0;
     char *tmp;
@@ -188,9 +183,9 @@ static int merge_log_handler(msgpack_object o,
     *out_buf = NULL;
     *out_size = 0;
 
-    /* Allocate more space if required */
+    /* Reserve one extra byte for the string terminator. */
     if (o.via.str.size >= ctx->unesc_buf_size) {
-        new_size = o.via.str.size + 1;
+        new_size = (size_t) o.via.str.size + 1;
         tmp = flb_realloc(ctx->unesc_buf, new_size);
         if (tmp) {
             ctx->unesc_buf = tmp;
@@ -198,64 +193,129 @@ static int merge_log_handler(msgpack_object o,
         }
         else {
             flb_errno();
-            return -1;
+            return MERGE_NONE;
         }
     }
 
     /* Copy the string value and append the required NULL byte */
-    ctx->unesc_buf_len = (int) o.via.str.size;
+    ctx->unesc_buf_len = o.via.str.size;
     memcpy(ctx->unesc_buf, o.via.str.ptr, o.via.str.size);
     ctx->unesc_buf[ctx->unesc_buf_len] = '\0';
 
-    ret = -1;
+    /* An annotation takes precedence over the configured merge parser. */
+    if (parser == NULL) {
+        parser = ctx->merge_parser;
+    }
 
-    /* Parser set by Annotation */
     if (parser) {
         ret = flb_parser_do(parser, ctx->unesc_buf, ctx->unesc_buf_len,
                             out_buf, out_size, log_time);
-        if (ret >= 0) {
-            if (flb_time_to_nanosec(log_time) == 0L) {
-                flb_time_get(log_time);
-            }
-            return MERGE_PARSED;
-        }
-    }
-    else if (ctx->merge_parser) { /* Custom parser 'merge_parser' option */
-        ret = flb_parser_do(ctx->merge_parser,
-                            ctx->unesc_buf, ctx->unesc_buf_len,
-                            out_buf, out_size, log_time);
-        if (ret >= 0) {
-            if (flb_time_to_nanosec(log_time) == 0L) {
-                flb_time_get(log_time);
-            }
-            return MERGE_PARSED;
-        }
-    }
-    else { /* Default JSON parser */
-        ret = flb_pack_json_recs(ctx->unesc_buf, ctx->unesc_buf_len,
-                                 (char **) out_buf, out_size, &root_type,
-                                 &records, NULL);
-        if (ret == 0 && root_type != FLB_PACK_JSON_OBJECT) {
-            flb_plg_debug(ctx->ins, "could not merge JSON, root_type=%i",
-                      root_type);
-            flb_free(*out_buf);
+        if (ret < 0) {
             return MERGE_NONE;
         }
-
-        if (ret == 0 && records != 1) {
-            flb_plg_debug(ctx->ins,
-                          "could not merge JSON, invalid number of records: %i",
-                          records);
-            flb_free(*out_buf);
-            return MERGE_NONE;
+        if (flb_time_to_nanosec(log_time) == 0L) {
+            flb_time_get(log_time);
         }
+        return MERGE_PARSED;
     }
 
-    if (ret == -1) {
+    ret = flb_pack_json_recs(ctx->unesc_buf, ctx->unesc_buf_len,
+                             (char **) out_buf, out_size, &root_type, &records, NULL);
+    if (ret != 0) {
+        return MERGE_NONE;
+    }
+
+    if (root_type != FLB_PACK_JSON_OBJECT || records != 1) {
+        flb_plg_debug(ctx->ins, "cannot merge JSON, type=%i records=%i", root_type, records);
+        flb_free(*out_buf);
+        *out_buf = NULL;
         return MERGE_NONE;
     }
 
     return MERGE_PARSED;
+}
+
+static const struct {
+    const char *attribute;
+    const char *field;
+} otel_metadata_fields[] = {
+    {"k8s.namespace.name", "namespace_name"},
+    {"k8s.pod.name", "pod_name"},
+    {"k8s.pod.uid", "pod_id"},
+    {"k8s.pod.ip", "pod_ip"},
+    {"k8s.node.name", "host"},
+    {"k8s.container.name", "container_name"},
+    {"container.id", "docker_id"},
+};
+
+static const char otel_pod_label[] = "k8s.pod.label.";
+static const char otel_pod_annotation[] = "k8s.pod.annotation.";
+
+static const char *otel_metadata_field(const char *attribute)
+{
+    size_t i;
+
+    for (i = 0; i < sizeof(otel_metadata_fields) / sizeof(otel_metadata_fields[0]); i++) {
+        if (strcmp(attribute, otel_metadata_fields[i].attribute) == 0) {
+            return otel_metadata_fields[i].field;
+        }
+    }
+
+    return NULL;
+}
+
+static int otel_attribute_has_prefix(const char *attribute, const char *prefix, size_t len)
+{
+    return strncmp(attribute, prefix, len) == 0 && attribute[len] != '\0';
+}
+
+static int validate_otel_projection(struct flb_kube *ctx)
+{
+    struct mk_list *head;
+    struct mk_list *previous;
+    struct flb_config_map_val *entry;
+    struct flb_config_map_val *other;
+
+    if (ctx->otel_resource_attributes == NULL ||
+        mk_list_is_empty(ctx->otel_resource_attributes) == 0) {
+        ctx->otel_resource_attributes = NULL;
+        return 0;
+    }
+
+    if (ctx->dummy_meta || ctx->namespace_metadata_only) {
+        flb_plg_error(ctx->ins, "otel_resource_attributes requires pod metadata "
+                      "with Dummy_Meta and Namespace_Metadata_Only disabled");
+        return -1;
+    }
+
+    flb_config_map_foreach(head, entry, ctx->otel_resource_attributes) {
+        if (strchr(entry->val.str, ',') != NULL) {
+            flb_plg_error(ctx->ins, "otel_resource_attributes expects one attribute per list item");
+            return -1;
+        }
+        if (otel_metadata_field(entry->val.str) == NULL &&
+            !otel_attribute_has_prefix(entry->val.str, otel_pod_label, sizeof(otel_pod_label) - 1) &&
+            !otel_attribute_has_prefix(entry->val.str, otel_pod_annotation,
+                                       sizeof(otel_pod_annotation) - 1)) {
+            flb_plg_error(ctx->ins, "unsupported OTLP resource attribute '%s'", entry->val.str);
+            return -1;
+        }
+
+        flb_config_map_foreach(previous, other, ctx->otel_resource_attributes) {
+            if (previous == head) {
+                break;
+            }
+            if (strcmp(entry->val.str, other->val.str) == 0) {
+                flb_plg_error(ctx->ins, "duplicate OTLP resource attribute '%s'", entry->val.str);
+                return -1;
+            }
+        }
+    }
+
+    /* A fresh container ID must not inherit a previous resource's metadata. */
+    ctx->cache_use_docker_id = FLB_TRUE;
+
+    return 0;
 }
 
 static int cb_kube_init(struct flb_filter_instance *f_ins,
@@ -271,6 +331,15 @@ static int cb_kube_init(struct flb_filter_instance *f_ins,
     if (!ctx) {
         return -1;
     }
+
+    if (validate_otel_projection(ctx) != 0) {
+        flb_kube_conf_destroy(ctx);
+        return -1;
+    }
+
+    f_ins->track_log_groups = ctx->otel_resource_attributes != NULL;
+    f_ins->enforce_exclusions = f_ins->track_log_groups &&
+                                (ctx->k8s_logging_exclude || ctx->namespace_exclude);
 
     /* Initialize regex context */
     ret = flb_kube_regex_init(ctx);
@@ -327,333 +396,298 @@ static int cb_kube_init(struct flb_filter_instance *f_ins,
     return 0;
 }
 
-static int pack_map_content(struct flb_log_event_encoder *log_encoder,
-                            msgpack_object source_map,
-                            const char *kube_buf, size_t kube_size,
-                            const char *namespace_kube_buf,
-                            size_t namespace_kube_size,
-                            struct flb_time *time_lookup,
-                            struct flb_parser *parser,
-                            struct flb_kube *ctx)
+static msgpack_object *find_otel_attribute(msgpack_object *map, const char *attribute)
 {
-    int append_original_objects;
-    int scope_opened;
-    int ret;
-    int i;
-    int map_size = 0;
-    int merge_status = -1;
-    int log_index = -1;
-    int log_buf_entries = 0;
-    size_t off = 0;
-    void *log_buf = NULL;
-    size_t log_size = 0;
-    msgpack_unpacked result;
-    msgpack_object k;
-    msgpack_object v;
-    msgpack_object root;
-    struct flb_time log_time;
+    const char *field;
 
-    /* Original map size */
-    map_size = source_map.via.map.size;
-
-    /* If merge_log is enabled, we need to lookup the 'log' field */
-    if (ctx->merge_log == FLB_TRUE) {
-        for (i = 0; i < map_size; i++) {
-            k = source_map.via.map.ptr[i].key;
-
-            /* Validate 'log' field */
-            if (k.type == MSGPACK_OBJECT_STR &&
-                k.via.str.size == 3 &&
-                strncmp(k.via.str.ptr, "log", 3) == 0) {
-                log_index = i;
-                break;
-            }
-        }
+    if (otel_attribute_has_prefix(attribute, otel_pod_label, sizeof(otel_pod_label) - 1)) {
+        return flb_kube_meta_field(flb_kube_meta_field(map, "labels"),
+                                   attribute + sizeof(otel_pod_label) - 1);
+    }
+    if (otel_attribute_has_prefix(attribute, otel_pod_annotation,
+                                  sizeof(otel_pod_annotation) - 1)) {
+        return flb_kube_meta_field(flb_kube_meta_field(map, "annotations"),
+                                   attribute + sizeof(otel_pod_annotation) - 1);
     }
 
-    /* reset */
-    flb_time_zero(&log_time);
+    field = otel_metadata_field(attribute);
+    return flb_kube_meta_field(map, field);
+}
 
-    /*
-     * If a log_index exists, the application log content inside the
-     * Docker JSON map is a escaped string. Proceed to reserve a temporary
-     * buffer and create an unescaped version.
-     */
-    if (log_index != -1) {
-        v = source_map.via.map.ptr[log_index].val;
-        if (v.type == MSGPACK_OBJECT_MAP) {
-            /* This is the easiest way, no extra processing required */
-            merge_status = MERGE_MAP;
-        }
-        else if (v.type == MSGPACK_OBJECT_STR) {
-            merge_status = merge_log_handler(v, parser,
-                                             &log_buf, &log_size,
-                                             &log_time, ctx);
-        }
+static msgpack_object *journal_container_id(msgpack_object *body)
+{
+    msgpack_object *id;
+
+    id = flb_kube_meta_field(body, "CONTAINER_ID_FULL");
+    if (id == NULL) {
+        id = flb_kube_meta_field(body, "container_id_full");
+    }
+    if (!id || id->type != MSGPACK_OBJECT_STR || id->via.str.size == 0) {
+        return NULL;
     }
 
-    /* Append record timestamp */
-    if (merge_status == MERGE_PARSED) {
-        if (flb_time_to_nanosec(&log_time) == 0L) {
-            ret = flb_log_event_encoder_set_timestamp(
-                    log_encoder, time_lookup);
-        }
-        else {
-            ret = flb_log_event_encoder_set_timestamp(
-                    log_encoder, &log_time);
-        }
-    }
-    else {
-        ret = flb_log_event_encoder_set_timestamp(
-                log_encoder, time_lookup);
-    }
+    return id;
+}
 
-    if (ret != FLB_EVENT_ENCODER_SUCCESS) {
+static int begin_otel_resource(struct flb_log_event_encoder *encoder, struct flb_kube *ctx,
+                               msgpack_object *metadata, msgpack_object *journal_body)
+{
+    int ret = 0;
+    int started = FLB_FALSE;
+    msgpack_object *value;
+    struct mk_list *head;
+    struct flb_config_map_val *entry;
+
+    if (metadata->type != MSGPACK_OBJECT_NIL && metadata->type != MSGPACK_OBJECT_MAP) {
         return -1;
     }
 
-    /* If a merged status exists, check the number of entries to merge */
-    if (log_index != -1) {
-        if (merge_status == MERGE_PARSED) {
-            off = 0;
-            msgpack_unpacked_init(&result);
-            msgpack_unpack_next(&result, log_buf, log_size, &off);
-            root = result.data;
-            if (root.type == MSGPACK_OBJECT_MAP) {
-                log_buf_entries = root.via.map.size;
-            }
-            msgpack_unpacked_destroy(&result);
+    flb_config_map_foreach(head, entry, ctx->otel_resource_attributes) {
+        if (journal_body != NULL && strcmp(entry->val.str, "container.id") == 0) {
+            value = journal_container_id(journal_body);
         }
-        else if (merge_status == MERGE_MAP) {
-            /* object 'v' represents the original binary log */
-            log_buf_entries = v.via.map.size;
+        else {
+            value = find_otel_attribute(metadata, entry->val.str);
+        }
+        if (value == NULL || value->type != MSGPACK_OBJECT_STR) {
+            continue;
+        }
+
+        if (!started) {
+            ret = flb_log_event_encoder_group_init(encoder);
+            if (ret == 0) {
+                ret = flb_log_event_encoder_append_metadata_values(encoder,
+                                                                   FLB_LOG_EVENT_CSTRING_VALUE("schema"),
+                                                                   FLB_LOG_EVENT_CSTRING_VALUE("otlp"),
+                                                                   FLB_LOG_EVENT_CSTRING_VALUE("resource_id"),
+                                                                   FLB_LOG_EVENT_INT64_VALUE(0),
+                                                                   FLB_LOG_EVENT_CSTRING_VALUE("scope_id"),
+                                                                   FLB_LOG_EVENT_INT64_VALUE(0));
+            }
+            if (ret == 0) {
+                ret = flb_log_event_encoder_append_body_cstring(encoder, "resource");
+            }
+            if (ret == 0) {
+                ret = flb_log_event_encoder_body_begin_map(encoder);
+            }
+            if (ret == 0) {
+                ret = flb_log_event_encoder_append_body_cstring(encoder, "attributes");
+            }
+            if (ret == 0) {
+                ret = flb_log_event_encoder_body_begin_map(encoder);
+            }
+            if (ret != 0) {
+                break;
+            }
+            started = FLB_TRUE;
+        }
+
+        ret = flb_log_event_encoder_append_body_values(encoder,
+                                                       FLB_LOG_EVENT_CSTRING_VALUE(entry->val.str),
+                                                       FLB_LOG_EVENT_MSGPACK_OBJECT_VALUE(value));
+        if (ret != 0) {
+            break;
         }
     }
 
-    if ((merge_status == MERGE_PARSED || merge_status == MERGE_MAP) &&
-        ctx->keep_log == FLB_FALSE) {
+    if (ret == 0 && started) {
+        ret = flb_log_event_encoder_body_commit_map(encoder);
+        if (ret == 0) {
+            ret = flb_log_event_encoder_body_commit_map(encoder);
+        }
+        if (ret == 0) {
+            ret = flb_log_event_encoder_group_header_end(encoder);
+        }
     }
 
-    /* Original map */
-    for (i = 0;
-         i < map_size &&
-         ret == FLB_EVENT_ENCODER_SUCCESS;
-         i++) {
-        k = source_map.via.map.ptr[i].key;
-        v = source_map.via.map.ptr[i].val;
+    if (ret != 0) {
+        return -1;
+    }
 
-        /*
-         * If log_index is set, means a merge log is a requirement but
-         * will depend on merge_status. If the parsing failed we cannot
-         * merge so we keep the 'log' key/value.
-         */
-        append_original_objects = FLB_FALSE;
+    return started;
+}
 
-        if (log_index == i) {
-            if (ctx->keep_log == FLB_TRUE) {
-                if (merge_status == MERGE_NONE || merge_status == MERGE_PARSED){
-                    ret = flb_log_event_encoder_append_body_values(
-                            log_encoder,
-                            FLB_LOG_EVENT_MSGPACK_OBJECT_VALUE(&k),
-                            FLB_LOG_EVENT_STRING_VALUE(ctx->unesc_buf,
-                                                       ctx->unesc_buf_len));
+/* A pod's current image and ID need not describe an older journal entry. */
+static int append_journal_metadata(struct flb_log_event_encoder *encoder,
+                                   msgpack_object *metadata, msgpack_object *body)
+{
+    int ret;
+    size_t i;
+    msgpack_object *id;
+    msgpack_object *cached_id;
+    msgpack_object *image;
+    msgpack_object *hash;
+    msgpack_object_kv *entry;
+
+    if (metadata->type != MSGPACK_OBJECT_MAP) {
+        return -1;
+    }
+
+    id = journal_container_id(body);
+    cached_id = flb_kube_meta_field(metadata, "docker_id");
+    if (id && cached_id && msgpack_object_equal(*id, *cached_id)) {
+        return flb_log_event_encoder_append_body_msgpack_object(encoder, metadata);
+    }
+
+    image = flb_kube_meta_field(metadata, "container_image");
+    hash = flb_kube_meta_field(metadata, "container_hash");
+    ret = flb_log_event_encoder_body_begin_map(encoder);
+    for (i = 0; i < metadata->via.map.size && ret == FLB_EVENT_ENCODER_SUCCESS; i++) {
+        entry = &metadata->via.map.ptr[i];
+        if (&entry->val == cached_id || &entry->val == image || &entry->val == hash) {
+            continue;
+        }
+        ret = flb_log_event_encoder_append_body_msgpack_object(encoder, &entry->key);
+        if (ret == FLB_EVENT_ENCODER_SUCCESS) {
+            ret = flb_log_event_encoder_append_body_msgpack_object(encoder, &entry->val);
+        }
+    }
+    if (ret == FLB_EVENT_ENCODER_SUCCESS && id) {
+        ret = flb_log_event_encoder_append_body_values(encoder,
+                                                       FLB_LOG_EVENT_CSTRING_VALUE("docker_id"),
+                                                       FLB_LOG_EVENT_MSGPACK_OBJECT_VALUE(id));
+    }
+    if (ret == FLB_EVENT_ENCODER_SUCCESS) {
+        ret = flb_log_event_encoder_body_commit_map(encoder);
+    }
+
+    return ret;
+}
+
+static int append_merged_log(struct flb_log_event_encoder *encoder,
+                             struct flb_kube *ctx, msgpack_object_map *map, int trim)
+{
+    int ret = FLB_EVENT_ENCODER_SUCCESS;
+    size_t i;
+    msgpack_object_kv *entry;
+
+    if (map->size == 0) {
+        return FLB_EVENT_ENCODER_SUCCESS;
+    }
+
+    if (ctx->merge_log_key) {
+        ret = flb_log_event_encoder_append_body_string(encoder, ctx->merge_log_key,
+                                                       flb_sds_len(ctx->merge_log_key));
+        if (ret == FLB_EVENT_ENCODER_SUCCESS) {
+            ret = flb_log_event_encoder_body_begin_map(encoder);
+        }
+    }
+
+    for (i = 0; i < map->size && ret == FLB_EVENT_ENCODER_SUCCESS; i++) {
+        entry = &map->ptr[i];
+        ret = flb_log_event_encoder_append_body_msgpack_object(encoder, &entry->key);
+        if (ret != FLB_EVENT_ENCODER_SUCCESS) {
+            break;
+        }
+
+        if (trim && entry->val.type == MSGPACK_OBJECT_STR) {
+            ret = flb_log_event_encoder_append_body_string(encoder, (char *) entry->val.via.str.ptr,
+                                                           value_trim_size(entry->val));
+        }
+        else {
+            ret = flb_log_event_encoder_append_body_msgpack_object(encoder, &entry->val);
+        }
+    }
+
+    if (ctx->merge_log_key && ret == FLB_EVENT_ENCODER_SUCCESS) {
+        ret = flb_log_event_encoder_body_commit_map(encoder);
+    }
+
+    return ret;
+}
+
+static int pack_map_content(struct flb_log_event_encoder *encoder,
+                            msgpack_object *body, msgpack_object *metadata,
+                            const char *kube_buf, size_t kube_size,
+                            const char *namespace_buf, size_t namespace_size,
+                            struct flb_time *timestamp,
+                            struct flb_parser *parser,
+                            struct flb_kube *ctx)
+{
+    int ret;
+    size_t i;
+    size_t off = 0;
+    size_t log_size = 0;
+    void *log_buf = NULL;
+    msgpack_unpacked result;
+    msgpack_object *log = NULL;
+    msgpack_object_map *merged = NULL;
+    msgpack_object_kv *entry;
+    struct flb_time log_time;
+
+    msgpack_unpacked_init(&result);
+    if (ctx->merge_log) {
+        log = flb_kube_meta_field(body, "log");
+    }
+
+    if (log && log->type == MSGPACK_OBJECT_MAP) {
+        merged = &log->via.map;
+    }
+    else if (log && log->type == MSGPACK_OBJECT_STR) {
+        flb_time_zero(&log_time);
+        ret = merge_log_handler(*log, parser, &log_buf, &log_size, &log_time, ctx);
+        if (ret == MERGE_PARSED) {
+            ret = msgpack_unpack_next(&result, log_buf, log_size, &off);
+            if (ret == MSGPACK_UNPACK_SUCCESS && off == log_size &&
+                result.data.type == MSGPACK_OBJECT_MAP) {
+                merged = &result.data.via.map;
+                if (flb_time_to_nanosec(&log_time) != 0) {
+                    timestamp = &log_time;
                 }
-                else {
-                    append_original_objects = FLB_TRUE;
-                }
-            }
-            else if (merge_status == MERGE_NONE) {
-                append_original_objects = FLB_TRUE;
             }
         }
         else {
-            append_original_objects = FLB_TRUE;
-        }
-
-        if (append_original_objects) {
-            ret = flb_log_event_encoder_append_body_values(
-                    log_encoder,
-                    FLB_LOG_EVENT_MSGPACK_OBJECT_VALUE(&k),
-                    FLB_LOG_EVENT_MSGPACK_OBJECT_VALUE(&v));
+            log_buf = NULL;
         }
     }
 
-    if (ret != FLB_EVENT_ENCODER_SUCCESS) {
-        return -2;
+    ret = flb_log_event_encoder_set_timestamp(encoder, timestamp);
+    for (i = 0; i < body->via.map.size && ret == FLB_EVENT_ENCODER_SUCCESS; i++) {
+        entry = &body->via.map.ptr[i];
+        /* Keep the original value whenever it could not be merged. */
+        if (&entry->val == log && merged && !ctx->keep_log) {
+            continue;
+        }
+
+        ret = flb_log_event_encoder_append_body_values(encoder,
+                                                       FLB_LOG_EVENT_MSGPACK_OBJECT_VALUE(&entry->key),
+                                                       FLB_LOG_EVENT_MSGPACK_OBJECT_VALUE(&entry->val));
     }
 
-    scope_opened = FLB_FALSE;
-    /* Merge Log */
-    if (log_index != -1) {
-        if (merge_status == MERGE_PARSED) {
-            if (ctx->merge_log_key && log_buf_entries > 0) {
-                ret = flb_log_event_encoder_append_body_string(
-                        log_encoder,
-                        ctx->merge_log_key,
-                        flb_sds_len(ctx->merge_log_key));
+    if (merged && ret == FLB_EVENT_ENCODER_SUCCESS) {
+        ret = append_merged_log(encoder, ctx, merged, log_buf != NULL && ctx->merge_log_trim);
+    }
+    msgpack_unpacked_destroy(&result);
+    flb_free(log_buf);
 
-                if (ret == FLB_EVENT_ENCODER_SUCCESS) {
-                    ret = flb_log_event_encoder_body_begin_map(log_encoder);
-                }
-
-                if (ret != FLB_EVENT_ENCODER_SUCCESS) {
-                    return -3;
-                }
-
-                scope_opened = FLB_TRUE;
-            }
-
-            off = 0;
-            msgpack_unpacked_init(&result);
-            msgpack_unpack_next(&result, log_buf, log_size, &off);
-            root = result.data;
-
-            for (i = 0;
-                 i < log_buf_entries &&
-                 ret == FLB_EVENT_ENCODER_SUCCESS;
-                 i++) {
-                k = root.via.map.ptr[i].key;
-
-                ret = flb_log_event_encoder_append_body_msgpack_object(
-                        log_encoder, &k);
-
-                if (ret != FLB_EVENT_ENCODER_SUCCESS) {
-                    return -4;
-                }
-
-                v = root.via.map.ptr[i].val;
-
-                /*
-                 * If this is the last string value, trim any remaining
-                 * break line or return carrier character.
-                 */
-                if (v.type == MSGPACK_OBJECT_STR &&
-                    ctx->merge_log_trim == FLB_TRUE) {
-                    ret = flb_log_event_encoder_append_body_string(
-                            log_encoder,
-                            (char *) v.via.str.ptr,
-                            value_trim_size(v));
-                }
-                else {
-                    ret = flb_log_event_encoder_append_body_msgpack_object(
-                            log_encoder, &v);
-                }
-            }
-
-            msgpack_unpacked_destroy(&result);
-
-            flb_free(log_buf);
-
-            if (scope_opened && ret == FLB_EVENT_ENCODER_SUCCESS) {
-                ret = flb_log_event_encoder_body_commit_map(log_encoder);
-            }
-
-            if (ret != FLB_EVENT_ENCODER_SUCCESS) {
-                return -5;
-            }
-        }
-        else if (merge_status == MERGE_MAP) {
-            msgpack_object map;
-
-            if (ctx->merge_log_key && log_buf_entries > 0) {
-                ret = flb_log_event_encoder_append_body_string(
-                        log_encoder,
-                        ctx->merge_log_key,
-                        flb_sds_len(ctx->merge_log_key));
-
-                if (ret == FLB_EVENT_ENCODER_SUCCESS) {
-                    ret = flb_log_event_encoder_body_begin_map(log_encoder);
-                }
-
-                if (ret != FLB_EVENT_ENCODER_SUCCESS) {
-                    return -6;
-                }
-
-                scope_opened = FLB_TRUE;
-            }
-
-            map = source_map.via.map.ptr[log_index].val;
-            for (i = 0;
-                 i < map.via.map.size &&
-                 ret == FLB_EVENT_ENCODER_SUCCESS;
-                 i++) {
-                k = map.via.map.ptr[i].key;
-                v = map.via.map.ptr[i].val;
-
-                ret = flb_log_event_encoder_append_body_values(
-                        log_encoder,
-                        FLB_LOG_EVENT_MSGPACK_OBJECT_VALUE(&k),
-                        FLB_LOG_EVENT_MSGPACK_OBJECT_VALUE(&v));
-            }
-
-            if (scope_opened && ret == FLB_EVENT_ENCODER_SUCCESS) {
-                ret = flb_log_event_encoder_body_commit_map(log_encoder);
-            }
-
-            if (ret != FLB_EVENT_ENCODER_SUCCESS) {
-                return -7;
-            }
-        }
+    if (ret != FLB_EVENT_ENCODER_SUCCESS ||
+        (ctx->otel_resource_attributes != NULL && !ctx->otel_keep_metadata)) {
+        return ret;
     }
 
-    /* Kubernetes */
+    /* Each cache lookup already limits its result to the first packed map. */
     if (kube_buf && kube_size > 0) {
-        ret = flb_log_event_encoder_append_body_cstring(
-                log_encoder,
-                "kubernetes");
-
-        off = 0;
-        msgpack_unpacked_init(&result);
-        msgpack_unpack_next(&result, kube_buf, kube_size, &off);
-
-        if (kube_size != off) {
-            /* This buffer should contain a single map and we shouldn't
-             * have to unpack it in order to ensure that we are appending
-             * a single map but considering that the current code only
-             * appends the first entry without taking any actions I think
-             * we should warn the user if there is more than one entry in
-             * it so in the future we can remove the unpack code and just
-             * use flb_log_event_encoder_append_body_raw_msgpack with
-             * kube_size.
-             */
+        ret = flb_log_event_encoder_append_body_cstring(encoder, "kubernetes");
+        if (ret != FLB_EVENT_ENCODER_SUCCESS) {
+            return ret;
         }
+        if (ctx->use_journal && ctx->otel_resource_attributes) {
+            ret = append_journal_metadata(encoder, metadata, body);
+        }
+        else {
+            ret = flb_log_event_encoder_append_body_raw_msgpack(encoder, (char *) kube_buf, kube_size);
+        }
+    }
 
+    if (ret == FLB_EVENT_ENCODER_SUCCESS && namespace_buf && namespace_size > 0) {
+        ret = flb_log_event_encoder_append_body_cstring(encoder, "kubernetes_namespace");
         if (ret == FLB_EVENT_ENCODER_SUCCESS) {
-            ret = flb_log_event_encoder_append_body_raw_msgpack(log_encoder,
-                    (char *) kube_buf, off);
+            ret = flb_log_event_encoder_append_body_raw_msgpack(encoder, (char *) namespace_buf,
+                                                                namespace_size);
         }
-
-        msgpack_unpacked_destroy(&result);
     }
 
-    if (ret != FLB_EVENT_ENCODER_SUCCESS) {
-        return -8;
-    }
-
-    /* Kubernetes Namespace */
-    if (namespace_kube_buf && namespace_kube_size > 0) {
-        ret = flb_log_event_encoder_append_body_cstring(
-                log_encoder,
-                "kubernetes_namespace");
-
-        off = 0;
-        msgpack_unpacked_init(&result);
-        msgpack_unpack_next(&result, namespace_kube_buf,
-                            namespace_kube_size, &off);
-
-        if (ret == FLB_EVENT_ENCODER_SUCCESS) {
-            ret = flb_log_event_encoder_append_body_raw_msgpack(log_encoder,
-                    (char *) namespace_kube_buf, off);
-        }
-
-        msgpack_unpacked_destroy(&result);
-    }
-
-    if (ret != FLB_EVENT_ENCODER_SUCCESS) {
-        return -8;
-    }
-
-    return 0;
+    return ret;
 }
 
 static int cb_kube_filter(const void *data, size_t bytes,
@@ -665,16 +699,27 @@ static int cb_kube_filter(const void *data, size_t bytes,
                           struct flb_config *config)
 {
     int ret;
-    size_t pre = 0;
+    int32_t record_type;
+    int group_open = FLB_FALSE;
+    int input_group;
+    int resource_checked = FLB_FALSE;
+    int journal_mode;
+    int pass_through;
+    int prefix_needs_group_end = FLB_FALSE;
+    size_t checked_prefix = 0;
+    size_t complete_prefix = 0;
     size_t off = 0;
+    size_t group_header_size = 0;
+    const char *group_header = NULL;
     char *dummy_cache_buf = NULL;
     const char *cache_buf = NULL;
     size_t cache_size = 0;
     const char *namespace_cache_buf = NULL;
     size_t namespace_cache_size = 0;
-    msgpack_object map;
     struct flb_parser *parser = NULL;
     struct flb_kube *ctx = filter_context;
+    struct flb_processor_unit *unit = f_ins->parent_processor;
+    struct flb_processor *processor;
     struct flb_kube_meta meta = {0};
     struct flb_kube_props props = {0};
     struct flb_kube_meta namespace_meta = {0};
@@ -683,11 +728,17 @@ static int cb_kube_filter(const void *data, size_t bytes,
     struct flb_log_event_decoder log_decoder;
     struct flb_log_event log_event;
 
-    (void) f_ins;
-    (void) i_ins;
-    (void) config;
+    /* Output processors pass an output instance in the input argument. */
+    if (unit != NULL) {
+        processor = unit->parent;
+        if (processor->source_plugin_type != FLB_PLUGIN_INPUT) {
+            i_ins = NULL;
+        }
+    }
 
-    if (ctx->use_journal == FLB_FALSE || ctx->dummy_meta == FLB_TRUE) {
+    journal_mode = ctx->use_journal && !ctx->dummy_meta;
+    input_group = ctx->otel_resource_attributes != NULL && f_ins->input_log_group_open;
+    if (!journal_mode) {
         if (ctx->dummy_meta == FLB_TRUE) {
             ret = flb_kube_dummy_meta_get(&dummy_cache_buf, &cache_size);
             cache_buf = dummy_cache_buf;
@@ -712,6 +763,11 @@ static int cb_kube_filter(const void *data, size_t bytes,
                                     &namespace_meta, &namespace_props);
         }
         if (ret == -1) {
+            flb_kube_meta_release(&meta);
+            flb_kube_prop_destroy(&props);
+            flb_kube_meta_release(&namespace_meta);
+            flb_kube_prop_destroy(&namespace_props);
+            flb_free(dummy_cache_buf);
             return FLB_FILTER_NOTOUCH;
         }
     }
@@ -726,8 +782,9 @@ static int cb_kube_filter(const void *data, size_t bytes,
         flb_kube_prop_destroy(&props);
         flb_kube_meta_release(&namespace_meta);
         flb_kube_prop_destroy(&namespace_props);
+        flb_free(dummy_cache_buf);
 
-        return FLB_FILTER_NOTOUCH;
+        goto filter_failed;
     }
 
     ret = flb_log_event_encoder_init(&log_encoder,
@@ -742,51 +799,80 @@ static int cb_kube_filter(const void *data, size_t bytes,
         flb_kube_prop_destroy(&props);
         flb_kube_meta_release(&namespace_meta);
         flb_kube_prop_destroy(&namespace_props);
+        flb_free(dummy_cache_buf);
 
-        return FLB_FILTER_NOTOUCH;
+        goto filter_failed;
+    }
+
+    if (ctx->otel_resource_attributes != NULL) {
+        flb_log_event_decoder_read_groups(&log_decoder, FLB_TRUE);
     }
 
     while ((ret = flb_log_event_decoder_next(
                     &log_decoder,
                     &log_event)) == FLB_EVENT_DECODER_SUCCESS) {
         off = log_decoder.offset;
-        /*
-         * Journal entries can be origined by different Pods, so we are forced
-         * to parse and check it metadata.
-         *
-         * note: when the source is in_tail the situation is different since all
-         * records passed to the filter have a unique source log file.
-         */
-        if (ctx->use_journal == FLB_TRUE && ctx->dummy_meta == FLB_FALSE) {
+        if (ctx->otel_resource_attributes != NULL) {
+            if (flb_log_event_decoder_get_record_type(&log_event, &record_type) != 0) {
+                goto notouch;
+            }
+            if (record_type == FLB_LOG_EVENT_GROUP_START) {
+                if (group_open && flb_log_event_encoder_group_end(&log_encoder) != 0) {
+                    goto notouch;
+                }
+                group_open = FLB_FALSE;
+                input_group = FLB_TRUE;
+                group_header = log_decoder.record_base;
+                group_header_size = log_decoder.record_length;
+                resource_checked = FLB_FALSE;
+                continue;
+            }
+            if (record_type == FLB_LOG_EVENT_GROUP_END) {
+                if (input_group && group_header == NULL &&
+                    flb_log_event_encoder_emit_raw_record(&log_encoder, log_decoder.record_base,
+                                                          log_decoder.record_length) != 0) {
+                    goto notouch;
+                }
+                input_group = FLB_FALSE;
+                group_header = NULL;
+                checked_prefix = log_encoder.output_length;
+                complete_prefix = checked_prefix;
+                prefix_needs_group_end = FLB_FALSE;
+                continue;
+            }
+        }
+        pass_through = FLB_FALSE;
+        /* A journal batch can contain records from multiple pods and the host. */
+        if (journal_mode) {
+            cache_buf = NULL;
+            cache_size = 0;
+            namespace_cache_buf = NULL;
+            namespace_cache_size = 0;
             ret = flb_kube_meta_get(ctx,
                                     tag, tag_len,
-                                    (char *) data + pre, off - pre,
+                                    log_decoder.record_base, log_decoder.record_length,
                                     &cache_buf, &cache_size,
                                     &namespace_cache_buf, &namespace_cache_size,
                                     &meta, &props,
                                     &namespace_meta, &namespace_props);
             if (ret == -1) {
-                continue;
+                ret = FLB_EVENT_ENCODER_SUCCESS;
+                if (ctx->otel_resource_attributes != NULL) {
+                    pass_through = FLB_TRUE;
+                    goto emit_record;
+                }
+                goto record_cleanup;
             }
-
-            pre = off;
         }
 
         parser = NULL;
 
-        switch (get_stream(log_event.body->via.map)) {
+        switch (get_stream(log_event.body, journal_mode)) {
         case FLB_KUBE_PROP_STREAM_STDOUT:
             {
                 if (should_exclude(props.stdout_exclude,
                                    namespace_props.stdout_exclude)) {
-                    /* Skip this record */
-                    if (ctx->use_journal == FLB_TRUE) {
-                        flb_kube_meta_release(&meta);
-                        flb_kube_prop_destroy(&props);
-                        flb_kube_meta_release(&namespace_meta);
-                        flb_kube_prop_destroy(&namespace_props);
-                    }
-                    continue;
+                    goto record_cleanup;
                 }
                 if (props.stdout_parser != NULL) {
                     parser = flb_parser_get(props.stdout_parser, config);
@@ -797,14 +883,7 @@ static int cb_kube_filter(const void *data, size_t bytes,
             {
                 if (should_exclude(props.stderr_exclude,
                                    namespace_props.stderr_exclude)) {
-                    /* Skip this record */
-                    if (ctx->use_journal == FLB_TRUE) {
-                        flb_kube_meta_release(&meta);
-                        flb_kube_prop_destroy(&props);
-                        flb_kube_meta_release(&namespace_meta);
-                        flb_kube_prop_destroy(&namespace_props);
-                    }
-                    continue;
+                    goto record_cleanup;
                 }
                 if (props.stderr_parser != NULL) {
                     parser = flb_parser_get(props.stderr_parser, config);
@@ -817,73 +896,114 @@ static int cb_kube_filter(const void *data, size_t bytes,
                                    namespace_props.stdout_exclude) &&
                     should_exclude(props.stderr_exclude,
                                    namespace_props.stderr_exclude)) {
-                    if (ctx->use_journal == FLB_TRUE) {
-                        flb_kube_meta_release(&meta);
-                        flb_kube_prop_destroy(&props);
-                        flb_kube_meta_release(&namespace_meta);
-                        flb_kube_prop_destroy(&namespace_props);
-                    }
-                    continue;
+                    goto record_cleanup;
                 }
-                if (props.stdout_parser == props.stderr_parser &&
-                    props.stderr_parser != NULL) {
+                if (props.stdout_parser && props.stderr_parser &&
+                    strcmp(props.stdout_parser, props.stderr_parser) == 0) {
                     parser = flb_parser_get(props.stdout_parser, config);
                 }
             }
             break;
         }
 
-        /* get records map */
-        map  = *log_event.body;
-
-        ret = flb_log_event_encoder_begin_record(&log_encoder);
-
-        if (ret != FLB_EVENT_ENCODER_SUCCESS) {
-            goto record_cleanup;
+        if (ctx->otel_resource_attributes != NULL && !input_group &&
+            (journal_mode || !resource_checked)) {
+            ret = begin_otel_resource(&log_encoder, ctx, &meta.pod_metadata.data,
+                                      journal_mode ? log_event.body : NULL);
+            if (ret < 0) {
+                goto notouch;
+            }
+            group_open = ret;
+            resource_checked = FLB_TRUE;
         }
 
-        ret = pack_map_content(&log_encoder,
-                               map,
-                               cache_buf, cache_size,
-                               namespace_cache_buf, namespace_cache_size,
-                               &log_event.timestamp, parser, ctx);
-        if (ret != 0) {
-            flb_log_event_decoder_destroy(&log_decoder);
-            flb_log_event_encoder_destroy(&log_encoder);
+emit_record:
+        if (group_header != NULL) {
+            ret = flb_log_event_encoder_emit_raw_record(&log_encoder, group_header,
+                                                        group_header_size);
+            if (ret != 0) {
+                goto notouch;
+            }
+            group_header = NULL;
+        }
 
-            if (ctx->dummy_meta == FLB_TRUE) {
-                flb_free(dummy_cache_buf);
+        if (pass_through ||
+            (ctx->otel_resource_attributes && !ctx->merge_log && !ctx->otel_keep_metadata)) {
+            /* Projection by itself changes only the surrounding resource group. */
+            ret = flb_log_event_encoder_emit_raw_record(&log_encoder, log_decoder.record_base,
+                                                        log_decoder.record_length);
+        }
+        else {
+            ret = flb_log_event_encoder_begin_record(&log_encoder);
+            if (ret != FLB_EVENT_ENCODER_SUCCESS) {
+                goto record_cleanup;
             }
 
-            flb_kube_meta_release(&meta);
-            flb_kube_prop_destroy(&props);
-            flb_kube_meta_release(&namespace_meta);
-            flb_kube_prop_destroy(&namespace_props);
+            if (ctx->otel_resource_attributes != NULL) {
+                ret = flb_log_event_encoder_set_metadata_from_msgpack_object(&log_encoder,
+                                                                             log_event.metadata);
+                if (ret != FLB_EVENT_ENCODER_SUCCESS) {
+                    goto notouch;
+                }
+            }
 
-            return FLB_FILTER_NOTOUCH;
+            ret = pack_map_content(&log_encoder, log_event.body, &meta.pod_metadata.data,
+                                   cache_buf, cache_size, namespace_cache_buf, namespace_cache_size,
+                                   &log_event.timestamp, parser, ctx);
+            if (ret != FLB_EVENT_ENCODER_SUCCESS) {
+                goto notouch;
+            }
+
+            ret = flb_log_event_encoder_commit_record(&log_encoder);
+            if (ret != FLB_EVENT_ENCODER_SUCCESS) {
+                flb_log_event_encoder_rollback_record(&log_encoder);
+            }
         }
 
-        ret = flb_log_event_encoder_commit_record(&log_encoder);
-
-        if (ret != FLB_EVENT_ENCODER_SUCCESS) {
-            flb_log_event_encoder_rollback_record(&log_encoder);
+        if (ret == FLB_EVENT_ENCODER_SUCCESS) {
+            checked_prefix = log_encoder.output_length;
+            prefix_needs_group_end = group_open;
+            if (journal_mode && group_open) {
+                ret = flb_log_event_encoder_group_end(&log_encoder);
+                group_open = FLB_FALSE;
+                if (ret == FLB_EVENT_ENCODER_SUCCESS) {
+                    checked_prefix = log_encoder.output_length;
+                    prefix_needs_group_end = FLB_FALSE;
+                }
+            }
+            if (!prefix_needs_group_end) {
+                complete_prefix = checked_prefix;
+            }
         }
 
 record_cleanup:
-        if (ctx->use_journal == FLB_TRUE) {
+        if (journal_mode) {
             flb_kube_meta_release(&meta);
             flb_kube_prop_destroy(&props);
             flb_kube_meta_release(&namespace_meta);
             flb_kube_prop_destroy(&namespace_props);
+            memset(&meta, 0, sizeof(meta));
+            memset(&namespace_meta, 0, sizeof(namespace_meta));
         }
 
         if (ret != FLB_EVENT_ENCODER_SUCCESS) {
+            if (ctx->otel_resource_attributes != NULL) {
+                goto notouch;
+            }
             break;
         }
     }
 
+    if (ctx->otel_resource_attributes != NULL &&
+        (off != bytes ||
+         (group_open && flb_log_event_encoder_group_end(&log_encoder) != 0) ||
+         (group_header != NULL &&
+          flb_log_event_encoder_emit_raw_record(&log_encoder, group_header, group_header_size) != 0))) {
+        goto notouch;
+    }
+
     /* Release meta fields */
-    if (ctx->use_journal == FLB_FALSE) {
+    if (!journal_mode) {
         flb_kube_meta_release(&meta);
         flb_kube_prop_destroy(&props);
         flb_kube_meta_release(&namespace_meta);
@@ -903,6 +1023,58 @@ record_cleanup:
     flb_log_event_encoder_destroy(&log_encoder);
 
     return FLB_FILTER_MODIFIED;
+
+notouch:
+    /* Without exclusions the entire original batch is safe to forward. */
+    if (f_ins->enforce_exclusions && checked_prefix > 0) {
+        /*
+         * Complete only groups created here. The input can continue its own
+         * group in a later append.
+         */
+        log_encoder.buffer.size = checked_prefix;
+        log_encoder.output_length = checked_prefix;
+        log_encoder.output_buffer = log_encoder.buffer.data;
+        if (prefix_needs_group_end && flb_log_event_encoder_group_end(&log_encoder) != 0) {
+            log_encoder.output_length = complete_prefix;
+            log_encoder.output_buffer = log_encoder.buffer.data;
+        }
+        if (log_encoder.output_length > 0) {
+            flb_plg_error(ctx->ins, "keeping completed logs after Kubernetes resource encoding failed");
+            *out_buf = log_encoder.output_buffer;
+            *out_bytes = log_encoder.output_length;
+            flb_log_event_encoder_claim_internal_buffer_ownership(&log_encoder);
+            ret = FLB_FILTER_MODIFIED;
+            goto failed_cleanup;
+        }
+    }
+    ret = FLB_FILTER_NOTOUCH;
+
+failed_cleanup:
+    flb_log_event_decoder_destroy(&log_decoder);
+    flb_log_event_encoder_destroy(&log_encoder);
+    flb_free(dummy_cache_buf);
+    flb_kube_meta_release(&meta);
+    flb_kube_prop_destroy(&props);
+    flb_kube_meta_release(&namespace_meta);
+    flb_kube_prop_destroy(&namespace_props);
+
+    if (ret == FLB_FILTER_MODIFIED) {
+        return ret;
+    }
+
+filter_failed:
+    if (f_ins->enforce_exclusions) {
+        /* A failed rewrite cannot return records that the configured policy excludes. */
+        flb_plg_error(ctx->ins, "dropping log batch after Kubernetes resource encoding failed");
+        *out_buf = NULL;
+        *out_bytes = 0;
+        return FLB_FILTER_MODIFIED;
+    }
+
+    if (ctx->otel_resource_attributes != NULL) {
+        flb_plg_error(ctx->ins, "resource encoding failed, forwarding original logs");
+    }
+    return FLB_FILTER_NOTOUCH;
 }
 
 static int cb_kube_exit(void *data, struct flb_config *config)
@@ -939,6 +1111,18 @@ static int cb_kube_exit(void *data, struct flb_config *config)
 
 /* Configuration properties map */
 static struct flb_config_map config_map[] = {
+
+    {
+     FLB_CONFIG_MAP_STR, "otel_resource_attributes", NULL,
+     FLB_CONFIG_MAP_MULT, FLB_TRUE, offsetof(struct flb_kube, otel_resource_attributes),
+     "List of Kubernetes attributes to emit as OTLP log resources."
+    },
+
+    {
+     FLB_CONFIG_MAP_BOOL, "otel_keep_metadata", "false",
+     0, FLB_TRUE, offsetof(struct flb_kube, otel_keep_metadata),
+     "With OTLP resource projection enabled, also append the legacy Kubernetes body maps."
+    },
 
     /* Buffer size for HTTP Client when reading responses from API Server */
     {

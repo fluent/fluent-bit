@@ -57,6 +57,8 @@
 #define FLB_INPUT_CHUNK_RELEASE_SCOPE_GLOBAL 1
 
 #define FLB_INPUT_CHUNK_RAW_LOG_ROUTING      (1 << 0)
+#define FLB_INPUT_CHUNK_RAW_LOG_PROCESSORS   (1 << 1)
+#define FLB_INPUT_CHUNK_RAW_EXACT_RECORDS    (1 << 2)
 
 /* Return to the engine even when a threaded producer keeps the queue full. */
 #define FLB_INPUT_CHUNK_RING_BUFFER_BATCH   32
@@ -255,6 +257,7 @@ struct input_chunk_raw {
     struct flb_input_instance *ins;
     int event_type;
     int flags;
+    size_t processor_stage;
     size_t records;
     flb_sds_t tag;
     void *buf_data;
@@ -2647,6 +2650,7 @@ int flb_input_chunk_destroy_corrupted(struct flb_input_chunk *ic,
         ic->routes_mask = NULL;
     }
 
+    flb_free(ic->filter_groups);
     flb_free(ic);
 
     return 0;
@@ -2754,9 +2758,57 @@ int flb_input_chunk_destroy(struct flb_input_chunk *ic, int del)
         ic->routes_mask = NULL;
     }
 
+    flb_free(ic->filter_groups);
     flb_free(ic);
 
     return 0;
+}
+
+/* Resolve the same tag for a processor lookup and the following chunk append. */
+static size_t input_chunk_resolve_tag(struct flb_input_instance *in,
+                                      const char **tag, size_t tag_len)
+{
+    /* Chunk metadata ends at the first NUL. Use the same key to register and remove the chunk. */
+    if (*tag && tag_len > 0 && memchr(*tag, '\0', tag_len) != NULL) {
+        flb_plg_debug(in, "tag contains a NUL byte, truncating it");
+        tag_len = strnlen(*tag, tag_len);
+    }
+
+    if (!*tag || tag_len == 0) {
+        if (in->tag && in->tag_len > 0) {
+            *tag = in->tag;
+            tag_len = in->tag_len;
+        }
+        else {
+            *tag = in->name;
+            tag_len = strlen(in->name);
+        }
+    }
+
+    return tag_len;
+}
+
+/* Read the last committed processor boundary without creating or paging in a chunk. */
+int flb_input_chunk_log_group_open(struct flb_input_instance *in,
+                                   const char *tag, size_t tag_len)
+{
+    size_t size;
+    struct flb_input_chunk *ic;
+
+    if (!in || !in->ht_log_chunks) {
+        return FLB_FALSE;
+    }
+
+    tag_len = input_chunk_resolve_tag(in, &tag, tag_len);
+    if (tag_len > FLB_INPUT_CHUNK_TAG_MAX) {
+        tag_len = FLB_INPUT_CHUNK_TAG_MAX;
+    }
+    if (flb_hash_table_get(in->ht_log_chunks, tag, tag_len, (void **) &ic, &size) < 0 ||
+        !ic || ic->busy || cio_chunk_is_locked(ic->chunk)) {
+        return FLB_FALSE;
+    }
+
+    return ic->processor_group.open;
 }
 
 /* Return or create an available chunk to write data */
@@ -2910,6 +2962,7 @@ size_t flb_input_chunk_total_size(struct flb_input_instance *in)
  */
 size_t flb_input_chunk_set_limits(struct flb_input_instance *in)
 {
+    int can_resume;
     int mem_limit_cleared;
 #ifdef FLB_HAVE_METRICS
     int rate_gate_was_paused;
@@ -2929,20 +2982,18 @@ size_t flb_input_chunk_set_limits(struct flb_input_instance *in)
 #endif
     storage_limit_cleared = FLB_FALSE;
 
+    can_resume = flb_input_can_resume(in);
+
     /*
      * After the adjustments, validate if the plugin is overlimit or paused
      * and perform further adjustments.
      */
-    if (flb_input_chunk_is_mem_overlimit(in) == FLB_FALSE &&
-        in->config->is_running == FLB_TRUE &&
-        in->config->is_ingestion_active == FLB_TRUE &&
+    if (can_resume && flb_input_chunk_is_mem_overlimit(in) == FLB_FALSE &&
         in->mem_buf_status == FLB_INPUT_PAUSED) {
         in->mem_buf_status = FLB_INPUT_RUNNING;
         mem_limit_cleared = FLB_TRUE;
     }
-    if (flb_input_chunk_is_storage_overlimit(in) == FLB_FALSE &&
-        in->config->is_running == FLB_TRUE &&
-        in->config->is_ingestion_active == FLB_TRUE &&
+    if (can_resume && flb_input_chunk_is_storage_overlimit(in) == FLB_FALSE &&
         in->storage_buf_status == FLB_INPUT_PAUSED) {
         in->storage_buf_status = FLB_INPUT_RUNNING;
         storage_limit_cleared = FLB_TRUE;
@@ -2959,9 +3010,7 @@ size_t flb_input_chunk_set_limits(struct flb_input_instance *in)
         in->rate_gate_status == FLB_INPUT_RUNNING &&
 #endif
         in->mem_buf_status == FLB_INPUT_RUNNING &&
-        in->storage_buf_status == FLB_INPUT_RUNNING &&
-        in->config->is_running == FLB_TRUE &&
-        in->config->is_ingestion_active == FLB_TRUE) {
+        in->storage_buf_status == FLB_INPUT_RUNNING) {
         flb_input_resume(in);
 
         if (mem_limit_cleared == FLB_TRUE) {
@@ -2994,7 +3043,7 @@ static inline int flb_input_chunk_protect(struct flb_input_instance *i, size_t j
                  flb_input_name(i),
                  storage->cio->total_chunks_up,
                  storage->cio->max_chunks_up);
-        flb_input_pause(i);
+        flb_input_pause_for_limit(i);
         i->storage_buf_status = FLB_INPUT_PAUSED;
         return FLB_TRUE;
     }
@@ -3029,7 +3078,7 @@ static inline int flb_input_chunk_protect(struct flb_input_instance *i, size_t j
                  i->mem_buf_limit,
                  i->mem_chunks_size
                 );
-        flb_input_pause(i);
+        flb_input_pause_for_limit(i);
         i->mem_buf_status = FLB_INPUT_PAUSED;
         return FLB_TRUE;
     }
@@ -3162,6 +3211,7 @@ static int input_chunk_append_raw(struct flb_input_instance *in,
                                   const void *buf, size_t buf_size)
 {
     int ret;
+    int filter_id;
 #ifdef FLB_HAVE_METRICS
     int total_records_start;
 #endif
@@ -3232,32 +3282,7 @@ static int input_chunk_append_raw(struct flb_input_instance *in,
         return -1;
     }
 
-    /*
-     * The tag is used as the key of the chunk hash tables and it's stored in
-     * the chunk metadata, which is read back up to the first NUL byte (see
-     * flb_input_chunk_get_tag()). Cut the tag at the first NUL byte so both
-     * sides match, otherwise the chunk cannot be unregistered from the hash
-     * table when it's destroyed and a dangling reference is left behind.
-     */
-    if (tag && tag_len > 0 && memchr(tag, '\0', tag_len) != NULL) {
-        flb_plg_debug(in, "tag contains a NUL byte, truncating it");
-        tag_len = strnlen(tag, tag_len);
-    }
-
-    /*
-     * Some callers might not set a custom tag (or it became empty above), on
-     * that case just inherit the fixed instance tag or instance name.
-     */
-    if (!tag || tag_len == 0) {
-        if (in->tag && in->tag_len > 0) {
-            tag = in->tag;
-            tag_len = in->tag_len;
-        }
-        else {
-            tag = in->name;
-            tag_len = strlen(in->name);
-        }
-    }
+    tag_len = input_chunk_resolve_tag(in, &tag, tag_len);
 
     /*
      * Get a target input chunk, can be one with remaining space available
@@ -3390,7 +3415,15 @@ static int input_chunk_append_raw(struct flb_input_instance *in,
                                     final_data_size);
     }
     else {
-        ret = 0;
+        ret = CIO_OK;
+    }
+
+    if (ret == CIO_OK && event_type == FLB_INPUT_LOGS) {
+        ic->processor_group.open = ic->processor_group.pending;
+        ic->stored_group.open = ic->stored_group.pending;
+        for (filter_id = 0; filter_id < ic->filter_group_count; filter_id++) {
+            ic->filter_groups[filter_id].open = ic->filter_groups[filter_id].pending;
+        }
     }
 
     if (filtered_data_buffer != NULL &&
@@ -3529,6 +3562,11 @@ static int input_chunk_append_raw(struct flb_input_instance *in,
     }
 #endif /* FLB_HAVE_CHUNK_TRACE */
 
+    /* A late handoff can enter and leave the ring between two engine checks. */
+    if (in->config->is_shutting_down && in->ingress_queue_enabled) {
+        in->config->shutdown_ingress_pending = FLB_TRUE;
+    }
+
     flb_input_chunk_protect(in, final_data_size);
     return 0;
 }
@@ -3549,6 +3587,7 @@ static void destroy_chunk_raw(struct input_chunk_raw *cr)
 static int append_to_ring_buffer(struct flb_input_instance *ins,
                                  int event_type,
                                  int flags,
+                                 size_t processor_stage,
                                  size_t records,
                                  const char *tag,
                                  size_t tag_len,
@@ -3574,6 +3613,7 @@ static int append_to_ring_buffer(struct flb_input_instance *ins,
     cr->ins = ins;
     cr->event_type = event_type;
     cr->flags = flags;
+    cr->processor_stage = processor_stage;
 
     if (tag && tag_len > 0) {
         cr->tag = flb_sds_create_len(tag, tag_len);
@@ -3668,6 +3708,7 @@ void flb_input_chunk_ring_buffer_collector(struct flb_config *ctx, void *data)
 {
     int ret;
     int count;
+    int exact_records;
     int tag_len = 0;
     struct mk_list *head;
     struct flb_input_instance *ins;
@@ -3676,6 +3717,13 @@ void flb_input_chunk_ring_buffer_collector(struct flb_config *ctx, void *data)
     mk_list_foreach(head, &ctx->inputs) {
         ins = mk_list_entry(head, struct flb_input_instance, _head);
         cr = NULL;
+
+        /* Another input can release the last occupied filesystem slot. */
+        if (ctx->is_shutting_down && ins->ingress_queue_enabled &&
+            ins->storage_buf_status == FLB_INPUT_PAUSED &&
+            !flb_input_chunk_is_storage_overlimit(ins)) {
+            flb_input_chunk_set_limits(ins);
+        }
 
         for (count = 0; count < FLB_INPUT_CHUNK_RING_BUFFER_BATCH; count++) {
             if (flb_input_paused(ins) == FLB_TRUE) {
@@ -3697,8 +3745,14 @@ void flb_input_chunk_ring_buffer_collector(struct flb_config *ctx, void *data)
                     tag_len = 0;
                 }
 
-                if (cr->event_type == FLB_INPUT_LOGS &&
-                    (cr->flags & FLB_INPUT_CHUNK_RAW_LOG_ROUTING) != 0) {
+                if (cr->flags & FLB_INPUT_CHUNK_RAW_LOG_PROCESSORS) {
+                    exact_records = (cr->flags & FLB_INPUT_CHUNK_RAW_EXACT_RECORDS) != 0;
+                    flb_input_log_append_from_ring(cr->ins, cr->processor_stage, cr->records,
+                                                   exact_records, cr->tag, tag_len,
+                                                   cr->buf_data, cr->buf_size);
+                }
+                else if (cr->event_type == FLB_INPUT_LOGS &&
+                         (cr->flags & FLB_INPUT_CHUNK_RAW_LOG_ROUTING) != 0) {
                     flb_input_log_append_processed(cr->ins, cr->records,
                                                    cr->tag, tag_len,
                                                    cr->buf_data, cr->buf_size);
@@ -3717,6 +3771,9 @@ void flb_input_chunk_ring_buffer_collector(struct flb_config *ctx, void *data)
         if (flb_input_paused(ins) == FLB_FALSE) {
             flb_ring_buffer_mark_flushed(ins->rb);
         }
+        if (count > 0 && ins->ingress_queue_enabled && flb_input_is_threaded(ins)) {
+            flb_input_ingress_ring_drained(ins);
+        }
     }
 }
 
@@ -3733,7 +3790,7 @@ int flb_input_chunk_append_raw(struct flb_input_instance *in,
      * add the data reference to the ring buffer.
      */
     if (flb_input_is_threaded(in)) {
-        ret = append_to_ring_buffer(in, event_type, 0, records,
+        ret = append_to_ring_buffer(in, event_type, 0, 0, records,
                                     tag, tag_len,
                                     buf, buf_size);
     }
@@ -3761,7 +3818,7 @@ int flb_input_chunk_ring_buffer_enqueue(struct flb_input_instance *in,
                                         const char *tag, size_t tag_len,
                                         const void *buf, size_t buf_size)
 {
-    return append_to_ring_buffer(in, event_type, 0, records,
+    return append_to_ring_buffer(in, event_type, 0, 0, records,
                                  tag, tag_len,
                                  buf, buf_size);
 }
@@ -3772,8 +3829,22 @@ int flb_input_chunk_ring_buffer_enqueue_log_routing(struct flb_input_instance *i
                                                     const char *tag, size_t tag_len,
                                                     const void *buf, size_t buf_size)
 {
-    return append_to_ring_buffer(in, event_type, FLB_INPUT_CHUNK_RAW_LOG_ROUTING,
+    return append_to_ring_buffer(in, event_type, FLB_INPUT_CHUNK_RAW_LOG_ROUTING, 0,
                                  records, tag, tag_len, buf, buf_size);
+}
+
+int flb_input_chunk_enqueue_log_processors(struct flb_input_instance *in, size_t stage,
+                                           size_t records, int exact_records,
+                                           const char *tag, size_t tag_len,
+                                           const void *buf, size_t buf_size)
+{
+    int flags = FLB_INPUT_CHUNK_RAW_LOG_PROCESSORS;
+
+    if (exact_records) {
+        flags |= FLB_INPUT_CHUNK_RAW_EXACT_RECORDS;
+    }
+    return append_to_ring_buffer(in, FLB_INPUT_LOGS, flags, stage, records,
+                                 tag, tag_len, buf, buf_size);
 }
 
 /* Retrieve a raw buffer from a dyntag node */

@@ -72,6 +72,9 @@ void flb_log_event_decoder_reset(struct flb_log_event_decoder *context,
                                  size_t input_length)
 {
     context->offset = 0;
+    context->previous_offset = 0;
+    context->record_base = NULL;
+    context->record_length = 0;
     context->buffer = input_buffer;
     context->length = input_length;
     context->last_result = FLB_EVENT_DECODER_ERROR_INSUFFICIENT_DATA;
@@ -242,9 +245,9 @@ int flb_log_event_decoder_decode_timestamp(msgpack_object *input,
     return FLB_EVENT_DECODER_SUCCESS;
 }
 
-int flb_event_decoder_decode_object(struct flb_log_event_decoder *context,
-                                    struct flb_log_event *event,
-                                    msgpack_object *input)
+static int decode_log_object(struct flb_log_event_decoder *context,
+                             struct flb_log_event *event,
+                             msgpack_object *input)
 {
     msgpack_object *timestamp;
     msgpack_object *metadata;
@@ -320,11 +323,25 @@ int flb_event_decoder_decode_object(struct flb_log_event_decoder *context,
     event->body = body;
     event->root = root;
 
-    context->record_base   = \
-        (const char *) &context->buffer[context->previous_offset];
-    context->record_length = context->offset - context->previous_offset;
-
     return FLB_EVENT_DECODER_SUCCESS;
+}
+
+int flb_event_decoder_decode_object(struct flb_log_event_decoder *context,
+                                    struct flb_log_event *event,
+                                    msgpack_object *input)
+{
+    if (context == NULL) {
+        return FLB_EVENT_DECODER_ERROR_INVALID_CONTEXT;
+    }
+
+    /* An already unpacked object has no associated span in the decoder buffer. */
+    context->record_base = NULL;
+    context->record_length = 0;
+    if (event == NULL || input == NULL) {
+        return FLB_EVENT_DECODER_ERROR_INVALID_ARGUMENT;
+    }
+
+    return decode_log_object(context, event, input);
 }
 
 int flb_log_event_decoder_get_last_result(struct flb_log_event_decoder *context)
@@ -354,7 +371,7 @@ int flb_log_event_decoder_next(struct flb_log_event_decoder *context,
         return context->last_result;
     }
 
-    if (event == NULL) {
+    if (event == NULL || context->buffer == NULL) {
         context->last_result = FLB_EVENT_DECODER_ERROR_INVALID_ARGUMENT;
         return context->last_result;
     }
@@ -406,11 +423,13 @@ next_record:
     }
 
     context->previous_offset = previous_offset;
-    context->last_result = flb_event_decoder_decode_object(context,
-                                                           event,
-                                                           &context->unpacked_event.data);
+    context->last_result = decode_log_object(context, event,
+                                             &context->unpacked_event.data);
 
     if (context->last_result == FLB_EVENT_DECODER_SUCCESS) {
+        context->record_base = context->buffer + previous_offset;
+        context->record_length = context->offset - previous_offset;
+
         /* get log event type */
         ret = flb_log_event_decoder_get_record_type(event, &record_type);
         if (ret != 0) {

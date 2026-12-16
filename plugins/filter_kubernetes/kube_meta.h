@@ -20,6 +20,9 @@
 #ifndef FLB_FILTER_KUBE_META_H
 #define FLB_FILTER_KUBE_META_H
 
+#include <fluent-bit/flb_sds.h>
+#include <msgpack.h>
+
 #include "kube_props.h"
 
 struct flb_kube;
@@ -40,6 +43,7 @@ struct flb_kube_meta {
     char *cluster;
     char *namespace;
     char *podname;
+    flb_sds_t pod_uid;
     char *container_name;
     char *container_image;
     char *docker_id;
@@ -48,6 +52,7 @@ struct flb_kube_meta {
     char *container_hash;   /* set only on Systemd mode */
 
     char *cache_key;
+    msgpack_unpacked pod_metadata;
 };
 
 /* Constant Kubernetes paths */
@@ -65,6 +70,7 @@ struct flb_kube_meta {
 #define FLB_KUBE_POD "pod"
 #define FLB_KUBE_CONFIGMAP "configmap"
 
+msgpack_object *flb_kube_meta_field(msgpack_object *map, const char *field);
 int flb_kube_get_http_auth_header(struct flb_kube *ctx);
 int flb_kube_meta_init(struct flb_kube *ctx, struct flb_config *config);
 int flb_kube_meta_fetch(struct flb_kube *ctx);

@@ -472,7 +472,8 @@ if(TARGET flb-it-input_ingest_alloc)
   # Private core copy permits deterministic envelope/tag allocation failures.
   target_sources(flb-it-input_ingest_alloc PRIVATE
     ${PROJECT_SOURCE_DIR}/src/flb_input_ingest.c)
-  foreach(ingress_api try_resume_log try_resume_metrics enable destroy queue_log queue_log_take
+  foreach(ingress_api ring_drained pending try_resume_log try_resume_metrics
+      enable destroy queue_log queue_log_take
       queue_log_take_records queue_log_processed_take_records queue_metrics
       queue_metrics_list queue_traces queue_profiles)
     target_compile_definitions(flb-it-input_ingest_alloc PRIVATE

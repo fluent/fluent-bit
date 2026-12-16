@@ -40,6 +40,7 @@ void flb_ring_buffer_destroy(struct flb_ring_buffer *rb);
 
 int flb_ring_buffer_add_event_loop(struct flb_ring_buffer *rb, void *evl, uint8_t window_size);
 
+size_t flb_ring_buffer_get_free(struct flb_ring_buffer *rb);
 int flb_ring_buffer_write(struct flb_ring_buffer *rb, void *ptr, size_t size);
 int flb_ring_buffer_read(struct flb_ring_buffer *rb, void *ptr, size_t size);
 void flb_ring_buffer_mark_flushed(struct flb_ring_buffer *rb);
