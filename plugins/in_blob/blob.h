@@ -68,8 +68,12 @@ struct blob_ctx {
 #ifdef FLB_HAVE_SQLDB
     struct flb_sqldb *db;
     sqlite3_stmt *stmt_insert_file;
-    sqlite3_stmt *stmt_delete_file;
     sqlite3_stmt *stmt_get_file;
+    int pending_spool;
+#ifndef FLB_SYSTEM_WINDOWS
+    struct cfl_list pending_cleanup;
+    int recover_cleanup;
+#endif
 #endif
 
     /* config map options */
