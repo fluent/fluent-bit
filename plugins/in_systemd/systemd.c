@@ -249,11 +249,67 @@ error:
     return -1;
 }
 
+/*
+ * Append the records pending in the log encoder. If the engine refuses them
+ * because the input has been paused, move the journal back to the first entry
+ * of the batch so those records are read again once the input resumes,
+ * instead of skipping past them.
+ *
+ * Returns FLB_SYSTEMD_BUSY if the journal was rewound, otherwise 0.
+ */
+static int systemd_append_pending(struct flb_systemd_config *ctx,
+                                  const char *tag, size_t tag_len,
+                                  const char *batch_cursor)
+{
+    int ret;
+#ifdef FLB_HAVE_SQLDB
+    char *cursor = NULL;
+#endif
+
+    ret = flb_input_log_append(ctx->ins,
+                               tag, tag_len,
+                               ctx->log_encoder->output_buffer,
+                               ctx->log_encoder->output_length);
+
+    flb_log_event_encoder_reset(ctx->log_encoder);
+
+    if (ret == -1 && batch_cursor != NULL &&
+        flb_input_paused(ctx->ins) == FLB_TRUE) {
+        ret = sd_journal_seek_cursor(ctx->j, batch_cursor);
+        if (ret == 0) {
+#ifdef FLB_HAVE_SQLDB
+            /* Save the last accepted entry, the one before the batch */
+            if (ctx->db &&
+                sd_journal_next(ctx->j) > 0 &&
+                sd_journal_previous(ctx->j) > 0 &&
+                sd_journal_get_cursor(ctx->j, &cursor) >= 0 && cursor) {
+                flb_systemd_db_set_cursor(ctx, cursor);
+                flb_free(cursor);
+            }
+
+            /* Start the next round from the first refused entry */
+            sd_journal_seek_cursor(ctx->j, batch_cursor);
+#endif
+            flb_plg_debug(ctx->ins,
+                          "input paused, records will be read again "
+                          "on resume");
+            return FLB_SYSTEMD_BUSY;
+        }
+
+        flb_plg_error(ctx->ins,
+                      "input paused and the journal could not be rewound, "
+                      "sd_journal_seek_cursor() return value '%i'", ret);
+    }
+
+    return 0;
+}
+
 static int in_systemd_collect(struct flb_input_instance *ins,
                               struct flb_config *config, void *in_context)
 {
     int ret;
     int ret_j;
+    int rewound = FLB_FALSE;
     int entries = 0;
     int skip_entries = 0;
     int rows = 0;
@@ -265,6 +321,7 @@ static int in_systemd_collect(struct flb_input_instance *ins,
 #ifdef FLB_HAVE_SQLDB
     char *cursor = NULL;
 #endif
+    char *batch_cursor = NULL;
     char *tag = NULL;
     char new_tag[PATH_MAX];
     char last_tag[PATH_MAX] = {0};
@@ -365,17 +422,25 @@ static int in_systemd_collect(struct flb_input_instance *ins,
         if (ctx->log_encoder->output_length > 0 &&
             ((last_tag_len != tag_len) ||
              (strncmp(last_tag, tag, tag_len) != 0))) {
-            flb_input_log_append(ctx->ins,
-                                 last_tag, last_tag_len,
-                                 ctx->log_encoder->output_buffer,
-                                 ctx->log_encoder->output_length);
-
-            flb_log_event_encoder_reset(ctx->log_encoder);
+            ret = systemd_append_pending(ctx, last_tag, last_tag_len,
+                                         batch_cursor);
+            if (ret == FLB_SYSTEMD_BUSY) {
+                rewound = FLB_TRUE;
+                break;
+            }
 
             strncpy(last_tag, tag, tag_len);
             last_tag_len = tag_len;
         }
 
+        /* Remember where the records in the encoder buffer start */
+        if (ctx->log_encoder->output_length == 0) {
+            if (batch_cursor) {
+                flb_free(batch_cursor);
+                batch_cursor = NULL;
+            }
+            sd_journal_get_cursor(ctx->j, &batch_cursor);
+        }
 
         ret = flb_log_event_encoder_begin_record(ctx->log_encoder);
 
@@ -445,12 +510,11 @@ static int in_systemd_collect(struct flb_input_instance *ins,
          * more than 1MB. Journal will resume later.
          */
         if (ctx->log_encoder->output_length > 1024000) {
-            flb_input_log_append(ctx->ins,
-                                 tag, tag_len,
-                                 ctx->log_encoder->output_buffer,
-                                 ctx->log_encoder->output_length);
-
-            flb_log_event_encoder_reset(ctx->log_encoder);
+            ret = systemd_append_pending(ctx, tag, tag_len, batch_cursor);
+            if (ret == FLB_SYSTEMD_BUSY) {
+                rewound = FLB_TRUE;
+                break;
+            }
 
             strncpy(last_tag, tag, tag_len);
             last_tag_len = tag_len;
@@ -463,6 +527,27 @@ static int in_systemd_collect(struct flb_input_instance *ins,
         }
     }
 
+    /* Write any pending data into the buffer */
+    if (rewound == FLB_FALSE && ctx->log_encoder->output_length > 0) {
+        ret = systemd_append_pending(ctx, tag, tag_len, batch_cursor);
+        if (ret == FLB_SYSTEMD_BUSY) {
+            rewound = FLB_TRUE;
+        }
+    }
+
+    if (batch_cursor) {
+        flb_free(batch_cursor);
+    }
+
+    if (rewound == FLB_TRUE) {
+        /*
+         * The journal points back to records that were not ingested, the
+         * cursor of the last accepted entry has already been saved.
+         */
+        ctx->pending_records = FLB_TRUE;
+        return FLB_SYSTEMD_MORE;
+    }
+
 #ifdef FLB_HAVE_SQLDB
     /* Save cursor */
     if (ctx->db) {
@@ -473,16 +558,6 @@ static int in_systemd_collect(struct flb_input_instance *ins,
         }
     }
 #endif
-
-    /* Write any pending data into the buffer */
-    if (ctx->log_encoder->output_length > 0) {
-        flb_input_log_append(ctx->ins,
-                             tag, tag_len,
-                             ctx->log_encoder->output_buffer,
-                             ctx->log_encoder->output_length);
-
-        flb_log_event_encoder_reset(ctx->log_encoder);
-    }
 
     /* the journal is empty, no more records */
     if (ret_j == 0) {
