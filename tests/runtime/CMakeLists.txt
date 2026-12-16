@@ -72,6 +72,7 @@ if(FLB_OUT_LIB)
   FLB_RT_TEST(FLB_IN_TAIL          "in_tail.c")
   FLB_RT_TEST(FLB_IN_UDP           "in_udp.c")
   FLB_RT_TEST(FLB_IN_TCP          "in_tcp.c")
+  FLB_RT_TEST(FLB_IN_UNIX_SOCKET   "in_unix_socket.c")
   FLB_RT_TEST(FLB_IN_FORWARD       "in_forward.c")
   # The test commands rely on a POSIX shell
   if(NOT FLB_SYSTEM_WINDOWS)
