@@ -28,6 +28,8 @@
 
 /* A rejected file is terminal, unlike a retryable aborted upload (1). */
 #define FLB_BLOB_FILE_REJECTED 2
+/* A local read failure can restart but cannot authorize source cleanup. */
+#define FLB_BLOB_FILE_READ_FAILED 3
 
 /* Linux export handles include a 32-bit type and up to 128 opaque bytes.
  * Windows supplies a 128-bit FILE_ID_128. */
@@ -97,10 +99,23 @@ int flb_blob_file_cleanup_stage(const char *path, const char *suffix,
 #include <sqlite3.h>
 
 struct flb_sqldb;
+struct flb_config;
+struct flb_blob_db_owner;
 
-int flb_blob_db_ensure_identity(struct flb_sqldb *db, const char *table);
-void flb_blob_db_bind_identity(sqlite3_stmt *stmt, int index,
-                               const struct flb_blob_identity *identity);
+struct flb_sqldb *flb_blob_db_open_queue(const char *path, const char *desc,
+                                         struct flb_config *config,
+                                         struct flb_blob_db_owner **owner);
+int flb_blob_db_close_queue(struct flb_sqldb *db, struct flb_blob_db_owner **owner);
+
+/* Serialize a complete queue write, including file and part inserts. */
+int flb_blob_db_begin(struct flb_sqldb *db);
+int flb_blob_db_finish(struct flb_sqldb *db, int result);
+
+/* Pass NULL for parts_table when upgrading input scan history. */
+int flb_blob_db_ensure_identity(struct flb_sqldb *db, const char *table,
+                                const char *parts_table);
+int flb_blob_db_bind_identity(sqlite3_stmt *stmt, int index,
+                              const struct flb_blob_identity *identity);
 void flb_blob_db_get_identity(sqlite3_stmt *stmt, int index,
                               struct flb_blob_identity *identity);
 #endif
