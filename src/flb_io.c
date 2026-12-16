@@ -45,8 +45,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <limits.h>
-#ifndef FLB_SYSTEM_WINDOWS
+#ifdef FLB_SYSTEM_WINDOWS
+#include <winsock2.h>
+#define poll WSAPoll
+#else
 #include <fcntl.h>
+#include <sys/poll.h>
 #endif
 
 #include <monkey/mk_core.h>
@@ -323,6 +327,7 @@ static int fd_io_write(int fd, struct sockaddr_storage *address,
 {
     int ret;
     int tries = 0;
+    struct pollfd poll_fd;
 #ifndef FLB_SYSTEM_WINDOWS
     int flags;
 #endif
@@ -352,12 +357,26 @@ static int fd_io_write(int fd, struct sockaddr_storage *address,
                     return -1;
                 }
 #endif
-                /*
-                 * FIXME: for now we are handling this in a very lazy way,
-                 * just sleep for a second and retry (for a max of 30 tries).
-                 */
-                sleep(1);
                 tries++;
+
+                if (address != NULL) {
+                    /* Socket readiness does not reflect the destination queue. */
+                    sleep(1);
+                }
+                else {
+                    poll_fd.fd = fd;
+                    poll_fd.events = POLLOUT;
+                    poll_fd.revents = 0;
+                    ret = poll(&poll_fd, 1, 1000);
+#ifndef FLB_SYSTEM_WINDOWS
+                    if (ret < 0 && errno == EINTR && tries < 30) {
+                        continue;
+                    }
+#endif
+                    if (ret < 0) {
+                        return -1;
+                    }
+                }
 
                 if (tries == 30) {
                     return -1;
