@@ -1716,7 +1716,8 @@ int flb_engine_start(struct flb_config *config)
 
                     ret = tasks + mem_chunks + fs_chunks;
                     if (ret > 0 && !grace_expired) {
-                        if (config->grace_count == 1) {
+                        /* A grace of 1 is too short to load and flush the backlog */
+                        if (config->grace_count == 1 && config->grace != 1) {
                             /*
                             * If storage.backlog.shutdown_flush is enabled, attempt to flush pending
                             * filesystem chunks during shutdown. This is particularly useful in scenarios
@@ -1739,17 +1740,19 @@ int flb_engine_start(struct flb_config *config)
                          */
                         if (config->grace >= 0 && !grace_polling &&
                             grace_total - grace_elapsed < 1000) {
-                            event = &config->event_shutdown;
-                            mk_event_timeout_destroy(evl, event);
-                            config->shutdown_fd =
-                                mk_event_timeout_create(evl, 0,
-                                                        FLB_ENGINE_GRACE_POLL_NSEC,
-                                                        event);
-                            if (config->shutdown_fd == -1) {
-                                flb_error("[engine] could not create shutdown timer");
-                                return -1;
+                            event = &config->event_shutdown_poll;
+                            ret = mk_event_timeout_create(evl, 0,
+                                                          FLB_ENGINE_GRACE_POLL_NSEC,
+                                                          event);
+                            if (ret == -1) {
+                                /* The one second timer still ends the shutdown */
+                                flb_warn("[engine] could not create grace period timer");
                             }
-                            grace_polling = FLB_TRUE;
+                            else {
+                                mk_event_timeout_destroy(evl, &config->event_shutdown);
+                                config->shutdown_fd = ret;
+                                grace_polling = FLB_TRUE;
+                            }
                         }
                     }
                     else {
@@ -1760,8 +1763,9 @@ int flb_engine_start(struct flb_config *config)
                         flb_engine_shutdown(config);
 
                         if (config->shutdown_fd > 0) {
-                            mk_event_timeout_destroy(config->evl,
-                                                     &config->event_shutdown);
+                            event = grace_polling ? &config->event_shutdown_poll :
+                                                    &config->event_shutdown;
+                            mk_event_timeout_destroy(config->evl, event);
                         }
 
                         return config->exit_status_code;
