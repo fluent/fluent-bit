@@ -78,6 +78,9 @@ static int in_http_init(struct flb_input_instance *ins,
                                              http_prot_handle_ng,
                                              ctx);
     if (ret == 0) {
+        if (ctx->add_remote_addr) {
+            http_server_options.flags |= FLB_HTTP_SERVER_FLAG_FIRST_XFF;
+        }
         /* The callback runs before the server decodes the request body */
         if (ctx->oauth2_ctx != NULL || ctx->enable_health_endpoint == FLB_TRUE) {
             http_server_options.authorization_callback = http_prot_authorize_ng;
@@ -179,7 +182,9 @@ static struct flb_config_map config_map[] = {
     {
      FLB_CONFIG_MAP_BOOL, "add_remote_addr", "false",
      0, FLB_TRUE, offsetof(struct flb_http, add_remote_addr),
-     "Adds REMOTE_ADDR field to the record. The value of REMOTE_ADDR is the client's address."
+     "Add the first X-Forwarded-For value (up to 128 bytes) to records. "
+     "Preserve IPv4 and IPv6 text, including a zone identifier or [IPv6]:port. "
+     "The encoded records in an enriched request must fit within http_server.buffer_max_size."
     },
 
     {

@@ -268,8 +268,10 @@ static int http1_session_process_request(struct flb_http1_server_session *sessio
                     &session->inner_parser.header_list) {
         header = mk_list_entry(iterator, struct mk_http_header, _head);
 
-        if (header->key.data != NULL && header->key.len > 0 &&
-            header->val.data != NULL && header->val.len > 0) {
+        /* An empty first forwarded field must not promote the next address. */
+        if (header->key.data != NULL && header->key.len > 0 && header->val.data != NULL &&
+            (header->val.len > 0 ||
+             flb_http_server_keep_first_xff(session->parent, header->key.data, header->key.len))) {
 
             if (flb_http_server_strncasecmp(
                     (const uint8_t *) header->key.data,
@@ -296,11 +298,10 @@ static int http1_session_process_request(struct flb_http1_server_session *sessio
                 }
             }
 
-            result = flb_http_request_set_header(&session->stream.request,
-                                                 header->key.data,
-                                                 header->key.len,
-                                                 (void *) header->val.data,
-                                                 header->val.len);
+            result = flb_http_server_set_request_header(&session->stream.request,
+                                                        header->key.data, header->key.len,
+                                                        header->val.len == 0 ? "" : header->val.data,
+                                                        header->val.len);
 
             if (result != 0) {
                 return -1;

@@ -40,6 +40,7 @@
 #define FLB_HTTP_SERVER_FLAG_KEEPALIVE         (((uint64_t) 1) << 0)
 #define FLB_HTTP_SERVER_FLAG_AUTO_DEFLATE      (((uint64_t) 1) << 1)
 #define FLB_HTTP_SERVER_FLAG_AUTO_INFLATE      (((uint64_t) 1) << 2)
+#define FLB_HTTP_SERVER_FLAG_FIRST_XFF         (((uint64_t) 1) << 3)
 
 #define HTTP_SERVER_SUCCESS                    0
 #define HTTP_SERVER_PROVIDER_ERROR            -1
@@ -179,7 +180,29 @@ struct flb_http_server_session {
 
 /* COMMON */
 
+static inline int flb_http_server_keep_first_xff(struct flb_http_server_session *session,
+                                                 const char *name, size_t length)
+{
+    return session && session->parent &&
+           (session->parent->flags & FLB_HTTP_SERVER_FLAG_FIRST_XFF) &&
+           flb_http_server_strncasecmp((const uint8_t *) name, length, "x-forwarded-for", 0) == 0;
+}
 
+static inline int flb_http_server_set_request_header(struct flb_http_request *request,
+                                                     char *name, size_t name_length,
+                                                     char *value, size_t value_length)
+{
+    struct flb_http_server_session *session;
+
+    /* Validate later fields without replacing the first one in the header table. */
+    session = (struct flb_http_server_session *) request->stream->parent;
+    if (flb_http_server_keep_first_xff(session, name, name_length) &&
+        flb_hash_table_get_ptr(request->headers, name, name_length) != NULL) {
+        return flb_http_header_validate(name, name_length, value, value_length);
+    }
+
+    return flb_http_request_set_header(request, name, name_length, value, value_length);
+}
 
 /* HTTP SERVER */
 
