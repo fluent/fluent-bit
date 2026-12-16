@@ -1020,6 +1020,13 @@ int flb_input_set_property(struct flb_input_instance *ins,
     else if (prop_key_check("tls.ciphers", k, len) == 0) {
         flb_utils_set_plugin_string_property("tls.ciphers", &ins->tls_ciphers, tmp);
     }
+    else if (prop_key_check("tls.groups", k, len) == 0) {
+        if (!tmp) {
+            flb_error("[config] %s: tls.groups must not be empty", ins->name);
+            return -1;
+        }
+        flb_utils_set_plugin_string_property("tls.groups", &ins->tls_groups, tmp);
+    }
 #endif
     else if (prop_key_check("storage.type", k, len) == 0 && tmp) {
         /* Set the storage type */
@@ -1329,6 +1336,10 @@ void flb_input_instance_destroy(struct flb_input_instance *ins)
 
     if (ins->tls_ciphers) {
         flb_sds_destroy(ins->tls_ciphers);
+    }
+
+    if (ins->tls_groups) {
+        flb_sds_destroy(ins->tls_groups);
     }
 
     /* release the tag if any */
@@ -2077,6 +2088,20 @@ int flb_input_instance_init(struct flb_input_instance *ins,
             if (ret != 0) {
                 flb_error("[input %s] error setting up TLS CRL file",
                           ins->name);
+
+                return -1;
+            }
+        }
+
+        /*
+         * The groups are set before the plugin is initialized, so a listener
+         * never accepts a connection with a different list.
+         */
+        if (ins->tls_groups != NULL) {
+            ret = flb_tls_set_groups(ins->tls, ins->tls_groups);
+            if (ret != 0) {
+                flb_error("[input %s] error setting up TLS groups '%s'",
+                          ins->name, ins->tls_groups);
 
                 return -1;
             }

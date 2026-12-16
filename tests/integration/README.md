@@ -543,6 +543,30 @@ Covers:
 - headers
 - selected HTTP/2 access
 
+### `tls_groups`
+
+Path: [`scenarios/tls_groups`](scenarios/tls_groups)
+
+The [TLS groups tests](scenarios/tls_groups/tests/test_tls_groups_001.py) cover
+
+- `tls.groups` on `in_http`, `out_http`, `out_tcp` and the TLS context created by `out_syslog`
+- startup failure for an empty value or a list containing an unknown required group
+- unchanged defaults when `tls.groups` is not set
+- matching and disjoint groups, hybrid `X25519MLKEM768`, fallback to `X25519` and pure `MLKEM1024`
+- the effect of `tls.min_version` on a TLS 1.2 client using RSA key exchange
+
+See [TLS key exchange groups](../../docs/configuration/tls-groups.md) for configuration
+examples and the scope of the setting.
+
+The tests generate a temporary certificate and key using the OpenSSL CLI (1.1.1 or later).
+Set `OPENSSL_BINARY` to select a different CLI. The ML-KEM cases check the library reported
+by **Fluent Bit** and require OpenSSL 3.5 or later. Only peers that need to negotiate
+ML-KEM with `s_client` or `s_server` also require a 3.5 or later CLI. The tests check
+negotiated group logs when the linked OpenSSL is 3.0 or later.
+
+Set `TLS_GROUPS_REQUIRE_PQC=1` to fail on missing prerequisites. CI also checks both
+the normal and strict Valgrind reports for skipped tests.
+
 ## Running
 
 Run the full suite with the wrapper:

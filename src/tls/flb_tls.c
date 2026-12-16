@@ -121,6 +121,15 @@ struct flb_config_map tls_configmap[] = {
     },
 
     {
+     FLB_CONFIG_MAP_STR, "tls.groups", NULL,
+     0, FLB_FALSE, 0,
+     "Nonempty list of key exchange groups passed directly to the TLS library. "
+     "Omit to use library defaults. OpenSSL 3.5 or later supports ML-KEM. "
+     "Use 'X25519MLKEM768:X25519' to allow classical fallback or set "
+     "tls.min_version to TLSv1.3 and list only post-quantum groups to require them."
+    },
+
+    {
      FLB_CONFIG_MAP_STR, "tls.proxy.ca_file", NULL,
      0, FLB_FALSE, 0,
      "Absolute path to CA certificate file used to verify the HTTPS proxy "
@@ -537,6 +546,39 @@ int flb_tls_set_ciphers(struct flb_tls *tls, const char *ciphers)
     return 0;
 }
 
+int flb_tls_set_groups(struct flb_tls *tls, const char *groups)
+{
+    int ret;
+    char *copy;
+
+    if (!tls || !tls->ctx || !tls->api || !groups || groups[0] == '\0') {
+        return -1;
+    }
+
+    if (!tls->api->set_groups) {
+        flb_error("[tls] the TLS backend does not support tls.groups");
+        return -1;
+    }
+
+    /* Reserve the reload copy before changing the active context. */
+    copy = flb_strdup(groups);
+    if (!copy) {
+        flb_errno();
+        return -1;
+    }
+
+    ret = tls->api->set_groups(tls, groups);
+    if (ret != 0) {
+        flb_free(copy);
+        return ret;
+    }
+
+    flb_free(tls->groups);
+    tls->groups = copy;
+
+    return 0;
+}
+
 int flb_tls_init()
 {
     return tls_init();
@@ -580,6 +622,9 @@ int flb_tls_destroy(struct flb_tls *tls)
     }
     if (tls->ciphers != NULL) {
         flb_free(tls->ciphers);
+    }
+    if (tls->groups != NULL) {
+        flb_free(tls->groups);
     }
 
 #if defined(FLB_SYSTEM_WINDOWS)
