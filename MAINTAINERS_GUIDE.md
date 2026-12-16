@@ -69,7 +69,10 @@ The branches and what each accepts are listed in [MAINTENANCE.md](MAINTENANCE.md
 1. The change is merged into `master`.
 2. The branch maintainer cherry-picks it into the stable or maintenance branch when it fits
    the policy for that branch: security fixes, critical bug fixes and selected low-risk
-   changes.
+   changes. Adding the `backport-<branch>` label, for example `backport-5.2`, to the pull
+   request does this automatically: once it is merged, a workflow opens the backport pull
+   request, or comments with the conflicting files when a commit does not apply. See
+   [Backports](.github/workflows/README.md#backports).
 3. Contributors request a backport by adding a `Target: v<series>` note to the pull request
    or issue and mentioning the branch maintainer.
 
