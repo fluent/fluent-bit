@@ -39,6 +39,7 @@ struct ml_stream {
     flb_sds_t tag;
     flb_sds_t input_name;
     uint64_t stream_id;
+    struct flb_input_instance *input;
 
     struct mk_list _head;
 };
@@ -64,6 +65,12 @@ struct ml_ctx {
     int partial_mode;
 
     struct mk_list ml_streams;
+
+    /* Buffered output parser state shares the processor unit lock. */
+    struct flb_processor_unit *output_unit;
+    struct flb_sched_timer *output_timer;
+    struct mk_list output_records;
+    size_t output_bytes;
 
     struct mk_list split_message_packers;
     size_t partial_buffer_limit;            /* max buffered bytes per message */
