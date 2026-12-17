@@ -437,6 +437,55 @@ void test_tls_client_modes_use_system_certificates(void)
     }
 }
 
+#ifndef FLB_SYSTEM_WINDOWS
+/* leading members of struct tls_context in src/tls/openssl.c */
+struct test_openssl_context_head {
+    int debug_level;
+    SSL_CTX *ctx;
+};
+
+/*
+ * 'tls.verify_client_cert on' must require and verify the client certificate
+ * on stream and datagram (DTLS) servers alike, even with 'tls.verify off'.
+ */
+void test_tls_verify_client_cert_server_modes(void)
+{
+    int i;
+    int verify_mode;
+    int expected;
+    int modes[] = { FLB_TLS_SERVER_MODE, FLB_TLS_SERVER_MODE_DGRAM };
+    char crt[4096];
+    char key[4096];
+    struct flb_tls *tls;
+    struct test_openssl_context_head *backend;
+
+    snprintf(crt, sizeof(crt), "%sdata/tls/certificate.pem",
+             FLB_TESTS_DATA_PATH);
+    snprintf(key, sizeof(key), "%sdata/tls/private_key.pem",
+             FLB_TESTS_DATA_PATH);
+    expected = SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
+
+    for (i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        tls = flb_tls_create(modes[i], FLB_FALSE, 0,
+                             NULL, NULL, NULL, crt, key, NULL);
+        if (!TEST_CHECK(tls != NULL)) {
+            continue;
+        }
+
+        TEST_CHECK(flb_tls_set_verify_client(tls, FLB_TRUE) == 0);
+
+        backend = tls->ctx;
+        verify_mode = SSL_CTX_get_verify_mode(backend->ctx);
+        if (!TEST_CHECK((verify_mode & expected) == expected)) {
+            TEST_MSG("mode %d: verify mode 0x%x, expected 0x%x set",
+                     modes[i], verify_mode, expected);
+        }
+
+        flb_tls_destroy(tls);
+    }
+}
+#endif
+
 void test_tls_reload_when_certificate_file_changes(void)
 {
     int ret;
@@ -2229,6 +2278,10 @@ TEST_LIST = {
     {"upstream_create_http_proxy_no_tls_context", test_upstream_create_http_proxy_no_tls_context},
     {"tls_client_modes_use_system_certificates",
      test_tls_client_modes_use_system_certificates},
+#ifndef FLB_SYSTEM_WINDOWS
+    {"tls_verify_client_cert_server_modes",
+     test_tls_verify_client_cert_server_modes},
+#endif
     {"tls_reload_when_certificate_file_changes", test_tls_reload_when_certificate_file_changes},
 #ifdef FLB_SYSTEM_LINUX
     {"tls_reload_when_certificate_file_is_replaced", test_tls_reload_when_certificate_file_is_replaced},
