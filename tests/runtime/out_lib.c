@@ -331,6 +331,50 @@ static void test_ctx_destroy(struct test_ctx *ctx)
     flb_free(ctx);
 }
 
+static int cb_retain_record(void *record, size_t size, void *data)
+{
+    char **saved = data;
+
+    *saved = record;
+    set_output_num(1);
+    return 0;
+}
+
+static void test_single_record_ownership(void)
+{
+    char input[] = "[1,{\"message\":\"retained\"}]";
+    char *saved = NULL;
+    struct flb_lib_out_cb callback = {cb_retain_record, &saved};
+    struct test_ctx *ctx;
+    int num;
+    int ret;
+
+    clear_output_num();
+    ctx = test_ctx_create(&callback);
+    if (!TEST_CHECK(ctx != NULL)) {
+        return;
+    }
+
+    ctx->i_ffd = flb_input(ctx->flb, "lib", NULL);
+    TEST_CHECK(ctx->i_ffd >= 0);
+    ret = flb_output_set(ctx->flb, ctx->o_ffd, "format", "json", NULL);
+    TEST_CHECK(ret == 0);
+    ret = flb_start(ctx->flb);
+    if (TEST_CHECK(ret == 0)) {
+        ret = flb_lib_push(ctx->flb, ctx->i_ffd, input, strlen(input));
+        TEST_CHECK(ret >= 0);
+        wait_with_timeout(2000, &num);
+        TEST_CHECK(num == 1);
+    }
+    test_ctx_destroy(ctx);
+
+    /* The callback owns the record even after the output has stopped. */
+    if (TEST_CHECK(saved != NULL)) {
+        TEST_CHECK(strstr(saved, "retained") != NULL);
+        TEST_CHECK(flb_lib_free(saved) == 0);
+    }
+}
+
 static void test_format_json(void)
 {
     struct flb_lib_out_cb cb_data;
@@ -615,6 +659,7 @@ TEST_LIST = {
     {"metrics_json", test_metrics_json},
 #endif
     {"format_json", test_format_json},
+    {"single_record_ownership", test_single_record_ownership},
     {"format_msgpack", test_format_msgpack},
     {"max_records", test_max_records},
     {NULL, NULL}
