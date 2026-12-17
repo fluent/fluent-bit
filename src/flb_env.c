@@ -226,6 +226,24 @@ int flb_env_set_extended(struct flb_env *env, const char *key, const char *val,
     if (orig_uri) {
         new_var->uri = flb_sds_create(orig_uri);
     }
+    if (!new_var->name || (vlen > 0 && !new_var->value) ||
+        (orig_uri && !new_var->uri)) {
+        flb_errno();
+        if (new_var->name) {
+            flb_sds_destroy(new_var->name);
+        }
+        if (new_var->value) {
+            flb_sds_destroy(new_var->value);
+        }
+        if (new_var->uri) {
+            flb_sds_destroy(new_var->uri);
+        }
+        flb_free(new_var);
+        if (fs_buf) {
+            flb_sds_destroy(fs_buf);
+        }
+        return -1;
+    }
     new_var->refresh_interval = refresh_interval;
     if (orig_uri) {
         new_var->last_refresh = time(NULL);
