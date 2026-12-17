@@ -404,6 +404,39 @@ void test_upstream_create_http_proxy_no_tls_context(void)
     flb_config_exit(config);
 }
 
+/*
+ * A client context without a CA path or file uses the system store on
+ * Windows and macOS, for stream and datagram (DTLS) connections alike.
+ */
+void test_tls_client_modes_use_system_certificates(void)
+{
+    int i;
+    int expected;
+    int modes[] = { FLB_TLS_CLIENT_MODE, FLB_TLS_CLIENT_MODE_DGRAM };
+    struct flb_tls *tls;
+
+#if defined(FLB_SYSTEM_WINDOWS) || defined(FLB_SYSTEM_MACOS)
+    expected = FLB_TRUE;
+#else
+    expected = FLB_FALSE;
+#endif
+
+    for (i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        tls = flb_tls_create(modes[i], FLB_TRUE, 0,
+                             NULL, NULL, NULL, NULL, NULL, NULL);
+        if (!TEST_CHECK(tls != NULL)) {
+            continue;
+        }
+
+        if (!TEST_CHECK(tls->system_certificates_loaded == expected)) {
+            TEST_MSG("mode %d: system_certificates_loaded=%d expected=%d",
+                     modes[i], tls->system_certificates_loaded, expected);
+        }
+
+        flb_tls_destroy(tls);
+    }
+}
+
 void test_tls_reload_when_certificate_file_changes(void)
 {
     int ret;
@@ -2194,6 +2227,8 @@ TEST_LIST = {
     {"tls_session_destroy_no_double_free", test_tls_session_destroy_no_double_free},
     {"upstream_create_https_proxy_sets_tls_context", test_upstream_create_https_proxy_sets_tls_context},
     {"upstream_create_http_proxy_no_tls_context", test_upstream_create_http_proxy_no_tls_context},
+    {"tls_client_modes_use_system_certificates",
+     test_tls_client_modes_use_system_certificates},
     {"tls_reload_when_certificate_file_changes", test_tls_reload_when_certificate_file_changes},
 #ifdef FLB_SYSTEM_LINUX
     {"tls_reload_when_certificate_file_is_replaced", test_tls_reload_when_certificate_file_is_replaced},
