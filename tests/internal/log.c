@@ -7,6 +7,13 @@
 #include <inttypes.h>
 #include <stdio.h>
 
+#ifndef FLB_SYSTEM_WINDOWS
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
+
 #include "flb_tests_internal.h"
 
 #define TIMEOUT             5
@@ -335,6 +342,72 @@ static void pipeline_disable_while_logging()
     remove(TEST_PIPELINE_LOG);
 }
 
+#ifndef FLB_SYSTEM_WINDOWS
+#define TEST_CREATE_LOG "flb_test_log_create.log"
+
+static int fd_is_open(int fd)
+{
+    return fcntl(fd, F_GETFD) != -1 || errno != EBADF;
+}
+
+/*
+ * Make the channel manager pipe fail in flb_log_create(): leave exactly
+ * three free descriptors, one for the event loop, one for the log file and
+ * one for the pipe, which needs two. The log file must be closed again.
+ */
+static void create_pipe_failure_closes_sink()
+{
+    int i;
+    int fd;
+    int count;
+    int free_fds[3];
+    struct rlimit orig;
+    struct rlimit limit;
+    struct flb_log *log;
+    struct flb_config *config;
+
+    config = flb_config_init();
+    if (!TEST_CHECK(config != NULL)) {
+        return;
+    }
+
+    count = 0;
+    for (fd = 0; fd < 4096 && count < 3; fd++) {
+        if (!fd_is_open(fd)) {
+            free_fds[count++] = fd;
+        }
+    }
+    if (!TEST_CHECK(count == 3) ||
+        !TEST_CHECK(getrlimit(RLIMIT_NOFILE, &orig) == 0)) {
+        flb_config_exit(config);
+        return;
+    }
+
+    limit = orig;
+    limit.rlim_cur = free_fds[2] + 1;
+    if (!TEST_CHECK(setrlimit(RLIMIT_NOFILE, &limit) == 0)) {
+        flb_config_exit(config);
+        return;
+    }
+
+    log = flb_log_create(config, FLB_LOG_FILE, FLB_LOG_INFO, TEST_CREATE_LOG);
+
+    setrlimit(RLIMIT_NOFILE, &orig);
+
+    TEST_CHECK(log == NULL);
+    TEST_CHECK(config->log == NULL);
+    for (i = 0; i < 3; i++) {
+        if (!TEST_CHECK(!fd_is_open(free_fds[i]))) {
+            TEST_MSG("descriptor %d was left open", free_fds[i]);
+            close(free_fds[i]);
+        }
+    }
+
+    flb_config_exit(config);
+    remove(TEST_CREATE_LOG);
+}
+#endif
+
 TEST_LIST = {
     { "cache_basic_timeout" , cache_basic_timeout },
     { "cache_one_slot"      , cache_one_slot      },
@@ -345,5 +418,8 @@ TEST_LIST = {
     { "suppress_interval_preserved_during_cache_replacement",
       suppress_interval_preserved_during_cache_replacement },
     { "pipeline_disable_while_logging", pipeline_disable_while_logging },
+#ifndef FLB_SYSTEM_WINDOWS
+    { "create_pipe_failure_closes_sink", create_pipe_failure_closes_sink },
+#endif
     { 0 }
 };
