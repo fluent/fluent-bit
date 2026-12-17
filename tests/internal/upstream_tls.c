@@ -23,6 +23,8 @@
 
 #ifdef FLB_HAVE_TLS
 
+#include <openssl/opensslconf.h>
+
 #ifdef FLB_SYSTEM_WINDOWS
 #include <fluent-bit/flb_compat.h>
 #else
@@ -412,7 +414,12 @@ void test_tls_client_modes_use_system_certificates(void)
 {
     int i;
     int expected;
-    int modes[] = { FLB_TLS_CLIENT_MODE, FLB_TLS_CLIENT_MODE_DGRAM };
+    int modes[] = {
+        FLB_TLS_CLIENT_MODE,
+#ifndef OPENSSL_NO_DTLS
+        FLB_TLS_CLIENT_MODE_DGRAM,
+#endif
+    };
     struct flb_tls *tls;
 
 #if defined(FLB_SYSTEM_WINDOWS) || defined(FLB_SYSTEM_MACOS)
@@ -453,7 +460,12 @@ void test_tls_verify_client_cert_server_modes(void)
     int i;
     int verify_mode;
     int expected;
-    int modes[] = { FLB_TLS_SERVER_MODE, FLB_TLS_SERVER_MODE_DGRAM };
+    int modes[] = {
+        FLB_TLS_SERVER_MODE,
+#ifndef OPENSSL_NO_DTLS
+        FLB_TLS_SERVER_MODE_DGRAM,
+#endif
+    };
     char crt[4096];
     char key[4096];
     struct flb_tls *tls;
