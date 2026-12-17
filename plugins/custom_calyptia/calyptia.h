@@ -20,6 +20,30 @@
 #ifndef FLB_CALYPTIA_H
 #define FLB_CALYPTIA_H
 
+#ifndef FLB_SYSTEM_WINDOWS
+#if defined(FLB_SYSTEM_LINUX) || defined(FLB_SYSTEM_MACOS) || defined(FLB_SYSTEM_FREEBSD) || \
+    defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+#include <sys/file.h>
+#define CALYPTIA_HAVE_FLOCK
+#else
+#include <fcntl.h>
+#endif
+
+/* The publisher and the reader must use the same lock family. */
+static inline int calyptia_machine_id_try_lock(int fd, int exclusive)
+{
+#ifdef CALYPTIA_HAVE_FLOCK
+    return flock(fd, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB);
+#else
+    struct flock lock = {0};
+
+    lock.l_type = exclusive ? F_WRLCK : F_RDLCK;
+    lock.l_whence = SEEK_SET;
+    return fcntl(fd, F_SETLK, &lock);
+#endif
+}
+#endif
+
 struct calyptia {
     /* config map options */
     flb_sds_t api_key;
@@ -50,12 +74,17 @@ struct calyptia {
     int fleet_follow_symlinks;
     flb_sds_t fleet_id;                   /* fleet-id  */
     flb_sds_t fleet_name;
+    flb_sds_t fleet_external_config_dir;
     flb_sds_t fleet_config_dir;           /* fleet configuration directory */
     flb_sds_t fleet_max_http_buffer_size;
     flb_sds_t fleet_interval_sec;
     flb_sds_t fleet_interval_nsec;
     int register_retry_on_flush;          /* retry registration on flush if failed */
     int fleet_config_legacy_format;       /* Fleet config format to use: INI (true) or YAML (false) */
+#ifndef FLB_SYSTEM_WINDOWS
+    /* Notify the runtime test only after observing lock contention. */
+    void (*on_machine_id_wait)(void *data);
+#endif
 };
 
 int set_fleet_input_properties(struct calyptia *ctx, struct flb_input_instance *fleet);

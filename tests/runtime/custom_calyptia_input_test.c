@@ -8,6 +8,14 @@
 #include <fluent-bit/flb_str.h>
 #include <fluent-bit/flb_utils.h>
 #include <fluent-bit/calyptia/calyptia_constants.h>
+#ifndef FLB_SYSTEM_WINDOWS
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 #include "flb_tests_runtime.h"
 #include "../../plugins/custom_calyptia/calyptia.h"
 
@@ -199,84 +207,402 @@ static struct test_context * update_config_dir(struct test_context * t_ctx, cons
 }
 
 #ifndef FLB_SYSTEM_WINDOWS
-static void test_calyptia_machine_id_generation() {
-    struct test_context *t_ctx = init_test_context();
-    TEST_CHECK(t_ctx != NULL);
+static flb_sds_t generate_cached_machine_id(struct test_context *t_ctx)
+{
+    char cache_dir[] = FLEET_DEFAULT_CONFIG_DIR "-XXXXXX";
+    char expected[CALYPTIA_MAX_DIR_SIZE];
+    flb_sds_t filename;
+    flb_sds_t machine_id;
+    flb_sds_t reused_id;
 
-    /* Set config directory to default */
-    t_ctx = update_config_dir(t_ctx, FLEET_DEFAULT_CONFIG_DIR);
-    TEST_CHECK(t_ctx != NULL);
-
-    /* Test setting properties */
-    int ret = set_fleet_input_properties(t_ctx->ctx, t_ctx->fleet);
-    TEST_CHECK(ret == 0);
-
-    /* Verify properties were set correctly */
-    const char *value;
-
-    /* Check config_dir */
-    value = flb_input_get_property("config_dir", t_ctx->fleet);
-    TEST_CHECK(value != NULL);
-    TEST_MSG("config_dir expected=%s got=%s", FLEET_DEFAULT_CONFIG_DIR, value);
-    TEST_CHECK(value && strcmp(value, FLEET_DEFAULT_CONFIG_DIR) == 0);
-
-    /**
-     * Initial generation should create a new UUID
-     * Subsequent generation should reuse the previous one
-     * Repeat with custom directory to confirm that works too
-    */
-    char expectedValue[CALYPTIA_MAX_DIR_SIZE];
-    ret = sprintf(expectedValue, "%s/machine-id.conf", FLEET_DEFAULT_CONFIG_DIR);
-    TEST_CHECK(ret > 0);
-
-    flb_sds_t filename = machine_id_fleet_config_filename(t_ctx->ctx);
-    TEST_CHECK(filename != NULL);
-    TEST_MSG("machine_id filename expected=%s got=%s", expectedValue, filename);
-    TEST_CHECK(filename && strcmp(filename, expectedValue) == 0);
-    flb_sds_destroy(filename);
-
-    /* generate a new machine ID and verify it is not null then store for later use */
-    flb_sds_t machine_id = get_machine_id(t_ctx->ctx);
-    TEST_CHECK(machine_id != NULL);
-
-    /* repeat to confirm existing UUID is maintained */
-    flb_sds_t new_machine_id = get_machine_id(t_ctx->ctx);
-    TEST_CHECK(new_machine_id != NULL);
-    TEST_MSG("machine_id changed, expected=%s got=%s", machine_id, new_machine_id);
-    TEST_CHECK(value && strcmp(new_machine_id, machine_id) == 0);
-    flb_sds_destroy(new_machine_id);
-
-    /* repeat with new config directory */
-    t_ctx = update_config_dir(t_ctx, "/tmp/config/fleet");
-    TEST_CHECK(t_ctx != NULL);
-
-    /* check we use the new directory for the filename */
-    ret = sprintf(expectedValue, "/tmp/config/fleet/machine-id.conf");
-    TEST_CHECK(ret > 0);
-
+    TEST_ASSERT(mkdtemp(cache_dir) != NULL);
+    TEST_ASSERT(update_config_dir(t_ctx, cache_dir) != NULL);
+    snprintf(expected, sizeof(expected), "%s/machine-id.conf", cache_dir);
     filename = machine_id_fleet_config_filename(t_ctx->ctx);
-    TEST_CHECK(filename != NULL);
-    TEST_MSG("machine_id filename expected=%s got=%s", expectedValue, filename);
-    TEST_CHECK(filename && strcmp(filename, expectedValue) == 0);
+    TEST_ASSERT(filename != NULL);
+    TEST_CHECK(strcmp(filename, expected) == 0);
+
+    machine_id = get_machine_id(t_ctx->ctx);
+    TEST_ASSERT(machine_id != NULL);
+    reused_id = get_machine_id(t_ctx->ctx);
+    TEST_CHECK(reused_id && strcmp(reused_id, machine_id) == 0);
+    flb_sds_destroy(reused_id);
+
+    TEST_CHECK(unlink(expected) == 0);
+    TEST_CHECK(rmdir(cache_dir) == 0);
+    flb_sds_destroy(filename);
+    return machine_id;
+}
+
+static void test_calyptia_machine_id_generation(void)
+{
+    struct test_context *t_ctx = init_test_context();
+    const char *value;
+    flb_sds_t filename;
+    flb_sds_t first_id;
+    flb_sds_t second_id;
+
+    /* Verify the default paths without accessing a real agent's cache. */
+    TEST_ASSERT(t_ctx != NULL);
+    TEST_ASSERT(update_config_dir(t_ctx, FLEET_DEFAULT_CONFIG_DIR) != NULL);
+    TEST_ASSERT(set_fleet_input_properties(t_ctx->ctx, t_ctx->fleet) == 0);
+    value = flb_input_get_property("config_dir", t_ctx->fleet);
+    TEST_CHECK(value && strcmp(value, FLEET_DEFAULT_CONFIG_DIR) == 0);
+    filename = machine_id_fleet_config_filename(t_ctx->ctx);
+    TEST_CHECK(filename && strcmp(filename, FLEET_DEFAULT_CONFIG_DIR "/machine-id.conf") == 0);
     flb_sds_destroy(filename);
 
-    /* check we generate a new value */
-    new_machine_id = get_machine_id(t_ctx->ctx);
-    TEST_CHECK(new_machine_id != NULL);
-    TEST_MSG("machine_id did not change, expected!=%s got=%s", machine_id, new_machine_id);
-    TEST_CHECK(new_machine_id && strcmp(new_machine_id, machine_id) != 0);
+    /* Each private cache should generate and retain its own identity. */
+    first_id = generate_cached_machine_id(t_ctx);
+    second_id = generate_cached_machine_id(t_ctx);
+    TEST_CHECK(strcmp(first_id, second_id) != 0);
+    flb_sds_destroy(first_id);
+    flb_sds_destroy(second_id);
+    cleanup_test_context(t_ctx);
+}
 
+static const char machine_id_uuid[] = "00000000-0000-4000-8000-000000000001";
+static const char machine_id_digest[] =
+    "11e594f481958c10e3015d0bf0447a22f068a8a647f475df15ce2c7ab4b8f3f1";
+
+static void write_machine_id_stage(const char *path, const char *uuid)
+{
+    int fd;
+
+    TEST_ASSERT(strlen(uuid) == 36);
+    fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    TEST_ASSERT(fd >= 0);
+    TEST_ASSERT(write(fd, uuid, 36) == 36);
+    TEST_ASSERT(close(fd) == 0);
+}
+
+static void check_rejected_machine_id(struct calyptia *ctx, int expected_error)
+{
+    flb_sds_t machine_id;
+    int error;
+
+    /* Stale lock contention must not turn validation failures into timeouts. */
+    errno = EAGAIN;
+    machine_id = get_machine_id(ctx);
+    error = errno;
+    TEST_CHECK(machine_id == NULL);
+    TEST_CHECK(error == expected_error);
     flb_sds_destroy(machine_id);
-    machine_id = new_machine_id;
+}
 
-    /* repeat to confirm existing UUID is maintained */
-    new_machine_id = get_machine_id(t_ctx->ctx);
-    TEST_CHECK(new_machine_id != NULL);
-    TEST_MSG("machine_id changed, expected=%s got=%s", machine_id, new_machine_id);
-    TEST_CHECK(new_machine_id && strcmp(new_machine_id, machine_id) == 0);
+static void test_calyptia_machine_id_umask(void)
+{
+    const mode_t masks[] = {0400, 0200};
+    char cache_dir[] = FLEET_DEFAULT_CONFIG_DIR "-XXXXXX";
+    struct test_context *t_ctx;
+    flb_sds_t machine_id;
+    flb_sds_t filename;
+    struct stat st;
+    mode_t previous;
+    size_t i;
 
-    flb_sds_destroy(new_machine_id);
+    TEST_ASSERT(mkdtemp(cache_dir) != NULL);
+    t_ctx = init_test_context();
+    TEST_ASSERT(t_ctx != NULL);
+    TEST_ASSERT(update_config_dir(t_ctx, cache_dir) != NULL);
+    filename = machine_id_fleet_config_filename(t_ctx->ctx);
+    TEST_ASSERT(filename != NULL);
+
+    for (i = 0; i < sizeof(masks) / sizeof(masks[0]); i++) {
+        previous = umask(masks[i]);
+        machine_id = get_machine_id(t_ctx->ctx);
+        umask(previous);
+        TEST_CHECK(machine_id != NULL);
+        flb_sds_destroy(machine_id);
+        TEST_ASSERT(lstat(filename, &st) == 0);
+        TEST_CHECK((st.st_mode & 07777) == 0600);
+        TEST_CHECK(unlink(filename) == 0);
+    }
+    TEST_CHECK(rmdir(cache_dir) == 0);
+    flb_sds_destroy(filename);
+    cleanup_test_context(t_ctx);
+}
+
+static void test_calyptia_machine_id_permissions(void)
+{
+    const mode_t unsafe[] = {0660, 0602, 0666};
+    char cache_dir[] = FLEET_DEFAULT_CONFIG_DIR "-XXXXXX";
+    struct test_context *t_ctx;
+    flb_sds_t machine_id;
+    flb_sds_t filename;
+    struct stat st;
+    size_t i;
+
+    TEST_ASSERT(mkdtemp(cache_dir) != NULL);
+    t_ctx = init_test_context();
+    TEST_ASSERT(t_ctx != NULL);
+    TEST_ASSERT(update_config_dir(t_ctx, cache_dir) != NULL);
+    filename = machine_id_fleet_config_filename(t_ctx->ctx);
+    TEST_ASSERT(filename != NULL);
+    write_machine_id_stage(filename, machine_id_uuid);
+
+    /* A readable legacy identity only needs directory search permission. */
+    TEST_ASSERT(chmod(filename, 0644) == 0);
+#if defined(O_PATH) || defined(O_SEARCH)
+    TEST_ASSERT(chmod(cache_dir, 0300) == 0);
+#endif
+    machine_id = get_machine_id(t_ctx->ctx);
+    TEST_CHECK(machine_id && strcmp(machine_id, machine_id_digest) == 0);
     flb_sds_destroy(machine_id);
+
+    TEST_ASSERT(chmod(cache_dir, 0755) == 0);
+    for (i = 0; i < sizeof(unsafe) / sizeof(unsafe[0]); i++) {
+        TEST_ASSERT(chmod(filename, unsafe[i]) == 0);
+        check_rejected_machine_id(t_ctx->ctx, EACCES);
+        TEST_ASSERT(lstat(filename, &st) == 0);
+        TEST_CHECK((st.st_mode & 0777) == unsafe[i]);
+    }
+    TEST_ASSERT(chmod(filename, 0600) == 0);
+    TEST_ASSERT(truncate(filename, 8) == 0);
+    check_rejected_machine_id(t_ctx->ctx, EINVAL);
+    TEST_CHECK(unlink(filename) == 0);
+    TEST_CHECK(rmdir(cache_dir) == 0);
+    flb_sds_destroy(filename);
+    cleanup_test_context(t_ctx);
+}
+
+static void signal_machine_id_reader(void *data)
+{
+    int *fd = data;
+
+    TEST_CHECK(errno == EWOULDBLOCK || errno == EAGAIN || errno == EACCES);
+    TEST_ASSERT(write(*fd, "1", 1) == 1);
+}
+
+static void check_busy_machine_id(struct calyptia *ctx, const char *filename, const char *staging)
+{
+    struct stat published;
+    struct stat pending;
+    flb_sds_t machine_id;
+    int error;
+
+    errno = 0;
+    machine_id = get_machine_id(ctx);
+    error = errno;
+    TEST_CHECK(machine_id == NULL);
+    TEST_CHECK(error == EAGAIN);
+    flb_sds_destroy(machine_id);
+    TEST_ASSERT(lstat(filename, &published) == 0);
+    TEST_ASSERT(lstat(staging, &pending) == 0);
+    TEST_CHECK(published.st_nlink == 2);
+    TEST_CHECK(published.st_dev == pending.st_dev && published.st_ino == pending.st_ino);
+}
+
+static void test_calyptia_machine_id_publication(void)
+{
+    char cache_dir[] = FLEET_DEFAULT_CONFIG_DIR "-XXXXXX";
+    char filename[CALYPTIA_MAX_DIR_SIZE];
+    char staging[CALYPTIA_MAX_DIR_SIZE];
+    struct test_context *t_ctx;
+    flb_sds_t machine_id;
+    int ready[2];
+    int observed[2];
+    char marker;
+    pid_t pid;
+    int status;
+    int fd;
+
+    TEST_ASSERT(mkdtemp(cache_dir) != NULL);
+    snprintf(filename, sizeof(filename), "%s/machine-id.conf", cache_dir);
+    snprintf(staging, sizeof(staging), "%s/.machine-id.%s", cache_dir, machine_id_uuid);
+    write_machine_id_stage(staging, machine_id_uuid);
+
+    /* Simulate the portable publisher even on systems with exclusive rename.
+     * Keep both names until a reader confirms actual lock contention. */
+    TEST_ASSERT(pipe(ready) == 0);
+    TEST_ASSERT(pipe(observed) == 0);
+    pid = fork();
+    TEST_ASSERT(pid >= 0);
+    if (pid == 0) {
+        close(ready[0]);
+        close(observed[1]);
+        alarm(15);
+        fd = open(staging, O_WRONLY);
+        if (fd < 0 || calyptia_machine_id_try_lock(fd, FLB_TRUE) != 0 ||
+            link(staging, filename) != 0 || write(ready[1], "1", 1) != 1 ||
+            read(observed[0], &marker, 1) != 1) {
+            _exit(1);
+        }
+        _exit(unlink(staging) != 0);
+    }
+
+    close(ready[1]);
+    close(observed[0]);
+    t_ctx = init_test_context();
+    TEST_ASSERT(t_ctx != NULL);
+    TEST_ASSERT(update_config_dir(t_ctx, cache_dir) != NULL);
+    TEST_ASSERT(read(ready[0], &marker, 1) == 1);
+    close(ready[0]);
+
+    /* A live publisher must time out without triggering stale-link recovery. */
+    check_busy_machine_id(t_ctx->ctx, filename, staging);
+
+    /* On retry the publisher completes only after the first failed lock. */
+    t_ctx->ctx->ins->data = &observed[1];
+    t_ctx->ctx->on_machine_id_wait = signal_machine_id_reader;
+    machine_id = get_machine_id(t_ctx->ctx);
+    t_ctx->ctx->on_machine_id_wait = NULL;
+    t_ctx->ctx->ins->data = NULL;
+    close(observed[1]);
+    TEST_CHECK(machine_id && strcmp(machine_id, machine_id_digest) == 0);
+    flb_sds_destroy(machine_id);
+    TEST_ASSERT(waitpid(pid, &status, 0) == pid);
+    TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    /* A persistent second link must still be rejected. */
+    snprintf(staging, sizeof(staging), "%s/other", cache_dir);
+    TEST_ASSERT(link(filename, staging) == 0);
+    machine_id = get_machine_id(t_ctx->ctx);
+    TEST_CHECK(machine_id == NULL);
+    flb_sds_destroy(machine_id);
+    TEST_CHECK(unlink(staging) == 0);
+    TEST_CHECK(unlink(filename) == 0);
+    TEST_CHECK(rmdir(cache_dir) == 0);
+    cleanup_test_context(t_ctx);
+}
+
+#ifdef CALYPTIA_HAVE_FLOCK
+static void test_calyptia_machine_id_local_publisher(void)
+{
+    char cache_dir[] = FLEET_DEFAULT_CONFIG_DIR "-XXXXXX";
+    char filename[CALYPTIA_MAX_DIR_SIZE];
+    char staging[CALYPTIA_MAX_DIR_SIZE];
+    struct test_context *t_ctx;
+    flb_sds_t machine_id;
+    int publisher;
+    int reader;
+
+    TEST_ASSERT(mkdtemp(cache_dir) != NULL);
+    t_ctx = init_test_context();
+    TEST_ASSERT(t_ctx != NULL);
+    TEST_ASSERT(update_config_dir(t_ctx, cache_dir) != NULL);
+    snprintf(filename, sizeof(filename), "%s/machine-id.conf", cache_dir);
+    snprintf(staging, sizeof(staging), "%s/.machine-id.%s", cache_dir, machine_id_uuid);
+    write_machine_id_stage(staging, machine_id_uuid);
+    publisher = open(staging, O_WRONLY);
+    TEST_ASSERT(publisher >= 0);
+    TEST_ASSERT(calyptia_machine_id_try_lock(publisher, FLB_TRUE) == 0);
+    TEST_ASSERT(link(staging, filename) == 0);
+
+    /* A second context cannot downgrade or release the publisher's lock. */
+    alarm(15);
+    check_busy_machine_id(t_ctx->ctx, filename, staging);
+    alarm(0);
+    reader = open(filename, O_RDONLY);
+    TEST_ASSERT(reader >= 0);
+    TEST_CHECK(calyptia_machine_id_try_lock(reader, FLB_FALSE) != 0);
+    TEST_CHECK(close(reader) == 0);
+
+    TEST_ASSERT(unlink(staging) == 0);
+    TEST_ASSERT(close(publisher) == 0);
+    machine_id = get_machine_id(t_ctx->ctx);
+    TEST_CHECK(machine_id && strcmp(machine_id, machine_id_digest) == 0);
+    flb_sds_destroy(machine_id);
+    TEST_CHECK(unlink(filename) == 0);
+    TEST_CHECK(rmdir(cache_dir) == 0);
+    cleanup_test_context(t_ctx);
+}
+#endif
+
+static void test_calyptia_machine_id_recovery(void)
+{
+    const char invalid_uuid[] = "00000000-0000-3000-8000-000000000001";
+    char cache_dir[] = FLEET_DEFAULT_CONFIG_DIR "-XXXXXX";
+    char filename[CALYPTIA_MAX_DIR_SIZE];
+    char staging[CALYPTIA_MAX_DIR_SIZE];
+    char other[CALYPTIA_MAX_DIR_SIZE];
+    struct test_context *t_ctx;
+    flb_sds_t machine_id;
+    struct stat before;
+    struct stat after;
+
+    TEST_ASSERT(mkdtemp(cache_dir) != NULL);
+    t_ctx = init_test_context();
+    TEST_ASSERT(t_ctx != NULL);
+    TEST_ASSERT(update_config_dir(t_ctx, cache_dir) != NULL);
+    snprintf(filename, sizeof(filename), "%s/machine-id.conf", cache_dir);
+    snprintf(staging, sizeof(staging), "%s/.machine-id.%s", cache_dir, machine_id_uuid);
+    snprintf(other, sizeof(other), "%s/other", cache_dir);
+
+    /* Simulate a publisher that exited after linkat and before unlinkat. */
+    write_machine_id_stage(staging, machine_id_uuid);
+    TEST_ASSERT(link(staging, filename) == 0);
+    TEST_ASSERT(lstat(filename, &before) == 0 && before.st_nlink == 2);
+    machine_id = get_machine_id(t_ctx->ctx);
+    TEST_CHECK(machine_id && strcmp(machine_id, machine_id_digest) == 0);
+    flb_sds_destroy(machine_id);
+    TEST_CHECK(lstat(staging, &after) != 0 && errno == ENOENT);
+    TEST_ASSERT(lstat(filename, &after) == 0);
+    TEST_CHECK(after.st_nlink == 1);
+    TEST_CHECK(before.st_ino == after.st_ino && before.st_dev == after.st_dev);
+
+    /* A matching name alone is insufficient, even with identical contents. */
+    TEST_ASSERT(link(filename, other) == 0);
+    write_machine_id_stage(staging, machine_id_uuid);
+    check_rejected_machine_id(t_ctx->ctx, EINVAL);
+    TEST_CHECK(unlink(staging) == 0);
+    TEST_CHECK(unlink(other) == 0);
+    TEST_CHECK(unlink(filename) == 0);
+
+    /* Only the UUIDv4 format generated by the publisher is recoverable. */
+    snprintf(staging, sizeof(staging), "%s/.machine-id.%s", cache_dir, invalid_uuid);
+    write_machine_id_stage(staging, invalid_uuid);
+    TEST_ASSERT(link(staging, filename) == 0);
+    check_rejected_machine_id(t_ctx->ctx, EINVAL);
+    TEST_CHECK(unlink(staging) == 0);
+    TEST_CHECK(unlink(filename) == 0);
+    TEST_CHECK(rmdir(cache_dir) == 0);
+    cleanup_test_context(t_ctx);
+}
+
+static void test_calyptia_machine_id_short_write(void)
+{
+    char cache_dir[] = FLEET_DEFAULT_CONFIG_DIR "-XXXXXX";
+    struct test_context *t_ctx;
+    struct rlimit original;
+    struct rlimit limited;
+    void (*handler)(int);
+    flb_sds_t machine_id;
+    flb_sds_t filename;
+    struct stat st;
+
+    TEST_ASSERT(mkdtemp(cache_dir) != NULL);
+    t_ctx = init_test_context();
+    TEST_ASSERT(t_ctx != NULL);
+    TEST_ASSERT(update_config_dir(t_ctx, cache_dir) != NULL);
+
+    /* Force a short write on first creation, then restore the process limits. */
+    TEST_ASSERT(getrlimit(RLIMIT_FSIZE, &original) == 0);
+    limited = original;
+    limited.rlim_cur = 8;
+    handler = signal(SIGXFSZ, SIG_IGN);
+    TEST_ASSERT(handler != SIG_ERR);
+    TEST_ASSERT(setrlimit(RLIMIT_FSIZE, &limited) == 0);
+    machine_id = get_machine_id(t_ctx->ctx);
+    TEST_ASSERT(setrlimit(RLIMIT_FSIZE, &original) == 0);
+    TEST_ASSERT(signal(SIGXFSZ, handler) != SIG_ERR);
+    TEST_CHECK(machine_id == NULL);
+    flb_sds_destroy(machine_id);
+
+    /* No partial identity or staging file should prevent a fresh start. */
+    TEST_ASSERT(rmdir(cache_dir) == 0);
+    machine_id = get_machine_id(t_ctx->ctx);
+    TEST_CHECK(machine_id != NULL);
+    flb_sds_destroy(machine_id);
+    filename = machine_id_fleet_config_filename(t_ctx->ctx);
+    TEST_ASSERT(filename != NULL);
+    TEST_ASSERT(lstat(filename, &st) == 0);
+    TEST_CHECK(st.st_size == 36);
+    TEST_CHECK(st.st_nlink == 1);
+    TEST_CHECK((st.st_mode & 0777) == 0600);
+    TEST_CHECK(unlink(filename) == 0);
+    TEST_CHECK(rmdir(cache_dir) == 0);
+    flb_sds_destroy(filename);
     cleanup_test_context(t_ctx);
 }
 #endif
@@ -286,6 +612,14 @@ TEST_LIST = {
     {"set_fleet_input_properties", test_set_fleet_input_properties},
 #ifndef FLB_SYSTEM_WINDOWS
     {"machine_id_generation", test_calyptia_machine_id_generation},
+    {"machine_id_umask", test_calyptia_machine_id_umask},
+    {"machine_id_permissions", test_calyptia_machine_id_permissions},
+    {"machine_id_publication", test_calyptia_machine_id_publication},
+#ifdef CALYPTIA_HAVE_FLOCK
+    {"machine_id_local_publisher", test_calyptia_machine_id_local_publisher},
+#endif
+    {"machine_id_recovery", test_calyptia_machine_id_recovery},
+    {"machine_id_short_write", test_calyptia_machine_id_short_write},
 #endif
     {NULL, NULL}
 };
