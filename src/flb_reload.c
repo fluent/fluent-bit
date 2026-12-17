@@ -497,7 +497,51 @@ static void flb_reload_watchdog_cleanup(struct flb_reload_watchdog_ctx *watchdog
     flb_free(watchdog_ctx);
 }
 
-int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
+/* The input event loop submits requests to the main thread. Hold the lock
+ * only for ownership changes, never while parsing or stopping an engine. */
+static pthread_mutex_t request_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Reserve the slot during a conventional reload as well. */
+static struct flb_reload_request active_reload = { .state = FLB_RELOAD_IN_PROGRESS };
+
+int flb_reload_request_submit(struct flb_config *config, struct flb_reload_request *request)
+{
+    int ret = -1;
+
+    if (!config || !request || !request->path || !request->file || !request->finish) {
+        return -1;
+    }
+    pthread_mutex_lock(&request_lock);
+    if (!config->reload_request) {
+        request->state = FLB_RELOAD_IDLE;
+        config->reload_request = request;
+        ret = 0;
+    }
+    pthread_mutex_unlock(&request_lock);
+    return ret;
+}
+
+/* Only a rejected request or an unclaimed cancellation returns to its owner.
+ * Once the engine starts replacing the instance, finish() owns cleanup. */
+int flb_reload_request_withdraw(struct flb_config *config, struct flb_reload_request *request,
+                                int cancel)
+{
+    int withdrawn = FLB_FALSE;
+
+    if (!config || !request) {
+        return FLB_FALSE;
+    }
+    pthread_mutex_lock(&request_lock);
+    if (config->reload_request == request &&
+        (request->state == FLB_RELOAD_HALTED || (cancel && request->state == FLB_RELOAD_IDLE))) {
+        config->reload_request = NULL;
+        withdrawn = FLB_TRUE;
+    }
+    pthread_mutex_unlock(&request_lock);
+    return withdrawn;
+}
+
+static int reload_config(flb_ctx_t *ctx, struct flb_cf *cf_opts,
+                         struct flb_reload_request *request)
 {
     int ret;
     flb_sds_t file = NULL;
@@ -511,13 +555,8 @@ int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
     int reloaded_count = 0;
     struct flb_reload_watchdog_ctx *watchdog_ctx = NULL;
 
-    if (ctx == NULL) {
-        flb_error("[reload] given flb context is NULL");
-        return FLB_RELOAD_INVALID_CONTEXT;
-    }
-
     old_config = ctx->config;
-    if (old_config->enable_hot_reload != FLB_TRUE) {
+    if (!request && old_config->enable_hot_reload != FLB_TRUE) {
         flb_warn("[reload] hot reloading is not enabled");
         return FLB_RELOAD_NOT_ENABLED;
     }
@@ -539,8 +578,13 @@ int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
     /* Start the watchdog thread */
     watchdog_ctx = flb_reload_watchdog_start(old_config);
 
-    if (old_config->conf_path_file) {
-        file = flb_sds_create(old_config->conf_path_file);
+    if (request || old_config->conf_path_file) {
+        file = flb_sds_create(request ? request->path : old_config->conf_path_file);
+        if (!file) {
+            flb_cf_destroy(new_cf);
+            flb_reload_watchdog_cleanup(watchdog_ctx);
+            return FLB_RELOAD_HALTED;
+        }
     }
     if (cf_opts != NULL) {
         if (flb_reload_reconstruct_cf(cf_opts, new_cf) != 0) {
@@ -599,7 +643,7 @@ int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
 
     /* Create another config format context */
     if (file != NULL) {
-        new_cf->entry_file = old_config->hot_reload_config_file;
+        new_cf->entry_file = request ? request->file : old_config->hot_reload_config_file;
         if (new_cf->entry_file != NULL) {
             rewind(new_cf->entry_file);
         }
@@ -729,4 +773,46 @@ int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
 
     flb_info("[reload] successful reload done.");
     return 0;
+}
+
+int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
+{
+    struct flb_reload_request *request;
+    int ret;
+
+    if (!ctx || !ctx->config) {
+        flb_error("[reload] given flb context is NULL");
+        return FLB_RELOAD_INVALID_CONTEXT;
+    }
+
+    pthread_mutex_lock(&request_lock);
+    request = ctx->config->reload_request;
+    if (request) {
+        if (request->state != FLB_RELOAD_IDLE) {
+            pthread_mutex_unlock(&request_lock);
+            return FLB_RELOAD_HALTED;
+        }
+        request->state = FLB_RELOAD_IN_PROGRESS;
+    }
+    else {
+        ctx->config->reload_request = &active_reload;
+    }
+    pthread_mutex_unlock(&request_lock);
+
+    ret = reload_config(ctx, cf_opts, request);
+    if (ret == FLB_RELOAD_HALTED || ret == FLB_RELOAD_NOT_ENABLED) {
+        pthread_mutex_lock(&request_lock);
+        if (request) {
+            request->state = FLB_RELOAD_HALTED;
+        }
+        else {
+            ctx->config->reload_request = NULL;
+        }
+        pthread_mutex_unlock(&request_lock);
+    }
+    else if (request) {
+        /* On success and startup abort, ctx has already been destroyed. */
+        request->finish(request, ret);
+    }
+    return ret;
 }

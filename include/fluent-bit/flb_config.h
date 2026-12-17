@@ -354,6 +354,7 @@ struct flb_config {
 
     int enable_hot_reload;
     FILE *hot_reload_config_file;
+    struct flb_reload_request *reload_request;
     int ensure_thread_safety_on_hot_reloading;
     unsigned int hot_reloaded_count;
     int shutdown_by_hot_reloading;
