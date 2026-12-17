@@ -484,6 +484,135 @@ void test_tls_verify_client_cert_server_modes(void)
         flb_tls_destroy(tls);
     }
 }
+/* Run an in-memory handshake; returns 0 once both sides completed it */
+static int test_tls_memory_handshake(SSL *server, SSL *client)
+{
+    int i;
+    int ret;
+    int server_done = FLB_FALSE;
+    int client_done = FLB_FALSE;
+
+    for (i = 0; i < 100 && (!server_done || !client_done); i++) {
+        if (!client_done) {
+            ret = SSL_do_handshake(client);
+            if (ret == 1) {
+                client_done = FLB_TRUE;
+            }
+            else if (SSL_get_error(client, ret) != SSL_ERROR_WANT_READ) {
+                return -1;
+            }
+        }
+        if (!server_done) {
+            ret = SSL_do_handshake(server);
+            if (ret == 1) {
+                server_done = FLB_TRUE;
+            }
+            else if (SSL_get_error(server, ret) != SSL_ERROR_WANT_READ) {
+                return -1;
+            }
+        }
+    }
+
+    return (server_done && client_done) ? 0 : -1;
+}
+
+/*
+ * Handshake against the server context of 'tls' with a client offering the
+ * 'offer' ALPN list (wire format). The selected protocol length is stored in
+ * 'selected_len'.
+ */
+static int test_tls_alpn_handshake(struct flb_tls *tls,
+                                   const char *offer, size_t offer_len,
+                                   unsigned int *selected_len)
+{
+    int ret;
+    const unsigned char *selected;
+    BIO *server_bio;
+    BIO *client_bio;
+    SSL *server;
+    SSL *client;
+    SSL_CTX *client_ctx;
+    struct test_openssl_context_head *backend;
+
+    *selected_len = 0;
+    backend = tls->ctx;
+
+    client_ctx = SSL_CTX_new(TLS_client_method());
+    if (client_ctx == NULL) {
+        return -2;
+    }
+    SSL_CTX_set_verify(client_ctx, SSL_VERIFY_NONE, NULL);
+
+    server = SSL_new(backend->ctx);
+    client = SSL_new(client_ctx);
+    if (server == NULL || client == NULL ||
+        SSL_set_alpn_protos(client, (const unsigned char *) offer,
+                            offer_len) != 0 ||
+        BIO_new_bio_pair(&server_bio, 0, &client_bio, 0) != 1) {
+        SSL_free(client);
+        SSL_free(server);
+        SSL_CTX_free(client_ctx);
+        return -2;
+    }
+
+    SSL_set_bio(server, server_bio, server_bio);
+    SSL_set_bio(client, client_bio, client_bio);
+    SSL_set_accept_state(server);
+    SSL_set_connect_state(client);
+
+    ret = test_tls_memory_handshake(server, client);
+    if (ret == 0) {
+        SSL_get0_alpn_selected(server, &selected, selected_len);
+    }
+
+    SSL_free(client);
+    SSL_free(server);
+    SSL_CTX_free(client_ctx);
+
+    return ret;
+}
+
+/*
+ * A server ALPN list longer than 127 bytes must keep its real length: the
+ * length byte was read as a signed char and handed to OpenSSL as a huge
+ * value, so a list without a match was read past its end.
+ */
+void test_tls_server_alpn_long_list(void)
+{
+    int ret;
+    char crt[4096];
+    char key[4096];
+    char alpn[160];
+    unsigned int selected_len;
+    struct flb_tls *tls;
+
+    snprintf(crt, sizeof(crt), "%sdata/tls/certificate.pem",
+             FLB_TESTS_DATA_PATH);
+    snprintf(key, sizeof(key), "%sdata/tls/private_key.pem",
+             FLB_TESTS_DATA_PATH);
+
+    /* one 140 byte token and "h2": 144 bytes in wire format */
+    memset(alpn, 'a', 140);
+    memcpy(alpn + 140, ",h2", 4);
+
+    tls = flb_tls_create(FLB_TLS_SERVER_MODE, FLB_FALSE, 0,
+                         NULL, NULL, NULL, crt, key, NULL);
+    if (!TEST_CHECK(tls != NULL)) {
+        return;
+    }
+    TEST_CHECK(flb_tls_set_alpn(tls, alpn) == 0);
+
+    /* a protocol from the server list is selected */
+    ret = test_tls_alpn_handshake(tls, "\x02h2", 3, &selected_len);
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(selected_len == 2);
+
+    /* no overlap: the handshake is refused after reading the whole list */
+    ret = test_tls_alpn_handshake(tls, "\x08http/1.1", 9, &selected_len);
+    TEST_CHECK(ret == -1);
+
+    flb_tls_destroy(tls);
+}
 #endif
 
 void test_tls_reload_when_certificate_file_changes(void)
@@ -2281,6 +2410,7 @@ TEST_LIST = {
 #ifndef FLB_SYSTEM_WINDOWS
     {"tls_verify_client_cert_server_modes",
      test_tls_verify_client_cert_server_modes},
+    {"tls_server_alpn_long_list", test_tls_server_alpn_long_list},
 #endif
     {"tls_reload_when_certificate_file_changes", test_tls_reload_when_certificate_file_changes},
 #ifdef FLB_SYSTEM_LINUX
