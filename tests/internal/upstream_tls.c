@@ -549,7 +549,11 @@ static int test_tls_alpn_handshake(struct flb_tls *tls,
     *selected_len = 0;
     backend = tls->ctx;
 
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+    client_ctx = SSL_CTX_new(SSLv23_client_method());
+#else
     client_ctx = SSL_CTX_new(TLS_client_method());
+#endif
     if (client_ctx == NULL) {
         return -2;
     }
