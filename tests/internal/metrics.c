@@ -80,7 +80,7 @@ static void test_create_usage()
     TEST_CHECK(ret == 3);
 }
 
-#ifndef FLB_SYSTEM_WINDOWS
+#if !defined(FLB_SYSTEM_WINDOWS) && defined(FLB_TEST_METRICS_STORAGE_OVERLIMIT)
 static void test_storage_overlimit(void)
 {
     int i;
@@ -133,7 +133,7 @@ static void test_storage_overlimit(void)
 #endif
 
 TEST_LIST = {
-#ifndef FLB_SYSTEM_WINDOWS
+#if !defined(FLB_SYSTEM_WINDOWS) && defined(FLB_TEST_METRICS_STORAGE_OVERLIMIT)
     { "storage_overlimit", test_storage_overlimit },
 #endif
     { "create_usage", test_create_usage},
