@@ -583,6 +583,8 @@ void test_from_str_numeric_invalid()
         "inf",
         "infinity",
         "-inf",
+        "1e100",            /* outside the range of time_t */
+        "-1e100",
         NULL
     };
 
@@ -730,6 +732,27 @@ void test_from_str_max_length()
     ret = flb_time_from_str(&tm, value, len + 1, NULL);
     if (!TEST_CHECK(ret != 0)) {
         TEST_MSG("a %zu byte value must be rejected", len + 1);
+    }
+}
+
+/* a float timestamp outside the range of time_t is rejected */
+void test_from_msgpack_object_double_out_of_range()
+{
+    int i;
+    int ret;
+    double values[] = { 1e100, -1e100 };
+    struct flb_time tm;
+    msgpack_object obj;
+
+    for (i = 0; i < 2; i++) {
+        memset(&obj, 0, sizeof(obj));
+        obj.type = MSGPACK_OBJECT_FLOAT64;
+        obj.via.f64 = values[i];
+
+        ret = flb_time_from_msgpack_object(&tm, &obj, NULL);
+        if (!TEST_CHECK(ret != 0)) {
+            TEST_MSG("%g must be rejected", values[i]);
+        }
     }
 }
 
@@ -897,6 +920,8 @@ TEST_LIST = {
     { "from_str_format_invalid"       , test_from_str_format_invalid},
     { "from_str_too_long"             , test_from_str_too_long},
     { "from_str_max_length"           , test_from_str_max_length},
+    { "from_msgpack_object_double_out_of_range",
+      test_from_msgpack_object_double_out_of_range},
     { "fmt_create_invalid"            , test_fmt_create_invalid},
     { "from_msgpack_object_str"       , test_from_msgpack_object_str},
     { "from_msgpack_object_numbers"   , test_from_msgpack_object_numbers},
