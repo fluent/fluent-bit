@@ -1022,15 +1022,18 @@ struct flb_log_metrics *flb_log_metrics_create()
 
 /*
  * Release everything flb_log_create() has set up so far, for the failure
- * paths that run after the channel manager pipe exists but before the
- * collector thread is started. flb_log_destroy() cannot be used there: it
+ * paths that run after the event loop exists but before the collector
+ * thread is started (a channel manager pipe that could not be created is
+ * marked with -1). flb_log_destroy() cannot be used there: it
  * joins log->tid and dereferences log->worker, neither of which is valid
  * yet.
  */
 static void log_create_cleanup(struct flb_log *log, struct flb_config *config)
 {
     flb_log_metrics_destroy(log->metrics);
-    flb_pipe_destroy(log->ch_mng);
+    if (log->ch_mng[0] != -1) {
+        flb_pipe_destroy(log->ch_mng);
+    }
     log_close_sink(log);
     pthread_mutex_destroy(&log->queue_mutex);
     pthread_mutex_destroy(&log->pipeline_queue.mutex);
@@ -1104,9 +1107,9 @@ struct flb_log *flb_log_create(struct flb_config *config, int type,
     ret = flb_pipe_create(log->ch_mng);
     if (ret == -1) {
         fprintf(stderr, "[log] could not create pipe(2)");
-        mk_event_loop_destroy(log->evl);
-        flb_free(log);
-        config->log = NULL;
+        log->ch_mng[0] = -1;
+        log->ch_mng[1] = -1;
+        log_create_cleanup(log, config);
         return NULL;
     }
     MK_EVENT_ZERO(&log->event);
