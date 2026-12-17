@@ -400,13 +400,9 @@ static void file_pending_flush(struct flb_tail_config *ctx,
     flb_tail_dmode_flush(file, ctx);
 
     if (file->sl_log_event_encoder->output_length > 0) {
-        flb_input_log_append(ctx->ins,
-                             file->tag_buf,
-                             file->tag_len,
-                             file->sl_log_event_encoder->output_buffer,
-                             file->sl_log_event_encoder->output_length);
-
-        flb_log_event_encoder_reset(file->sl_log_event_encoder);
+        if (flb_tail_file_flush_pending(file, 0) != 0) {
+            flb_tail_file_schedule_retry(file);
+        }
     }
 }
 
