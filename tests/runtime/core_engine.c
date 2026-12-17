@@ -36,6 +36,7 @@
 /* Test functions*/
 void flb_test_engine_wildcard(void);
 void flb_test_engine_input_threaded_after_start(void);
+void flb_test_engine_input_tls_settings_without_tls(void);
 #ifdef __linux__
 void flb_test_engine_descriptors_released(void);
 #endif
@@ -44,6 +45,7 @@ void flb_test_engine_descriptors_released(void);
 TEST_LIST = {
     {"wildcard",    flb_test_engine_wildcard },
     {"input_threaded_after_start", flb_test_engine_input_threaded_after_start },
+    {"input_tls_settings_without_tls", flb_test_engine_input_tls_settings_without_tls },
 #ifdef __linux__
     {"descriptors_released", flb_test_engine_descriptors_released },
 #endif
@@ -232,6 +234,46 @@ void flb_test_engine_input_threaded_after_start(void)
 
     flb_stop(ctx);
     flb_destroy(ctx);
+}
+
+/*
+ * TLS version and cipher settings on an input with TLS off must not reach a
+ * TLS context that was never created.
+ */
+void flb_test_engine_input_tls_settings_without_tls(void)
+{
+#ifdef FLB_HAVE_TLS
+    int ret;
+    int in_ffd;
+    int out_ffd;
+    flb_ctx_t *ctx;
+
+    ctx = flb_create();
+    TEST_CHECK(ctx != NULL);
+    flb_service_set(ctx, "Flush", "0.200000000", "Grace", "1", "Log_Level", "error",
+                    NULL);
+
+    in_ffd = flb_input(ctx, (char *) "dummy", NULL);
+    TEST_CHECK(in_ffd >= 0);
+    ret = flb_input_set(ctx, in_ffd,
+                        "tag", "test",
+                        "tls", "off",
+                        "tls.min_version", "TLSv1.2",
+                        "tls.max_version", "TLSv1.3",
+                        "tls.ciphers", "HIGH",
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    out_ffd = flb_output(ctx, (char *) "null", NULL);
+    TEST_CHECK(out_ffd >= 0);
+    flb_output_set(ctx, out_ffd, "match", "*", NULL);
+
+    ret = flb_start(ctx);
+    TEST_CHECK(ret == 0);
+
+    flb_stop(ctx);
+    flb_destroy(ctx);
+#endif
 }
 
 #ifdef __linux__
