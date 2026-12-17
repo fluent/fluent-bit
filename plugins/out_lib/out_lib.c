@@ -194,6 +194,7 @@ static void out_lib_flush(struct flb_event_chunk *event_chunk,
             out_buf = flb_malloc(out_size);
             if (!out_buf) {
                 flb_errno();
+                flb_free(buf);
                 msgpack_unpacked_destroy(&result);
                 FLB_OUTPUT_RETURN(FLB_ERROR);
             }
