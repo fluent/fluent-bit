@@ -224,9 +224,46 @@ static void processor_sampling_boolean_condition(void)
     TEST_CHECK(check_attribute_condition(cond) == FLB_TRUE);
 }
 
+/*
+ * Rejected string_attribute conditions: run under Valgrind or ASan to check
+ * that the key and the values already parsed are freed.
+ */
+static void processor_sampling_string_condition_errors(void)
+{
+    struct cfl_kvlist *cond;
+    struct cfl_array *values;
+
+    /* a valid pattern followed by an invalid one */
+    cond = attribute_condition("string_attribute", "http.route", "regex");
+    values = cfl_array_create(2);
+    TEST_ASSERT(values != NULL);
+    TEST_ASSERT(cfl_array_append_string(values, "^/api/") == 0);
+    TEST_ASSERT(cfl_array_append_string(values, "(") == 0);
+    TEST_ASSERT(cfl_kvlist_insert_array(cond, "values", values) == 0);
+    TEST_CHECK(check_attribute_condition(cond) == -1);
+
+    /* a valid value followed by one that is not a string */
+    cond = attribute_condition("string_attribute", "http.route", "strict");
+    values = cfl_array_create(2);
+    TEST_ASSERT(values != NULL);
+    TEST_ASSERT(cfl_array_append_string(values, "/api/users") == 0);
+    TEST_ASSERT(cfl_array_append_int64(values, 1) == 0);
+    TEST_ASSERT(cfl_kvlist_insert_array(cond, "values", values) == 0);
+    TEST_CHECK(check_attribute_condition(cond) == -1);
+
+    /* strict needs values */
+    cond = attribute_condition("string_attribute", "http.route", "strict");
+    TEST_CHECK(check_attribute_condition(cond) == -1);
+
+    /* an invalid match_type */
+    cond = attribute_condition("string_attribute", "http.route", "prefix");
+    TEST_CHECK(check_attribute_condition(cond) == -1);
+}
+
 TEST_LIST = {
     {"processor_sampling_init", processor_sampling_init},
     {"processor_sampling_numeric_condition", processor_sampling_numeric_condition},
     {"processor_sampling_boolean_condition", processor_sampling_boolean_condition},
+    {"processor_sampling_string_condition_errors", processor_sampling_string_condition_errors},
     {NULL, NULL}
 };
