@@ -20,6 +20,7 @@
 #include <cfl/cfl_atomic.h>
 
 #include "flb_tests_internal.h"
+#include "../../src/http_server/api/v1/health.h"
 
 #define TEST_HTTP_SERVER_HOST "127.0.0.1"
 #define TEST_HTTP_SERVER_WORKERS 2
@@ -1495,7 +1496,81 @@ static void test_http_response_append_to_body_keeps_read_offset(void)
     flb_http_response_destroy(&response);
 }
 
+/* Pack the metrics layout read by the health check for one output */
+static void health_metrics_pack(msgpack_sbuffer *sbuf, uint64_t errors,
+                                uint64_t retries_failed)
+{
+    msgpack_packer pck;
+
+    msgpack_sbuffer_init(sbuf);
+    msgpack_packer_init(&pck, sbuf, msgpack_sbuffer_write);
+
+    msgpack_pack_map(&pck, 1);
+    msgpack_pack_str(&pck, 6);
+    msgpack_pack_str_body(&pck, "output", 6);
+
+    msgpack_pack_map(&pck, 1);
+    msgpack_pack_str(&pck, 6);
+    msgpack_pack_str_body(&pck, "null.0", 6);
+
+    msgpack_pack_map(&pck, 2);
+    msgpack_pack_str(&pck, 6);
+    msgpack_pack_str_body(&pck, "errors", 6);
+    msgpack_pack_uint64(&pck, errors);
+    msgpack_pack_str(&pck, 14);
+    msgpack_pack_str_body(&pck, "retries_failed", 14);
+    msgpack_pack_uint64(&pck, retries_failed);
+}
+
+/* Error counts above INT_MAX must not wrap and report a healthy state */
+void test_health_counters_above_int_max()
+{
+    int ret;
+    uint64_t errors;
+    msgpack_sbuffer sbuf;
+    struct mk_list *tmp;
+    struct mk_list *head;
+    struct flb_hs_hc_buf *buf;
+    struct flb_hs hs;
+    struct flb_hs_health_state state;
+
+    memset(&hs, 0, sizeof(hs));
+    mk_list_init(&hs.health_metrics);
+    pthread_mutex_init(&hs.health_metrics_lock, NULL);
+    hs.health_counter.error_limit = 5;
+    hs.health_counter.retry_failure_limit = 5;
+    hs.health_counter.period_limit = 60;
+
+    health_metrics_pack(&sbuf, 0, 0);
+    ret = flb_hs_push_health_metrics(&hs, sbuf.data, sbuf.size);
+    msgpack_sbuffer_destroy(&sbuf);
+    TEST_CHECK(ret == 0);
+
+    errors = (uint64_t) INT32_MAX + 2;
+    health_metrics_pack(&sbuf, errors, 0);
+    ret = flb_hs_push_health_metrics(&hs, sbuf.data, sbuf.size);
+    msgpack_sbuffer_destroy(&sbuf);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_hs_health_state_get(&hs, &state);
+    TEST_CHECK(ret == 0);
+    if (!TEST_CHECK(state.healthy == FLB_FALSE)) {
+        TEST_MSG("%llu errors in the period reported as healthy",
+                 (unsigned long long) errors);
+    }
+    TEST_CHECK(state.errors == errors);
+    TEST_CHECK(state.retries_failed == 0);
+
+    mk_list_foreach_safe(head, tmp, &hs.health_metrics) {
+        buf = mk_list_entry(head, struct flb_hs_hc_buf, _head);
+        mk_list_del(&buf->_head);
+        flb_free(buf);
+    }
+    pthread_mutex_destroy(&hs.health_metrics_lock);
+}
+
 TEST_LIST = {
+    { "health_counters_above_int_max", test_health_counters_above_int_max },
     { "http_response_set_body_resets_read_offset",
       test_http_response_set_body_resets_read_offset },
     { "http_response_append_to_body_keeps_read_offset",

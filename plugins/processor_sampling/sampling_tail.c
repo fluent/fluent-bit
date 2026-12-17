@@ -450,6 +450,10 @@ static int get_or_create_scope_span(struct sampling *ctx,
             ctr_scope_span_set_instrumentation_scope(new_scope_span,
                                                      new_instrumentation_scope);
         }
+        else if (attr != NULL) {
+            /* the scope did not take ownership of the copied attributes */
+            ctr_attributes_destroy(attr);
+        }
     }
 
     entry = flb_calloc(1, sizeof(struct reconcile_scope_entry));
@@ -647,6 +651,10 @@ static struct ctrace *reconcile_and_create_ctrace_legacy(struct sampling *ctx,
 
                 if (instrumentation_scope) {
                     ctr_scope_span_set_instrumentation_scope(scope_span, instrumentation_scope);
+                }
+                else if (attr != NULL) {
+                    /* the scope did not take ownership of the copied attributes */
+                    ctr_attributes_destroy(attr);
                 }
             }
         }

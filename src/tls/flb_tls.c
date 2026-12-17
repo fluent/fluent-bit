@@ -424,7 +424,8 @@ struct flb_tls *flb_tls_create(int mode,
         tls->system_certificates_loaded = FLB_TRUE;
     }
 #elif defined(FLB_SYSTEM_MACOS)
-    if (ca_path == NULL && ca_file == NULL && mode == FLB_TLS_CLIENT_MODE) {
+    if (ca_path == NULL && ca_file == NULL &&
+        (mode == FLB_TLS_CLIENT_MODE || mode == FLB_TLS_CLIENT_MODE_DGRAM)) {
         tls->system_certificates_loaded = FLB_TRUE;
     }
 #endif

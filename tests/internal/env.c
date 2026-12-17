@@ -772,6 +772,66 @@ void test_file_env_var_drive_uri(void)
 }
 #endif
 
+/* Overwriting a variable must replace its entry, not leave a stale one */
+void test_env_var_overwrite()
+{
+    struct flb_env *env;
+    struct mk_list *head;
+    struct flb_env_var *var;
+    char *test_file = "flb_test_overwrite.txt";
+    char *file_content = "file_value";
+    const char *value;
+    int count;
+    int fd;
+    int ret;
+
+    fd = open(test_file, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (!TEST_CHECK(fd >= 0)) {
+        TEST_MSG("Failed to create test file");
+        return;
+    }
+    ret = write(fd, file_content, strlen(file_content));
+    close(fd);
+    if (!TEST_CHECK(ret == strlen(file_content))) {
+        unlink(test_file);
+        return;
+    }
+
+    env = flb_env_create();
+    if (!TEST_CHECK(env != NULL)) {
+        unlink(test_file);
+        return;
+    }
+
+    ret = flb_env_set_extended(env, "OVERWRITE_VAR", NULL,
+                               "file://flb_test_overwrite.txt", 1);
+    TEST_CHECK(ret >= 0);
+
+    ret = flb_env_set(env, "OVERWRITE_VAR", "plain_value");
+    TEST_CHECK(ret >= 0);
+
+    /* Only one entry must remain, and make any file refresh due now */
+    count = 0;
+    mk_list_foreach(head, &env->vars) {
+        var = mk_list_entry(head, struct flb_env_var, _head);
+        if (var->name && strcmp(var->name, "OVERWRITE_VAR") == 0) {
+            count++;
+            var->last_refresh = 0;
+        }
+    }
+    if (!TEST_CHECK(count == 1)) {
+        TEST_MSG("expected 1 entry, found %d", count);
+    }
+
+    value = flb_env_get(env, "OVERWRITE_VAR");
+    if (!TEST_CHECK(value != NULL && strcmp(value, "plain_value") == 0)) {
+        TEST_MSG("Got=%s expect=plain_value", value ? value : "(null)");
+    }
+
+    flb_env_destroy(env);
+    unlink(test_file);
+}
+
 TEST_LIST = {
 #ifdef FLB_SYSTEM_WINDOWS
     { "file_env_var_drive_uri"       , test_file_env_var_drive_uri},
@@ -782,6 +842,7 @@ TEST_LIST = {
     { "file_env_var_uri"             , test_file_env_var_uri},
     { "mixed_env_vars"               , test_mixed_env_vars},
     { "file_env_var_missing"         , test_file_env_var_missing},
+    { "env_var_overwrite"            , test_env_var_overwrite},
     { "expand_default_hyphen"        , test_expand_default_hyphen},
     { "expand_nested_default"        , test_expand_nested_default},
     { "expand_nested_default_depth_limit", test_expand_nested_default_depth_limit},

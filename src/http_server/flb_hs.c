@@ -268,8 +268,8 @@ int flb_hs_push_health_metrics(struct flb_hs *hs, void *data, size_t size)
 {
     struct flb_hs_hc_buf *buf;
     struct flb_hs_hc_buf *old_buf;
-    int error_count;
-    int retry_failure_count;
+    uint64_t error_count;
+    uint64_t retry_failure_count;
 
     if (hs == NULL) {
         return -1;

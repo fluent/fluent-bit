@@ -1360,7 +1360,42 @@ void test_hostname_verification_from_output_instance(void)
     flb_config_exit(config);
 }
 
+/*
+ * The configuration checks fail before the upstream is set up: the context
+ * must be released without touching a lock that was never initialized.
+ */
+void test_create_rejects_invalid_config(void)
+{
+    struct flb_config *config;
+    struct flb_oauth2 *ctx;
+    struct flb_output_instance ins = {0};
+    struct flb_oauth2_config cfg = {0};
+
+    config = flb_config_init();
+    TEST_CHECK(config != NULL);
+    if (!config) {
+        return;
+    }
+
+    ins.config = config;
+    cfg.enabled = FLB_TRUE;
+
+    /* no token_url */
+    ctx = flb_oauth2_create_from_config(&ins, &cfg);
+    TEST_CHECK(ctx == NULL);
+
+    /* private_key_jwt without client_id, key or certificate */
+    cfg.token_url = flb_sds_create("http://127.0.0.1/token");
+    cfg.auth_method = FLB_OAUTH2_AUTH_METHOD_PRIVATE_KEY_JWT;
+    ctx = flb_oauth2_create_from_config(&ins, &cfg);
+    TEST_CHECK(ctx == NULL);
+
+    flb_oauth2_config_destroy(&cfg);
+    flb_config_exit(config);
+}
+
 TEST_LIST = {
+    {"create_rejects_invalid_config", test_create_rejects_invalid_config},
     {"hostname_verification_from_output_instance",
      test_hostname_verification_from_output_instance},
     {"parse_refreshes_token_transactionally",
