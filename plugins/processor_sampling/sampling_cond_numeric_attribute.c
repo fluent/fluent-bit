@@ -66,6 +66,7 @@ struct sampling_condition *cond_numeric_attr_create(struct sampling *ctx,
     if (var) {
         if (var->type != CFL_VARIANT_STRING) {
             flb_plg_error(ctx->ins, "match_type must be a string");
+            cfl_sds_destroy(cond->key);
             flb_free(cond);
             return NULL;
         }
@@ -78,6 +79,7 @@ struct sampling_condition *cond_numeric_attr_create(struct sampling *ctx,
         }
         else {
             flb_plg_error(ctx->ins, "invalid match_type '%s'", var->data.as_string);
+            cfl_sds_destroy(cond->key);
             flb_free(cond);
             return NULL;
         }
@@ -88,6 +90,7 @@ struct sampling_condition *cond_numeric_attr_create(struct sampling *ctx,
     if (var) {
         if (var->type != CFL_VARIANT_INT && var->type != CFL_VARIANT_UINT) {
             flb_plg_error(ctx->ins, "min_value must be an integer");
+            cfl_sds_destroy(cond->key);
             flb_free(cond);
             return NULL;
         }
@@ -99,8 +102,9 @@ struct sampling_condition *cond_numeric_attr_create(struct sampling *ctx,
             cond->min_value = (int64_t) var->data.as_uint64;
         }
     }
-    else {
+    else if (cond->match_type != MATCH_TYPE_EXISTS) {
         flb_plg_error(ctx->ins, "missing 'min_value' in condition");
+        cfl_sds_destroy(cond->key);
         flb_free(cond);
         return NULL;
     }
@@ -110,6 +114,7 @@ struct sampling_condition *cond_numeric_attr_create(struct sampling *ctx,
     if (var) {
         if (var->type != CFL_VARIANT_INT && var->type != CFL_VARIANT_UINT) {
             flb_plg_error(ctx->ins, "max_value must be an integer");
+            cfl_sds_destroy(cond->key);
             flb_free(cond);
             return NULL;
         }
@@ -121,15 +126,17 @@ struct sampling_condition *cond_numeric_attr_create(struct sampling *ctx,
             cond->max_value = (int64_t) var->data.as_uint64;
         }
     }
-    else {
+    else if (cond->match_type != MATCH_TYPE_EXISTS) {
         flb_plg_error(ctx->ins, "missing 'max_value' in condition");
+        cfl_sds_destroy(cond->key);
         flb_free(cond);
         return NULL;
     }
 
-    /* check min_value < max_value */
-    if (cond->min_value > cond->max_value) {
+    /* check min_value < max_value: exists does not use them */
+    if (cond->match_type != MATCH_TYPE_EXISTS && cond->min_value > cond->max_value) {
         flb_plg_error(ctx->ins, "'min_value' must be less than 'max_value'");
+        cfl_sds_destroy(cond->key);
         flb_free(cond);
         return NULL;
     }
@@ -137,6 +144,7 @@ struct sampling_condition *cond_numeric_attr_create(struct sampling *ctx,
     sampling_condition = flb_calloc(1, sizeof(struct sampling_condition));
     if (!sampling_condition) {
         flb_errno();
+        cfl_sds_destroy(cond->key);
         flb_free(cond);
         return NULL;
     }
