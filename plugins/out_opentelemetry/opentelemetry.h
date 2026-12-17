@@ -176,8 +176,11 @@ struct opentelemetry_context {
     /* internal labels ready to append */
     struct mk_list kv_labels;
 
-    /* special accessor with list of patterns used to populate log metadata */
-    struct flb_mp_accessor *mp_accessor;
+    /* Per-worker accessors used to remove the log body key from the record */
+    struct mk_list mp_accessor_list;
+    pthread_mutex_t mp_accessor_list_lock;
+    pthread_key_t mp_accessor_key;
+    int mp_accessor_key_initialized;
 
     /* Upstream connection to the backend server */
     struct flb_upstream *u;
