@@ -34,6 +34,30 @@
 
 #include "flb_tests_internal.h"
 
+#ifdef FLB_TEST_PTHREAD_CREATE_WRAP
+#include <errno.h>
+#include <pthread.h>
+
+/* pthread_create() calls left to succeed before failing, -1 never fails. */
+static int pthread_create_successes_left = -1;
+
+int __real_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
+                          void *(*start_routine) (void *), void *arg);
+
+int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
+                          void *(*start_routine) (void *), void *arg)
+{
+    if (pthread_create_successes_left == 0) {
+        return EAGAIN;
+    }
+    if (pthread_create_successes_left > 0) {
+        pthread_create_successes_left--;
+    }
+
+    return __real_pthread_create(thread, attr, start_routine, arg);
+}
+#endif
+
 struct test_worker_context {
     uint64_t exit_count;
     flb_pipefd_t result_writer;
@@ -263,8 +287,67 @@ static void test_failed_wakeup_preserves_dispatch_ownership(void)
 #endif
 }
 
+#ifdef FLB_TEST_PTHREAD_CREATE_WRAP
+static void test_worker_start_failure_is_reported(void)
+{
+    int ret;
+    struct flb_config *config;
+    struct flb_log log;
+    struct flb_output_instance output;
+    struct flb_output_plugin plugin;
+    struct test_worker_context test_context;
+
+    memset(&output, 0, sizeof(output));
+    memset(&plugin, 0, sizeof(plugin));
+    memset(&log, 0, sizeof(log));
+    memset(&test_context, 0, sizeof(test_context));
+
+    flb_init_env();
+    flb_sched_ctx_init();
+
+    config = flb_config_init();
+    TEST_CHECK(config != NULL);
+    if (config == NULL) {
+        return;
+    }
+    log.level = FLB_LOG_OFF;
+    config->log = &log;
+
+    plugin.name = "output_thread_test";
+    plugin.cb_worker_exit = test_worker_exit;
+    output.config = config;
+    output.p = &plugin;
+    output.context = &test_context;
+    output.tp_workers = 2;
+    output.log_level = FLB_LOG_OFF;
+    output.ch_events[1] = FLB_INVALID_SOCKET;
+    memcpy(output.name, plugin.name, strlen(plugin.name) + 1);
+    mk_list_init(&output.upstreams);
+
+    /* The first worker starts and the second one cannot be created. */
+    pthread_create_successes_left = 1;
+    ret = flb_output_enable_multi_threading(&output, config);
+    pthread_create_successes_left = -1;
+    TEST_CHECK(ret == -1);
+
+    /* The failed start releases the pool and joins the started worker. */
+    TEST_CHECK(output.tp == NULL);
+    TEST_CHECK(cfl_atomic_load(&test_context.exit_count) == 1);
+    if (output.tp != NULL) {
+        flb_output_thread_pool_destroy(&output);
+    }
+
+    config->log = NULL;
+    flb_config_exit(config);
+}
+#endif
+
 TEST_LIST = {
     {"failed_wakeup_preserves_dispatch_ownership",
      test_failed_wakeup_preserves_dispatch_ownership},
+#ifdef FLB_TEST_PTHREAD_CREATE_WRAP
+    {"worker_start_failure_is_reported",
+     test_worker_start_failure_is_reported},
+#endif
     {0}
 };

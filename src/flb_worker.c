@@ -95,6 +95,7 @@ int flb_worker_create(void (*func) (void *), void *arg, pthread_t *tid,
     /* Spawn the step_callback and the func() */
     ret = mk_utils_worker_spawn(step_callback, worker, &worker->tid);
     if (ret != 0) {
+        flb_log_cache_destroy(worker->log_cache);
         flb_free(worker);
         return -1;
     }
