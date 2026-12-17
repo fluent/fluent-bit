@@ -163,6 +163,7 @@ int flb_env_set_extended(struct flb_env *env, const char *key, const char *val,
     struct mk_list *tmp;
     struct mk_list *head;
     struct flb_env_var *var;
+    struct flb_env_var *new_var;
 
     if (uri) {
         orig_uri = uri;
@@ -209,6 +210,30 @@ int flb_env_set_extended(struct flb_env *env, const char *key, const char *val,
         flb_debug("[env] file %s content read propery, length= %d", value, vlen);
     }
 
+    /* Allocate the new entry first, so a failure leaves the old one intact */
+    new_var = flb_calloc(1, sizeof(struct flb_env_var));
+    if (!new_var) {
+        flb_errno();
+        if (fs_buf) {
+            flb_sds_destroy(fs_buf);
+        }
+        return -1;
+    }
+    new_var->name = flb_sds_create(key);
+    if (vlen > 0) {
+        new_var->value = flb_sds_create_len(value, vlen);
+    }
+    if (orig_uri) {
+        new_var->uri = flb_sds_create(orig_uri);
+    }
+    new_var->refresh_interval = refresh_interval;
+    if (orig_uri) {
+        new_var->last_refresh = time(NULL);
+    }
+    else {
+        new_var->last_refresh = 0;
+    }
+
     /* Check if the key is already set */
     id = flb_hash_table_get(env->ht, key, klen, &out_buf, &out_size);
     if (id >= 0) {
@@ -227,30 +252,7 @@ int flb_env_set_extended(struct flb_env *env, const char *key, const char *val,
     }
 
     id = flb_hash_table_add(env->ht, key, klen, (void *) value, vlen);
-
-    var = flb_calloc(1, sizeof(struct flb_env_var));
-    if (!var) {
-        flb_errno();
-        if (fs_buf) {
-            flb_sds_destroy(fs_buf);
-        }
-        return -1;
-    }
-    mk_list_add(&var->_head, &env->vars);
-    var->name = flb_sds_create(key);
-    if (vlen > 0) {
-        var->value = flb_sds_create_len(value, vlen);
-    }
-    if (orig_uri) {
-        var->uri = flb_sds_create(orig_uri);
-    }
-    var->refresh_interval = refresh_interval;
-    if (orig_uri) {
-        var->last_refresh = time(NULL);
-    }
-    else {
-        var->last_refresh = 0;
-    }
+    mk_list_add(&new_var->_head, &env->vars);
 
     if (fs_buf) {
         flb_sds_destroy(fs_buf);
