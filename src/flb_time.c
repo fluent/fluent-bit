@@ -311,19 +311,13 @@ int flb_time_msgpack_to_time(struct flb_time *time, msgpack_object *obj)
     return 0;
 }
 
-/*
- * Parse the fractional seconds matched by the '%L' specifier:
- *
- *   2020-10-23T12:00:31.415213Z
- *                      ------
- *
- * Returns the number of characters consumed or -1 on error.
- */
 /* Check that a seconds value converts to time_t without leaving its range */
 static int time_seconds_fit(double value)
 {
     int bits;
 
+    /* The conversion truncates toward zero, so check the truncated value */
+    value = trunc(value);
     bits = (int) (sizeof(time_t) * CHAR_BIT);
 
     if ((time_t) -1 < 0) {
@@ -333,6 +327,14 @@ static int time_seconds_fit(double value)
     return value >= 0 && value < ldexp(1.0, bits);
 }
 
+/*
+ * Parse the fractional seconds matched by the '%L' specifier:
+ *
+ *   2020-10-23T12:00:31.415213Z
+ *                      ------
+ *
+ * Returns the number of characters consumed or -1 on error.
+ */
 static int parse_subseconds(const char *str, size_t len, double *subsec)
 {
     int digits = 9;  /* 1 ns = 000000001 (9 digits) */
