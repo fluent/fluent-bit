@@ -100,6 +100,21 @@ struct flb_env *flb_env_create()
     return env;
 }
 
+static void env_var_destroy(struct flb_env_var *var)
+{
+    mk_list_del(&var->_head);
+    if (var->name) {
+        flb_sds_destroy(var->name);
+    }
+    if (var->value) {
+        flb_sds_destroy(var->value);
+    }
+    if (var->uri) {
+        flb_sds_destroy(var->uri);
+    }
+    flb_free(var);
+}
+
 void flb_env_destroy(struct flb_env *env)
 {
     struct mk_list *tmp;
@@ -108,16 +123,7 @@ void flb_env_destroy(struct flb_env *env)
 
     mk_list_foreach_safe(head, tmp, &env->vars) {
         var = mk_list_entry(head, struct flb_env_var, _head);
-        if (var->name) {
-            flb_sds_destroy(var->name);
-        }
-        if (var->value) {
-            flb_sds_destroy(var->value);
-        }
-        if (var->uri) {
-            flb_sds_destroy(var->uri);
-        }
-        flb_free(var);
+        env_var_destroy(var);
     }
 
     flb_hash_table_destroy(env->ht);
@@ -154,6 +160,8 @@ int flb_env_set_extended(struct flb_env *env, const char *key, const char *val,
     flb_sds_t fs_buf = NULL;
     const char *orig_uri = NULL;
     const char *value = val;
+    struct mk_list *tmp;
+    struct mk_list *head;
     struct flb_env_var *var;
 
     if (uri) {
@@ -205,6 +213,17 @@ int flb_env_set_extended(struct flb_env *env, const char *key, const char *val,
     id = flb_hash_table_get(env->ht, key, klen, &out_buf, &out_size);
     if (id >= 0) {
         flb_hash_table_del(env->ht, key);
+    }
+
+    /*
+     * Drop the previous entry for this key, so it does not leak and a later
+     * lookup (or a file refresh) does not find the stale one first.
+     */
+    mk_list_foreach_safe(head, tmp, &env->vars) {
+        var = mk_list_entry(head, struct flb_env_var, _head);
+        if (var->name && strcmp(var->name, key) == 0) {
+            env_var_destroy(var);
+        }
     }
 
     id = flb_hash_table_add(env->ht, key, klen, (void *) value, vlen);
