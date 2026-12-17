@@ -350,17 +350,63 @@ static int fd_is_open(int fd)
     return fcntl(fd, F_GETFD) != -1 || errno != EBADF;
 }
 
+#define TEST_MAX_FREE_FDS 8
+
+/* Collect the lowest 'count' free descriptor numbers */
+static int free_fds_get(int *fds, int count)
+{
+    int fd;
+    int found;
+
+    found = 0;
+    for (fd = 0; fd < 4096 && found < count; fd++) {
+        if (!fd_is_open(fd)) {
+            fds[found++] = fd;
+        }
+    }
+
+    return found;
+}
+
+/* Number of descriptors an event loop takes with the selected backend */
+static int event_loop_fds_count()
+{
+    int i;
+    int used;
+    int fds[TEST_MAX_FREE_FDS];
+    struct mk_event_loop *evl;
+
+    if (free_fds_get(fds, TEST_MAX_FREE_FDS) != TEST_MAX_FREE_FDS) {
+        return -1;
+    }
+
+    evl = mk_event_loop_create(32);
+    if (evl == NULL) {
+        return -1;
+    }
+
+    used = 0;
+    for (i = 0; i < TEST_MAX_FREE_FDS; i++) {
+        if (fd_is_open(fds[i])) {
+            used++;
+        }
+    }
+    mk_event_loop_destroy(evl);
+
+    return used;
+}
+
 /*
- * Make the channel manager pipe fail in flb_log_create(): leave exactly
- * three free descriptors, one for the event loop, one for the log file and
- * one for the pipe, which needs two. The log file must be closed again.
+ * Make the channel manager pipe fail in flb_log_create(): leave free only
+ * the descriptors the event loop takes, one for the log file and one for
+ * the pipe, which needs two. The log file must be closed again.
  */
 static void create_pipe_failure_closes_sink()
 {
     int i;
-    int fd;
     int count;
-    int free_fds[3];
+    int evl_fds;
+    int free_fds[TEST_MAX_FREE_FDS];
     struct rlimit orig;
     struct rlimit limit;
     struct flb_log *log;
@@ -371,20 +417,21 @@ static void create_pipe_failure_closes_sink()
         return;
     }
 
-    count = 0;
-    for (fd = 0; fd < 4096 && count < 3; fd++) {
-        if (!fd_is_open(fd)) {
-            free_fds[count++] = fd;
-        }
+    evl_fds = event_loop_fds_count();
+    if (!TEST_CHECK(evl_fds >= 0 && evl_fds + 2 <= TEST_MAX_FREE_FDS)) {
+        flb_config_exit(config);
+        return;
     }
-    if (!TEST_CHECK(count == 3) ||
+
+    count = evl_fds + 2;
+    if (!TEST_CHECK(free_fds_get(free_fds, count) == count) ||
         !TEST_CHECK(getrlimit(RLIMIT_NOFILE, &orig) == 0)) {
         flb_config_exit(config);
         return;
     }
 
     limit = orig;
-    limit.rlim_cur = free_fds[2] + 1;
+    limit.rlim_cur = free_fds[count - 1] + 1;
     if (!TEST_CHECK(setrlimit(RLIMIT_NOFILE, &limit) == 0)) {
         flb_config_exit(config);
         return;
@@ -394,9 +441,14 @@ static void create_pipe_failure_closes_sink()
 
     setrlimit(RLIMIT_NOFILE, &orig);
 
-    TEST_CHECK(log == NULL);
+    if (!TEST_CHECK(log == NULL)) {
+        /* the logger owns these descriptors: release it normally */
+        flb_config_exit(config);
+        remove(TEST_CREATE_LOG);
+        return;
+    }
     TEST_CHECK(config->log == NULL);
-    for (i = 0; i < 3; i++) {
+    for (i = 0; i < count; i++) {
         if (!TEST_CHECK(!fd_is_open(free_fds[i]))) {
             TEST_MSG("descriptor %d was left open", free_fds[i]);
             close(free_fds[i]);
