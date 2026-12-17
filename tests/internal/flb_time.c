@@ -706,6 +706,33 @@ void test_from_str_too_long()
     }
 }
 
+/* a value of exactly FLB_TIME_STR_MAX bytes is accepted, one more is not */
+void test_from_str_max_length()
+{
+    int ret;
+    size_t len;
+    char value[FLB_TIME_STR_MAX + 2];
+    struct flb_time tm;
+
+    /* leading spaces are skipped by the numeric parser */
+    len = FLB_TIME_STR_MAX;
+    memset(value, ' ', len);
+    memcpy(value + len - 10, "1647061992", 10);
+    value[len] = '\0';
+
+    ret = flb_time_from_str(&tm, value, len, NULL);
+    if (!TEST_CHECK(ret == 0 && tm.tm.tv_sec == SEC_32BIT)) {
+        TEST_MSG("a %zu byte value must be accepted", len);
+    }
+
+    memmove(value + 1, value, len + 1);
+    value[0] = ' ';
+    ret = flb_time_from_str(&tm, value, len + 1, NULL);
+    if (!TEST_CHECK(ret != 0)) {
+        TEST_MSG("a %zu byte value must be rejected", len + 1);
+    }
+}
+
 void test_fmt_create_invalid()
 {
     struct flb_time_fmt tf;
@@ -869,6 +896,7 @@ TEST_LIST = {
     { "from_str_format"               , test_from_str_format},
     { "from_str_format_invalid"       , test_from_str_format_invalid},
     { "from_str_too_long"             , test_from_str_too_long},
+    { "from_str_max_length"           , test_from_str_max_length},
     { "fmt_create_invalid"            , test_fmt_create_invalid},
     { "from_msgpack_object_str"       , test_from_msgpack_object_str},
     { "from_msgpack_object_numbers"   , test_from_msgpack_object_numbers},
