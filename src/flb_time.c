@@ -395,7 +395,7 @@ int flb_time_from_str(struct flb_time *tm, const char *str, size_t len,
     int consumed;
     char *end;
     char *p;
-    char buf[FLB_TIME_STR_MAX];
+    char buf[FLB_TIME_STR_MAX + 1];
     long int gmtoff;
     double subsec = 0.0;
     double value;
@@ -403,7 +403,7 @@ int flb_time_from_str(struct flb_time *tm, const char *str, size_t len,
     struct flb_tm tmp;
     struct flb_tm frac_tmp;
 
-    if (tm == NULL || str == NULL || len == 0 || len >= sizeof(buf)) {
+    if (tm == NULL || str == NULL || len == 0 || len > FLB_TIME_STR_MAX) {
         return -1;
     }
 
