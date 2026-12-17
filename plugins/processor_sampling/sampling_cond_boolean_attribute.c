@@ -96,7 +96,7 @@ struct sampling_condition *cond_boolean_attr_create(struct sampling *ctx,
         }
         cond->boolean_value = var->data.as_bool;
     }
-    else {
+    else if (cond->match_type != MATCH_TYPE_EXISTS) {
         flb_plg_error(ctx->ins, "missing boolean 'value' in condition");
         cfl_sds_destroy(cond->key);
         flb_free(cond);
