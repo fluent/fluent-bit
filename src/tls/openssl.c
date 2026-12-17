@@ -303,7 +303,8 @@ static int tls_context_server_alpn_select_callback(SSL *ssl,
         result = SSL_select_next_proto((unsigned char **) out,
                                        outlen,
                                        (const unsigned char *) &ctx->alpn[1],
-                                       (unsigned int) ctx->alpn[0],
+                                       (unsigned int)
+                                       ((const unsigned char *) ctx->alpn)[0],
                                        in,
                                        inlen);
 
