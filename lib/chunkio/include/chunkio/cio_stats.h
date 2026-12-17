@@ -32,6 +32,12 @@ struct cio_stats {
     int chunks_fs;           /* number of chunks in file type */
     int chunks_fs_up;        /* number of chunks in file type 'Up' in memory */
     int chunks_fs_down;      /* number of chunks in file type 'down' */
+
+    /* file-slot pool (aggregated over streams) */
+    int pool_slots_total;
+    int pool_slots_busy;
+    size_t pool_fallbacks;
+    size_t pool_quarantined;
 };
 
 void cio_stats_get(struct cio_ctx *ctx, struct cio_stats *stats);

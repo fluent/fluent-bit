@@ -60,6 +60,28 @@ static struct cmt *metrics_context_create(struct flb_storage_metrics *sm)
                                               "Total number of filesystem chunks down.",
                                               0, (char *[]) { NULL });
 
+    sm->cmt_pool_slots = cmt_gauge_create(cmt,
+                                          "fluentbit", "storage", "file_pool_slots",
+                                          "File-slot pool slots configured.",
+                                          0, (char *[]) { NULL });
+
+    sm->cmt_pool_busy = cmt_gauge_create(cmt,
+                                         "fluentbit", "storage", "file_pool_busy",
+                                         "File-slot pool slots currently in use.",
+                                         0, (char *[]) { NULL });
+
+    sm->cmt_pool_fallbacks_total = cmt_counter_create(cmt,
+                                                      "fluentbit", "storage",
+                                                      "file_pool_fallbacks_total",
+                                                      "Chunks created with unique names because the pool was exhausted or its slots were unusable.",
+                                                      0, (char *[]) { NULL });
+
+    sm->cmt_pool_quarantined_total = cmt_counter_create(cmt,
+                                                        "fluentbit", "storage",
+                                                        "file_pool_quarantined_total",
+                                                        "Slots quarantined after an open, recovery or truncate failure.",
+                                                        0, (char *[]) { NULL });
+
     return cmt;
 }
 
@@ -80,6 +102,13 @@ int flb_storage_metrics_update(struct flb_config *ctx, struct flb_storage_metric
     cmt_gauge_set(sm->cmt_fs_chunks, ts, st.chunks_fs, 0, NULL);
     cmt_gauge_set(sm->cmt_fs_chunks_up, ts, st.chunks_fs_up, 0, NULL);
     cmt_gauge_set(sm->cmt_fs_chunks_down, ts, st.chunks_fs_down, 0, NULL);
+
+    cmt_gauge_set(sm->cmt_pool_slots, ts, st.pool_slots_total, 0, NULL);
+    cmt_gauge_set(sm->cmt_pool_busy, ts, st.pool_slots_busy, 0, NULL);
+    cmt_counter_set(sm->cmt_pool_fallbacks_total, ts, st.pool_fallbacks, 0,
+                    NULL);
+    cmt_counter_set(sm->cmt_pool_quarantined_total, ts, st.pool_quarantined, 0,
+                    NULL);
 
     return 0;
 }
@@ -495,8 +524,26 @@ static void print_storage_info(struct flb_config *ctx, struct cio_ctx *cio)
         checksum = "off";
     }
 
-    flb_info("[storage] ver=%s, type=%s, sync=%s, checksum=%s, max_chunks_up=%i",
-             cio_version(), type, sync, checksum, ctx->storage_max_chunks_up);
+    {
+        int pool = ctx->storage_file_pool_size;
+        int effective = pool;
+
+        if (effective < 0) {
+            effective = 0;
+        }
+        else if (effective > 4096) {
+            effective = 4096;
+        }
+        if (effective != pool) {
+            flb_warn("[storage] file_pool_size %i is out of range, using %i",
+                     pool, effective);
+        }
+
+        flb_info("[storage] ver=%s, type=%s, sync=%s, checksum=%s, "
+                 "max_chunks_up=%i, file_pool_size=%i",
+                 cio_version(), type, sync, checksum,
+                 ctx->storage_max_chunks_up, effective);
+    }
 
     /* Storage input plugin */
     if (ctx->storage_input_plugin) {
@@ -708,6 +755,7 @@ int flb_storage_create(struct flb_config *ctx)
     opts.flags = flags;
     opts.log_cb = log_cb;
     opts.log_level = CIO_LOG_INFO;
+    opts.file_pool_size = ctx->storage_file_pool_size;
 
     /* Create chunkio context */
     cio = cio_create(&opts);
@@ -729,6 +777,7 @@ int flb_storage_create(struct flb_config *ctx)
         flb_error("[storage] error scanning root path content: %s",
                   ctx->storage_path);
         cio_destroy(ctx->cio);
+        ctx->cio = NULL;
         return -1;
     }
 
@@ -824,6 +873,9 @@ static struct cio_stream *get_or_create_rejected_stream(struct flb_config *ctx)
         flb_warn("[storage] failed to create rejected stream '%s'", name);
         return NULL;
     }
+
+    /* DLQ files must keep their descriptive names, never pool slot names */
+    cio_stream_pool_disable(st);
 
     ctx->storage_rejected_stream = st;
     return st;

@@ -212,6 +212,9 @@ struct flb_service_config service_configs[] = {
     {FLB_CONF_STORAGE_MAX_CHUNKS_UP,
      FLB_CONF_TYPE_INT,
      offsetof(struct flb_config, storage_max_chunks_up)},
+    {FLB_CONF_STORAGE_FILE_POOL_SIZE,
+     FLB_CONF_TYPE_INT,
+     offsetof(struct flb_config, storage_file_pool_size)},
     {FLB_CONF_STORAGE_DELETE_IRRECOVERABLE_CHUNKS,
      FLB_CONF_TYPE_BOOL,
      offsetof(struct flb_config, storage_del_bad_chunks)},
@@ -894,6 +897,63 @@ int flb_config_service_property_is_valid(const char *k)
     return FLB_FALSE;
 }
 
+static int set_storage_file_pool_size(struct flb_config *config, const char *v)
+{
+    char *tmp;
+    char *start;
+    char *end;
+    long value;
+
+    if (v == NULL) {
+        return -1;
+    }
+
+    tmp = flb_env_var_translate(config->env, v);
+    if (tmp == NULL) {
+        return -1;
+    }
+
+    start = tmp;
+    while (*start == ' ' || *start == '\t') {
+        start++;
+    }
+
+    if (strncasecmp(start, "default", 7) == 0) {
+        end = start + 7;
+        while (*end == ' ' || *end == '\t') {
+            end++;
+        }
+        if (*end == '\0') {
+            config->storage_file_pool_size = FLB_STORAGE_FILE_POOL_SIZE_DEFAULT;
+            flb_sds_destroy(tmp);
+            return 0;
+        }
+    }
+
+    errno = 0;
+    value = strtol(start, &end, 10);
+    if (errno != 0 || end == start) {
+        flb_error("[config] storage.file_pool_size must be 0, 1024, 2048, "
+                  "4096 or 'default'");
+        flb_sds_destroy(tmp);
+        return -1;
+    }
+    while (*end == ' ' || *end == '\t') {
+        end++;
+    }
+    if (*end != '\0' ||
+        (value != 0 && value != 1024 && value != 2048 && value != 4096)) {
+        flb_error("[config] storage.file_pool_size must be 0, 1024, 2048, "
+                  "4096 or 'default'");
+        flb_sds_destroy(tmp);
+        return -1;
+    }
+    config->storage_file_pool_size = (int) value;
+    flb_sds_destroy(tmp);
+
+    return 0;
+}
+
 int flb_config_set_property(struct flb_config *config,
                             const char *k, const char *v)
 {
@@ -951,6 +1011,9 @@ int flb_config_set_property(struct flb_config *config,
                 ret = flb_plugin_load_config_file(tmp, config);
                 flb_sds_destroy(tmp);
                 tmp = NULL;
+            }
+            else if (!strncasecmp(key, FLB_CONF_STORAGE_FILE_POOL_SIZE, 256)) {
+                ret = set_storage_file_pool_size(config, v);
             }
             else {
                 ret = 0;

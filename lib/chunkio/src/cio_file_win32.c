@@ -514,6 +514,12 @@ int cio_file_native_delete_by_path(const char *path)
     result = DeleteFileA(path);
 
     if (result == 0) {
+        DWORD err = GetLastError();
+
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            return CIO_OK;
+        }
+        SetLastError(err);
         cio_file_native_report_os_error();
 
         return CIO_ERROR;
@@ -561,6 +567,12 @@ int cio_file_native_delete(struct cio_file *cf)
     result = DeleteFileA(cf->path);
 
     if (result == 0) {
+        DWORD err = GetLastError();
+
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            return CIO_OK;
+        }
+        SetLastError(err);
         cio_file_native_report_os_error();
 
         return CIO_ERROR;
@@ -634,4 +646,73 @@ int cio_file_native_resize(struct cio_file *cf, size_t new_size)
     cf->fs_size = new_size;
 
     return CIO_OK;
+}
+
+/*
+ * Pool support: truncate a file to zero bytes (used by the file-slot pool to
+ * recycle a slot without unlinking it, keeping the kernel dentry/inode objects
+ * in place).
+ */
+int cio_file_native_truncate_by_path(const char *path)
+{
+    HANDLE h;
+    LARGE_INTEGER pos;
+
+    if (!path) {
+        return CIO_ERROR;
+    }
+
+    h = CreateFileA(path, GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            /* file never created (e.g. a 'down' chunk): nothing to do */
+            return CIO_OK;
+        }
+        SetLastError(err);
+        cio_file_native_report_os_error();
+
+        return CIO_ERROR;
+    }
+
+    pos.QuadPart = 0;
+    if (!SetFilePointerEx(h, pos, NULL, FILE_BEGIN) || !SetEndOfFile(h)) {
+        cio_file_native_report_os_error();
+        CloseHandle(h);
+
+        return CIO_ERROR;
+    }
+
+    CloseHandle(h);
+
+    return CIO_OK;
+}
+
+int cio_file_native_path_writable(const char *path)
+{
+    HANDLE h;
+
+    if (path == NULL) {
+        return -1;
+    }
+
+    h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+
+        /* a temporary share lock is not an unwritable/blocked slot */
+        if (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION) {
+            return 1;
+        }
+
+        return 0;
+    }
+    CloseHandle(h);
+
+    return 1;
 }

@@ -41,6 +41,7 @@
 #define CIO_OPEN                 1         /* open/create file reference */
 #define CIO_OPEN_RW              CIO_OPEN  /* new name for read/write mode */
 #define CIO_OPEN_RD              2         /* open and read/mmap content if exists */
+
 #define CIO_CHECKSUM             4         /* enable checksum verification (crc32) */
 #define CIO_FULL_SYNC            8         /* force sync to fs through MAP_SYNC */
 #define CIO_DELETE_IRRECOVERABLE 16        /* delete irrecoverable chunks from disk */
@@ -86,6 +87,12 @@ struct cio_options {
 
     /* chunk handlings */
     int realloc_size_hint;
+
+    /*
+     * File-slot pool: number of reusable chunk file slots per stream
+     * (0 = disabled, stock behaviour).
+     */
+    int file_pool_size;
 };
 
 struct cio_ctx {
@@ -101,6 +108,7 @@ struct cio_ctx {
      */
     size_t total_chunks;      /* Total number of registered chunks */
     size_t total_chunks_up;   /* Total number of chunks 'up' in memory */
+    size_t total_chunks_up_committed; /* up chunks whose file is mapped */
 
     /*
      * maximum open 'file' chunks: this limit helps where there are many
@@ -109,6 +117,10 @@ struct cio_ctx {
      * the amount of memory mapped.
      */
     size_t max_chunks_up;
+
+    /* exclusive writer lock for the pool (root .cio.lock) */
+    int root_lock_fd;
+    void *root_lock_handle;
 
     /* streams */
     struct mk_list streams;
