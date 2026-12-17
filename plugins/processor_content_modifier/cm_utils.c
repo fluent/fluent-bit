@@ -157,21 +157,63 @@ cfl_sds_t cm_utils_variant_convert_to_json(struct cfl_variant *value)
     return json_result;
 }
 
-int cm_utils_variant_convert(struct cfl_variant *input_value,
-                             struct cfl_variant **output_value,
-                             int output_type)
+static struct cfl_variant *parse_number(const char *str, int output_type)
 {
-    int ret;
     int errno_backup;
     int64_t as_int;
     uint64_t as_uint;
     double as_double;
-    char buf[64];
-    char *str = NULL;
-    char *converstion_canary = NULL;
-    struct cfl_variant *tmp = NULL;
+    char *end;
 
     errno_backup = errno;
+    errno = 0;
+
+    if (output_type == CFL_VARIANT_DOUBLE) {
+        as_double = strtod(str, &end);
+        if (errno == ERANGE || end == str) {
+            errno = errno_backup;
+            return NULL;
+        }
+
+        return cfl_variant_create_from_double(as_double);
+    }
+
+    if (str[0] == '-') {
+        as_int = strtoimax(str, &end, 10);
+        if (errno == ERANGE || errno == EINVAL || *end != '\0') {
+            errno = errno_backup;
+            return NULL;
+        }
+
+        if (as_int < INT_MIN || as_int > INT_MAX) {
+            return NULL;
+        }
+    }
+    else {
+        as_uint = strtoumax(str, &end, 10);
+        if (errno == ERANGE || errno == EINVAL || *end != '\0') {
+            errno = errno_backup;
+            return NULL;
+        }
+
+        if (as_uint > UINT_MAX) {
+            return NULL;
+        }
+        as_int = (int64_t) as_uint;
+    }
+
+    return cfl_variant_create_from_int64(as_int);
+}
+
+static struct cfl_variant *create_converted_variant(struct cfl_variant *input_value,
+                                                    int output_type)
+{
+    int ret;
+    int64_t as_int;
+    double as_double;
+    char buf[64];
+    struct cfl_variant *copy;
+    struct cfl_variant *number;
 
     /* input: string, bytes or reference */
     if (input_value->type == CFL_VARIANT_STRING || input_value->type == CFL_VARIANT_BYTES ||
@@ -180,12 +222,9 @@ int cm_utils_variant_convert(struct cfl_variant *input_value,
         if (output_type == CFL_VARIANT_STRING ||
             output_type == CFL_VARIANT_BYTES) {
 
-            tmp = cfl_variant_create_from_string_s(input_value->data.as_string,
-                                                   cfl_variant_size_get(input_value),
-                                                   CFL_FALSE);
-            if (!tmp) {
-                return CFL_FALSE;
-            }
+            return cfl_variant_create_from_string_s(input_value->data.as_string,
+                                                    cfl_variant_size_get(input_value),
+                                                    CFL_FALSE);
         }
         else if (output_type == CFL_VARIANT_BOOL) {
             as_int = CFL_FALSE;
@@ -199,107 +238,27 @@ int cm_utils_variant_convert(struct cfl_variant *input_value,
                 as_int = CFL_FALSE;
             }
 
-            tmp = cfl_variant_create_from_bool(as_int);
+            return cfl_variant_create_from_bool(as_int);
         }
-        else if (output_type == CFL_VARIANT_INT) {
-            errno = 0;
-
-            if (input_value->referenced) {
-                tmp = cfl_variant_create_from_string_s(input_value->data.as_string,
-                                                       cfl_variant_size_get(input_value),
-                                                       CFL_FALSE);
-                if (!tmp) {
-                    return CFL_FALSE;
-                }
-                str = tmp->data.as_string;
-            }
-            else {
-                str = input_value->data.as_string;
+        else if (output_type == CFL_VARIANT_INT || output_type == CFL_VARIANT_DOUBLE) {
+            if (!input_value->referenced) {
+                return parse_number(input_value->data.as_string, output_type);
             }
 
-            /* signed integer */
-            if (str[0] == '-') {
-                as_int = strtoimax(str, &converstion_canary, 10);
-                if (errno == ERANGE || errno == EINVAL || *converstion_canary != '\0') {
-                    errno = errno_backup;
-                    if (tmp) {
-                        cfl_variant_destroy(tmp);
-                    }
-                    return CFL_FALSE;
-                }
-
-                if (tmp) {
-                    cfl_variant_destroy(tmp);
-                }
-
-                if (as_int < INT_MIN || as_int > INT_MAX) {
-                    return CFL_FALSE;
-                }
-
-                tmp = cfl_variant_create_from_int64(as_int);
-            }
-            else {
-                /* unsigned integer */
-                as_uint = strtoumax(str, &converstion_canary, 10);
-                if (errno == ERANGE || errno == EINVAL || *converstion_canary != '\0') {
-                    errno = errno_backup;
-                    if (tmp) {
-                        cfl_variant_destroy(tmp);
-                    }
-                    return CFL_FALSE;
-                }
-
-                if (tmp) {
-                    cfl_variant_destroy(tmp);
-                }
-
-                if (as_uint <= INT_MAX) {
-                    as_int = (int64_t) as_uint;
-                    tmp = cfl_variant_create_from_int64(as_int);
-                }
-                else if (as_uint <= UINT_MAX) {
-                    tmp = cfl_variant_create_from_int64((int64_t) as_uint);
-                }
-                else {
-                    /* out of range for both `int` and `unsigned int` */
-                    return CFL_FALSE;
-                }
-            }
-        }
-        else if (output_type == CFL_VARIANT_DOUBLE) {
-            errno = 0;
-            converstion_canary = NULL;
-
-            if (input_value->referenced) {
-                tmp = cfl_variant_create_from_string_s(input_value->data.as_string,
-                                                       cfl_variant_size_get(input_value),
-                                                       CFL_FALSE);
-                if (!tmp) {
-                    return CFL_FALSE;
-                }
-                str = tmp->data.as_string;
-            }
-            else {
-                str = input_value->data.as_string;
+            /* Referenced strings may lack the terminator required by strto*(). */
+            copy = cfl_variant_create_from_string_s(input_value->data.as_string,
+                                                    cfl_variant_size_get(input_value),
+                                                    CFL_FALSE);
+            if (!copy) {
+                return NULL;
             }
 
-            as_double = strtod(str, &converstion_canary);
-            if (errno == ERANGE || converstion_canary == str) {
-                errno = errno_backup;
-                if (tmp) {
-                    cfl_variant_destroy(tmp);
-                }
-                return CFL_FALSE;
-            }
-
-            if (tmp) {
-                cfl_variant_destroy(tmp);
-            }
-
-            tmp = cfl_variant_create_from_double(as_double);
+            number = parse_number(copy->data.as_string, output_type);
+            cfl_variant_destroy(copy);
+            return number;
         }
         else {
-            return CFL_FALSE;
+            return NULL;
         }
     }
     /* input: int */
@@ -307,9 +266,9 @@ int cm_utils_variant_convert(struct cfl_variant *input_value,
         if (output_type == CFL_VARIANT_STRING || output_type == CFL_VARIANT_BYTES) {
             ret = snprintf(buf, sizeof(buf), "%" PRIi64, input_value->data.as_int64);
             if (ret < 0 || ret >= sizeof(buf)) {
-                return CFL_FALSE;
+                return NULL;
             }
-            tmp = cfl_variant_create_from_string_s(buf, ret, CFL_FALSE);
+            return cfl_variant_create_from_string_s(buf, ret, CFL_FALSE);
         }
         else if (output_type == CFL_VARIANT_BOOL) {
             as_int = CFL_FALSE;
@@ -317,17 +276,17 @@ int cm_utils_variant_convert(struct cfl_variant *input_value,
                 as_int = CFL_TRUE;
             }
 
-            tmp = cfl_variant_create_from_bool(as_int);
+            return cfl_variant_create_from_bool(as_int);
         }
         else if (output_type == CFL_VARIANT_INT) {
-            tmp = cfl_variant_create_from_int64(input_value->data.as_int64);
+            return cfl_variant_create_from_int64(input_value->data.as_int64);
         }
         else if (output_type == CFL_VARIANT_DOUBLE) {
             as_double = (double) input_value->data.as_int64;
-            tmp = cfl_variant_create_from_double(as_double);
+            return cfl_variant_create_from_double(as_double);
         }
         else {
-            return CFL_FALSE;
+            return NULL;
         }
     }
     /* input: uint */
@@ -335,26 +294,26 @@ int cm_utils_variant_convert(struct cfl_variant *input_value,
         if (output_type == CFL_VARIANT_STRING || output_type == CFL_VARIANT_BYTES) {
             ret = snprintf(buf, sizeof(buf), "%" PRIu64, input_value->data.as_uint64);
             if (ret < 0 || ret >= sizeof(buf)) {
-                return CFL_FALSE;
+                return NULL;
             }
-            tmp = cfl_variant_create_from_string_s(buf, ret, CFL_FALSE);
+            return cfl_variant_create_from_string_s(buf, ret, CFL_FALSE);
         }
         else if (output_type == CFL_VARIANT_BOOL) {
             as_int = CFL_FALSE;
             if (input_value->data.as_uint64 != 0) {
                 as_int = CFL_TRUE;
             }
-            tmp = cfl_variant_create_from_bool(as_int);
+            return cfl_variant_create_from_bool(as_int);
         }
         else if (output_type == CFL_VARIANT_INT) {
-            tmp = cfl_variant_create_from_uint64(input_value->data.as_uint64);
+            return cfl_variant_create_from_uint64(input_value->data.as_uint64);
         }
         else if (output_type == CFL_VARIANT_DOUBLE) {
             as_double = (double) input_value->data.as_int64;
-            tmp = cfl_variant_create_from_double(as_double);
+            return cfl_variant_create_from_double(as_double);
         }
         else {
-            return CFL_FALSE;
+            return NULL;
         }
     }
     else if (input_value->type == CFL_VARIANT_DOUBLE) {
@@ -363,9 +322,9 @@ int cm_utils_variant_convert(struct cfl_variant *input_value,
 
             ret = flb_pack_double_to_text(input_value->data.as_double, buf, sizeof(buf));
             if (ret < 0) {
-                return CFL_FALSE;
+                return NULL;
             }
-            tmp = cfl_variant_create_from_string_s(buf, ret, CFL_FALSE);
+            return cfl_variant_create_from_string_s(buf, ret, CFL_FALSE);
         }
         else if (output_type == CFL_VARIANT_BOOL) {
             as_int = CFL_FALSE;
@@ -374,37 +333,37 @@ int cm_utils_variant_convert(struct cfl_variant *input_value,
                 as_int = CFL_TRUE;
             }
 
-            tmp = cfl_variant_create_from_bool(as_int);
+            return cfl_variant_create_from_bool(as_int);
         }
         else if (output_type == CFL_VARIANT_INT) {
             as_int = (int64_t) round(input_value->data.as_double);
-            tmp = cfl_variant_create_from_int64(as_int);
+            return cfl_variant_create_from_int64(as_int);
         }
         else if (output_type == CFL_VARIANT_DOUBLE) {
             as_double = input_value->data.as_double;
-            tmp = cfl_variant_create_from_double(as_double);
+            return cfl_variant_create_from_double(as_double);
         }
         else {
-            return CFL_FALSE;
+            return NULL;
         }
     }
     else if (input_value->type == CFL_VARIANT_NULL) {
         if (output_type == CFL_VARIANT_STRING ||
             output_type == CFL_VARIANT_BYTES) {
 
-            tmp = cfl_variant_create_from_string_s("null", 4, CFL_FALSE);
+            return cfl_variant_create_from_string_s("null", 4, CFL_FALSE);
         }
         else if (output_type == CFL_VARIANT_BOOL) {
-            tmp = cfl_variant_create_from_bool(CFL_FALSE);
+            return cfl_variant_create_from_bool(CFL_FALSE);
         }
         else if (output_type == CFL_VARIANT_INT) {
-            tmp = cfl_variant_create_from_int64(0);
+            return cfl_variant_create_from_int64(0);
         }
         else if (output_type == CFL_VARIANT_DOUBLE) {
-            tmp = cfl_variant_create_from_double(0);
+            return cfl_variant_create_from_double(0);
         }
         else {
-            return CFL_FALSE;
+            return NULL;
         }
     }
     else if (input_value->type == CFL_VARIANT_BOOL) {
@@ -412,35 +371,43 @@ int cm_utils_variant_convert(struct cfl_variant *input_value,
             output_type == CFL_VARIANT_BYTES) {
 
             if (input_value->data.as_bool == CFL_TRUE) {
-                tmp = cfl_variant_create_from_string_s("true", 4, CFL_FALSE);
+                return cfl_variant_create_from_string_s("true", 4, CFL_FALSE);
             }
             else {
-                tmp = cfl_variant_create_from_string_s("false", 5, CFL_FALSE);
+                return cfl_variant_create_from_string_s("false", 5, CFL_FALSE);
             }
         }
         else if (output_type == CFL_VARIANT_BOOL) {
-            tmp = cfl_variant_create_from_bool(input_value->data.as_bool);
+            return cfl_variant_create_from_bool(input_value->data.as_bool);
         }
         else if (output_type == CFL_VARIANT_INT) {
             as_int = input_value->data.as_bool;
-            tmp = cfl_variant_create_from_int64(as_int);
+            return cfl_variant_create_from_int64(as_int);
         }
         else if (output_type == CFL_VARIANT_DOUBLE) {
             as_double = (double) input_value->data.as_bool;
-            tmp = cfl_variant_create_from_double(as_double);
+            return cfl_variant_create_from_double(as_double);
         }
         else {
-            return CFL_FALSE;
+            return NULL;
         }
     }
     else {
+        return NULL;
+    }
+}
+
+int cm_utils_variant_convert(struct cfl_variant *input_value,
+                             struct cfl_variant **output_value,
+                             int output_type)
+{
+    struct cfl_variant *converted;
+
+    converted = create_converted_variant(input_value, output_type);
+    if (!converted) {
         return CFL_FALSE;
     }
 
-    if (!tmp) {
-        return CFL_FALSE;
-    }
-
-    *output_value = tmp;
+    *output_value = converted;
     return FLB_TRUE;
 }

@@ -3335,24 +3335,9 @@ int flb_processor_instance_check_properties(
         struct flb_processor_instance *ins,
         struct flb_config *config)
 {
-    int ret = 0;
+    int ret;
     struct mk_list *config_map;
     struct flb_processor_plugin *p = ins->p;
-    struct mk_list *head;
-    struct mk_list *tmp;
-    struct flb_kv *kv;
-    int has_condition = FLB_FALSE;
-
-    /* Check if there's a condition property and temporarily remove it */
-    mk_list_foreach_safe(head, tmp, &ins->properties) {
-        kv = mk_list_entry(head, struct flb_kv, _head);
-
-        if (strcasecmp(kv->key, "condition") == 0) {
-            has_condition = FLB_TRUE;
-            mk_list_del(&kv->_head);
-            break;
-        }
-    }
 
     if (p->config_map) {
         /*
@@ -3364,12 +3349,6 @@ int flb_processor_instance_check_properties(
         if (!config_map) {
             flb_error("[native processor] error loading config map for '%s' plugin",
                       p->name);
-
-            /* Put the condition property back */
-            if (has_condition) {
-                mk_list_add(&kv->_head, &ins->properties);
-            }
-
             return -1;
         }
 
@@ -3377,11 +3356,6 @@ int flb_processor_instance_check_properties(
         ret = flb_config_map_properties_check(ins->p->name,
                                               &ins->properties,
                                               config_map);
-
-        /* Put the condition property back */
-        if (has_condition) {
-            mk_list_add(&kv->_head, &ins->properties);
-        }
 
         if (ret == -1) {
             if (config->program_name) {
@@ -3392,10 +3366,6 @@ int flb_processor_instance_check_properties(
             return -1;
         }
         ins->config_map = config_map;
-    }
-    else if (has_condition) {
-        /* Put the condition property back if no config map */
-        mk_list_add(&kv->_head, &ins->properties);
     }
 
     return 0;
