@@ -38,6 +38,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <time.h>
 
 #define ONESEC_IN_NSEC 1000000000
@@ -318,6 +319,20 @@ int flb_time_msgpack_to_time(struct flb_time *time, msgpack_object *obj)
  *
  * Returns the number of characters consumed or -1 on error.
  */
+/* Check that a seconds value converts to time_t without leaving its range */
+static int time_seconds_fit(double value)
+{
+    int bits;
+
+    bits = (int) (sizeof(time_t) * CHAR_BIT);
+
+    if ((time_t) -1 < 0) {
+        return value >= -ldexp(1.0, bits - 1) && value < ldexp(1.0, bits - 1);
+    }
+
+    return value >= 0 && value < ldexp(1.0, bits);
+}
+
 static int parse_subseconds(const char *str, size_t len, double *subsec)
 {
     int digits = 9;  /* 1 ns = 000000001 (9 digits) */
@@ -427,7 +442,7 @@ int flb_time_from_str(struct flb_time *tm, const char *str, size_t len,
             end++;
         }
 
-        if (*end != '\0') {
+        if (*end != '\0' || !time_seconds_fit(value)) {
             return -1;
         }
 
@@ -512,7 +527,7 @@ int flb_time_from_msgpack_object(struct flb_time *tm, msgpack_object *obj,
         break;
     case MSGPACK_OBJECT_FLOAT32:
     case MSGPACK_OBJECT_FLOAT64:
-        if (!isfinite(obj->via.f64)) {
+        if (!isfinite(obj->via.f64) || !time_seconds_fit(obj->via.f64)) {
             return -1;
         }
         tm->tm.tv_sec = (time_t) obj->via.f64;
