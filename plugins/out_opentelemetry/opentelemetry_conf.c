@@ -113,7 +113,12 @@ static void log_body_key_list_destroy(struct opentelemetry_context *ctx)
     }
 }
 
-static int metadata_mp_accessor_create(struct opentelemetry_context *ctx)
+struct opentelemetry_mp_accessor_entry {
+    struct flb_mp_accessor *mpa;
+    struct mk_list _head;
+};
+
+static struct flb_mp_accessor *mp_accessor_create(struct opentelemetry_context *ctx)
 {
     int ret;
     struct mk_list *head;
@@ -123,7 +128,7 @@ static int metadata_mp_accessor_create(struct opentelemetry_context *ctx)
 
     ret = flb_slist_create(&slist);
     if (ret != 0) {
-        return -1;
+        return NULL;
     }
 
     /* Iterate the list of log body keys and create a mp_accessor for each one */
@@ -133,18 +138,133 @@ static int metadata_mp_accessor_create(struct opentelemetry_context *ctx)
         ret = flb_slist_add(&slist, bk->key);
         if (ret != 0) {
             flb_slist_destroy(&slist);
-            return -1;
+            return NULL;
         }
     }
 
     mpa = flb_mp_accessor_create(&slist);
-    if (!mpa) {
-        flb_slist_destroy(&slist);
+    flb_slist_destroy(&slist);
+
+    return mpa;
+}
+
+static void mp_accessor_entry_destroy(struct opentelemetry_mp_accessor_entry *entry)
+{
+    if (!entry) {
+        return;
+    }
+
+    if (entry->mpa) {
+        flb_mp_accessor_destroy(entry->mpa);
+    }
+
+    if (!mk_list_entry_is_orphan(&entry->_head)) {
+        mk_list_del(&entry->_head);
+    }
+
+    flb_free(entry);
+}
+
+int flb_opentelemetry_mp_accessor_context_init(struct opentelemetry_context *ctx)
+{
+    int result;
+
+    result = pthread_mutex_init(&ctx->mp_accessor_list_lock, NULL);
+    if (result != 0) {
+        flb_errno();
         return -1;
     }
 
-    ctx->mp_accessor = mpa;
-    flb_slist_destroy(&slist);
+    mk_list_init(&ctx->mp_accessor_list);
+
+    result = pthread_key_create(&ctx->mp_accessor_key, NULL);
+    if (result != 0) {
+        flb_errno();
+        pthread_mutex_destroy(&ctx->mp_accessor_list_lock);
+        return -1;
+    }
+
+    ctx->mp_accessor_key_initialized = FLB_TRUE;
+
+    return 0;
+}
+
+void flb_opentelemetry_mp_accessor_context_destroy(struct opentelemetry_context *ctx)
+{
+    struct mk_list *head;
+    struct mk_list *tmp;
+    struct opentelemetry_mp_accessor_entry *entry;
+
+    if (!ctx) {
+        return;
+    }
+
+    pthread_mutex_lock(&ctx->mp_accessor_list_lock);
+
+    mk_list_foreach_safe(head, tmp, &ctx->mp_accessor_list) {
+        entry = mk_list_entry(head, struct opentelemetry_mp_accessor_entry, _head);
+        mp_accessor_entry_destroy(entry);
+    }
+
+    pthread_mutex_unlock(&ctx->mp_accessor_list_lock);
+    pthread_mutex_destroy(&ctx->mp_accessor_list_lock);
+
+    if (ctx->mp_accessor_key_initialized == FLB_TRUE) {
+        pthread_key_delete(ctx->mp_accessor_key);
+        ctx->mp_accessor_key_initialized = FLB_FALSE;
+    }
+}
+
+struct flb_mp_accessor *flb_opentelemetry_mp_accessor_get(
+    struct opentelemetry_context *ctx)
+{
+    int ret;
+    struct flb_mp_accessor *mpa;
+    struct opentelemetry_mp_accessor_entry *entry;
+
+    entry = pthread_getspecific(ctx->mp_accessor_key);
+    if (entry != NULL) {
+        return entry->mpa;
+    }
+
+    entry = flb_calloc(1, sizeof(struct opentelemetry_mp_accessor_entry));
+    if (!entry) {
+        flb_errno();
+        return NULL;
+    }
+
+    mpa = mp_accessor_create(ctx);
+    if (!mpa) {
+        flb_free(entry);
+        return NULL;
+    }
+
+    entry->mpa = mpa;
+
+    ret = pthread_setspecific(ctx->mp_accessor_key, entry);
+    if (ret != 0) {
+        flb_errno();
+        mp_accessor_entry_destroy(entry);
+        return NULL;
+    }
+
+    pthread_mutex_lock(&ctx->mp_accessor_list_lock);
+    mk_list_add(&entry->_head, &ctx->mp_accessor_list);
+    pthread_mutex_unlock(&ctx->mp_accessor_list_lock);
+
+    return mpa;
+}
+
+static int metadata_mp_accessor_create(struct opentelemetry_context *ctx)
+{
+    struct flb_mp_accessor *mpa;
+
+    mpa = mp_accessor_create(ctx);
+    if (!mpa) {
+        return -1;
+    }
+
+    flb_mp_accessor_destroy(mpa);
 
     return 0;
 }
@@ -803,9 +923,6 @@ void flb_opentelemetry_context_destroy(struct opentelemetry_context *ctx)
     /* release log_body_key_list */
     log_body_key_list_destroy(ctx);
 
-    if (ctx->mp_accessor) {
-        flb_mp_accessor_destroy(ctx->mp_accessor);
-    }
     if (ctx->ra_observed_timestamp_metadata) {
         flb_ra_destroy(ctx->ra_observed_timestamp_metadata);
     }

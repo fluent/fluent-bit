@@ -374,6 +374,7 @@ static int log_record_set_attributes(struct opentelemetry_context *ctx,
     msgpack_object_kv *kv;
     msgpack_object *metadata;
     msgpack_unpacked result;
+    struct flb_mp_accessor *mpa;
     Opentelemetry__Proto__Common__V1__KeyValue **buf;
 
     /* Maximum array size is the total number of root keys in metadata and record keys */
@@ -390,7 +391,8 @@ static int log_record_set_attributes(struct opentelemetry_context *ctx,
      * buffer. If there are matches, meaning that a new output buffer was created, ret will
      * be FLB_TRUE, if no matches exists it returns FLB_FALSE.
      */
-    if (ctx->logs_body_key_attributes == FLB_TRUE && ctx->mp_accessor && ra_match) {
+    if (ctx->logs_body_key_attributes == FLB_TRUE &&
+        ctx->mp_accessor_key_initialized == FLB_TRUE && ra_match) {
         /*
          * if ra_match is not NULL, it means that the log body was populated with a key from the record
          * and the variable holds a reference to the record accessor that matched the key.
@@ -400,15 +402,21 @@ static int log_record_set_attributes(struct opentelemetry_context *ctx,
          * the approach we take is to disable all the patterns, enable the single one that
          * matched, process and then re-enable all of them.
          */
-        flb_mp_accessor_set_active(ctx->mp_accessor, FLB_FALSE);
+        mpa = flb_opentelemetry_mp_accessor_get(ctx);
+        if (!mpa) {
+            flb_plg_error(ctx->ins, "could not get log body key accessor");
+            return -1;
+        }
+
+        flb_mp_accessor_set_active(mpa, FLB_FALSE);
 
         /* Only active the one that matched */
-        flb_mp_accessor_set_active_by_pattern(ctx->mp_accessor,
+        flb_mp_accessor_set_active_by_pattern(mpa,
                                               ra_match->pattern,
                                               FLB_TRUE);
 
         /* Remove the undesired key */
-        ret = flb_mp_accessor_keys_remove(ctx->mp_accessor, event->body, &out_buf, &out_size);
+        ret = flb_mp_accessor_keys_remove(mpa, event->body, &out_buf, &out_size);
         if (ret) {
             msgpack_unpacked_init(&result);
             msgpack_unpack_next(&result, out_buf, out_size, &offset);
@@ -417,7 +425,7 @@ static int log_record_set_attributes(struct opentelemetry_context *ctx,
             unpacked = FLB_TRUE;
         }
         /* Enable all the mp_accessors */
-        flb_mp_accessor_set_active(ctx->mp_accessor, FLB_TRUE);
+        flb_mp_accessor_set_active(mpa, FLB_TRUE);
     }
 
     /* allocate an array to hold the converted map entries */

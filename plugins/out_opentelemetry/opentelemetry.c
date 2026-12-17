@@ -1596,6 +1596,7 @@ static int cb_opentelemetry_exit(void *data, struct flb_config *config)
         }
     }
 
+    flb_opentelemetry_mp_accessor_context_destroy(ctx);
     flb_opentelemetry_context_destroy(ctx);
 
     return 0;
@@ -1612,12 +1613,19 @@ static int cb_opentelemetry_init(struct flb_output_instance *ins,
         return -1;
     }
 
+    if (flb_opentelemetry_mp_accessor_context_init(ctx) != 0) {
+        flb_plg_error(ins, "could not initialize log body key accessors");
+        flb_opentelemetry_context_destroy(ctx);
+        return -1;
+    }
+
     if (ctx->batch_size <= 0){
         ctx->batch_size = atoi(DEFAULT_LOG_RECORD_BATCH_SIZE);
     }
 
     if (ctx->metrics_max_datapoints < 0) {
         flb_plg_error(ins, "metrics_max_datapoints must be zero or greater");
+        flb_opentelemetry_mp_accessor_context_destroy(ctx);
         flb_opentelemetry_context_destroy(ctx);
         return -1;
     }
