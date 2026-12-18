@@ -409,7 +409,12 @@ static int process_proc_thread_status(struct flb_pe *ctx, uint64_t ts,
             if (tmp == NULL) {
                 continue;
             }
-            name = flb_sds_create_len(tmp+1, strlen(tmp+1));
+            flb_sds_destroy(name);
+            name = flb_sds_create(tmp + 1);
+            if (name == NULL) {
+                ret = -1;
+                goto cleanup;
+            }
             flb_sds_trim(name);
 
             /* Check for regexes */
@@ -475,7 +480,7 @@ cleanup:
     flb_sds_destroy(name);
     flb_slist_destroy(&status_list);
 
-    return 0;
+    return ret;
 }
 
 static int process_thread_update(struct flb_pe *ctx, uint64_t ts, flb_sds_t pid, flb_sds_t name)
@@ -813,7 +818,12 @@ static int process_proc_status(struct flb_pe *ctx, uint64_t ts, flb_sds_t pid, s
             if (tmp == NULL) {
                 continue;
             }
-            name = flb_sds_create_len(tmp+1, strlen(tmp+1));
+            flb_sds_destroy(name);
+            name = flb_sds_create(tmp + 1);
+            if (name == NULL) {
+                ret = -1;
+                goto cleanup;
+            }
             flb_sds_trim(name);
 
             /* Check for regexes */
@@ -877,7 +887,7 @@ cleanup:
     flb_sds_destroy(name);
     flb_slist_destroy(&status_list);
 
-    return 0;
+    return ret;
 }
 
 static int process_proc_boot_time(struct flb_pe *ctx, uint64_t *out_boot_time)
