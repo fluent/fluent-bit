@@ -974,17 +974,9 @@ static void cb_syslog_flush(struct flb_event_chunk *event_chunk,
     msgpack_object map;
     struct flb_connection *u_conn = NULL;
     int ret;
+    int result = FLB_RETRY;
     struct flb_log_event_decoder log_decoder;
     struct flb_log_event log_event;
-
-    if (ctx->parsed_mode != FLB_SYSLOG_UDP) {
-        u_conn = flb_upstream_conn_get(ctx->u);
-
-        if (!u_conn) {
-            flb_plg_error(ctx->ins, "no upstream connections available");
-            FLB_OUTPUT_RETURN(FLB_RETRY);
-        }
-    }
 
     s = flb_sds_create_size(ctx->maxsize);
     if (s == NULL) {
@@ -998,10 +990,15 @@ static void cb_syslog_flush(struct flb_event_chunk *event_chunk,
     if (ret != FLB_EVENT_DECODER_SUCCESS) {
         flb_plg_error(ctx->ins,
                       "Log event decoder initialization error : %d", ret);
+        goto cleanup;
+    }
 
-        flb_sds_destroy(s);
-
-        FLB_OUTPUT_RETURN(FLB_RETRY);
+    if (ctx->parsed_mode != FLB_SYSLOG_UDP) {
+        u_conn = flb_upstream_conn_get(ctx->u);
+        if (!u_conn) {
+            flb_plg_error(ctx->ins, "no upstream connections available");
+            goto cleanup;
+        }
     }
 
     while ((ret = flb_log_event_decoder_next(
@@ -1017,10 +1014,7 @@ static void cb_syslog_flush(struct flb_event_chunk *event_chunk,
             if (ctx->parsed_mode == FLB_SYSLOG_UDP) {
                 ret = send(ctx->fd, s, flb_sds_len(s), MSG_DONTWAIT | MSG_NOSIGNAL);
                 if (ret == -1) {
-                    flb_log_event_decoder_destroy(&log_decoder);
-                    flb_sds_destroy(s);
-
-                    FLB_OUTPUT_RETURN(FLB_RETRY);
+                    goto cleanup;
                 }
             }
             else {
@@ -1028,11 +1022,7 @@ static void cb_syslog_flush(struct flb_event_chunk *event_chunk,
                                        s, flb_sds_len(s), &bytes_sent);
                 if (ret == -1) {
                     flb_errno();
-                    flb_log_event_decoder_destroy(&log_decoder);
-                    flb_upstream_conn_release(u_conn);
-                    flb_sds_destroy(s);
-
-                    FLB_OUTPUT_RETURN(FLB_RETRY);
+                    goto cleanup;
                 }
             }
         }
@@ -1041,14 +1031,17 @@ static void cb_syslog_flush(struct flb_event_chunk *event_chunk,
         }
     }
 
+    result = FLB_OK;
+
+cleanup:
     flb_sds_destroy(s);
     flb_log_event_decoder_destroy(&log_decoder);
 
-    if (ctx->parsed_mode != FLB_SYSLOG_UDP) {
+    if (u_conn) {
         flb_upstream_conn_release(u_conn);
     }
 
-    FLB_OUTPUT_RETURN(FLB_OK);
+    FLB_OUTPUT_RETURN(result);
 }
 
 static int cb_syslog_init(struct flb_output_instance *ins, struct flb_config *config,
@@ -1201,37 +1194,34 @@ static int cb_syslog_format_test(struct flb_config *config,
     if (ret != FLB_EVENT_DECODER_SUCCESS) {
         flb_plg_error(ctx->ins,
                       "Log event decoder initialization error : %d", ret);
-
-        flb_sds_destroy(s);
-
-        return -1;
+        goto error;
     }
 
-    flb_log_event_decoder_next(&log_decoder, &log_event);
-    ret = flb_log_event_decoder_get_last_result(&log_decoder);
+    ret = flb_log_event_decoder_next(&log_decoder, &log_event);
     if (ret != FLB_EVENT_DECODER_SUCCESS) {
         flb_error("msgpack_unpack_next failed");
-
-        flb_log_event_decoder_destroy(&log_decoder);
-
-        return -1;
+        goto error;
     }
 
     map = *log_event.body;
     flb_sds_len_set(s, 0);
     tmp = syslog_format(ctx, &map, &s, &log_event.timestamp);
 
-    flb_log_event_decoder_destroy(&log_decoder);
-
     if (tmp == NULL) {
-        flb_error("syslog_fromat returns NULL");
-        return -1;
+        flb_error("syslog_format returned NULL");
+        goto error;
     }
 
+    flb_log_event_decoder_destroy(&log_decoder);
     *out_data = tmp;
     *out_size = flb_sds_len(tmp);
 
     return 0;
+
+error:
+    flb_log_event_decoder_destroy(&log_decoder);
+    flb_sds_destroy(s);
+    return -1;
 }
 
 /* Configuration properties map */
