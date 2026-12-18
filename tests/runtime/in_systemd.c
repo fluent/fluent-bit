@@ -30,10 +30,19 @@ static void cb_check_cfl_variant_properties(void *ctx, int ffd,
 {
     flb_sds_t output;
     char *result = NULL;
+    int *expected = data;
+
+    TEST_CHECK(res_ret == *expected);
+    if (*expected == -1) {
+        TEST_CHECK(res_data == NULL);
+        TEST_CHECK(res_size == 0);
+        return;
+    }
 
     /* Convert from msgpack to JSON */
+    TEST_ASSERT(res_data != NULL);
     output = flb_msgpack_raw_to_json_sds(res_data, res_size, FLB_TRUE);
-    TEST_CHECK(output != NULL);
+    TEST_ASSERT(output != NULL);
 
     result = strstr(output, "\"MESSAGE\":\"test native message with multiple values\"");
     if (TEST_CHECK(result != NULL)) {
@@ -61,6 +70,7 @@ static void cb_check_cfl_variant_properties(void *ctx, int ffd,
 void flb_test_duplicated_keys()
 {
     int ret;
+    int expected = -1;
     int in_ffd;
     int out_ffd;
     flb_ctx_t *ctx;
@@ -92,13 +102,18 @@ void flb_test_duplicated_keys()
     /* Enable test mode */
     ret = flb_input_set_test(ctx, in_ffd, "formatter",
                              cb_check_cfl_variant_properties,
-                             NULL);
+                             &expected);
+    TEST_CHECK(ret == 0);
 
     /* Start */
     ret = flb_start(ctx);
     TEST_CHECK(ret == 0);
 
-    /* Ingest data sample to run test formatter */
+    /* A NULL input makes cfl_utils_split fail before the next valid record. */
+    ret = flb_lib_push(ctx, in_ffd, NULL, 0);
+    TEST_CHECK(ret == 0);
+
+    expected = 0;
     ret = flb_lib_push(ctx, in_ffd, message, strlen(message));
     TEST_CHECK(ret == 0);
 
