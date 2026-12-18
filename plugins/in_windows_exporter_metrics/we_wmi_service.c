@@ -17,6 +17,7 @@
  *  limitations under the License.
  */
 
+#include <string.h>
 #include <fluent-bit/flb_input_plugin.h>
 #include <fluent-bit/flb_config.h>
 #include <fluent-bit/flb_config_map.h>
@@ -34,212 +35,108 @@ static double nop_adjust(double value)
     return value;
 }
 
-static int construct_include_clause(struct flb_we *ctx, flb_sds_t *clause)
+static int service_filter_string(msgpack_object *obj, const char **str, size_t *len)
 {
-    int ret = -1;
-    size_t off = 0;
-    msgpack_unpacked result;
-    msgpack_object key;
-    msgpack_object val;
-    msgpack_object map;
-    int map_size;
-    int i;
-    int idx = 0;
-    int use_like = FLB_FALSE;
-    char *key_str = NULL;
-    size_t key_str_size = 0;
-    char *val_str = NULL;
-    size_t val_str_size = 0;
-    flb_sds_t val_buf;
-
-    msgpack_unpacked_init(&result);
-    while (msgpack_unpack_next(&result,
-                               ctx->service_include_buffer,
-                               ctx->service_include_buffer_size,
-                               &off) == MSGPACK_UNPACK_SUCCESS) {
-        if (result.data.type != MSGPACK_OBJECT_MAP) {
-            flb_plg_error(ctx->ins, "Invalid include buffer");
-            ret = -2;
-
-            goto cleanup;
-        }
-
-        map = result.data;
-        map_size = map.via.map.size;
-
-        for (i = 0; i < map_size; i++) {
-            use_like = FLB_FALSE;
-            if (idx == 0) {
-                flb_sds_cat_safe(clause, "(", 1);
-            }
-            else {
-                flb_sds_cat_safe(clause, " OR ", 4);
-            }
-
-            key = map.via.map.ptr[i].key;
-            val = map.via.map.ptr[i].val;
-            if (key.type == MSGPACK_OBJECT_BIN) {
-                key_str  = (char *) key.via.bin.ptr;
-                key_str_size = key.via.bin.size;
-            }
-            else if (key.type == MSGPACK_OBJECT_STR) {
-                key_str  = (char *) key.via.str.ptr;
-                key_str_size = key.via.str.size;
-            }
-            if (val.type == MSGPACK_OBJECT_BIN) {
-                val_str  = (char *) val.via.bin.ptr;
-                val_str_size = val.via.bin.size;
-                val_buf = flb_sds_create_len(val_str, val_str_size);
-                if (val_buf == NULL) {
-                    flb_plg_error(ctx->ins, "val_buf creation is failed");
-                    ret = -3;
-
-                    goto cleanup;
-                }
-            }
-            else if (val.type == MSGPACK_OBJECT_STR) {
-                val_str  = (char *) val.via.str.ptr;
-                val_str_size = val.via.str.size;
-                val_buf = flb_sds_create_len(val_str, val_str_size);
-                if (val_buf == NULL) {
-                    flb_plg_error(ctx->ins, "val_buf creation is failed");
-                    ret = -3;
-
-                    goto cleanup;
-                }
-            }
-
-            if (val_str != NULL && strstr(val_buf, "%") != NULL) {
-                use_like = FLB_TRUE;
-                flb_sds_destroy(val_buf);
-            }
-            flb_sds_cat_safe(clause, key_str, key_str_size);
-            if (use_like == FLB_TRUE) {
-                flb_sds_cat_safe(clause, " LIKE ", 6);
-            }
-            else {
-                flb_sds_cat_safe(clause, "=", 1);
-            }
-            flb_sds_cat_safe(clause, "'", 1);
-            flb_sds_cat_safe(clause, val_str, val_str_size);
-            flb_sds_cat_safe(clause, "'", 1);
-            idx++;
-        }
-        flb_sds_cat_safe(clause, ")", 1);
+    if (obj->type == MSGPACK_OBJECT_STR) {
+        *str = obj->via.str.ptr;
+        *len = obj->via.str.size;
     }
-    msgpack_unpacked_destroy(&result);
+    else if (obj->type == MSGPACK_OBJECT_BIN) {
+        *str = obj->via.bin.ptr;
+        *len = obj->via.bin.size;
+    }
+    else {
+        return -1;
+    }
 
     return 0;
-
-cleanup:
-    msgpack_unpacked_destroy(&result);
-
-    return ret;
 }
 
-static int construct_exclude_clause(struct flb_we *ctx, flb_sds_t *clause)
+static int construct_filter_clause(struct flb_we *ctx, flb_sds_t *clause,
+                                   const char *buffer, size_t size, int exclude)
 {
     int ret = -1;
     size_t off = 0;
     msgpack_unpacked result;
-    msgpack_object key;
-    msgpack_object val;
-    msgpack_object map;
-    int map_size;
-    int i;
-    int idx = 0;
-    int use_like = FLB_FALSE;
-    char *key_str = NULL;
-    size_t key_str_size = 0;
-    char *val_str = NULL;
-    size_t val_str_size = 0;
-    flb_sds_t val_buf;
+    msgpack_object_kv *entry;
+    size_t i;
+    int started = FLB_FALSE;
+    int use_like;
+    const char *key;
+    const char *val;
+    const char *op;
+    const char *separator;
+    const char *comparison;
+    size_t key_len;
+    size_t val_len;
+
+    if (exclude) {
+        separator = " AND ";
+        comparison = "!=";
+    }
+    else {
+        separator = " OR ";
+        comparison = "=";
+    }
 
     msgpack_unpacked_init(&result);
-    while (msgpack_unpack_next(&result,
-                               ctx->service_exclude_buffer,
-                               ctx->service_exclude_buffer_size,
-                               &off) == MSGPACK_UNPACK_SUCCESS) {
+    while (off < size) {
+        if (msgpack_unpack_next(&result, buffer, size, &off) != MSGPACK_UNPACK_SUCCESS) {
+            goto cleanup;
+        }
         if (result.data.type != MSGPACK_OBJECT_MAP) {
-            flb_plg_error(ctx->ins, "Invalid exclude buffer");
+            flb_plg_error(ctx->ins, "Expected a map for the service filter");
             ret = -2;
-
             goto cleanup;
         }
 
-        map = result.data;
-        map_size = map.via.map.size;
-
-        for (i = 0; i < map_size; i++) {
-            use_like = FLB_FALSE;
-            if (idx == 0) {
-                flb_sds_cat_safe(clause, "(", 1);
-            }
-            else {
-                flb_sds_cat_safe(clause, " AND ", 5);
+        for (i = 0; i < result.data.via.map.size; i++) {
+            entry = &result.data.via.map.ptr[i];
+            if (service_filter_string(&entry->key, &key, &key_len) != 0 ||
+                service_filter_string(&entry->val, &val, &val_len) != 0) {
+                flb_plg_error(ctx->ins, "Service filter keys and values must be strings");
+                ret = -2;
+                goto cleanup;
             }
 
-            key = map.via.map.ptr[i].key;
-            val = map.via.map.ptr[i].val;
-            if (key.type == MSGPACK_OBJECT_BIN) {
-                key_str  = (char *) key.via.bin.ptr;
-                key_str_size = key.via.bin.size;
-            }
-            else if (key.type == MSGPACK_OBJECT_STR) {
-                key_str  = (char *) key.via.str.ptr;
-                key_str_size = key.via.str.size;
-            }
-            if (val.type == MSGPACK_OBJECT_BIN) {
-                val_str  = (char *) val.via.bin.ptr;
-                val_str_size = val.via.bin.size;
-                val_buf = flb_sds_create_len(val_str, val_str_size);
-                if (val_buf == NULL) {
-                    flb_plg_error(ctx->ins, "val_buf creation is failed");
-                    ret = -3;
-
+            if (!started) {
+                if (flb_sds_len(*clause) > 0 && flb_sds_cat_safe(clause, " AND ", 5) != 0) {
                     goto cleanup;
                 }
-            }
-            else if (val.type == MSGPACK_OBJECT_STR) {
-                val_str  = (char *) val.via.str.ptr;
-                val_str_size = val.via.str.size;
-                val_buf = flb_sds_create_len(val_str, val_str_size);
-                if (val_buf == NULL) {
-                    flb_plg_error(ctx->ins, "val_buf creation is failed");
-                    ret = -3;
-
+                if (flb_sds_cat_safe(clause, "(", 1) != 0) {
                     goto cleanup;
                 }
+                started = FLB_TRUE;
+            }
+            else if (flb_sds_cat_safe(clause, separator, strlen(separator)) != 0) {
+                goto cleanup;
             }
 
-            if (val_str != NULL && strstr(val_buf, "%") != NULL) {
-                use_like = FLB_TRUE;
-                flb_sds_destroy(val_buf);
+            use_like = memchr(val, '%', val_len) != NULL;
+            if (use_like && exclude && flb_sds_cat_safe(clause, "NOT ", 4) != 0) {
+                goto cleanup;
             }
-            if (use_like == FLB_TRUE) {
-                flb_sds_cat_safe(clause, "NOT ", 4);
+            op = comparison;
+            if (use_like) {
+                op = " LIKE ";
             }
-            flb_sds_cat_safe(clause, key_str, key_str_size);
-            if (use_like == FLB_TRUE) {
-                flb_sds_cat_safe(clause, " LIKE ", 6);
+            if (flb_sds_cat_safe(clause, key, key_len) != 0 ||
+                flb_sds_cat_safe(clause, op, strlen(op)) != 0 ||
+                flb_sds_cat_safe(clause, "'", 1) != 0 ||
+                flb_sds_cat_safe(clause, val, val_len) != 0 ||
+                flb_sds_cat_safe(clause, "'", 1) != 0) {
+                goto cleanup;
             }
-            else {
-                flb_sds_cat_safe(clause, "!=", 2);
-            }
-            flb_sds_cat_safe(clause, "'", 1);
-            flb_sds_cat_safe(clause, val_str, val_str_size);
-            flb_sds_cat_safe(clause, "'", 1);
-            idx++;
         }
-        flb_sds_cat_safe(clause, ")", 1);
     }
-    msgpack_unpacked_destroy(&result);
 
-    return 0;
+    ret = 0;
+    if (started) {
+        ret = flb_sds_cat_safe(clause, ")", 1);
+    }
 
 cleanup:
     msgpack_unpacked_destroy(&result);
-
     return ret;
 }
 
@@ -254,35 +151,40 @@ static int construct_where_clause(struct flb_we *ctx)
     }
 
     if (ctx->service_include_buffer != NULL && ctx->service_include_buffer_size > 0) {
-        ret = construct_include_clause(ctx, &clause);
+        ret = construct_filter_clause(ctx, &clause, ctx->service_include_buffer,
+                                      ctx->service_include_buffer_size, FLB_FALSE);
         if (ret != 0) {
             goto cleanup;
         }
     }
 
     if (ctx->service_exclude_buffer != NULL && ctx->service_exclude_buffer_size > 0) {
-        if (flb_sds_len(clause) > 0) {
-            flb_sds_cat_safe(&clause, " AND ", 5);
-        }
-        ret = construct_exclude_clause(ctx, &clause);
+        ret = construct_filter_clause(ctx, &clause, ctx->service_exclude_buffer,
+                                      ctx->service_exclude_buffer_size, FLB_TRUE);
         if (ret != 0) {
             goto cleanup;
         }
     }
 
-    if (ctx->raw_where_clause != NULL){
+    if (ctx->raw_where_clause != NULL && ctx->raw_where_clause[0] != '\0') {
+        ret = -1;
         if (flb_sds_len(clause) > 0) {
-            flb_sds_cat_safe(&clause, " AND (", 6);
-            flb_sds_cat_safe(&clause, ctx->raw_where_clause, strlen(ctx->raw_where_clause));
-            flb_sds_cat_safe(&clause, ")", 1);
+            if (flb_sds_cat_safe(&clause, " AND (", 6) != 0 ||
+                flb_sds_cat_safe(&clause, ctx->raw_where_clause, strlen(ctx->raw_where_clause)) != 0 ||
+                flb_sds_cat_safe(&clause, ")", 1) != 0) {
+                goto cleanup;
+            }
         }
-        else {
-            flb_sds_cat_safe(&clause, ctx->raw_where_clause, strlen(ctx->raw_where_clause));
+        else if (flb_sds_cat_safe(&clause, ctx->raw_where_clause, strlen(ctx->raw_where_clause)) != 0) {
+            goto cleanup;
         }
     }
 
     if (flb_sds_len(clause) > 0) {
         ctx->wmi_service->info->where_clause = clause;
+    }
+    else {
+        flb_sds_destroy(clause);
     }
 
     return 0;
@@ -354,6 +256,7 @@ int we_wmi_service_init(struct flb_we *ctx)
     ctx->wmi_service->info->where_clause = NULL;
     ret = construct_where_clause(ctx);
     if (ret != 0) {
+        we_wmi_service_exit(ctx);
         return ret;
     }
 
@@ -364,6 +267,10 @@ int we_wmi_service_init(struct flb_we *ctx)
 
 int we_wmi_service_exit(struct flb_we *ctx)
 {
+    if (ctx->wmi_service == NULL) {
+        return 0;
+    }
+
     ctx->wmi_service->operational = FLB_FALSE;
 
     if (ctx->wmi_service->info->where_clause != NULL) {
@@ -371,6 +278,7 @@ int we_wmi_service_exit(struct flb_we *ctx)
     }
     flb_free(ctx->wmi_service->info);
     flb_free(ctx->wmi_service);
+    ctx->wmi_service = NULL;
 
     return 0;
 }
