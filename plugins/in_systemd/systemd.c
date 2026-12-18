@@ -185,7 +185,7 @@ static int systemd_enumerate_data_store(struct flb_config *config,
         case CFL_VARIANT_STRING:
             tmp_val = cfl_variant_create_from_string(cfl_val->data.as_string);
             if (!tmp_val) {
-                return -1;
+                goto error;
             }
             break;
         case CFL_VARIANT_ARRAY:
