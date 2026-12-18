@@ -658,30 +658,24 @@ static int cb_systemd_format_test(struct flb_config *config,
 {
     int ret;
     struct flb_systemd_config *ctx = plugin_context;
-    struct flb_time tm;
-    struct cfl_list *head = NULL;
-    struct cfl_list *kvs = NULL;
-    struct cfl_split_entry *cur = NULL;
-    struct cfl_kvlist *kvlist = NULL;
-    const char *keys;
+    struct cfl_list *head;
+    struct cfl_list *kvs;
+    struct cfl_split_entry *cur;
+    struct cfl_kvlist *kvlist;
 
-    ret = flb_log_event_encoder_begin_record(ctx->log_encoder);
+    *out_data = NULL;
+    *out_size = 0;
 
-    if (ret == FLB_EVENT_ENCODER_SUCCESS) {
-        ret = flb_log_event_encoder_set_timestamp(ctx->log_encoder, &tm);
-    }
-
-    /* create an empty kvlist as the labels */
     kvlist = cfl_kvlist_create();
     if (!kvlist) {
         flb_plg_error(ctx->ins, "error allocating kvlist");
         return -1;
     }
 
-    keys = (const char *) data;
-    kvs = cfl_utils_split(keys, '\n', -1 );
+    kvs = cfl_utils_split(data, '\n', -1);
     if (kvs == NULL) {
-        goto split_error;
+        cfl_kvlist_destroy(kvlist);
+        return -1;
     }
 
     cfl_list_foreach(head, kvs) {
@@ -695,31 +689,29 @@ static int cb_systemd_format_test(struct flb_config *config,
         }
     }
 
-    /* Interpret cfl_kvlist as logs type of events later. */
-    ret = append_enumerate_data(ctx, kvlist);
+    cfl_utils_split_free(kvs);
 
-    if (kvlist) {
-        cfl_kvlist_destroy(kvlist);
+    ret = flb_log_event_encoder_begin_record(ctx->log_encoder);
+    if (ret == FLB_EVENT_ENCODER_SUCCESS) {
+        ret = flb_log_event_encoder_set_current_timestamp(ctx->log_encoder);
     }
-
-    if (kvs != NULL) {
-        cfl_utils_split_free(kvs);
+    if (ret == FLB_EVENT_ENCODER_SUCCESS) {
+        ret = append_enumerate_data(ctx, kvlist);
     }
+    cfl_kvlist_destroy(kvlist);
 
     if (ret == FLB_EVENT_ENCODER_SUCCESS) {
         ret = flb_log_event_encoder_commit_record(ctx->log_encoder);
+    }
+    if (ret != FLB_EVENT_ENCODER_SUCCESS) {
+        flb_log_event_encoder_rollback_record(ctx->log_encoder);
+        return -1;
     }
 
     *out_data = ctx->log_encoder->output_buffer;
     *out_size = ctx->log_encoder->output_length;
 
     return 0;
-
-split_error:
-    *out_data = NULL;
-    *out_size = 0;
-
-    return -1;
 }
 
 static struct flb_config_map config_map[] = {
