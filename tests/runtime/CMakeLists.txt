@@ -40,6 +40,8 @@ FLB_RT_TEST(FLB_CHUNK_TRACE "core_chunk_trace.c")
 FLB_RT_TEST(FLB_IN_EVENT_TEST   "in_event_test.c")
 # FLB_IN_WINEVTLOG is only enabled on Windows builds
 FLB_RT_TEST(FLB_IN_WINEVTLOG    "in_winevtlog.c")
+FLB_RT_TEST(FLB_IN_WINLOG       "in_winlog.c")
+FLB_RT_TEST(FLB_IN_WINDOWS_EXPORTER_METRICS "in_windows_exporter_metrics_service.c")
 FLB_RT_TEST(FLB_IN_WINDOWS_EXPORTER_METRICS "in_windows_exporter_metrics_tcp.c")
 
 if(FLB_OUT_LIB)
@@ -421,7 +423,11 @@ foreach(source_file ${CHECK_PROGRAMS})
       # Direct wrapper calls require an explicit WASM runtime dependency.
       target_link_libraries(${source_file_we} flb-wasm-static)
     endif()
-    if(o_source_file_we STREQUAL "in_windows_exporter_metrics_tcp")
+    if(o_source_file_we STREQUAL "in_winlog")
+      target_link_libraries(${source_file_we} flb-plugin-in_winlog)
+    endif()
+    if(o_source_file_we STREQUAL "in_windows_exporter_metrics_tcp" OR
+       o_source_file_we STREQUAL "in_windows_exporter_metrics_service")
       target_link_libraries(${source_file_we}
         flb-plugin-in_windows_exporter_metrics
         )
