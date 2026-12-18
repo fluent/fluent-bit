@@ -316,6 +316,15 @@ static int apply_glob_pattern(flb_sds_t pattern, char *path) {
     return result;
 }
 
+static inline cfl_sds_t create_search_string(const char *value)
+{
+    if (value == NULL) {
+        value = "";
+    }
+
+    return cfl_sds_create(value);
+}
+
 /* This function recursively searches a directory tree using
  * a glob compatible pattern that implements the fluentd style
  * recursion wildcard **.
@@ -349,26 +358,12 @@ static ssize_t recursive_file_search(struct blob_ctx *ctx,
 
     match_count = 0;
 
-    memset(&glob_context, 0, sizeof(glob_t));
-
-    if (path != NULL) {
-        local_path = cfl_sds_create(path);
-    }
-    else {
-        local_path = cfl_sds_create("");
-    }
-
+    local_path = create_search_string(path);
     if (local_path == NULL) {
         return -1;
     }
 
-    if (pattern != NULL) {
-        local_pattern = cfl_sds_create(pattern);
-    }
-    else {
-        local_pattern = cfl_sds_create("");
-    }
-
+    local_pattern = create_search_string(pattern);
     if (local_pattern == NULL) {
         cfl_sds_destroy(local_path);
 
@@ -434,16 +429,10 @@ static ssize_t recursive_file_search(struct blob_ctx *ctx,
         switch (result) {
         case GLOB_NOSPACE:
             flb_plg_error(ctx->ins, "no memory space available");
-
-            cfl_sds_destroy(local_pattern);
-            cfl_sds_destroy(local_path);
-
-            return -5;
+            match_count = -5;
+            break;
         case GLOB_ABORTED:
-            cfl_sds_destroy(local_pattern);
-            cfl_sds_destroy(local_path);
-
-            return 0;
+            break;
         case GLOB_NOMATCH:
             result = stat(local_path, &fs_entry_metadata);
 
@@ -460,11 +449,10 @@ static ssize_t recursive_file_search(struct blob_ctx *ctx,
                 }
             }
 
-            cfl_sds_destroy(local_pattern);
-            cfl_sds_destroy(local_path);
-
-            return 6;
+            match_count = 6;
+            break;
         }
+        goto cleanup;
     }
 
     for (index = 0; index < glob_context.gl_pathc; index++) {
@@ -592,6 +580,7 @@ static ssize_t recursive_file_search(struct blob_ctx *ctx,
         }
     }
 
+cleanup:
     globfree(&glob_context);
 
     cfl_sds_destroy(local_pattern);
