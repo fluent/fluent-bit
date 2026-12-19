@@ -21,6 +21,9 @@
 #include <fluent-bit/flb_output_plugin.h>
 #include <fluent-bit/flb_fstore.h>
 #include <fluent-bit/flb_time.h>
+#include <errno.h>
+#include <string.h>
+#include <monkey/mk_core/mk_dirent.h>
 
 /**
  * Generates a unique store filename based on a given tag and the current time.
@@ -500,6 +503,38 @@ int azure_kusto_store_init(struct flb_azure_kusto *ctx)
  * Returns:
  *   An integer value, always returns 0 indicating successful cleanup.
  */
+
+/*
+ * Files that hit scheduler_max_retries with delete_on_max_upload_error=false are
+ * marked inactive, which drops them from the stream's file list but leaves them
+ * on disk. Check the directory itself so such files are not wiped on exit.
+ */
+static int stream_dir_has_files(struct flb_fstore_stream *fs_stream)
+{
+    DIR *dir;
+    struct dirent *ent;
+
+    if (!fs_stream->path) {
+        return FLB_FALSE;
+    }
+
+    dir = opendir(fs_stream->path);
+    if (!dir) {
+        return (errno == ENOENT) ? FLB_FALSE : FLB_TRUE;
+    }
+
+    while ((ent = readdir(dir)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        closedir(dir);
+        return FLB_TRUE;
+    }
+
+    closedir(dir);
+    return FLB_FALSE;
+}
+
 int azure_kusto_store_exit(struct flb_azure_kusto *ctx)
 {
     struct mk_list *head;
@@ -529,6 +564,18 @@ int azure_kusto_store_exit(struct flb_azure_kusto *ctx)
     }
 
     if (ctx->fs) {
+        /*
+         * flb_fstore_destroy() recursively deletes stream directories that have
+         * no files left in memory. Detach streams that still hold inactive
+         * files on disk first so those files survive the shutdown.
+         */
+        mk_list_foreach_safe(head, f_head, &ctx->fs->streams) {
+            fs_stream = mk_list_entry(head, struct flb_fstore_stream, _head);
+            if (mk_list_size(&fs_stream->files) == 0 &&
+                stream_dir_has_files(fs_stream) == FLB_TRUE) {
+                flb_fstore_stream_destroy(fs_stream, FLB_FALSE);
+            }
+        }
         flb_fstore_destroy(ctx->fs);
     }
     return 0;
