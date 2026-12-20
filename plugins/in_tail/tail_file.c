@@ -711,6 +711,39 @@ static size_t utf8_safe_truncate_pos(const char *s, size_t len, size_t max)
     return cut;
 }
 
+/* Move text appending to a dedicated helper function */
+static int ml_append_text_line(struct flb_tail_config *ctx,
+                               struct flb_tail_file *file,
+                               struct flb_time *out_time,
+                               char *line, size_t line_len)
+{
+    int ret;
+#ifdef FLB_HAVE_METRICS
+    uint64_t ts;
+    char *name;
+#endif
+
+    ret = flb_ml_append_text(ctx->ml_ctx,
+                             file->ml_stream_id,
+                             out_time,
+                             line,
+                             line_len);
+    if (ret == FLB_MULTILINE_TRUNCATED) {
+        flb_plg_warn(ctx->ins, "multiline message truncated due to buffer limit");
+#ifdef FLB_HAVE_METRICS
+        name = (char *) flb_input_name(ctx->ins);
+        ts = cfl_time_now();
+        cmt_counter_inc(ctx->cmt_multiline_truncated, ts, 1, (char *[]) {name});
+
+        /* Old api */
+        flb_metrics_sum(FLB_TAIL_METRIC_M_TRUNCATED, 1, ctx->ins->metrics);
+#endif
+    }
+
+    return ret;
+}
+
+
 static int process_content(struct flb_tail_file *file, size_t *bytes)
 {
     size_t len;
@@ -743,10 +776,6 @@ static int process_content(struct flb_tail_file *file, size_t *bytes)
     int truncation_happened = FLB_FALSE;
     size_t bytes_override = 0;
     void *nl = NULL;
-#ifdef FLB_HAVE_METRICS
-    uint64_t ts;
-    char *name;
-#endif
 
 
     ctx = (struct flb_tail_config *) file->config;
@@ -834,11 +863,18 @@ static int process_content(struct flb_tail_file *file, size_t *bytes)
             cut = utf8_safe_truncate_pos(data, dec_len, eff_max);
 
             if (cut > 0) {
-                if (ctx->multiline == FLB_TRUE) {
-                    flb_tail_mult_flush(file, ctx);
+                /* Feed truncated line if multi line context processing is active */
+                if (ctx->ml_ctx) {
+                    flb_time_zero(&out_time);
+                    ml_append_text_line(ctx, file, &out_time, data, cut);
                 }
+                else {
+                    if (ctx->multiline == FLB_TRUE) {
+                        flb_tail_mult_flush(file, ctx);
+                    }
 
-                flb_tail_file_pack_line(NULL, data, cut, file, processed_bytes);
+                    flb_tail_file_pack_line(NULL, data, cut, file, processed_bytes);
+                }
                 file->skip_next = FLB_TRUE;
 
     #ifdef FLB_HAVE_METRICS
@@ -916,22 +952,7 @@ static int process_content(struct flb_tail_file *file, size_t *bytes)
         repl_line = NULL;
 
         if (ctx->ml_ctx) {
-            ret = flb_ml_append_text(ctx->ml_ctx,
-                                     file->ml_stream_id,
-                                     &out_time,
-                                     line,
-                                     line_len);
-            if (ret == FLB_MULTILINE_TRUNCATED) {
-                flb_plg_warn(ctx->ins, "multiline message truncated due to buffer limit");
-#ifdef FLB_HAVE_METRICS
-                name = (char *) flb_input_name(ctx->ins);
-                ts = cfl_time_now();
-                cmt_counter_inc(ctx->cmt_multiline_truncated, ts, 1, (char *[]) {name});
-
-                /* Old api */
-                flb_metrics_sum(FLB_TAIL_METRIC_M_TRUNCATED, 1, ctx->ins->metrics);
-#endif
-            }
+            ml_append_text_line(ctx, file, &out_time, line, line_len);
             goto go_next;
         }
         else if (ctx->docker_mode) {

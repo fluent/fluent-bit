@@ -1,4 +1,4 @@
-﻿/* -*- Mode: C; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
+/* -*- Mode: C; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
 
 /*  Fluent Bit
  *  ==========
@@ -1311,6 +1311,152 @@ void flb_test_in_tail_truncate_long_lines_utf8()
     unlink(path);
 }
 
+struct truncate_ml_capture {
+    int count;
+    char *records[8];
+};
+
+static int cb_capture_truncate_ml(void *record, size_t size, void *data)
+{
+    struct truncate_ml_capture *cap = (struct truncate_ml_capture *) data;
+    msgpack_unpacked result;
+    size_t off = 0;
+    char *buf;
+    size_t buf_size = 16384;
+
+    msgpack_unpacked_init(&result);
+    while (msgpack_unpack_next(&result, record, size, &off) == MSGPACK_UNPACK_SUCCESS) {
+        pthread_mutex_lock(&result_mutex);
+        if (cap->count < 8) {
+            buf = flb_malloc(buf_size);
+            if (buf != NULL) {
+                msgpack_object_print_buffer(buf, buf_size, result.data);
+                cap->records[cap->count] = buf;
+            }
+        }
+        cap->count++;
+        num_output++;
+        pthread_mutex_unlock(&result_mutex);
+    }
+    msgpack_unpacked_destroy(&result);
+
+    flb_free(record);
+    return 0;
+}
+
+/*
+ * test case for https://github.com/fluent/fluent-bit/issues/13181
+ *
+ * in_tail with truncate_long_line + multiline.parser reorders records and breaks same-line grouping
+ */
+void flb_test_in_tail_truncate_long_lines_multiline()
+{
+    int64_t ret;
+    flb_ctx_t *ctx = NULL;
+    int in_ffd;
+    int out_ffd;
+    char path[PATH_MAX];
+    int fd;
+    int i;
+    char long_cont[2048];
+    const char *target = "truncate_long_lines_multiline";
+    const int nExpected = 3;
+    struct truncate_ml_capture cap = {0};
+    struct flb_lib_out_cb cb;
+    int num = 0;
+
+    cb.cb = cb_capture_truncate_ml;
+    cb.data = &cap;
+
+    clear_output_num();
+
+    ctx = flb_create();
+    TEST_CHECK_(ctx != NULL, "flb_create failed");
+
+    TEST_CHECK_(flb_service_set(ctx,
+                                "Log_Level", "error",
+                                "Parsers_File", DPATH "/parsers_multiline.conf",
+                                "Flush", "0.5",
+                                "Grace", "1",
+                                NULL) == 0,
+                "setting service options");
+
+    in_ffd = flb_input(ctx, "tail", NULL);
+    TEST_CHECK(in_ffd >= 0);
+    TEST_CHECK(flb_input_set(ctx, in_ffd, "tag", "test", NULL) == 0);
+
+    snprintf(path, sizeof(path) - 1, DPATH "/log/%s.log", target);
+    fd = creat(path, S_IRWXU | S_IRGRP);
+    TEST_CHECK(fd >= 0);
+
+    write(fd, "[2026-01-01 00:00:01,000] first line\n",
+          strlen("[2026-01-01 00:00:01,000] first line\n"));
+    write(fd, "[2026-01-01 00:00:02,000] multiline start\n",
+          strlen("[2026-01-01 00:00:02,000] multiline start\n"));
+
+    write(fd, "    long_cont_", strlen("    long_cont_"));
+    memset(long_cont, 'A', sizeof(long_cont));
+    write(fd, long_cont, sizeof(long_cont));
+    write(fd, "\n", 1);
+
+    write(fd, "    after_long_cont\n", strlen("    after_long_cont\n"));
+    write(fd, "[2026-01-01 00:00:03,000] final line\n",
+          strlen("[2026-01-01 00:00:03,000] final line\n"));
+    close(fd);
+
+    TEST_CHECK_(access(path, R_OK) == 0, "accessing log file: %s", path);
+
+    TEST_CHECK(flb_input_set(ctx, in_ffd,
+                             "path", path,
+                             "read_from_head", "true",
+                             "multiline.parser", "multiline-regex",
+                             "truncate_long_lines", "on",
+                             "skip_long_lines", "off",
+                             "Buffer_Chunk_Size", "1k",
+                             "Buffer_Max_Size", "1k",
+                             NULL) == 0);
+
+    out_ffd = flb_output(ctx, "lib", &cb);
+    TEST_CHECK(out_ffd >= 0);
+    TEST_CHECK(flb_output_set(ctx, out_ffd,
+                              "match", "test",
+                              NULL) == 0);
+
+    ret = flb_start(ctx);
+    TEST_CHECK_(ret == 0, "starting engine");
+
+    wait_expected_num_with_timeout(5000, nExpected, &num);
+
+    num = get_output_num();
+    TEST_CHECK(num == nExpected);
+    TEST_MSG("output count (truncate multiline): got=%d expected=%d", num, nExpected);
+
+    if (num == nExpected) {
+        TEST_CHECK(cap.records[0] != NULL &&
+                   strstr(cap.records[0], "first line") != NULL);
+        TEST_CHECK(cap.records[1] != NULL &&
+                   strstr(cap.records[1], "multiline start") != NULL);
+        TEST_CHECK(cap.records[1] != NULL &&
+                   strstr(cap.records[1], "long_cont_") != NULL);
+        TEST_CHECK(cap.records[1] != NULL &&
+                   strstr(cap.records[1], "after_long_cont") != NULL);
+        TEST_CHECK(cap.records[2] != NULL &&
+                   strstr(cap.records[2], "final line") != NULL);
+    }
+
+    ret = flb_stop(ctx);
+    TEST_CHECK_(ret == 0, "stopping engine");
+
+    for (i = 0; i < 8; i++) {
+        flb_free(cap.records[i]);
+    }
+
+    if (ctx) {
+        flb_destroy(ctx);
+    }
+
+    unlink(path);
+}
 /*
  * test case for https://github.com/fluent/fluent-bit/issues/3943
  *
@@ -3277,6 +3423,7 @@ TEST_LIST = {
     {"skip_long_lines", flb_test_in_tail_skip_long_lines},
     {"truncate_long_lines",          flb_test_in_tail_truncate_long_lines},
     {"truncate_long_lines_utf8",     flb_test_in_tail_truncate_long_lines_utf8},
+    {"truncate_long_lines_multiline", flb_test_in_tail_truncate_long_lines_multiline},
     {"path_comma", flb_test_path_comma},
     {"path_key", flb_test_path_key},
     {"exclude_path", flb_test_exclude_path},
