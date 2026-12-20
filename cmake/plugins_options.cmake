@@ -69,6 +69,7 @@ DEFINE_OPTION(FLB_IN_SYSLOG                   "Enable Syslog input plugin"      
 DEFINE_OPTION(FLB_IN_SYSTEMD                  "Enable Systemd input plugin"                  ON)
 DEFINE_OPTION(FLB_IN_TAIL                     "Enable Tail input plugin"                     ON)
 DEFINE_OPTION(FLB_IN_TCP                      "Enable TCP input plugin"                      ON)
+DEFINE_OPTION(FLB_IN_TENSORUST                "Enable Tensorust watch input plugin"          ON)
 DEFINE_OPTION(FLB_IN_THERMAL                  "Enable Thermal plugin"                        ON)
 DEFINE_OPTION(FLB_IN_UDP                      "Enable UDP input plugin"                      ON)
 DEFINE_OPTION(FLB_IN_UNIX_SOCKET              "Enable Unix socket input plugin"              OFF)
