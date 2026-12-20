@@ -2106,7 +2106,7 @@ int flb_http_get_response_data(struct flb_http_client *c, size_t bytes_consumed)
             return FLB_HTTP_ERROR;
         }
 
-        /* Each blocking read shares the remaining total response budget. */
+        /* Each read shares the remaining total response budget. */
         timeout = c->original_net_setup != NULL ? c->original_net_setup->io_timeout :
                   c->request_net_setup.io_timeout;
         if (c->response_timeout > 0) {
@@ -2122,6 +2122,15 @@ int flb_http_get_response_data(struct flb_http_client *c, size_t bytes_consumed)
             }
         }
         c->request_net_setup.io_timeout = timeout;
+        /*
+         * A partial read rearmed the async watchdog with the previous
+         * budget. Bound its absolute deadline using the same clock sample
+         * as the socket timeout, without extending a shorter I/O deadline.
+         */
+        if (timeout > 0 && (c->response_timeout > 0 || c->read_idle_timeout > 0) &&
+            (c->u_conn->ts_io_timeout <= 0 || c->u_conn->ts_io_timeout > now + timeout)) {
+            c->u_conn->ts_io_timeout = now + timeout;
+        }
         if (flb_net_socket_set_rcvtimeout(c->u_conn->fd, timeout) != 0) {
             flb_upstream_conn_recycle(c->u_conn, FLB_FALSE);
             return FLB_HTTP_ERROR;

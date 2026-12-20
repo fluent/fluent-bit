@@ -1270,6 +1270,44 @@ void test_http_timeout_setters_preserve_upstream_io_timeout()
     test_ctx_destroy(ctx);
 }
 
+#if !defined(FLB_SYSTEM_WINDOWS) && !defined(__EMSCRIPTEN__)
+static void test_http_response_watchdog(void)
+{
+    int pair[2];
+    struct test_ctx *ctx;
+    struct flb_http_client *c;
+    time_t now;
+
+    ctx = test_ctx_create();
+    TEST_ASSERT(ctx != NULL);
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    ctx->u_conn->fd = pair[0];
+    ctx->u_conn->stream = &ctx->u->base;
+    flb_stream_disable_flags(ctx->u_conn->stream, FLB_IO_ASYNC);
+    c = flb_http_client(ctx->u_conn, FLB_HTTP_GET, "/", NULL, 0,
+                        "127.0.0.1", 80, NULL, FLB_HTTP_10);
+    TEST_ASSERT(c != NULL);
+    TEST_ASSERT(flb_http_set_response_timeout(c, 30) == 0);
+
+    /* Model a partial read that rearmed the old timeout after 20 seconds.
+     * EOF lets us inspect the next read deadline without sleeping or
+     * resetting the watchdog with another successful read.
+     */
+    flb_socket_close(pair[1]);
+    now = time(NULL);
+    c->ts_start = now - 20;
+    c->last_read_ts = now;
+    ctx->u_conn->ts_io_timeout = now + 30;
+    TEST_CHECK(flb_http_get_response_data(c, 0) == FLB_HTTP_OK);
+    TEST_CHECK(ctx->u_conn->ts_io_timeout == c->ts_start + 30);
+    TEST_CHECK(ctx->u_conn->net->io_timeout <= 10);
+
+    flb_http_client_destroy(c);
+    flb_socket_close(pair[0]);
+    test_ctx_destroy(ctx);
+}
+#endif
+
 static void test_http_request_target_validation(void)
 {
     struct test_ctx *ctx;
@@ -1497,5 +1535,8 @@ TEST_LIST = {
     { "response_chunked_consume_full_payload", test_http_response_chunked_consume_full_payload},
     { "response_chunked_consume_keeps_partial_trailer", test_http_response_chunked_consume_keeps_partial_trailer},
     { "timeout_setters_preserve_upstream_io_timeout", test_http_timeout_setters_preserve_upstream_io_timeout},
+#if !defined(FLB_SYSTEM_WINDOWS) && !defined(__EMSCRIPTEN__)
+    { "response_watchdog", test_http_response_watchdog },
+#endif
     { 0 }
 };
