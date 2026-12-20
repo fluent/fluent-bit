@@ -72,6 +72,7 @@ struct flb_systemd_config {
     flb_sds_t db_sync_mode;
     int db_sync;
     sqlite3_stmt *stmt_cursor;
+    sqlite3_stmt *stmt_insert_cursor;
 #endif
     struct flb_input_instance *ins;
     struct flb_log_event_encoder *log_encoder;

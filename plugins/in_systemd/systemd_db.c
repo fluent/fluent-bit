@@ -126,50 +126,51 @@ int flb_systemd_db_close(struct flb_sqldb *db)
     return 0;
 }
 
-int flb_systemd_db_init_cursor(struct flb_systemd_config *ctx, const char *cursor)
+/* Bind the cursor and the current time, run the statement, then reset it */
+static int step_cursor(sqlite3_stmt *stmt, const char *cursor)
 {
     int ret;
-    char query[PATH_MAX];
-    struct query_status qs = {0};
 
-    /* Check if the file exists */
-    memset(&qs, '\0', sizeof(qs));
-    ret = flb_sqldb_query(ctx->db,
-                          SQL_GET_CURSOR, cb_cursor_check, &qs);
+    sqlite3_bind_text(stmt, 1, cursor, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(stmt, 2, time(NULL));
 
+    ret = sqlite3_step(stmt);
+    sqlite3_clear_bindings(stmt);
+    sqlite3_reset(stmt);
+
+    return ret;
+}
+
+int flb_systemd_db_delete_cursor(struct flb_systemd_config *ctx)
+{
+    int ret;
+
+    ret = flb_sqldb_query(ctx->db, SQL_DELETE_CURSOR, NULL, NULL);
     if (ret != FLB_OK) {
         return -1;
     }
-
-    if (qs.rows == 0) {
-        /* Register the cursor */
-        snprintf(query, sizeof(query) - 1,
-                 SQL_INSERT_CURSOR,
-                 cursor, time(NULL));
-        ret = flb_sqldb_query(ctx->db,
-                              query, NULL, NULL);
-        if (ret == FLB_ERROR) {
-            return -1;
-        }
-        return 0;
-    }
-
-    return -1;
+    return 0;
 }
 
 int flb_systemd_db_set_cursor(struct flb_systemd_config *ctx, const char *cursor)
 {
     int ret;
 
-    /* Bind parameters */
-    sqlite3_bind_text(ctx->stmt_cursor, 1, (char *) cursor, -1, 0);
-    sqlite3_bind_int64(ctx->stmt_cursor, 2, time(NULL));
+    if (cursor == NULL || cursor[0] == '\0') {
+        return -1;
+    }
 
-    ret = sqlite3_step(ctx->stmt_cursor);
+    ret = step_cursor(ctx->stmt_cursor, cursor);
+    if (ret != SQLITE_DONE) {
+        return -1;
+    }
 
-    sqlite3_clear_bindings(ctx->stmt_cursor);
-    sqlite3_reset(ctx->stmt_cursor);
+    /* UPDATE changes no row while the table is empty: store the first cursor */
+    if (sqlite3_changes(ctx->db->handler) > 0) {
+        return 0;
+    }
 
+    ret = step_cursor(ctx->stmt_insert_cursor, cursor);
     if (ret != SQLITE_DONE) {
         return -1;
     }
