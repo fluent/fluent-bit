@@ -371,5 +371,5 @@ struct flb_input_plugin in_tensorust_plugin = {
     .cb_resume   = cb_resume,
     .cb_exit     = cb_exit,
     .config_map  = config_map,
-    .flags       = FLB_INPUT_CORO
+    .flags       = FLB_INPUT_NET | FLB_INPUT_CORO
 };
