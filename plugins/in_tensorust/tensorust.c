@@ -30,6 +30,7 @@
 
 #define WATCH_HOST "tools.tensorust.com"
 #define WATCH_MAX_BYTES (4 * 1024 * 1024)
+#define WATCH_RESPONSE_TIMEOUT_SECONDS 30
 
 struct tensorust {
     flb_sds_t watch_id;
@@ -225,6 +226,7 @@ static int fetch_window(struct tensorust *ctx)
                              WATCH_HOST, 443, NULL, 0);
     if (client) {
         flb_http_buffer_size(client, WATCH_MAX_BYTES);
+        flb_http_set_response_timeout(client, WATCH_RESPONSE_TIMEOUT_SECONDS);
         flb_http_add_header(client, "DNT", 3, "1", 1);
         if (flb_http_do(client, &sent) == 0) {
             if (client->resp.status == 200 && client->resp.payload_size > 0) {
