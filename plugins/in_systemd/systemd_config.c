@@ -40,6 +40,7 @@ struct flb_systemd_config *flb_systemd_config_create(struct flb_input_instance *
     int ret;
     const char *tmp;
     char *cursor = NULL;
+    int seek_ok = FLB_FALSE;
     struct stat st;
     struct mk_list *head;
     struct flb_systemd_config *ctx;
@@ -237,32 +238,25 @@ struct flb_systemd_config *flb_systemd_config_create(struct flb_input_instance *
         }
     }
 
-    if (ctx->read_from_tail == FLB_TRUE) {
-        sd_journal_seek_tail(ctx->j);
-        sd_journal_previous(ctx->j);
-        /*
-        * Skip up to 350 records until the end of journal is found.
-        * Workaround for bug https://github.com/systemd/systemd/issues/9934
-        * Due to the bug, sd_journal_next() returns 2 last records of each journal file.
-        * 4 GB is the default journal limit, so with 25 MB/file we may get
-        * up to 4096/25*2 ~= 350 old log messages. See also fluent-bit PR #1565.
-        */
-        ret = sd_journal_next_skip(ctx->j, 350);
-        flb_plg_debug(ctx->ins,
-                      "jump to the end of journal and skip %d last entries", ret);
-    }
-    else {
-        ret = sd_journal_seek_head(ctx->j);
-    }
-
 #ifdef FLB_HAVE_SQLDB
-    /* Check if we have a cursor in our database */
+    /* Restore the saved journal position from the database, if any */
     if (ctx->db) {
-        /* Initialize prepared statement */
+        /* Initialize prepared statements */
         ret = sqlite3_prepare_v2(ctx->db->handler,
                                  SQL_UPDATE_CURSOR,
                                  -1,
                                  &ctx->stmt_cursor,
+                                 0);
+        if (ret != SQLITE_OK) {
+            flb_plg_error(ctx->ins, "error preparing database SQL statement");
+            flb_systemd_config_destroy(ctx);
+            return NULL;
+        }
+
+        ret = sqlite3_prepare_v2(ctx->db->handler,
+                                 SQL_INSERT_CURSOR,
+                                 -1,
+                                 &ctx->stmt_insert_cursor,
                                  0);
         if (ret != SQLITE_OK) {
             flb_plg_error(ctx->ins, "error preparing database SQL statement");
@@ -279,6 +273,7 @@ struct flb_systemd_config *flb_systemd_config_create(struct flb_input_instance *
 
                 /* Skip the first entry, already processed */
                 sd_journal_next_skip(ctx->j, 1);
+                seek_ok = FLB_TRUE;
             }
             else {
                 if (ctx->journal_namespace) {
@@ -290,19 +285,35 @@ struct flb_systemd_config *flb_systemd_config_create(struct flb_input_instance *
                 else {
                     flb_plg_warn(ctx->ins, "seek_cursor failed");
                 }
+
+                /* Drop the invalid cursor so it cannot break the next start */
+                if (flb_systemd_db_delete_cursor(ctx) != 0) {
+                    flb_plg_error(ctx->ins, "could not remove invalid cursor from database");
+                }
             }
             flb_free(cursor);
         }
-        else {
-            /* Insert the first row */
-            cursor = NULL;
-            flb_systemd_db_init_cursor(ctx, cursor);
-            if (cursor) {
-                flb_free(cursor);
-            }
-        }
     }
 #endif
+
+    /* No saved position: start at the end or the beginning of the journal */
+    if (seek_ok == FLB_FALSE && ctx->read_from_tail == FLB_TRUE) {
+        sd_journal_seek_tail(ctx->j);
+        sd_journal_previous(ctx->j);
+        /*
+        * Skip up to 350 records until the end of journal is found.
+        * Workaround for bug https://github.com/systemd/systemd/issues/9934
+        * Due to the bug, sd_journal_next() returns 2 last records of each journal file.
+        * 4 GB is the default journal limit, so with 25 MB/file we may get
+        * up to 4096/25*2 ~= 350 old log messages. See also fluent-bit PR #1565.
+        */
+        ret = sd_journal_next_skip(ctx->j, 350);
+        flb_plg_debug(ctx->ins,
+                      "jump to the end of journal and skip %d last entries", ret);
+    }
+    else if (seek_ok == FLB_FALSE) {
+        ret = sd_journal_seek_head(ctx->j);
+    }
 
     ctx->log_encoder = flb_log_event_encoder_create(FLB_LOG_EVENT_FORMAT_DEFAULT);
 
@@ -338,6 +349,7 @@ int flb_systemd_config_destroy(struct flb_systemd_config *ctx)
 #ifdef FLB_HAVE_SQLDB
     if (ctx->db) {
         sqlite3_finalize(ctx->stmt_cursor);
+        sqlite3_finalize(ctx->stmt_insert_cursor);
         flb_systemd_db_close(ctx->db);
     }
 #endif
