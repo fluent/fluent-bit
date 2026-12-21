@@ -591,6 +591,10 @@ static int tzif_time2tm(struct tzif *tz, time_t time, struct tm *out_tm)
     int type;
     time_t local_time;
 
+    if (tz == NULL) {
+        return -1;
+    }
+
     type = tzif_type_at_utc(tz, (int64_t) time);
     if (type < 0 || type >= tz->typecnt) {
         return -1;
@@ -1971,15 +1975,13 @@ int flb_parser_time_lookup(const char *time_str, size_t tsize,
         if (parser->time_zone && parser->time_with_tz == FLB_FALSE) {
 #ifdef FLB_SYSTEM_WINDOWS
             ret = windows_time2tm_zone(time_now, parser->time_zone_data, &tmy);
-            if (ret != 0) {
-                return -1;
-            }
 #else
             ret = tzif_time2tm(parser->time_zone_data, time_now, &tmy);
+#endif
             if (ret != 0) {
+                flb_free(time_buf);
                 return -1;
             }
-#endif
         }
         else if (parser->time_system_timezone == FLB_TRUE) {
             localtime_r(&time_now, &tmy);
