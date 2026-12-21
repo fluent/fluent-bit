@@ -451,6 +451,7 @@ void set_record_timestamps(struct sp_buffer *data_buf, double *record_timestamp)
 #ifdef FLB_TEST_SP_TIMER_WRAP
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 
 static int fail_timer_at;
 static int timer_calls;
@@ -472,6 +473,75 @@ int __wrap_mk_event_timeout_create(struct mk_event_loop *loop, time_t sec, long 
     }
 
     return fd;
+}
+
+static int dispatch_window_timer(struct flb_sp *sp, int fd)
+{
+    struct pollfd timer = {fd, POLLIN, 0};
+
+    TEST_ASSERT(poll(&timer, 1, 4000) == 1);
+    TEST_ASSERT(timer.revents & POLLIN);
+    return flb_sp_fd_event(fd, sp);
+}
+
+static void test_window_timer_recovery(void)
+{
+    int hop_fd;
+    struct flb_config config = {0};
+    struct flb_input_instance input = {0};
+    struct flb_sp *sp;
+    struct flb_sp_task *task;
+    const char *query = "SELECT SUM(id) FROM STREAM:FLB "
+                        "WINDOW HOPPING (2 SECOND, ADVANCE BY 1 SECOND);";
+    /* MessagePack event [1, {"id": 7}] */
+    const char record[] = "\x92\x01\x81\xa2id\x07";
+
+    flb_init_env();
+    mk_list_init(&config.inputs);
+    mk_list_init(&config.stream_processor_tasks);
+    config.evl = mk_event_loop_create(256);
+    TEST_ASSERT(config.evl != NULL);
+    sp = flb_sp_create(&config);
+    TEST_ASSERT(sp != NULL);
+    task = flb_sp_task_create(sp, "timer_recovery", query);
+    TEST_ASSERT(task != NULL);
+    input.config = &config;
+    input.tag = "FLB";
+    input.tag_len = 3;
+    task->source_instance = &input;
+    hop_fd = task->window.fd_hop;
+    TEST_CHECK(dispatch_window_timer(sp, hop_fd) == 0);
+
+    /* Fail the first replacement and the next attempt on the hop timer. */
+    timer_calls = 0;
+    fail_timer_at = 1;
+    TEST_CHECK(dispatch_window_timer(sp, task->window.fd) == -1);
+    TEST_ASSERT(task->window.fd == -1);
+    fail_timer_at = 2;
+    TEST_CHECK(dispatch_window_timer(sp, hop_fd) == -1);
+    TEST_CHECK(timer_calls == 2);
+    TEST_ASSERT(task->window.fd == -1);
+    TEST_CHECK(mk_list_is_empty(&task->window.hopping_slot) == 0);
+    fail_timer_at = 0;
+
+    flb_sp_do(sp, &input, "FLB", 3, record, sizeof(record) - 1);
+    TEST_ASSERT(task->window.records == 1);
+    TEST_CHECK(dispatch_window_timer(sp, hop_fd) == 0);
+    TEST_ASSERT(task->window.fd >= 0);
+    TEST_CHECK(task->window.fd_hop == hop_fd);
+    TEST_CHECK(task->window.first_hop == false);
+    TEST_CHECK(dispatch_window_timer(sp, task->window.fd) == 0);
+    TEST_CHECK(task->window.records == 0);
+
+    /* A healthy window must not register another timer on the next hop. */
+    timer_calls = 0;
+    fail_timer_at = 1;
+    TEST_CHECK(dispatch_window_timer(sp, hop_fd) == 0);
+    TEST_CHECK(timer_calls == 0);
+    fail_timer_at = 0;
+
+    flb_sp_destroy(sp);
+    mk_event_loop_destroy(config.evl);
 }
 
 static void test_window_timer_failure(void)
@@ -995,6 +1065,7 @@ TEST_LIST = {
     { "select_subkeys",  test_select_subkeys},
 #ifdef FLB_TEST_SP_TIMER_WRAP
     { "window_timer_failure", test_window_timer_failure},
+    { "window_timer_recovery", test_window_timer_recovery},
 #endif
     { "window",          test_window},
     { "snapshot",        test_snapshot},
