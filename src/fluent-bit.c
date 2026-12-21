@@ -523,16 +523,14 @@ static void help_format_text(void *help_buf, size_t help_size)
     msgpack_unpacked_destroy(&result);
 }
 
-static void flb_help_plugin(int rc, int format,
-                            struct flb_config *config, int type,
-                            struct flb_cf *cf,
-                            struct flb_cf_section *s)
+static int flb_help_plugin(int format, struct flb_config *config, int type,
+                           struct flb_cf *cf, struct flb_cf_section *s)
 {
-    int ret;
+    int ret = -1;
     struct flb_config_map *opt = NULL;
-    void *help_buf;
+    void *help_buf = NULL;
     size_t help_size;
-    char *name;
+    flb_sds_t name;
     struct flb_custom_instance *c = NULL;
     struct flb_input_instance *i = NULL;
     struct flb_processor_instance *p = NULL;
@@ -543,77 +541,76 @@ static void flb_help_plugin(int rc, int format,
 
     name = flb_cf_section_property_get_string(cf, s, "name");
     if (!name) {
-        exit(EXIT_FAILURE);
+        return -1;
     }
 
     if (type == PLUGIN_CUSTOM) {
         c = flb_custom_new(config, name, NULL);
         if (!c) {
-            fprintf(stderr, "invalid custom plugin '%s'", name);
-            return;
+            fprintf(stderr, "invalid custom plugin '%s'\n", name);
+            goto cleanup;
         }
         opt = c->p->config_map;
-        flb_help_custom(c, &help_buf, &help_size);
+        ret = flb_help_custom(c, &help_buf, &help_size);
         flb_custom_instance_destroy(c);
     }
     else if (type == PLUGIN_INPUT) {
         i = flb_input_new(config, name, 0, FLB_TRUE);
         if (!i) {
-            fprintf(stderr, "invalid input plugin '%s'", name);
-            return;
+            fprintf(stderr, "invalid input plugin '%s'\n", name);
+            goto cleanup;
         }
         opt = i->p->config_map;
         ret = flb_help_input(i, &help_buf, &help_size);
         flb_input_instance_destroy(i);
-        if (ret != 0) {
-            fprintf(stderr, "could not build the help of input plugin '%s'", name);
-            exit(EXIT_FAILURE);
-        }
     }
     else if (type == PLUGIN_PROCESSOR) {
         p = flb_processor_instance_create(config, NULL, 0, name, NULL);
         if (!p) {
-            fprintf(stderr, "invalid processor plugin '%s'", name);
-            return;
+            fprintf(stderr, "invalid processor plugin '%s'\n", name);
+            goto cleanup;
         }
         opt = p->p->config_map;
-        flb_help_processor(p, &help_buf, &help_size);
+        ret = flb_help_processor(p, &help_buf, &help_size);
         flb_processor_instance_destroy(p);
     }
     else if (type == PLUGIN_FILTER) {
         f = flb_filter_new(config, name, 0);
         if (!f) {
-            fprintf(stderr, "invalid filter plugin '%s'", name);
-            return;
+            fprintf(stderr, "invalid filter plugin '%s'\n", name);
+            goto cleanup;
         }
         opt = f->p->config_map;
-        flb_help_filter(f, &help_buf, &help_size);
+        ret = flb_help_filter(f, &help_buf, &help_size);
         flb_filter_instance_destroy(f);
     }
     else if (type == PLUGIN_OUTPUT) {
         o = flb_output_new(config, name, 0, FLB_TRUE);
         if (!o) {
-            fprintf(stderr, "invalid output plugin '%s'", name);
-            return;
+            fprintf(stderr, "invalid output plugin '%s'\n", name);
+            goto cleanup;
         }
         opt = o->p->config_map;
-        flb_help_output(o, &help_buf, &help_size);
+        ret = flb_help_output(o, &help_buf, &help_size);
         flb_output_instance_destroy(o);
     }
 
-    if (!opt) {
-        exit(rc);
+    if (ret != 0) {
+        fprintf(stderr, "could not build help for plugin '%s'\n", name);
+        goto cleanup;
     }
 
-    if (format == FLB_HELP_TEXT) {
+    if (opt && format == FLB_HELP_TEXT) {
         help_format_text(help_buf, help_size);
     }
-    else if (format == FLB_HELP_JSON) {
+    else if (opt && format == FLB_HELP_JSON) {
         help_format_json(help_buf, help_size);
     }
 
+cleanup:
     flb_free(help_buf);
-    exit(rc);
+    flb_sds_destroy(name);
+    return ret;
 }
 
 #define flb_print_signal(X) case X:                       \
@@ -1572,9 +1569,8 @@ static int flb_main_run(int argc, char **argv)
                 flb_help(EXIT_SUCCESS, config);
             }
             else {
-                flb_help_plugin(EXIT_SUCCESS, FLB_HELP_TEXT,
-                                config,
-                                last_plugin, cf_opts, s);
+                ret = flb_help_plugin(FLB_HELP_TEXT, config, last_plugin, cf_opts, s);
+                goto cli_exit;
             }
             break;
         case 'J':
@@ -1589,8 +1585,8 @@ static int flb_main_run(int argc, char **argv)
                 exit(EXIT_SUCCESS);
             }
             else {
-                flb_help_plugin(EXIT_SUCCESS, FLB_HELP_JSON, config,
-                                last_plugin, cf_opts, s);
+                ret = flb_help_plugin(FLB_HELP_JSON, config, last_plugin, cf_opts, s);
+                goto cli_exit;
             }
             break;
 #ifdef FLB_HAVE_HTTP_SERVER
@@ -1727,28 +1723,7 @@ static int flb_main_run(int argc, char **argv)
             }
         }
 
-#ifdef FLB_HAVE_CHUNK_TRACE
-        if (trace_input != NULL) {
-            flb_free(trace_input);
-        }
-        if (trace_output != NULL) {
-            flb_free(trace_output);
-        }
-        if (trace_props != NULL) {
-            flb_kv_release(trace_props);
-            flb_free(trace_props);
-        }
-#endif
-
-        flb_free(cfg_file);
-        flb_cf_destroy(cf_opts);
-        flb_destroy(ctx);
-
-        if (ret != 0) {
-            return EXIT_FAILURE;
-        }
-
-        return EXIT_SUCCESS;
+        goto cli_exit;
     }
 
     set_log_level_from_env(config);
@@ -1997,6 +1972,26 @@ static int flb_main_run(int argc, char **argv)
      }
 
     return ret;
+
+cli_exit:
+#ifdef FLB_HAVE_CHUNK_TRACE
+    if (trace_input != NULL) {
+        flb_free(trace_input);
+    }
+    if (trace_output != NULL) {
+        flb_free(trace_output);
+    }
+    if (trace_props != NULL) {
+        flb_kv_release(trace_props);
+        flb_free(trace_props);
+    }
+#endif
+
+    flb_free(cfg_file);
+    flb_cf_destroy(cf_opts);
+    flb_destroy(ctx);
+
+    return ret == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 /* Inspect options without changing getopt state or interpreting option arguments. */
