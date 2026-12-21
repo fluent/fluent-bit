@@ -406,6 +406,7 @@ int flb_sds_snprintf(flb_sds_t *str, size_t size, const char *fmt, ...)
     if (ret > size) {
         tmp = flb_sds_increase(*str, ret-size);
         if (tmp == NULL) {
+            va_end(va);
             return -1;
         }
         *str = tmp;

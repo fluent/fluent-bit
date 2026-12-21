@@ -493,15 +493,15 @@ int flb_opentelemetry_logs_protobuf_to_msgpack(
     Opentelemetry__Proto__Logs__V1__LogRecord **log_records;
     Opentelemetry__Proto__Resource__V1__Resource *resource;
 
-    mp_pck = &encoder->body.packer;
-    mp_pck_meta = &encoder->metadata.packer;
-    *record_count = 0;
-
     /* unpack logs from protobuf payload */
     if (encoder == NULL || options == NULL || options->metadata_key == NULL ||
         record_count == NULL || (payload == NULL && payload_size != 0)) {
         return -1;
     }
+
+    mp_pck = &encoder->body.packer;
+    mp_pck_meta = &encoder->metadata.packer;
+    *record_count = 0;
 
     input_logs = protobuf_logs_decode((uint8_t *) payload, payload_size,
                                       options->protobuf_decode_max_size, &protobuf_arena,
