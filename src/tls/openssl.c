@@ -1049,6 +1049,12 @@ static int macos_load_system_certificates(struct tls_context *ctx)
             } else {
                 flb_debug("[tls] failed to add certificate %ld to trusted store, error code: %lu", i, err);
             }
+            if (subject) {
+                OPENSSL_free(subject);
+            }
+            if (issuer) {
+                OPENSSL_free(issuer);
+            }
             X509_free(x509);
             continue;
         }
