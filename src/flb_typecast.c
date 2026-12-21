@@ -161,7 +161,7 @@ static int flb_typecast_conv_str(const char *input, int input_len,
       break;
     case FLB_TYPECAST_TYPE_STR:
       flb_error("%s: str to str. nothing to do.", __FUNCTION__);
-      return -1;
+      ret = -1;
       break;
     default:
       flb_error("%s: unknown type %d", __FUNCTION__, rule->to_type);
