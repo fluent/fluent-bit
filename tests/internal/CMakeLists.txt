@@ -289,6 +289,10 @@ if(FLB_AWS AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHE
   list(APPEND UNIT_TESTS_FILES aws_credentials_managed.c)
 endif()
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  list(APPEND UNIT_TESTS_FILES env_hash_fail.c)
+endif()
+
 foreach(test_data ${UNIT_TESTS_DATA})
   FLB_TEST_COPY_DATA(${test_data})
 endforeach()
@@ -466,6 +470,12 @@ if(TARGET flb-it-aws_credentials_managed)
     ${PROJECT_SOURCE_DIR}/src/aws/flb_aws_credentials.c)
   target_link_options(flb-it-aws_credentials_managed PRIVATE
     "-Wl,--wrap=flb_sts_session_name")
+endif()
+
+if(TARGET flb-it-env_hash_fail)
+  # Private core copy lets the test fail the hash table insert of a replacement.
+  target_sources(flb-it-env_hash_fail PRIVATE ${PROJECT_SOURCE_DIR}/src/flb_env.c)
+  target_link_options(flb-it-env_hash_fail PRIVATE "-Wl,--wrap=flb_hash_table_add")
 endif()
 
 if(TARGET flb-it-input_ingest_alloc)
