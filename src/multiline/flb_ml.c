@@ -19,6 +19,7 @@
 
 #include <fluent-bit/flb_info.h>
 #include <fluent-bit/flb_input.h>
+#include <fluent-bit/flb_input_plugin.h>
 #include <fluent-bit/flb_mem.h>
 #include <fluent-bit/flb_log.h>
 #include <fluent-bit/flb_regex.h>
@@ -175,6 +176,10 @@ static void cb_ml_flush_timer(struct flb_config *ctx, void *data)
      * which has not flushed in the last N milliseconds.
      */
     flush_pending(ml, now, ml->auto_flush_input);
+    if (ml->auto_flush_input) {
+        flb_plg_trace(ml->auto_flush_input, "multiline flush timer completed (paused=%i)",
+                      flb_input_paused(ml->auto_flush_input));
+    }
 }
 
 int flb_ml_register_context(struct flb_ml_stream_group *group,
