@@ -422,7 +422,8 @@ endif()
 if(TARGET flb-it-stream_processor AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
    CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_definitions(flb-it-stream_processor PRIVATE FLB_TEST_SP_TIMER_WRAP)
-  target_link_options(flb-it-stream_processor PRIVATE "-Wl,--wrap=mk_event_timeout_create")
+  target_link_options(flb-it-stream_processor PRIVATE
+    "-Wl,--wrap=mk_event_timeout_create" "-Wl,--wrap=flb_pack_print")
 endif()
 
 if(FLB_METRICS AND FLB_PROCESSOR_METRICS_SELECTOR AND
