@@ -824,6 +824,21 @@ void test_parser_time_zone_missing_year(void)
     flb_config_exit(config);
 }
 
+static void test_parser_time_zone_missing_data(void)
+{
+    int ret;
+    double ns;
+    struct flb_tm tm = {0};
+    struct flb_parser parser = {0};
+    char timestamp[64];
+
+    /* A yearless timestamp this long needs a heap buffer before zone lookup. */
+    memset(timestamp, ' ', sizeof(timestamp));
+    parser.time_zone = "America/New_York";
+    ret = flb_parser_time_lookup(timestamp, sizeof(timestamp), 0, &parser, &tm, &ns);
+    TEST_CHECK(ret == -1);
+}
+
 void test_parser_time_zone_conflicts(void)
 {
     struct flb_config *config;
@@ -961,6 +976,7 @@ TEST_LIST = {
     { "time_zone_iana", test_parser_time_zone_iana },
     { "time_zone_iana_australia", test_parser_time_zone_iana_australia },
     { "time_zone_missing_year", test_parser_time_zone_missing_year },
+    { "time_zone_missing_data", test_parser_time_zone_missing_data },
     { "time_zone_conflicts", test_parser_time_zone_conflicts },
     { "time_lookup_long_fraction", test_parser_time_lookup_long_fraction},
     { "time_lookup_reject_oversized_length", test_parser_time_lookup_reject_oversized_length},
