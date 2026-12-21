@@ -70,6 +70,31 @@ void str_to_int()
     msgpack_unpacked_destroy(&result);
 }
 
+static void str_to_str(void)
+{
+    int ret;
+    msgpack_object input = {0};
+    msgpack_sbuffer sbuf;
+    msgpack_packer pck;
+    struct flb_typecast_rule *rule;
+
+    input.type = MSGPACK_OBJECT_STR;
+    input.via.str.ptr = "log";
+    input.via.str.size = 3;
+    rule = flb_typecast_rule_create("string", 6, "string", 6);
+    if (!TEST_CHECK(rule != NULL)) {
+        return;
+    }
+
+    msgpack_sbuffer_init(&sbuf);
+    msgpack_packer_init(&pck, &sbuf, msgpack_sbuffer_write);
+    ret = flb_typecast_pack(input, rule, &pck);
+    TEST_CHECK(ret == -1);
+    TEST_CHECK(sbuf.size == 0);
+    msgpack_sbuffer_destroy(&sbuf);
+    flb_typecast_rule_destroy(rule);
+}
+
 void int_to_str()
 {
     int input = 1234;
@@ -410,6 +435,7 @@ void float_to_str_shortest()
 
 TEST_LIST = {
     {"str_to_int",     str_to_int},
+    {"str_to_str",     str_to_str},
     {"int_to_str",     int_to_str},
     {"str_to_float",   str_to_float},
     {"float_to_str",   float_to_str},
