@@ -155,8 +155,6 @@ int flb_env_set_extended(struct flb_env *env, const char *key, const char *val,
     int id;
     int klen;
     int vlen;
-    void *out_buf;
-    size_t out_size;
     flb_sds_t fs_buf = NULL;
     const char *orig_uri = NULL;
     const char *value = val;
@@ -252,28 +250,12 @@ int flb_env_set_extended(struct flb_env *env, const char *key, const char *val,
         new_var->last_refresh = 0;
     }
 
-    /* Check if the key is already set */
-    id = flb_hash_table_get(env->ht, key, klen, &out_buf, &out_size);
-    if (id >= 0) {
-        flb_hash_table_del(env->ht, key);
-    }
-
+    /*
+     * Add or replace the value. A replacement keeps the previous value in
+     * place when it fails, so the variable stays readable.
+     */
     id = flb_hash_table_add(env->ht, key, klen, (void *) value, vlen);
     if (id < 0) {
-        /* Keep the previous value readable, then drop the new entry */
-        mk_list_foreach(head, &env->vars) {
-            var = mk_list_entry(head, struct flb_env_var, _head);
-            if (var->name && strcmp(var->name, key) == 0) {
-                if (var->value) {
-                    flb_hash_table_add(env->ht, key, klen, var->value,
-                                       flb_sds_len(var->value));
-                }
-                else {
-                    flb_hash_table_add(env->ht, key, klen, "", 0);
-                }
-                break;
-            }
-        }
         flb_sds_destroy(new_var->name);
         if (new_var->value) {
             flb_sds_destroy(new_var->value);
