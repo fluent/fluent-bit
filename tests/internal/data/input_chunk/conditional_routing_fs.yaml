@@ -1,0 +1,23 @@
+pipeline:
+  inputs:
+    - name: dummy
+      storage.type: filesystem
+      routes:
+        logs:
+          - name: route_logs
+            per_record_routing: true
+            condition:
+              op: and
+              rules:
+                - field: "$type"
+                  op: eq
+                  value: "log"
+            to:
+              outputs:
+                - out_null
+
+  outputs:
+    - name: "null"
+      alias: out_null
+      match: never_match
+      storage.total_limit_size: 1M

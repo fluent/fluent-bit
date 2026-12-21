@@ -12,6 +12,9 @@
 #include <fluent-bit/flb_router.h>
 #include <fluent-bit/flb_time.h>
 #include <fluent-bit/flb_log_event_encoder.h>
+#include <fluent-bit/flb_input_log.h>
+#include <fluent-bit/flb_routes_mask.h>
+#include <fluent-bit/config_format/flb_cf.h>
 #include <cmetrics/cmt_counter.h>
 #include "flb_tests_internal.h"
 #include "chunkio/chunkio.h"
@@ -1308,6 +1311,173 @@ cleanup:
 }
 
 
+#ifdef FLB_HAVE_LIBYAML
+/*
+ * Conditional routing rewrites the chunk metadata with the direct routes after
+ * the records are appended. When that write grows the chunk file, the outputs
+ * must be charged with the grown size, otherwise releasing the chunk later
+ * subtracts more than was added.
+ */
+void flb_test_input_chunk_conditional_routing_fs_chunks_size(void)
+{
+    int i;
+    int j;
+    int ret;
+    int padding;
+    int page_size;
+    int routed_chunks;
+    int mismatches = 0;
+    char *value;
+    char *root_path;
+    ssize_t real_size;
+    size_t chunk_size;
+    struct mk_list *tmp;
+    struct mk_list *head;
+    struct flb_cf *cf;
+    struct flb_config *cfg;
+    struct flb_input_instance *i_ins;
+    struct flb_output_instance *o_ins;
+    struct flb_input_chunk *ic;
+    struct flb_log_event_encoder *encoder;
+    struct mk_event_loop *evl;
+    struct cio_ctx *cio;
+    struct cio_options opts = {0};
+
+    root_path = flb_test_tmpdir_cat("/input-chunk-conditional-routing-fs");
+    TEST_CHECK(root_path != NULL);
+    if (!root_path) {
+        return;
+    }
+
+    flb_init_env();
+    cfg = flb_config_init();
+    evl = mk_event_loop_create(256);
+    TEST_CHECK(evl != NULL);
+    cfg->evl = evl;
+
+    flb_log_create(cfg, FLB_LOG_STDERR, FLB_LOG_INFO, NULL);
+
+    cf = flb_cf_create_from_file(NULL, DPATH "conditional_routing_fs.yaml");
+    TEST_CHECK(cf != NULL);
+    if (!cf) {
+        flb_config_exit(cfg);
+        flb_free(root_path);
+        return;
+    }
+
+    ret = flb_config_load_config_format(cfg, cf);
+    TEST_CHECK(ret == 0);
+
+    i_ins = mk_list_entry_first(&cfg->inputs, struct flb_input_instance, _head);
+    o_ins = mk_list_entry_first(&cfg->outputs, struct flb_output_instance, _head);
+
+    cio_options_init(&opts);
+    opts.root_path = root_path;
+    opts.log_cb = log_cb;
+    opts.log_level = CIO_LOG_INFO;
+    opts.flags = CIO_OPEN;
+
+    cio = cio_create(&opts);
+    TEST_CHECK(cio != NULL);
+    flb_storage_input_create(cio, i_ins);
+    flb_input_init_all(cfg);
+
+    TEST_CHECK_((flb_router_io_set(cfg) != -1), "unable to set the router");
+    TEST_CHECK(o_ins->total_limit_size != -1);
+
+    page_size = getpagesize();
+    value = flb_malloc(page_size);
+    TEST_CHECK(value != NULL);
+    if (!value) {
+        goto exit;
+    }
+    memset(value, 'x', page_size);
+
+    /*
+     * Append two records to a new chunk, with sizes around the page size so
+     * that some chunks end right below the size their file is allocated with,
+     * and compare the charged size with the chunk size after each append. The
+     * second append reuses a chunk that was already charged.
+     */
+    for (i = 0; i < 96; i++) {
+        padding = page_size - 192 + (i * 2);
+
+        encoder = flb_log_event_encoder_create(FLB_LOG_EVENT_FORMAT_DEFAULT);
+        TEST_CHECK(encoder != NULL);
+        if (!encoder) {
+            break;
+        }
+
+        flb_log_event_encoder_begin_record(encoder);
+        flb_log_event_encoder_set_current_timestamp(encoder);
+        flb_log_event_encoder_append_body_values(
+            encoder,
+            FLB_LOG_EVENT_CSTRING_VALUE("type"),
+            FLB_LOG_EVENT_CSTRING_VALUE("log"),
+            FLB_LOG_EVENT_CSTRING_VALUE("p"),
+            FLB_LOG_EVENT_STRING_VALUE(value, padding));
+        ret = flb_log_event_encoder_commit_record(encoder);
+        TEST_CHECK(ret == FLB_EVENT_ENCODER_SUCCESS);
+
+        for (j = 0; j < 2; j++) {
+            ret = flb_input_log_append(i_ins, "app.logs", 8,
+                                       encoder->output_buffer,
+                                       encoder->output_length);
+            TEST_CHECK(ret == 0);
+
+            chunk_size = 0;
+            routed_chunks = 0;
+            mk_list_foreach(head, &i_ins->chunks) {
+                ic = mk_list_entry(head, struct flb_input_chunk, _head);
+                if (flb_routes_mask_get_bit(ic->routes_mask, o_ins->id,
+                                            cfg->router) == 0) {
+                    continue;
+                }
+                routed_chunks++;
+                real_size = flb_input_chunk_get_real_size(ic);
+                if (real_size > 0) {
+                    chunk_size += real_size;
+                }
+            }
+
+            TEST_CHECK(routed_chunks == 1);
+            if (chunk_size == 0 || chunk_size != o_ins->fs_chunks_size) {
+                if (mismatches == 0) {
+                    TEST_MSG("record size %d, append %d: chunk size %zu, fs_chunks_size %zu",
+                             padding, j + 1, chunk_size, o_ins->fs_chunks_size);
+                }
+                mismatches++;
+            }
+        }
+        flb_log_event_encoder_destroy(encoder);
+
+        mk_list_foreach_safe(head, tmp, &i_ins->chunks) {
+            ic = mk_list_entry(head, struct flb_input_chunk, _head);
+            flb_input_chunk_destroy(ic, FLB_TRUE);
+        }
+    }
+    flb_free(value);
+
+    TEST_CHECK_(mismatches == 0,
+                "fs_chunks_size must match the real size of the routed chunk");
+    TEST_CHECK(o_ins->fs_chunks_size == 0);
+
+exit:
+    mk_list_foreach_safe(head, tmp, &i_ins->chunks) {
+        ic = mk_list_entry(head, struct flb_input_chunk, _head);
+        flb_input_chunk_destroy(ic, FLB_TRUE);
+    }
+
+    cio_destroy(cio);
+    flb_router_exit(cfg);
+    flb_input_exit_all(cfg);
+    flb_output_exit(cfg);
+    flb_cf_destroy(cf);
+    flb_config_exit(cfg);
+    flb_free(root_path);
+}
+#endif
+
 /* Test list */
 TEST_LIST = {
     {"input_chunk_exceed_limit",       flb_test_input_chunk_exceed_limit},
@@ -1322,5 +1492,9 @@ TEST_LIST = {
      flb_test_input_chunk_prefers_deletable_files_on_limit},
     {"input_chunk_limit_with_many_outputs",
      flb_test_input_chunk_limit_with_many_outputs},
+#ifdef FLB_HAVE_LIBYAML
+    {"input_chunk_conditional_routing_fs_chunks_size",
+     flb_test_input_chunk_conditional_routing_fs_chunks_size},
+#endif
     {NULL, NULL}
 };
