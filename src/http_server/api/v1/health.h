@@ -24,11 +24,12 @@
 
 #include <fluent-bit/flb_info.h>
 #include <fluent-bit/flb_http_server.h>
+#include <stdint.h>
 
 struct flb_hs_health_state {
     int healthy;
-    int errors;
-    int retries_failed;
+    uint64_t errors;
+    uint64_t retries_failed;
     int error_limit;
     int retry_failure_limit;
     int period_limit;
@@ -37,8 +38,8 @@ struct flb_hs_health_state {
 /* health endpoint*/
 int api_v1_health(struct flb_hs *hs);
 int flb_hs_health_state_get(struct flb_hs *hs, struct flb_hs_health_state *state);
-void read_metrics(void *data, size_t size, int *error_count,
-                  int *retry_failure_count);
+void read_metrics(void *data, size_t size, uint64_t *error_count,
+                  uint64_t *retry_failure_count);
 
 /* clean up health resource when shutdown*/
 void flb_hs_health_destroy();

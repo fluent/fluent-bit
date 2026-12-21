@@ -335,7 +335,6 @@ static int log_pipeline_signal(struct flb_log *log)
 
 static void log_pipeline_mirror(struct flb_log *log, struct flb_log_record *record)
 {
-    int signal_pending;
     struct flb_time timestamp;
     struct flb_log_record *copy;
 
@@ -351,8 +350,15 @@ static void log_pipeline_mirror(struct flb_log *log, struct flb_log_record *reco
         return;
     }
 
+    /*
+     * The queue mutex serializes this path with flb_log_pipeline_disable():
+     * the flag is checked again, and the pipe written, while it is held, so
+     * a record is never queued after the queue was drained and the pipe is
+     * never written after it was closed.
+     */
     pthread_mutex_lock(&log->pipeline_queue.mutex);
-    if (log->pipeline_queue.length >= log->pipeline_queue.limit) {
+    if (log->pipeline_enabled == FLB_FALSE ||
+        log->pipeline_queue.length >= log->pipeline_queue.limit) {
         pthread_mutex_unlock(&log->pipeline_queue.mutex);
         flb_log_record_destroy(copy);
         return;
@@ -368,17 +374,12 @@ static void log_pipeline_mirror(struct flb_log *log, struct flb_log_record *reco
     }
 
     log->pipeline_queue.length++;
-    signal_pending = log->pipeline_queue.signal_pending;
-    if (signal_pending == FLB_FALSE) {
-        log->pipeline_queue.signal_pending = FLB_TRUE;
+    if (log->pipeline_queue.signal_pending == FLB_FALSE) {
+        if (log_pipeline_signal(log) == 0) {
+            log->pipeline_queue.signal_pending = FLB_TRUE;
+        }
     }
     pthread_mutex_unlock(&log->pipeline_queue.mutex);
-
-    if (signal_pending == FLB_FALSE && log_pipeline_signal(log) != 0) {
-        pthread_mutex_lock(&log->pipeline_queue.mutex);
-        log->pipeline_queue.signal_pending = FLB_FALSE;
-        pthread_mutex_unlock(&log->pipeline_queue.mutex);
-    }
 }
 
 static inline int log_push_record(struct flb_log_record *record, struct flb_log *log)
@@ -869,7 +870,9 @@ int flb_log_pipeline_enable(struct flb_config *config)
     flb_pipe_set_nonblocking(log->pipeline_ch[0]);
     flb_pipe_set_nonblocking(log->pipeline_ch[1]);
 
+    pthread_mutex_lock(&log->pipeline_queue.mutex);
     log->pipeline_enabled = FLB_TRUE;
+    pthread_mutex_unlock(&log->pipeline_queue.mutex);
 
     return 0;
 }
@@ -887,11 +890,15 @@ void flb_log_pipeline_disable(struct flb_config *config)
         return;
     }
 
+    /* Serialize with log_pipeline_mirror() running in the logger thread */
+    pthread_mutex_lock(&log->pipeline_queue.mutex);
     log->pipeline_enabled = FLB_FALSE;
-    log_queue_cleanup(&log->pipeline_queue);
     flb_pipe_destroy(log->pipeline_ch);
     log->pipeline_ch[0] = -1;
     log->pipeline_ch[1] = -1;
+    pthread_mutex_unlock(&log->pipeline_queue.mutex);
+
+    log_queue_cleanup(&log->pipeline_queue);
 }
 
 flb_pipefd_t flb_log_pipeline_get_event_fd(struct flb_config *config)
@@ -1015,15 +1022,18 @@ struct flb_log_metrics *flb_log_metrics_create()
 
 /*
  * Release everything flb_log_create() has set up so far, for the failure
- * paths that run after the channel manager pipe exists but before the
- * collector thread is started. flb_log_destroy() cannot be used there: it
+ * paths that run after the event loop exists but before the collector
+ * thread is started (a channel manager pipe that could not be created is
+ * marked with -1). flb_log_destroy() cannot be used there: it
  * joins log->tid and dereferences log->worker, neither of which is valid
  * yet.
  */
 static void log_create_cleanup(struct flb_log *log, struct flb_config *config)
 {
     flb_log_metrics_destroy(log->metrics);
-    flb_pipe_destroy(log->ch_mng);
+    if (log->ch_mng[0] != -1) {
+        flb_pipe_destroy(log->ch_mng);
+    }
     log_close_sink(log);
     pthread_mutex_destroy(&log->queue_mutex);
     pthread_mutex_destroy(&log->pipeline_queue.mutex);
@@ -1097,9 +1107,9 @@ struct flb_log *flb_log_create(struct flb_config *config, int type,
     ret = flb_pipe_create(log->ch_mng);
     if (ret == -1) {
         fprintf(stderr, "[log] could not create pipe(2)");
-        mk_event_loop_destroy(log->evl);
-        flb_free(log);
-        config->log = NULL;
+        log->ch_mng[0] = -1;
+        log->ch_mng[1] = -1;
+        log_create_cleanup(log, config);
         return NULL;
     }
     MK_EVENT_ZERO(&log->event);

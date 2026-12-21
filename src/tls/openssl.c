@@ -84,6 +84,12 @@ struct tls_context {
     pthread_mutex_t mutex;
 };
 
+/* stream (TLS) and datagram (DTLS) servers share the server side setup */
+static int tls_mode_is_server(int mode)
+{
+    return mode == FLB_TLS_SERVER_MODE || mode == FLB_TLS_SERVER_MODE_DGRAM;
+}
+
 struct tls_session {
     SSL *ssl;
     int fd;
@@ -297,7 +303,8 @@ static int tls_context_server_alpn_select_callback(SSL *ssl,
         result = SSL_select_next_proto((unsigned char **) out,
                                        outlen,
                                        (const unsigned char *) &ctx->alpn[1],
-                                       (unsigned int) ctx->alpn[0],
+                                       (unsigned int)
+                                       ((const unsigned char *) ctx->alpn)[0],
                                        in,
                                        inlen);
 
@@ -416,7 +423,7 @@ int tls_context_alpn_set(void *ctx_backend, const char *alpn)
         active_alpn = new_alpn;
     }
 
-    if (ctx->mode == FLB_TLS_SERVER_MODE) {
+    if (tls_mode_is_server(ctx->mode)) {
         SSL_CTX_set_alpn_select_cb(
             ctx->ctx,
             tls_context_server_alpn_select_callback,
@@ -460,7 +467,7 @@ static int tls_context_set_verify_client(void *ctx_backend, int verify_client)
     struct tls_context *ctx = ctx_backend;
     int mode;
 
-    if (ctx->mode == FLB_TLS_SERVER_MODE && verify_client == FLB_TRUE) {
+    if (tls_mode_is_server(ctx->mode) && verify_client == FLB_TRUE) {
         mode = SSL_CTX_get_verify_mode(ctx->ctx);
 
         /*
@@ -1041,6 +1048,12 @@ static int macos_load_system_certificates(struct tls_context *ctx)
                 flb_debug("[tls] certificate %ld already exists in the trusted store (duplicate)", i);
             } else {
                 flb_debug("[tls] failed to add certificate %ld to trusted store, error code: %lu", i, err);
+            }
+            if (subject) {
+                OPENSSL_free(subject);
+            }
+            if (issuer) {
+                OPENSSL_free(issuer);
             }
             X509_free(x509);
             continue;
@@ -1692,7 +1705,7 @@ static int tls_context_reload(struct flb_tls *tls)
     ctx->ctx = new_ctx->ctx;
     new_ctx->ctx = old_ssl_ctx;
 
-    if (tls->alpn != NULL && tls->mode == FLB_TLS_SERVER_MODE) {
+    if (tls->alpn != NULL && tls_mode_is_server(tls->mode)) {
         SSL_CTX_set_alpn_select_cb(ctx->ctx,
                                    tls_context_server_alpn_select_callback,
                                    ctx);

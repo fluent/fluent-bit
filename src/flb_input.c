@@ -857,6 +857,7 @@ int flb_input_set_property(struct flb_input_instance *ins,
 #endif
     int enabled;
     ssize_t limit;
+    struct flb_ring_buffer *rb;
     flb_sds_t tmp = NULL;
 #ifdef FLB_HAVE_METRICS
     char *end;
@@ -1073,15 +1074,17 @@ int flb_input_set_property(struct flb_input_instance *ins,
         if (ret <= 0) {
             return -1;
         }
-        ins->ring_buffer_size = (size_t) ret * sizeof(void *);
         if (ins->rb) {
-            flb_ring_buffer_destroy(ins->rb);
-            ins->rb = flb_ring_buffer_create(ins->ring_buffer_size);
-            if (!ins->rb) {
+            /* keep the current ring buffer if the new one cannot be created */
+            rb = flb_ring_buffer_create((size_t) ret * sizeof(void *));
+            if (!rb) {
                 flb_error("instance %s could not initialize ring buffer", flb_input_name(ins));
                 return -1;
             }
+            flb_ring_buffer_destroy(ins->rb);
+            ins->rb = rb;
         }
+        ins->ring_buffer_size = (size_t) ret * sizeof(void *);
     }
     else if (prop_key_check("thread.ring_buffer.window", k, len) == 0 && tmp) {
         ret = atoi(tmp);
