@@ -102,7 +102,6 @@ static int route_payload_apply_outputs(struct flb_input_instance *ins,
 {
     int ret;
     size_t out_size = 0;
-    size_t chunk_size_sz = 0;
     ssize_t chunk_size;
     size_t size;
     int direct_count;
@@ -135,46 +134,16 @@ static int route_payload_apply_outputs(struct flb_input_instance *ins,
         return -1;
     }
 
+    /*
+     * Release what the outputs of the current routes were charged with, the
+     * chunk is charged again below once its new routes are written.
+     */
     if (chunk->fs_counted == FLB_TRUE) {
         chunk_size = flb_input_chunk_get_real_size(chunk);
         if (chunk_size > 0) {
-            chunk_size_sz = (size_t) chunk_size;
+            flb_input_chunk_update_output_instances(chunk, -chunk_size);
         }
-        else {
-            chunk_size = 0;
-        }
-    }
-    else {
-        chunk_size = 0;
-    }
-
-    if (chunk_size_sz > 0) {
-        cfl_list_foreach(head, &ins->routes_direct) {
-            route_path = cfl_list_entry(head, struct flb_router_path, _head);
-
-            if (!route_path->ins) {
-                continue;
-            }
-
-            if (flb_routes_mask_get_bit(chunk->routes_mask,
-                                        route_path->ins->id,
-                                        ins->config->router) == 0) {
-                continue;
-            }
-
-            if (route_path->route == payload->route) {
-                continue;
-            }
-
-            if (route_path->ins->total_limit_size != -1) {
-                flb_input_chunk_output_size_subtract(route_path->ins,
-                                                     chunk_size_sz);
-            }
-
-            flb_routes_mask_clear_bit(chunk->routes_mask,
-                                      route_path->ins->id,
-                                      ins->config->router);
-        }
+        chunk->fs_counted = FLB_FALSE;
     }
 
     size = flb_routes_mask_get_size(ins->config->router);
@@ -197,14 +166,6 @@ static int route_payload_apply_outputs(struct flb_input_instance *ins,
 
     if (flb_routes_mask_is_empty(chunk->routes_mask, ins->config->router) == FLB_TRUE) {
         return -1;
-    }
-
-    if (chunk->fs_counted == FLB_FALSE) {
-        chunk_size = flb_input_chunk_get_real_size(chunk);
-        if (chunk_size > 0) {
-            flb_input_chunk_update_output_instances(chunk,
-                                                    (size_t) chunk_size);
-        }
     }
 
     direct_routes = NULL;
@@ -311,6 +272,16 @@ static int route_payload_apply_outputs(struct flb_input_instance *ins,
 
     if (direct_routes) {
         flb_free(direct_routes);
+    }
+
+    /*
+     * Writing the direct routes can grow the chunk file, so charge the
+     * outputs only once the metadata is in place. Otherwise the size released
+     * later is larger than the size they were charged with.
+     */
+    chunk_size = flb_input_chunk_get_real_size(chunk);
+    if (chunk_size > 0) {
+        flb_input_chunk_update_output_instances(chunk, chunk_size);
     }
 
     return 0;
@@ -1087,6 +1058,7 @@ static int input_chunk_write_direct_route_metadata(struct flb_input_instance *in
 static int input_chunk_apply_base_direct_routes(struct flb_input_instance *ins,
                                                 struct flb_input_chunk *chunk)
 {
+    int ret;
     int has_routes;
     ssize_t chunk_size;
     size_t chunk_size_sz;
@@ -1154,18 +1126,15 @@ static int input_chunk_apply_base_direct_routes(struct flb_input_instance *ins,
         return 0;
     }
 
-    if (chunk_size == -1) {
-        chunk_size = flb_input_chunk_get_real_size(chunk);
-        if (chunk_size > 0) {
-            chunk_size_sz = (size_t) chunk_size;
-        }
+    ret = input_chunk_write_direct_route_metadata(ins, chunk);
+
+    /* the metadata can grow the chunk file, account for it afterwards */
+    chunk_size = flb_input_chunk_get_real_size(chunk);
+    if (chunk_size > 0) {
+        flb_input_chunk_update_output_instances(chunk, (size_t) chunk_size);
     }
 
-    if (chunk_size_sz > 0) {
-        flb_input_chunk_update_output_instances(chunk, chunk_size_sz);
-    }
-
-    return input_chunk_write_direct_route_metadata(ins, chunk);
+    return ret;
 }
 
 static int input_has_conditional_routes(struct flb_input_instance *ins)
