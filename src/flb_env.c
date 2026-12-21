@@ -258,6 +258,36 @@ int flb_env_set_extended(struct flb_env *env, const char *key, const char *val,
         flb_hash_table_del(env->ht, key);
     }
 
+    id = flb_hash_table_add(env->ht, key, klen, (void *) value, vlen);
+    if (id < 0) {
+        /* Keep the previous value readable, then drop the new entry */
+        mk_list_foreach(head, &env->vars) {
+            var = mk_list_entry(head, struct flb_env_var, _head);
+            if (var->name && strcmp(var->name, key) == 0) {
+                if (var->value) {
+                    flb_hash_table_add(env->ht, key, klen, var->value,
+                                       flb_sds_len(var->value));
+                }
+                else {
+                    flb_hash_table_add(env->ht, key, klen, "", 0);
+                }
+                break;
+            }
+        }
+        flb_sds_destroy(new_var->name);
+        if (new_var->value) {
+            flb_sds_destroy(new_var->value);
+        }
+        if (new_var->uri) {
+            flb_sds_destroy(new_var->uri);
+        }
+        flb_free(new_var);
+        if (fs_buf) {
+            flb_sds_destroy(fs_buf);
+        }
+        return -1;
+    }
+
     /*
      * Drop the previous entry for this key, so it does not leak and a later
      * lookup (or a file refresh) does not find the stale one first.
@@ -269,7 +299,6 @@ int flb_env_set_extended(struct flb_env *env, const char *key, const char *val,
         }
     }
 
-    id = flb_hash_table_add(env->ht, key, klen, (void *) value, vlen);
     mk_list_add(&new_var->_head, &env->vars);
 
     if (fs_buf) {
