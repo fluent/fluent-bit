@@ -2664,14 +2664,18 @@ static struct flb_input_chunk *input_chunk_create(struct flb_input_instance *in,
                                               direct_routes, direct_count);
         if (ret == FLB_INPUT_CHUNK_HEADER_NO_SPACE) {
             /*
-             * The tag and routes do not fit in one metadata block. Keep the
-             * tag, which the chunk hash key depends on, and the live route
-             * restriction; a restart replays the chunk by tag.
+             * The tag and direct routes do not fit in one metadata block.
+             * Do not fall back to a tag-only header: a backlog replay would
+             * route the chunk to every output matching the tag instead of
+             * its direct outputs. Reject the new chunk explicitly.
              */
-            flb_warn("[input chunk] tag too long to store direct routes for "
-                     "chunk '%s', a restart will route it by tag",
-                     flb_input_chunk_get_name(ic));
-            ret = input_chunk_write_header(chunk, event_type, (char *) tag, tag_len);
+            flb_error("[input chunk] tag of %d bytes and direct routes do not "
+                      "fit in metadata for chunk '%s', rejecting chunk",
+                      tag_len, flb_input_chunk_get_name(ic));
+        }
+        else if (ret != 0) {
+            flb_error("[input chunk] could not write direct route metadata for "
+                      "chunk '%s'", flb_input_chunk_get_name(ic));
         }
     }
     else {
