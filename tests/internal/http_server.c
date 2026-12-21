@@ -1446,7 +1446,60 @@ static void test_http_request_compression_roundtrip(void)
     }
 }
 
+static void test_http_response_set_body_resets_read_offset(void)
+{
+    int ret;
+    struct flb_http_response response;
+
+    memset(&response, 0, sizeof(response));
+    TEST_ASSERT(flb_http_response_init(&response) == 0);
+
+    ret = flb_http_response_set_body(&response, (unsigned char *) "first body", 10);
+    TEST_ASSERT(ret == 0);
+    TEST_CHECK(response.body_read_offset == 0);
+
+    /* the first body was fully consumed before being replaced */
+    response.body_read_offset = cfl_sds_len(response.body);
+
+    ret = flb_http_response_set_body(&response, (unsigned char *) "next", 4);
+    TEST_ASSERT(ret == 0);
+    TEST_CHECK(cfl_sds_len(response.body) == 4);
+    TEST_CHECK(response.body_read_offset == 0);
+
+    flb_http_response_destroy(&response);
+}
+
+static void test_http_response_append_to_body_keeps_read_offset(void)
+{
+    int ret;
+    struct flb_http_response response;
+
+    memset(&response, 0, sizeof(response));
+    TEST_ASSERT(flb_http_response_init(&response) == 0);
+
+    /* a receiver counts the fragment before appending it to an empty body */
+    response.body_read_offset = 5;
+
+    ret = flb_http_response_append_to_body(&response, (unsigned char *) "first", 5);
+    TEST_ASSERT(ret == 0);
+    TEST_CHECK(cfl_sds_len(response.body) == 5);
+    TEST_CHECK(response.body_read_offset == 5);
+
+    response.body_read_offset += 6;
+
+    ret = flb_http_response_append_to_body(&response, (unsigned char *) "second", 6);
+    TEST_ASSERT(ret == 0);
+    TEST_CHECK(cfl_sds_len(response.body) == 11);
+    TEST_CHECK(response.body_read_offset == 11);
+
+    flb_http_response_destroy(&response);
+}
+
 TEST_LIST = {
+    { "http_response_set_body_resets_read_offset",
+      test_http_response_set_body_resets_read_offset },
+    { "http_response_append_to_body_keeps_read_offset",
+      test_http_response_append_to_body_keeps_read_offset },
     { "http_request_compression_roundtrip", test_http_request_compression_roundtrip },
     { "http_server_rejects_invalid_decoded_body_limit",
       test_http_server_rejects_invalid_decoded_body_limit },

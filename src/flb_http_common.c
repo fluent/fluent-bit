@@ -1356,6 +1356,9 @@ int flb_http_response_set_body(struct flb_http_response *response,
        cfl_sds_destroy(response->body);
     }
 
+    /* the new body has not been read yet */
+    response->body_read_offset = 0;
+
     response->body = cfl_sds_create_len((const char *) body, body_length);
 
     if (response->body == NULL) {
@@ -1371,7 +1374,15 @@ int flb_http_response_append_to_body(struct flb_http_response *response,
     cfl_sds_t resized_buffer;
 
     if (response->body == NULL) {
-        return flb_http_response_set_body(response, body, body_length);
+        /*
+         * Receivers account for incoming data in body_read_offset before
+         * appending it, so the first fragment must keep the offset.
+         */
+        response->body = cfl_sds_create_len((const char *) body, body_length);
+
+        if (response->body == NULL) {
+            return -1;
+        }
     }
     else {
         resized_buffer = cfl_sds_cat(response->body,

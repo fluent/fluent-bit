@@ -462,7 +462,13 @@ static ssize_t http2_data_source_read_callback(nghttp2_session *session,
 
     if (stream->request.body != NULL) {
         body_offset    = stream->request.body_read_offset;
-        content_length = cfl_sds_len(stream->request.body) - body_offset;
+        content_length = cfl_sds_len(stream->request.body);
+
+        if (body_offset > content_length) {
+            return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+        }
+
+        content_length -= body_offset;
     }
     else {
         body_offset = 0;
