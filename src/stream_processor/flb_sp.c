@@ -469,6 +469,8 @@ struct flb_sp_task *flb_sp_task_create(struct flb_sp *sp, const char *name,
         return NULL;
     }
 
+    task->window.fd = -1;
+    task->window.fd_hop = -1;
     task->sp = sp;
     task->cmd = cmd;
     mk_list_add(&task->_head, &sp->tasks);
@@ -510,7 +512,7 @@ struct flb_sp_task *flb_sp_task_create(struct flb_sp *sp, const char *name,
                                          event);
             if (fd == -1) {
                 flb_error("[sp] registration for task %s failed", task->name);
-                flb_free(task);
+                flb_sp_task_destroy(task);
                 return NULL;
             }
             task->window.fd = fd;
@@ -526,7 +528,7 @@ struct flb_sp_task *flb_sp_task_create(struct flb_sp *sp, const char *name,
                                              event);
                 if (fd == -1) {
                     flb_error("[sp] registration for task %s failed", task->name);
-                    flb_free(task);
+                    flb_sp_task_destroy(task);
                     return NULL;
                 }
                 task->window.advance_by = cmd->window.advance_by;
@@ -656,9 +658,11 @@ void flb_sp_window_destroy(struct flb_sp_task *task)
         flb_free(hs);
     }
 
-    if (task->window.fd > 0) {
+    if (task->window.fd >= 0) {
         mk_event_timeout_destroy(task->sp->config->evl, &task->window.event);
-        mk_event_closesocket(task->window.fd);
+    }
+    if (task->window.fd_hop >= 0) {
+        mk_event_timeout_destroy(task->sp->config->evl, &task->window.event_hop);
     }
 
     rb_tree_destroy(&task->window.aggregate_tree);
@@ -2225,7 +2229,7 @@ int flb_sp_fd_event(int fd, struct flb_sp *sp)
             if (update_timer_event && in) {
                 task->window.first_hop = false;
                 mk_event_timeout_destroy(in->config->evl, &task->window.event);
-                mk_event_closesocket(fd);
+                task->window.fd = -1;
 
                 fd_timeout = mk_event_timeout_create(in->config->evl,
                                                      task->window.advance_by, (long) 0,
