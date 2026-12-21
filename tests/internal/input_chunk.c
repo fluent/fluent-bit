@@ -1353,7 +1353,6 @@ static void direct_route_owner_only(int alias_mode)
     struct mk_list *tmp;
     struct cio_options opts = {0};
     struct flb_log_event_encoder *encoder;
-    const char *tag_buf;
 
     snprintf(temp_path, sizeof(temp_path) - 1,
              "/input-chunk-direct-route-%i/", getpid());
@@ -1476,6 +1475,22 @@ static void direct_route_owner_only(int alias_mode)
     TEST_CHECK_(flb_router_io_set(cfg) != -1, "unable to router");
     TEST_CHECK(flb_router_connect_direct(i_ins, o_owner) == 0);
 
+    if (alias_mode == DIRECT_ROUTE_MAX_TAG) {
+        /*
+         * No room for routes next to this tag: reject the chunk instead of
+         * falling back to a tag-only header that would leak on backlog replay.
+         */
+        TEST_CHECK(flb_input_chunk_append_raw(i_ins, FLB_INPUT_LOGS,
+                                              1, tag, tag_len,
+                                              encoder->output_buffer,
+                                              encoder->output_length) != 0);
+        TEST_CHECK(mk_list_size(&i_ins->chunks) == 0);
+        TEST_CHECK(count_chunk_files(root_path) == 0);
+        TEST_CHECK(o_owner->fs_chunks_size == 0);
+        TEST_CHECK(o_other->fs_chunks_size == 0);
+        goto cleanup;
+    }
+
     TEST_CHECK(flb_input_chunk_append_raw(i_ins, FLB_INPUT_LOGS,
                                           1, tag, tag_len,
                                           encoder->output_buffer,
@@ -1494,26 +1509,18 @@ static void direct_route_owner_only(int alias_mode)
     TEST_CHECK(o_owner->fs_chunks_size > 0);
     TEST_CHECK(o_other->fs_chunks_size == 0);
 
-    /* No room for routes next to this tag: the chunk keeps a legacy header. */
-    if (alias_mode == DIRECT_ROUTE_MAX_TAG) {
-        TEST_CHECK(flb_input_chunk_has_direct_routes(ic) == FLB_FALSE);
-        TEST_CHECK(flb_input_chunk_get_tag(ic, &tag_buf, &ret) == 0);
-        TEST_CHECK(ret == tag_len && memcmp(tag_buf, tag, tag_len) == 0);
+    /* The direct route is persisted in the chunk metadata. */
+    routes = NULL;
+    route_count = 0;
+    TEST_CHECK(flb_input_chunk_has_direct_routes(ic) == FLB_TRUE);
+    ret = flb_input_chunk_get_direct_routes(ic, &routes, &route_count);
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(route_count == 1);
+    if (ret == 0 && route_count == 1) {
+        TEST_CHECK(routes[0].id == (uint32_t) o_owner->id);
     }
-    else {
-        /* The direct route is persisted in the chunk metadata. */
-        routes = NULL;
-        route_count = 0;
-        TEST_CHECK(flb_input_chunk_has_direct_routes(ic) == FLB_TRUE);
-        ret = flb_input_chunk_get_direct_routes(ic, &routes, &route_count);
-        TEST_CHECK(ret == 0);
-        TEST_CHECK(route_count == 1);
-        if (ret == 0 && route_count == 1) {
-            TEST_CHECK(routes[0].id == (uint32_t) o_owner->id);
-        }
-        if (routes) {
-            flb_input_chunk_destroy_direct_routes(routes, route_count);
-        }
+    if (routes) {
+        flb_input_chunk_destroy_direct_routes(routes, route_count);
     }
 
     /* Close the chunk as on shutdown, keeping its file. */
@@ -1555,20 +1562,9 @@ static void direct_route_owner_only(int alias_mode)
     }
     TEST_CHECK(flb_routes_mask_get_bit(replayed->routes_mask,
                                        o_owner->id, cfg->router) == 1);
-    if (alias_mode == DIRECT_ROUTE_MAX_TAG) {
-        /* A legacy header replays by the original tag, matching both outputs. */
-        TEST_CHECK(flb_input_chunk_get_tag(replayed, &tag_buf, &ret) == 0);
-        TEST_CHECK(ret == tag_len && memcmp(tag_buf, tag, tag_len) == 0);
-        TEST_CHECK(flb_routes_mask_get_bit(replayed->routes_mask,
-                                           o_other->id, cfg->router) == 1);
-        TEST_CHECK(o_owner->fs_chunks_size > 0);
-        TEST_CHECK(o_other->fs_chunks_size == o_owner->fs_chunks_size);
-    }
-    else {
-        TEST_CHECK(flb_routes_mask_get_bit(replayed->routes_mask,
-                                           o_other->id, cfg->router) == 0);
-        TEST_CHECK(o_other->fs_chunks_size == 0);
-    }
+    TEST_CHECK(flb_routes_mask_get_bit(replayed->routes_mask,
+                                       o_other->id, cfg->router) == 0);
+    TEST_CHECK(o_other->fs_chunks_size == 0);
 
     /* Check the actual task routes as well as the accounting mask. */
     task_buf = flb_malloc(encoder->output_length);
@@ -1594,8 +1590,8 @@ static void direct_route_owner_only(int alias_mode)
             other_routes++;
         }
     }
-    TEST_CHECK(task_routes == (alias_mode == DIRECT_ROUTE_MAX_TAG ? 2 : 1));
-    TEST_CHECK(other_routes == (alias_mode == DIRECT_ROUTE_MAX_TAG ? 1 : 0));
+    TEST_CHECK(task_routes == 1);
+    TEST_CHECK(other_routes == 0);
     TEST_MSG("task routes: %d, routes to other outputs: %d", task_routes, other_routes);
     flb_task_destroy(task, FLB_TRUE);
     TEST_CHECK(o_owner->fs_chunks_size == 0);
