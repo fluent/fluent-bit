@@ -1,11 +1,13 @@
 """Keep flushing while a threaded producer outruns main-thread filtering."""
 
+import pytest
 
 from test_in_tail_001 import Service, flatten_records
 from server.http_server import data_storage
 
 
-def test_threaded_tail_flushes_before_backlog_drains(tmp_path):
+@pytest.mark.parametrize("collector_ms", [None, 10], ids=["default", "timer-overrun"])
+def test_threaded_tail_flushes_before_backlog_drains(tmp_path, collector_ms):
     log_path = tmp_path / "input.log"
     total_records = 32768
     log_path.touch()
@@ -67,6 +69,11 @@ pipeline:
         encoding="utf-8",
     )
     service = Service(str(config_path), tail_path=log_path, db_path=tmp_path / "tail.db")
+    if collector_ms is not None:
+        # Even one record per item costs 32 ms per full collector batch.
+        # Make the timer ready again before that batch finishes.
+        service.service.extra_env["FLB_DEV_RB_MS"] = str(collector_ms)
+
     try:
         service.start()
         log_path.write_text(("x" * 240 + "\n") * total_records, encoding="utf-8")
