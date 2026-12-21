@@ -215,12 +215,14 @@ struct cfl_array *flb_cf_section_property_add_list(struct flb_cf *cf,
                                                    struct cfl_kvlist *kv_list,
                                                    char *k_buf, size_t k_len);
 
+/* The returned variant belongs to the section. */
 struct cfl_variant *flb_cf_section_property_get(struct flb_cf *cf,
                                       struct flb_cf_section *s,
                                       char *key);
 
-char *flb_cf_section_property_get_string(struct flb_cf *cf,
-                                         struct flb_cf_section *s,
-                                         char *key);
+/* The caller must release the returned string with flb_sds_destroy(). */
+flb_sds_t flb_cf_section_property_get_string(struct flb_cf *cf,
+                                            struct flb_cf_section *s,
+                                            char *key);
 
 #endif
