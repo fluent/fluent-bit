@@ -147,6 +147,7 @@ static struct flb_hash_table *prepare_lookup_keys(msgpack_object *map,
     struct mk_list *head;
     struct flb_config_map_val *lookup_key;
     struct flb_hash_table *ht;
+    size_t lookup_key_len;
 
     ht = flb_hash_table_create(FLB_HASH_TABLE_EVICT_NONE, ctx->lookup_keys_num, -1);
     if (!ht) {
@@ -163,11 +164,28 @@ static struct flb_hash_table *prepare_lookup_keys(msgpack_object *map,
         if (val->type != MSGPACK_OBJECT_STR) {
             continue;
         }
-        
+
+        /*
+         * The hash table copies and NUL-terminates values, but it stores an
+         * empty value as a reference to the caller's memory. An empty string
+         * is not an address, so leave it out: the lookup needs a
+         * NUL-terminated string.
+         */
+        if (val->via.str.size == 0) {
+            continue;
+        }
+
         flb_config_map_foreach(head, lookup_key, ctx->lookup_keys) {
-            if (strncasecmp(key->via.str.ptr, lookup_key->val.str, 
-                flb_sds_len(lookup_key->val.str)) == 0) {
-                flb_hash_table_add(ht, lookup_key->val.str, flb_sds_len(lookup_key->val.str),
+            lookup_key_len = flb_sds_len(lookup_key->val.str);
+
+            /* the record key is not NUL-terminated: check its size first */
+            if (key->via.str.size < lookup_key_len) {
+                continue;
+            }
+
+            if (strncasecmp(key->via.str.ptr, lookup_key->val.str,
+                            lookup_key_len) == 0) {
+                flb_hash_table_add(ht, lookup_key->val.str, lookup_key_len,
                                    (void *) val->via.str.ptr, val->via.str.size);
             }
         }
