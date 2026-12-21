@@ -1,7 +1,6 @@
 """Keep pending Tail multiline records through output backpressure."""
 
 import json
-import time
 from collections import Counter
 from pathlib import Path
 
@@ -11,9 +10,6 @@ import requests
 from server.http_server import data_storage, http_server_run
 from test_in_tail_001 import flatten_records
 from utils.test_service import FluentBitTestService
-
-
-MULTILINE_FLUSH_MS = 1000
 
 
 @pytest.mark.parametrize(
@@ -72,7 +68,7 @@ multiline_parsers:
     parser: tail_json
     key_content: log
     key_group: stream
-    flush_timeout: {MULTILINE_FLUSH_MS}
+    flush_timeout: 1000
     rules:
       - state: start_state
         regex: '/^ERROR /'
@@ -83,6 +79,7 @@ multiline_parsers:
 pipeline:
   inputs:
     - name: tail
+      log_level: trace
       path: ${{TAIL_TEST_INPUT_PATH}}
       tag: tail.backpressure
       read_from_head: true
@@ -122,17 +119,24 @@ pipeline:
         pause = f"tail.0 paused ({limit_reason}"
         resume = f"tail.0 resume ({limit_reason}"
 
-        def wait_for_log(message):
+        def logs():
+            return log_file.read_text(encoding="utf-8", errors="replace")
+
+        def wait_for_log(message, count=1):
             service.wait_for_condition(
-                lambda: message in log_file.read_text(encoding="utf-8", errors="replace"),
-                timeout=15, interval=0.05, description=message,
+                lambda: logs().count(message) >= count,
+                timeout=15, interval=0.05, description=f"{count} occurrences of {message}",
             )
+
+        def wait_for_timer(paused, ticks):
+            message = f"multiline flush timer completed (paused={int(paused)})"
+            wait_for_log(message, logs().count(message) + ticks)
 
         wait_for_log(pause)
         wait_for_log("failed to flush chunk")
-        # Keep the output unavailable across at least two multiline timer ticks.
-        time.sleep(2.1 * MULTILINE_FLUSH_MS / 1000)
-        assert resume not in log_file.read_text(encoding="utf-8", errors="replace")
+        # The timer that paused Tail may already have completed. Wait for two more.
+        wait_for_timer(paused=True, ticks=2)
+        assert resume not in logs()
 
         # Starting the receiver releases backpressure without another file write.
         receiver_url = f"http://127.0.0.1:{service.test_suite_http_port}"
@@ -147,9 +151,8 @@ pipeline:
         except TimeoutError:
             assert received() == expected
 
-        # A later timer tick must not emit a second copy.
-        time.sleep(1.5 * MULTILINE_FLUSH_MS / 1000)
-        assert received() == expected
+        # Let the timer run again with Tail active before draining the output.
+        wait_for_timer(paused=False, ticks=1)
     finally:
         try:
             service.stop()
@@ -160,3 +163,5 @@ pipeline:
                 except requests.RequestException:
                     pass
                 receiver.join(timeout=2)
+
+    assert received() == expected
