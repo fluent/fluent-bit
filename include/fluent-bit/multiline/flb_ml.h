@@ -284,6 +284,8 @@ struct flb_ml_group {
     struct mk_list _head;          /* link to struct flb_ml->groups list */
 };
 
+struct flb_input_instance;
+
 struct flb_ml {
     flb_sds_t name;                        /* name of this multiline setup */
     int flush_ms;                          /* max flush interval found in groups/parsers */
@@ -292,6 +294,7 @@ struct flb_ml {
     struct flb_log_event_encoder log_event_encoder;
     struct flb_log_event_decoder log_event_decoder;
     struct flb_config *config;             /* Fluent Bit context */
+    struct flb_input_instance *auto_flush_input; /* defer timed flush while paused */
 
     /* Limit for concatenated multiline messages */
     size_t buffer_limit;
