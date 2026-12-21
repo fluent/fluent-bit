@@ -348,6 +348,10 @@ endfunction(prepare_unit_tests)
 
 prepare_unit_tests(flb-it- "${UNIT_TESTS_FILES}")
 
+if(TARGET flb-it-metrics AND FLB_IN_DUMMY AND FLB_OUT_NULL)
+  target_compile_definitions(flb-it-metrics PRIVATE FLB_TEST_METRICS_STORAGE_OVERLIMIT)
+endif()
+
 if(TARGET flb-it-network_dns)
   # Use the real resolver implementation with a test-local c-ares initializer.
   target_sources(flb-it-network_dns PRIVATE ${PROJECT_SOURCE_DIR}/src/flb_network.c)
