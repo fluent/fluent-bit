@@ -448,6 +448,70 @@ void set_record_timestamps(struct sp_buffer *data_buf, double *record_timestamp)
     data_buf->size = mp_sbuf.size;
 }
 
+#ifdef FLB_TEST_SP_TIMER_WRAP
+#include <errno.h>
+#include <fcntl.h>
+
+static int fail_timer_at;
+static int timer_calls;
+static int first_timer_fd;
+
+int __real_mk_event_timeout_create(struct mk_event_loop *loop, time_t sec, long nsec, void *data);
+
+int __wrap_mk_event_timeout_create(struct mk_event_loop *loop, time_t sec, long nsec, void *data)
+{
+    int fd;
+
+    if (fail_timer_at && ++timer_calls == fail_timer_at) {
+        return -1;
+    }
+
+    fd = __real_mk_event_timeout_create(loop, sec, nsec, data);
+    if (fail_timer_at && timer_calls == 1) {
+        first_timer_fd = fd;
+    }
+
+    return fd;
+}
+
+static void test_window_timer_failure(void)
+{
+    int i;
+    struct flb_config config = {0};
+    struct flb_sp *sp;
+    struct flb_sp_task *task;
+    const char *query = "SELECT SUM(id) FROM STREAM:FLB "
+                        "WINDOW HOPPING (5 SECOND, ADVANCE BY 2 SECOND);";
+
+    flb_init_env();
+    mk_list_init(&config.inputs);
+    mk_list_init(&config.stream_processor_tasks);
+    config.evl = mk_event_loop_create(256);
+    TEST_ASSERT(config.evl != NULL);
+    sp = flb_sp_create(&config);
+    TEST_ASSERT(sp != NULL);
+
+    for (i = 1; i <= 2; i++) {
+        timer_calls = 0;
+        fail_timer_at = i;
+        task = flb_sp_task_create(sp, "timer_failure", query);
+        fail_timer_at = 0;
+        TEST_CHECK(timer_calls == i);
+        TEST_CHECK(task == NULL);
+        TEST_ASSERT(mk_list_is_empty(&sp->tasks) == 0);
+        if (i == 2) {
+            TEST_CHECK(first_timer_fd >= 0);
+            TEST_CHECK(fcntl(first_timer_fd, F_GETFD) == -1 && errno == EBADF);
+        }
+    }
+
+    task = flb_sp_task_create(sp, "timer_retry", query);
+    TEST_CHECK(task != NULL);
+    flb_sp_destroy(sp);
+    mk_event_loop_destroy(config.evl);
+}
+#endif
+
 static void test_window()
 {
     int i;
@@ -929,6 +993,9 @@ TEST_LIST = {
     { "invalid_queries", invalid_queries},
     { "select_keys",     test_select_keys},
     { "select_subkeys",  test_select_subkeys},
+#ifdef FLB_TEST_SP_TIMER_WRAP
+    { "window_timer_failure", test_window_timer_failure},
+#endif
     { "window",          test_window},
     { "snapshot",        test_snapshot},
     { "conv_from_str_to_num", test_conv_from_str_to_num},
