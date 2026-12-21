@@ -22,8 +22,13 @@
 #include <stdlib.h>
 #ifndef _WIN32
 #include <unistd.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #endif
 #include <fluent-bit/flb_time.h>
+#include <fluent-bit/flb_compat.h>
+#include <fluent-bit/flb_network.h>
 #include <string.h>
 #ifdef __linux__
 #include <dirent.h>
@@ -36,6 +41,8 @@
 /* Test functions*/
 void flb_test_engine_wildcard(void);
 void flb_test_engine_input_threaded_after_start(void);
+void flb_test_engine_input_tls_settings_without_tls(void);
+void flb_test_engine_input_tls_settings_with_tls(void);
 #ifdef __linux__
 void flb_test_engine_descriptors_released(void);
 #endif
@@ -44,6 +51,8 @@ void flb_test_engine_descriptors_released(void);
 TEST_LIST = {
     {"wildcard",    flb_test_engine_wildcard },
     {"input_threaded_after_start", flb_test_engine_input_threaded_after_start },
+    {"input_tls_settings_without_tls", flb_test_engine_input_tls_settings_without_tls },
+    {"input_tls_settings_with_tls", flb_test_engine_input_tls_settings_with_tls },
 #ifdef __linux__
     {"descriptors_released", flb_test_engine_descriptors_released },
 #endif
@@ -232,6 +241,157 @@ void flb_test_engine_input_threaded_after_start(void)
 
     flb_stop(ctx);
     flb_destroy(ctx);
+}
+
+#ifdef FLB_HAVE_TLS
+/* Start a lib input with TLS off and one TLS setting, return flb_start() */
+static int start_input_with_tls_setting(const char *key, const char *value)
+{
+    int ret;
+    int in_ffd;
+    int out_ffd;
+    flb_ctx_t *ctx;
+    struct flb_lib_out_cb cb;
+
+    cb.cb = callback_test;
+    cb.data = NULL;
+
+    ctx = flb_create();
+    TEST_CHECK(ctx != NULL);
+    flb_service_set(ctx, "Flush", "0.200000000", "Grace", "1", "Log_Level", "error",
+                    NULL);
+
+    in_ffd = flb_input(ctx, (char *) "lib", NULL);
+    TEST_CHECK(in_ffd >= 0);
+    ret = flb_input_set(ctx, in_ffd, "tag", "test", key, value, NULL);
+    TEST_CHECK(ret == 0);
+
+    out_ffd = flb_output(ctx, (char *) "lib", &cb);
+    TEST_CHECK(out_ffd >= 0);
+    flb_output_set(ctx, out_ffd, "match", "*", NULL);
+
+    ret = flb_start(ctx);
+    if (ret == 0) {
+        flb_stop(ctx);
+    }
+    flb_destroy(ctx);
+
+    return ret;
+}
+#endif
+
+/*
+ * TLS version and cipher settings on an input with TLS off would be ignored,
+ * so the engine must refuse to start.
+ */
+void flb_test_engine_input_tls_settings_without_tls(void)
+{
+#ifdef FLB_HAVE_TLS
+    int ret;
+
+    ret = start_input_with_tls_setting("tls.min_version", "TLSv1.2");
+    TEST_CHECK_(ret == -1, "tls.min_version without tls: flb_start() = %d", ret);
+
+    ret = start_input_with_tls_setting("tls.max_version", "TLSv1.3");
+    TEST_CHECK_(ret == -1, "tls.max_version without tls: flb_start() = %d", ret);
+
+    ret = start_input_with_tls_setting("tls.ciphers", "HIGH");
+    TEST_CHECK_(ret == -1, "tls.ciphers without tls: flb_start() = %d", ret);
+#endif
+}
+
+#if defined(FLB_HAVE_TLS) && defined(FLB_RT_CORE_ENGINE_IN_TCP)
+#define TLS_CERTIFICATE_FILE FLB_TESTS_DATA_PATH "/data/tls/certificate.pem"
+#define TLS_PRIVATE_KEY_FILE FLB_TESTS_DATA_PATH "/data/tls/private_key.pem"
+
+/* Ask the system for a free loopback TCP port, return it or -1 */
+static int get_free_port(void)
+{
+    int port;
+    flb_sockfd_t fd;
+    socklen_t len;
+    struct sockaddr_in addr;
+
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == FLB_INVALID_SOCKET) {
+        return -1;
+    }
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+
+    len = sizeof(addr);
+    if (bind(fd, (struct sockaddr *) &addr, sizeof(addr)) != 0 ||
+        getsockname(fd, (struct sockaddr *) &addr, &len) != 0) {
+        flb_socket_close(fd);
+        return -1;
+    }
+
+    port = ntohs(addr.sin_port);
+    flb_socket_close(fd);
+
+    return port;
+}
+#endif
+
+/* The same settings on an input with TLS on still apply and start */
+void flb_test_engine_input_tls_settings_with_tls(void)
+{
+#if defined(FLB_HAVE_TLS) && defined(FLB_RT_CORE_ENGINE_IN_TCP)
+    int ret;
+    int port;
+    int in_ffd;
+    int out_ffd;
+    char port_str[16];
+    flb_ctx_t *ctx;
+    struct flb_lib_out_cb cb;
+
+    cb.cb = callback_test;
+    cb.data = NULL;
+
+    ctx = flb_create();
+    TEST_CHECK(ctx != NULL);
+    flb_service_set(ctx, "Flush", "0.200000000", "Grace", "1", "Log_Level", "error",
+                    NULL);
+
+    port = get_free_port();
+    if (!TEST_CHECK(port > 0)) {
+        TEST_MSG("could not get a free port");
+        flb_destroy(ctx);
+        return;
+    }
+    snprintf(port_str, sizeof(port_str), "%d", port);
+
+    in_ffd = flb_input(ctx, (char *) "tcp", NULL);
+    TEST_CHECK(in_ffd >= 0);
+    ret = flb_input_set(ctx, in_ffd,
+                        "tag", "test",
+                        "listen", "127.0.0.1",
+                        "port", port_str,
+                        "tls", "on",
+                        "tls.verify", "off",
+                        "tls.crt_file", TLS_CERTIFICATE_FILE,
+                        "tls.key_file", TLS_PRIVATE_KEY_FILE,
+                        "tls.min_version", "TLSv1.2",
+                        "tls.max_version", "TLSv1.3",
+                        "tls.ciphers", "HIGH",
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    out_ffd = flb_output(ctx, (char *) "lib", &cb);
+    TEST_CHECK(out_ffd >= 0);
+    flb_output_set(ctx, out_ffd, "match", "*", NULL);
+
+    ret = flb_start(ctx);
+    TEST_CHECK(ret == 0);
+
+    if (ret == 0) {
+        flb_stop(ctx);
+    }
+    flb_destroy(ctx);
+#endif
 }
 
 #ifdef __linux__

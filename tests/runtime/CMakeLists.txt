@@ -446,6 +446,10 @@ if(TARGET flb-rt-out_file AND FLB_IN_FORWARD)
   target_compile_definitions(flb-rt-out_file PRIVATE FLB_RT_OUT_FILE_IN_FORWARD)
 endif()
 
+if(TARGET flb-rt-core_engine AND FLB_IN_TCP)
+  target_compile_definitions(flb-rt-core_engine PRIVATE FLB_RT_CORE_ENGINE_IN_TCP)
+endif()
+
 if(TARGET flb-rt-processor_journald_otel AND FLB_PROCESSOR_OPENTELEMETRY_ENVELOPE)
   target_compile_definitions(flb-rt-processor_journald_otel PRIVATE JOURNALD_TEST_ENVELOPE)
 endif()

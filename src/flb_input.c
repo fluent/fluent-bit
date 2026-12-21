@@ -2231,6 +2231,23 @@ int flb_input_init_all(struct flb_config *config)
             continue;
         }
 
+#ifdef FLB_HAVE_TLS
+        /*
+         * Without 'tls on' no TLS context is created, so version and cipher
+         * settings would be ignored and the input would run in plaintext
+         * while its configuration suggests it uses TLS. Refuse them before
+         * the plugin is initialized.
+         */
+        if (ins->use_tls != FLB_TRUE &&
+            (ins->tls_min_version != NULL || ins->tls_max_version != NULL ||
+             ins->tls_ciphers != NULL)) {
+            flb_error("[input %s] tls.min_version, tls.max_version and "
+                      "tls.ciphers require 'tls on'", ins->name);
+            flb_input_instance_destroy(ins);
+            return -1;
+        }
+#endif
+
         /* Initialize instance */
         ret = flb_input_instance_init(ins, config);
         if (ret == -1) {
