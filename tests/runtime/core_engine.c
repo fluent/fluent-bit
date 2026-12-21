@@ -37,6 +37,7 @@
 void flb_test_engine_wildcard(void);
 void flb_test_engine_input_threaded_after_start(void);
 void flb_test_engine_input_tls_settings_without_tls(void);
+void flb_test_engine_input_tls_settings_with_tls(void);
 #ifdef __linux__
 void flb_test_engine_descriptors_released(void);
 #endif
@@ -46,6 +47,7 @@ TEST_LIST = {
     {"wildcard",    flb_test_engine_wildcard },
     {"input_threaded_after_start", flb_test_engine_input_threaded_after_start },
     {"input_tls_settings_without_tls", flb_test_engine_input_tls_settings_without_tls },
+    {"input_tls_settings_with_tls", flb_test_engine_input_tls_settings_with_tls },
 #ifdef __linux__
     {"descriptors_released", flb_test_engine_descriptors_released },
 #endif
@@ -236,13 +238,13 @@ void flb_test_engine_input_threaded_after_start(void)
     flb_destroy(ctx);
 }
 
-/*
- * TLS version and cipher settings on an input with TLS off must not reach a
- * TLS context that was never created.
- */
-void flb_test_engine_input_tls_settings_without_tls(void)
-{
 #ifdef FLB_HAVE_TLS
+#define TLS_CERTIFICATE_FILE FLB_TESTS_DATA_PATH "/data/tls/certificate.pem"
+#define TLS_PRIVATE_KEY_FILE FLB_TESTS_DATA_PATH "/data/tls/private_key.pem"
+
+/* Start a dummy input with TLS off and one TLS setting, return flb_start() */
+static int start_dummy_with_tls_setting(const char *key, const char *value)
+{
     int ret;
     int in_ffd;
     int out_ffd;
@@ -255,9 +257,67 @@ void flb_test_engine_input_tls_settings_without_tls(void)
 
     in_ffd = flb_input(ctx, (char *) "dummy", NULL);
     TEST_CHECK(in_ffd >= 0);
+    ret = flb_input_set(ctx, in_ffd, "tag", "test", "tls", "off", key, value, NULL);
+    TEST_CHECK(ret == 0);
+
+    out_ffd = flb_output(ctx, (char *) "null", NULL);
+    TEST_CHECK(out_ffd >= 0);
+    flb_output_set(ctx, out_ffd, "match", "*", NULL);
+
+    ret = flb_start(ctx);
+    if (ret == 0) {
+        flb_stop(ctx);
+    }
+    flb_destroy(ctx);
+
+    return ret;
+}
+#endif
+
+/*
+ * TLS version and cipher settings on an input with TLS off would be ignored,
+ * so the engine must refuse to start.
+ */
+void flb_test_engine_input_tls_settings_without_tls(void)
+{
+#ifdef FLB_HAVE_TLS
+    int ret;
+
+    ret = start_dummy_with_tls_setting("tls.min_version", "TLSv1.2");
+    TEST_CHECK_(ret == -1, "tls.min_version without tls: flb_start() = %d", ret);
+
+    ret = start_dummy_with_tls_setting("tls.max_version", "TLSv1.3");
+    TEST_CHECK_(ret == -1, "tls.max_version without tls: flb_start() = %d", ret);
+
+    ret = start_dummy_with_tls_setting("tls.ciphers", "HIGH");
+    TEST_CHECK_(ret == -1, "tls.ciphers without tls: flb_start() = %d", ret);
+#endif
+}
+
+/* The same settings on an input with TLS on still apply and start */
+void flb_test_engine_input_tls_settings_with_tls(void)
+{
+#ifdef FLB_HAVE_TLS
+    int ret;
+    int in_ffd;
+    int out_ffd;
+    flb_ctx_t *ctx;
+
+    ctx = flb_create();
+    TEST_CHECK(ctx != NULL);
+    flb_service_set(ctx, "Flush", "0.200000000", "Grace", "1", "Log_Level", "error",
+                    NULL);
+
+    in_ffd = flb_input(ctx, (char *) "tcp", NULL);
+    TEST_CHECK(in_ffd >= 0);
     ret = flb_input_set(ctx, in_ffd,
                         "tag", "test",
-                        "tls", "off",
+                        "listen", "127.0.0.1",
+                        "port", "0",
+                        "tls", "on",
+                        "tls.verify", "off",
+                        "tls.crt_file", TLS_CERTIFICATE_FILE,
+                        "tls.key_file", TLS_PRIVATE_KEY_FILE,
                         "tls.min_version", "TLSv1.2",
                         "tls.max_version", "TLSv1.3",
                         "tls.ciphers", "HIGH",
@@ -271,7 +331,9 @@ void flb_test_engine_input_tls_settings_without_tls(void)
     ret = flb_start(ctx);
     TEST_CHECK(ret == 0);
 
-    flb_stop(ctx);
+    if (ret == 0) {
+        flb_stop(ctx);
+    }
     flb_destroy(ctx);
 #endif
 }
