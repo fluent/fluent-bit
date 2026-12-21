@@ -2173,13 +2173,28 @@ int flb_sp_do(struct flb_sp *sp, struct flb_input_instance *in,
     return -1;
 }
 
+static int sp_start_hopping_window_timer(struct flb_sp_task *task)
+{
+    struct flb_sp_task_window *window = &task->window;
+
+    MK_EVENT_ZERO(&window->event);
+    window->fd = mk_event_timeout_create(task->sp->config->evl, window->advance_by, 0,
+                                         &window->event);
+    if (window->fd == -1) {
+        flb_error("[sp] could not start window timer for task %s, retrying on next hop",
+                  task->name);
+        return -1;
+    }
+
+    return 0;
+}
+
 int flb_sp_fd_event(int fd, struct flb_sp *sp)
 {
     bool update_timer_event;
     char *out_buf;
     char *tag = NULL;
     int tag_len = 0;
-    int fd_timeout = 0;
     size_t out_size;
     struct mk_list *tmp;
     struct mk_list *head;
@@ -2228,17 +2243,8 @@ int flb_sp_fd_event(int fd, struct flb_sp *sp)
 
             if (update_timer_event && in) {
                 task->window.first_hop = false;
-                mk_event_timeout_destroy(in->config->evl, &task->window.event);
-                task->window.fd = -1;
-
-                fd_timeout = mk_event_timeout_create(in->config->evl,
-                                                     task->window.advance_by, (long) 0,
-                                                     &task->window.event);
-                if (fd_timeout == -1) {
-                    flb_error("[sp] registration for task (updating timer event) %s failed", task->name);
-                    return -1;
-                }
-                task->window.fd = fd_timeout;
+                mk_event_timeout_destroy(sp->config->evl, &task->window.event);
+                return sp_start_hopping_window_timer(task);
             }
 
             break;
@@ -2257,6 +2263,13 @@ int flb_sp_fd_event(int fd, struct flb_sp *sp)
             }
             sp_process_hopping_slot(tag, tag_len, task);
             flb_utils_timer_consume(fd);
+
+            /* The hop timer survives a failed main timer replacement. */
+            if (task->window.fd == -1 && sp_start_hopping_window_timer(task) == -1) {
+                /* Keep the window bounded while the main timer is unavailable. */
+                flb_sp_window_prune(task);
+                return -1;
+            }
         }
     }
     return 0;
