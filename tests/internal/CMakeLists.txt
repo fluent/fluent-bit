@@ -419,6 +419,14 @@ if(FLB_METRICS AND FLB_PROCESSOR_CUMULATIVE_TO_DELTA)
     ${CUMULATIVE_TO_DELTA_PLUGIN_DIR})
 endif()
 
+if(TARGET flb-it-stream_processor AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+   CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_definitions(flb-it-stream_processor PRIVATE FLB_TEST_SP_TIMER_WRAP)
+  target_link_options(flb-it-stream_processor PRIVATE
+    "-Wl,--wrap=mk_event_timeout_create" "-Wl,--wrap=flb_pack_print"
+    "-Wl,--wrap=clock_gettime" "-Wl,--wrap=flb_utils_timer_consume")
+endif()
+
 if(FLB_METRICS AND FLB_PROCESSOR_METRICS_SELECTOR AND
    CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
   # A private plugin copy lets fault injection wrap calls when core tests link the shared library.
