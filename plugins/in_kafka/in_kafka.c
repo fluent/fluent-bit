@@ -411,9 +411,10 @@ static int in_kafka_init(struct flb_input_instance *ins,
 
         sasl_err = rd_kafka_sasl_background_callbacks_enable(ctx->kafka.rk);
         if (sasl_err) {
-            flb_plg_warn(ins, "failed to enable SASL background callbacks: %s",
-                         rd_kafka_error_string(sasl_err));
+            flb_plg_error(ins, "failed to enable SASL background callbacks: %s",
+                          rd_kafka_error_string(sasl_err));
             rd_kafka_error_destroy(sasl_err);
+            goto init_error;
         }
     }
 

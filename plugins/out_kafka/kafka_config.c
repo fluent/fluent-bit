@@ -308,9 +308,11 @@ struct flb_out_kafka *flb_out_kafka_create(struct flb_output_instance *ins,
 
         sasl_err = rd_kafka_sasl_background_callbacks_enable(ctx->kafka.rk);
         if (sasl_err) {
-            flb_plg_warn(ctx->ins, "failed to enable SASL background callbacks: %s",
-                         rd_kafka_error_string(sasl_err));
+            flb_plg_error(ctx->ins, "failed to enable SASL background callbacks: %s",
+                          rd_kafka_error_string(sasl_err));
             rd_kafka_error_destroy(sasl_err);
+            flb_out_kafka_destroy(ctx);
+            return NULL;
         }
     }
 
