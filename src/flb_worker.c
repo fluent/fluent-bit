@@ -32,7 +32,7 @@ FLB_TLS_DEFINE(struct flb_worker, flb_worker_ctx);
  * by flb_worker_create(...). Here we setup specific FLB requirements and
  * then we jump into the target/original callback.
  */
-static void step_callback(void *data)
+static void *step_callback(void *data)
 {
     struct flb_worker *worker = data;
 
@@ -42,8 +42,7 @@ static void step_callback(void *data)
     /* not too scary :) */
     worker->func(worker->data);
 
-    /* FIXME: add a good plan for pthread_exit and 'worker' release */
-    pthread_exit(NULL);
+    return NULL;
 }
 
 struct flb_worker *flb_worker_context_create(void (*func) (void *), void *arg,
@@ -93,8 +92,10 @@ int flb_worker_create(void (*func) (void *), void *arg, pthread_t *tid,
     }
 
     /* Spawn the step_callback and the func() */
-    ret = mk_utils_worker_spawn(step_callback, worker, &worker->tid);
+    ret = pthread_create(&worker->tid, NULL, step_callback, worker);
     if (ret != 0) {
+        flb_error("[worker] pthread_create failed (error %i)", ret);
+        flb_log_cache_destroy(worker->log_cache);
         flb_free(worker);
         return -1;
     }
@@ -171,5 +172,7 @@ int flb_worker_exit(struct flb_config *config)
 int flb_worker_log_level(struct flb_worker *worker)
 {
     struct flb_log *log = worker->log_ctx;
-    return log->level;
+
+    /* Reload prepares workers before the replacement logger is available. */
+    return log ? log->level : FLB_LOG_OFF;
 };
