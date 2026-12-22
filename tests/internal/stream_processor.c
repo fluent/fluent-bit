@@ -459,6 +459,29 @@ static int first_timer_fd;
 static time_t timer_interval;
 static int expected_sum;
 static int emitted_rows;
+static time_t dispatch_time;
+
+int __real_clock_gettime(clockid_t clock_id, struct timespec *ts);
+
+int __wrap_clock_gettime(clockid_t clock_id, struct timespec *ts)
+{
+    if (dispatch_time && clock_id == CLOCK_MONOTONIC) {
+        ts->tv_sec = dispatch_time;
+        ts->tv_nsec = 0;
+        return 0;
+    }
+    return __real_clock_gettime(clock_id, ts);
+}
+
+int __real_flb_utils_timer_consume(flb_pipefd_t fd);
+
+int __wrap_flb_utils_timer_consume(flb_pipefd_t fd)
+{
+    if (dispatch_time) {
+        return 0;
+    }
+    return __real_flb_utils_timer_consume(fd);
+}
 
 void __real_flb_pack_print(const char *data, size_t bytes);
 
@@ -498,8 +521,10 @@ static int dispatch_window_timer(struct flb_sp *sp, int fd)
 {
     struct pollfd timer = {fd, POLLIN, 0};
 
-    TEST_ASSERT(poll(&timer, 1, 4000) == 1);
-    TEST_ASSERT(timer.revents & POLLIN);
+    if (!dispatch_time) {
+        TEST_ASSERT(poll(&timer, 1, 4000) == 1);
+        TEST_ASSERT(timer.revents & POLLIN);
+    }
     return flb_sp_fd_event(fd, sp);
 }
 
@@ -536,7 +561,7 @@ static struct flb_sp_task *create_window_task(struct flb_config *config,
     return task;
 }
 
-static void test_window_timer_phase(void)
+static void check_window_timer_phase(int hop_delay, int main_delay)
 {
     struct flb_config config = {0};
     struct flb_input_instance input = {0};
@@ -547,31 +572,54 @@ static void test_window_timer_phase(void)
     const char early[] = "\x92\x02\x81\xa2id\x03";
     const char late[] = "\x92\x06\x81\xa2id\x07";
 
+    /* Use a nonzero monotonic origin and drive each callback explicitly. */
+    dispatch_time = 101;
     task = create_window_task(&config, &input, "timer_phase", query);
     sp = task->sp;
 
     /* The first record belongs to the slot between seconds 2 and 4. */
+    dispatch_time += 2;
     TEST_CHECK(dispatch_window_timer(sp, task->window.fd_hop) == 0);
     flb_sp_do(sp, &input, "FLB", 3, early, sizeof(early) - 1);
+    dispatch_time += 2;
     TEST_CHECK(dispatch_window_timer(sp, task->window.fd_hop) == 0);
     timer_calls = 0;
     fail_timer_at = 1;
+    dispatch_time++;
     check_window_sum(task, 3, -1);
     fail_timer_at = 0;
     TEST_ASSERT(task->window.fd == -1);
 
-    /* At second 6, recover for second 7, then resume the two-second cadence. */
+    /* A hop dispatched at second 7 must target 9 instead of 8. */
+    dispatch_time = 101 + 6 + hop_delay;
     TEST_CHECK(dispatch_window_timer(sp, task->window.fd_hop) == 0);
     TEST_ASSERT(task->window.fd >= 0);
-    TEST_CHECK(timer_interval == 1);
+    TEST_CHECK(timer_interval == (hop_delay ? 2 : 1));
     flb_sp_do(sp, &input, "FLB", 3, late, sizeof(late) - 1);
-    check_window_sum(task, 10, 0);
-    TEST_CHECK(timer_interval == 2);
+    if (!hop_delay) {
+        /* If the short timer dispatches at 8, its replacement still targets 9. */
+        dispatch_time = 101 + 7 + main_delay;
+        check_window_sum(task, 10, 0);
+        TEST_CHECK(timer_interval == (main_delay ? 1 : 2));
+    }
+
+    dispatch_time = 101 + 8;
     TEST_CHECK(dispatch_window_timer(sp, task->window.fd_hop) == 0);
+    dispatch_time = 101 + 9;
     check_window_sum(task, 7, 0);
+    TEST_CHECK(timer_interval == 2);
+    TEST_CHECK(task->window.first_hop == false);
+    dispatch_time = 0;
 
     flb_sp_destroy(sp);
     mk_event_loop_destroy(config.evl);
+}
+
+static void test_window_timer_phase(void)
+{
+    check_window_timer_phase(0, 0);
+    check_window_timer_phase(1, 0);
+    check_window_timer_phase(0, 1);
 }
 
 static void check_window_timer_recovery(bool hop_first)
