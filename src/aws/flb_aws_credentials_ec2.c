@@ -253,8 +253,9 @@ struct flb_aws_provider *flb_ec2_provider_create(struct flb_config *config,
     provider->provider_vtable = &ec2_provider_vtable;
     provider->implementation = implementation;
 
-    upstream = flb_upstream_create(config, FLB_AWS_IMDS_HOST, FLB_AWS_IMDS_PORT,
-                                   FLB_IO_TCP, NULL);
+    upstream = flb_upstream_create_thread_safe(config, FLB_AWS_IMDS_HOST,
+                                               FLB_AWS_IMDS_PORT,
+                                               FLB_IO_TCP, NULL);
     if (!upstream) {
         flb_aws_provider_destroy(provider);
         flb_debug("[aws_credentials] unable to connect to EC2 IMDS.");

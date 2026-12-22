@@ -351,8 +351,8 @@ struct flb_aws_provider *flb_sts_provider_create(struct flb_config *config,
     implementation->sts_client->flags = 0;
     implementation->sts_client->proxy = proxy;
 
-    upstream = flb_upstream_create(config, implementation->endpoint, 443,
-                                   FLB_IO_TLS, tls);
+    upstream = flb_upstream_create_thread_safe(config, implementation->endpoint,
+                                               443, FLB_IO_TLS, tls);
     if (!upstream) {
         flb_error("[aws_credentials] Connection initialization error");
         goto error;
@@ -648,8 +648,8 @@ struct flb_aws_provider *flb_eks_provider_create(struct flb_config *config,
     implementation->sts_client->flags = 0;
     implementation->sts_client->proxy = proxy;
 
-    upstream = flb_upstream_create(config, implementation->endpoint, 443,
-                                   FLB_IO_TLS, tls);
+    upstream = flb_upstream_create_thread_safe(config, implementation->endpoint,
+                                               443, FLB_IO_TLS, tls);
 
     if (!upstream) {
         goto error;

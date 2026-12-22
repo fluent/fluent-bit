@@ -342,7 +342,8 @@ struct flb_aws_provider *flb_endpoint_provider_create(struct flb_config *config,
         }
     }
 
-    upstream = flb_upstream_create(config, host, port, io_flags, provider->cred_tls);
+    upstream = flb_upstream_create_thread_safe(config, host, port, io_flags,
+                                               provider->cred_tls);
 
     if (!upstream) {
         flb_aws_provider_destroy(provider);
