@@ -20,6 +20,7 @@
 #include <fluent-bit.h>
 #include <fluent-bit/flb_input.h>
 #include <fluent-bit/flb_input_chunk.h>
+#include <fluent-bit/flb_socket.h>
 #include <fluent-bit/flb_storage.h>
 #include <fluent-bit/flb_time.h>
 
@@ -205,8 +206,174 @@ static void test_unroutable_chunk_is_detached_and_preserved(void)
     flb_free(storage_path);
 }
 
+static flb_ctx_t *start_flush_on_shutdown_context(const char *storage_path,
+                                                  const char *port,
+                                                  struct flb_lib_out_cb *callback,
+                                                  int *blocked_input,
+                                                  int *live_input)
+{
+    int output_id;
+    flb_ctx_t *ctx;
+
+    ctx = flb_create();
+    if (ctx == NULL) {
+        return NULL;
+    }
+
+    if (flb_service_set(ctx,
+                        "flush", "0.2",
+                        "grace", "3",
+                        "storage.path", storage_path,
+                        "storage.max_chunks_up", "1",
+                        "storage.backlog.flush_on_shutdown", "on",
+                        NULL) != 0) {
+        flb_destroy(ctx);
+        return NULL;
+    }
+
+    *blocked_input = flb_input(ctx, (char *) "lib", NULL);
+    *live_input = flb_input(ctx, (char *) "lib", NULL);
+    if (*blocked_input < 0 || *live_input < 0 ||
+        flb_input_set(ctx, *blocked_input,
+                      "tag", "blocked", "storage.type", "filesystem", NULL) != 0 ||
+        flb_input_set(ctx, *live_input,
+                      "tag", "live", "storage.type", "filesystem", NULL) != 0) {
+        flb_destroy(ctx);
+        return NULL;
+    }
+
+    output_id = flb_output(ctx, (char *) "http", NULL);
+    if (output_id < 0 ||
+        flb_output_set(ctx, output_id,
+                       "match", "blocked",
+                       "host", "127.0.0.1",
+                       "port", port,
+                       "http.response_timeout", "4s",
+                       "retry_limit", "no_limits",
+                       NULL) != 0) {
+        flb_destroy(ctx);
+        return NULL;
+    }
+
+    output_id = flb_output(ctx, (char *) "lib", callback);
+    if (output_id < 0 ||
+        flb_output_set(ctx, output_id, "match", "live", "format", "json", NULL) != 0) {
+        flb_destroy(ctx);
+        return NULL;
+    }
+
+    if (flb_start(ctx) != 0) {
+        flb_destroy(ctx);
+        return NULL;
+    }
+
+    return ctx;
+}
+
+static int count_live_record(void *record, size_t size, void *data)
+{
+    (void) size;
+
+    (*(int *) data)++;
+    flb_free(record);
+
+    return 0;
+}
+
+/* Listen without ever accepting, so a request never gets a response. */
+static flb_sockfd_t listen_without_response(char *port, size_t size)
+{
+    flb_sockfd_t fd;
+    socklen_t length;
+    struct sockaddr_in address;
+
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == FLB_INVALID_SOCKET) {
+        return fd;
+    }
+
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    length = sizeof(address);
+
+    if (bind(fd, (struct sockaddr *) &address, sizeof(address)) != 0 ||
+        listen(fd, 8) != 0 ||
+        getsockname(fd, (struct sockaddr *) &address, &length) != 0) {
+        flb_socket_close(fd);
+        return FLB_INVALID_SOCKET;
+    }
+
+    snprintf(port, size, "%u", (unsigned int) ntohs(address.sin_port));
+
+    return fd;
+}
+
+/*
+ * Stop with a chunk in the backlog queue, a chunk in a running flush and a chunk
+ * waiting for a slot of storage.max_chunks_up. The last one has to be delivered.
+ * Run with a memory checker to detect dangling references in the backlog queues.
+ */
+static void test_flush_on_shutdown(void)
+{
+    int blocked_input;
+    int live_input;
+    int live_records;
+    int ret;
+    char port[8];
+    char *storage_path;
+    flb_ctx_t *ctx;
+    flb_sockfd_t fd;
+    struct flb_lib_out_cb callback;
+
+    live_records = 0;
+    callback.cb = count_live_record;
+    callback.data = &live_records;
+
+    storage_path = flb_test_tmpdir_cat("/flb-storage-backlog-shutdown-XXXXXX");
+    TEST_ASSERT(storage_path != NULL);
+    TEST_ASSERT(mkdtemp(storage_path) != NULL);
+
+    /* Seed one chunk whose output cannot deliver it. */
+    ctx = start_context(storage_path, "blocked", "blocked", "http", &blocked_input);
+    TEST_ASSERT(ctx != NULL);
+    ret = flb_lib_push(ctx, blocked_input, TEST_RECORD, sizeof(TEST_RECORD) - 1);
+    TEST_ASSERT(ret >= 0);
+    TEST_ASSERT(wait_for_filesystem_chunk_count(ctx, 1) == 0);
+    TEST_ASSERT(wait_for_chunk_content(flb_input_get_instance(ctx->config,
+                                                              blocked_input)) == 0);
+    flb_stop(ctx);
+    flb_destroy(ctx);
+
+    fd = listen_without_response(port, sizeof(port));
+    TEST_ASSERT(fd != FLB_INVALID_SOCKET);
+
+    ctx = start_flush_on_shutdown_context(storage_path, port, &callback,
+                                          &blocked_input, &live_input);
+    TEST_ASSERT(ctx != NULL);
+
+    ret = flb_lib_push(ctx, blocked_input, TEST_RECORD, sizeof(TEST_RECORD) - 1);
+    TEST_ASSERT(ret >= 0);
+    flb_time_msleep(500);
+
+    ret = flb_lib_push(ctx, live_input, TEST_RECORD, sizeof(TEST_RECORD) - 1);
+    TEST_ASSERT(ret >= 0);
+    TEST_ASSERT(wait_for_filesystem_chunk_count(ctx, 3) == 0);
+
+    flb_stop(ctx);
+    flb_destroy(ctx);
+    flb_socket_close(fd);
+
+    TEST_CHECK_(live_records == 1,
+                "expected 1 record from the working output, got %d", live_records);
+
+    cio_utils_recursive_delete(storage_path);
+    flb_free(storage_path);
+}
+
 TEST_LIST = {
     {"unroutable_chunk_is_detached_and_preserved",
      test_unroutable_chunk_is_detached_and_preserved},
+    {"flush_on_shutdown", test_flush_on_shutdown},
     {NULL, NULL}
 };
