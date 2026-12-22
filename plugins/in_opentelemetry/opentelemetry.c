@@ -61,6 +61,11 @@ static int in_opentelemetry_init(struct flb_input_instance *ins,
         return -1;
     }
 
+    if (flb_input_get_property("tag_key", ins) != NULL) {
+        flb_plg_warn(ins, "'tag_key' is deprecated and ignored. Use the rewrite_tag "
+                     "filter to route logs by a record field.");
+    }
+
     grpc_max_frames = flb_input_get_property("grpc_max_frames", ins);
     valid_frame_limit = ctx->grpc_max_frames > 0;
     if (valid_frame_limit && grpc_max_frames != NULL) {
@@ -252,8 +257,9 @@ static struct flb_config_map config_map[] = {
 
     {
      FLB_CONFIG_MAP_STR, "tag_key", NULL,
-     0, FLB_TRUE, offsetof(struct flb_opentelemetry, tag_key),
-     "Record accessor key to use for generating tags from incoming records"
+     0, FLB_FALSE, 0,
+     "Deprecated and ignored. Use the rewrite_tag filter to route " \
+     "logs by a record field."
     },
     {
      FLB_CONFIG_MAP_BOOL, "tag_from_uri", "true",

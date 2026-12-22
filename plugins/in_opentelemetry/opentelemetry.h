@@ -37,7 +37,6 @@ struct flb_opentelemetry {
     int successful_response_code;
     flb_sds_t listen;
     flb_sds_t tcp_port;
-    const char *tag_key;
     int raw_traces;
     int  tag_from_uri;
     flb_sds_t logs_metadata_key;
