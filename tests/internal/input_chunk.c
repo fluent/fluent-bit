@@ -7,6 +7,8 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <fluent-bit/flb_input_chunk.h>
+#include <fluent-bit/flb_input_thread.h>
+#include <fluent-bit/flb_scheduler.h>
 #include <fluent-bit/flb_engine.h>
 #include <fluent-bit/flb_storage.h>
 #include <fluent-bit/flb_router.h>
@@ -48,10 +50,10 @@ static int stop_engine(flb_ctx_t *ctx)
     TEST_CHECK_(ret >= 0, "requesting graceful engine shutdown");
 
     deadline = flb_time_now() + STOP_TIMEOUT_SEC;
-    while (ctx->status == FLB_LIB_OK && flb_time_now() < deadline) {
+    while (flb_lib_status(ctx) == FLB_LIB_OK && flb_time_now() < deadline) {
         flb_time_msleep(10);
     }
-    TEST_CHECK_(ctx->status != FLB_LIB_OK,
+    TEST_CHECK_(flb_lib_status(ctx) != FLB_LIB_OK,
                 "engine did not stop within %d seconds", STOP_TIMEOUT_SEC);
 
     return flb_stop(ctx);
@@ -1309,7 +1311,45 @@ cleanup:
 
 
 /* Test list */
+/* Exercise cancellation before collectors start, then a normal worker exit. */
+static void test_threaded_input_exit(void)
+{
+    int start;
+    struct flb_config *config;
+    struct flb_input_instance *ins;
+
+    flb_init_env();
+    flb_sched_ctx_init();
+    config = flb_config_init();
+    TEST_ASSERT(config != NULL);
+    config->evl = mk_event_loop_create(256);
+    TEST_ASSERT(config->evl != NULL);
+    TEST_ASSERT(flb_log_create(config, FLB_LOG_STDERR, FLB_LOG_ERROR, NULL) != NULL);
+
+    for (start = 0; start <= 1; start++) {
+        ins = flb_input_new(config, "lib", NULL, FLB_TRUE);
+        TEST_ASSERT(ins != NULL);
+        TEST_ASSERT(flb_input_set_property(ins, "threaded", "on") == 0);
+        TEST_ASSERT(flb_input_instance_init(ins, config) == 0);
+        TEST_ASSERT(ins->thi != NULL);
+        TEST_CHECK(flb_input_event_loop_get(ins) == ins->thi->evl);
+        if (start) {
+            TEST_CHECK(flb_input_thread_collectors_signal_start(ins) == 0);
+        }
+        TEST_CHECK(flb_input_thread_instance_pause(ins) == 0);
+        TEST_CHECK(flb_input_thread_instance_exit(ins) == 0);
+        TEST_ASSERT(ins->thi == NULL);
+        TEST_CHECK(flb_input_event_loop_get(ins) == NULL);
+        TEST_CHECK(ins->notification_channel == FLB_INVALID_SOCKET);
+        TEST_CHECK(flb_input_thread_instance_exit(ins) == 0);
+        flb_input_instance_destroy(ins);
+    }
+
+    flb_config_exit(config);
+}
+
 TEST_LIST = {
+    {"threaded_input_exit", test_threaded_input_exit},
     {"input_chunk_exceed_limit",       flb_test_input_chunk_exceed_limit},
     {"input_chunk_buffer_valid",       flb_test_input_chunk_buffer_valid},
     {"input_chunk_dropping_chunks",    flb_test_input_chunk_dropping_chunks},
