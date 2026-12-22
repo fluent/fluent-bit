@@ -26,10 +26,10 @@ static int stop_engine(flb_ctx_t *ctx)
     TEST_CHECK_(ret >= 0, "requesting graceful engine shutdown");
 
     deadline = flb_output_throttle_now_ms() + TEST_TIMEOUT_MS;
-    while (ctx->status == FLB_LIB_OK && flb_output_throttle_now_ms() < deadline) {
+    while (flb_lib_status(ctx) == FLB_LIB_OK && flb_output_throttle_now_ms() < deadline) {
         flb_time_msleep(10);
     }
-    TEST_CHECK_(ctx->status != FLB_LIB_OK,
+    TEST_CHECK_(flb_lib_status(ctx) != FLB_LIB_OK,
                 "engine did not stop within %d ms", TEST_TIMEOUT_MS);
 
     return flb_stop(ctx);

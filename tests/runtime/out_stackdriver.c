@@ -134,12 +134,12 @@ static int stackdriver_stop_engine(flb_ctx_t *ctx)
 
     for (trys = 0;
          trys < STACKDRIVER_TEST_STOP_TIMEOUT_MS / STACKDRIVER_TEST_WAIT_STEP_MS &&
-         ctx->status == FLB_LIB_OK;
+         flb_lib_status(ctx) == FLB_LIB_OK;
          trys++) {
         flb_time_msleep(STACKDRIVER_TEST_WAIT_STEP_MS);
     }
 
-    TEST_CHECK_(ctx->status != FLB_LIB_OK, "engine did not stop within %d ms",
+    TEST_CHECK_(flb_lib_status(ctx) != FLB_LIB_OK, "engine did not stop within %d ms",
                 STACKDRIVER_TEST_STOP_TIMEOUT_MS);
 
     return flb_stop(ctx);
