@@ -1384,6 +1384,55 @@ def test_out_s3_blob_and_log_uploads_keep_separate_ownership(tmp_path, throttle)
             assert request["status"] == (503 if request is failed else 200)
 
 
+def test_out_s3_blob_single_part_over_5mib_uploads_object(tmp_path):
+    blob = tmp_path / "single.bin"
+    payload = b"s" * 6000000
+    blob.write_bytes(payload)
+    config = {
+        "service": {
+            "flush": 0.1, "grace": 5, "log_level": "info",
+            "http_server": "on", "http_port": "${FLUENT_BIT_HTTP_MONITORING_PORT}",
+        },
+        "pipeline": {
+            "inputs": [
+                {"name": "blob", "tag": "blobs", "path": str(tmp_path / "*.bin"),
+                 "database_file": str(tmp_path / "input.db"), "scan_refresh_interval": "1s",
+                 "upload_success_action": "delete"},
+            ],
+            "outputs": [{
+                "name": "s3", "match": "blobs",
+                "bucket": "single-part-bucket", "region": "us-east-1",
+                "endpoint": "http://127.0.0.1:${TEST_SUITE_HTTP_PORT}",
+                "store_dir": str(tmp_path / "store"),
+                "blob_database_file": str(tmp_path / "output.db"),
+                "upload_parts_timeout": "1s",
+            }],
+        },
+    }
+    config_file = tmp_path / "single_part_blob.yaml"
+    config_file.write_text(yaml.safe_dump(config))
+
+    service = Service(str(config_file), shutdown_timeout=30)
+    service.start()
+    service.service.wait_for_condition(lambda: not blob.exists(), timeout=60,
+                                       description="blob source file deleted after delivery")
+    process = service.service.flb.process
+    service.stop()
+    assert process.returncode == 0
+
+    # The file fits in one part (default part_size is 25M), so the object must
+    # be stored with a single PutObject carrying the whole payload.
+    uploads = [request for request in data_storage["requests"]
+               if request["method"] == "PUT" and request["body"] == payload
+               and request.get("status") == 200]
+    assert len(uploads) == 1
+    assert "uploadId=" not in uploads[0]["path"]
+    assert not any("uploadId" in parse_qs(urlsplit(request["path"]).query)
+                   or "uploads" in parse_qs(urlsplit(request["path"]).query,
+                                            keep_blank_values=True)
+                   for request in data_storage["requests"])
+
+
 @pytest.mark.parametrize(("scheme", "explicit_port", "https_proxy"), [
     ("http", True, False),
     ("http", False, False),
