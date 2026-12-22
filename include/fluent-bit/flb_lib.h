@@ -30,13 +30,16 @@ struct flb_input_instance;
 #define FLB_LIB_NONE       0
 #define FLB_LIB_OK         1
 #define FLB_LIB_NO_CONFIG_MAP 2
+#define FLB_LIB_STARTING  3
 
 /* Library mode context data */
 struct flb_lib_ctx {
-    int status;
+    int status; /* Use flb_lib_status() while the engine may be running. */
     struct mk_event_loop *event_loop;
     struct mk_event *event_channel;
     struct flb_config *config;
+    pthread_mutex_t status_lock;
+    int worker_joinable; /* Managed by the caller of start and stop. */
 };
 
 /* Used on out_lib to define a callback and further opaque data */
@@ -95,6 +98,7 @@ FLB_EXPORT double flb_time_now();
 
 /* start stop the engine */
 FLB_EXPORT int flb_start(flb_ctx_t *ctx);
+FLB_EXPORT int flb_lib_status(flb_ctx_t *ctx);
 FLB_EXPORT int flb_start_trace(flb_ctx_t *ctx);
 FLB_EXPORT int flb_stop(flb_ctx_t *ctx);
 FLB_EXPORT int flb_loop(flb_ctx_t *ctx);
