@@ -227,7 +227,11 @@ static void input_thread_instance_destroy(struct flb_input_thread_instance *thi)
         thi->ch_thread_events[1] = FLB_UNINITIALIZED_SOCKET;
     }
 
-    flb_tp_destroy(thi->tp);
+    if (thi->tp) {
+        flb_tp_destroy(thi->tp);
+    }
+    pthread_cond_destroy(&thi->init_condition);
+    pthread_mutex_destroy(&thi->init_mutex);
     flb_free(thi);
 }
 
@@ -252,10 +256,17 @@ static struct flb_input_thread_instance *input_thread_instance_create(struct flb
 
     /* init status */
     thi->init_status = 0;
-    pthread_mutex_init(&thi->init_mutex, NULL);
+    if (pthread_mutex_init(&thi->init_mutex, NULL) != 0) {
+        flb_free(thi);
+        return NULL;
+    }
 
     /* init condition */
-    pthread_cond_init(&thi->init_condition, NULL);
+    if (pthread_cond_init(&thi->init_condition, NULL) != 0) {
+        pthread_mutex_destroy(&thi->init_mutex);
+        flb_free(thi);
+        return NULL;
+    }
 
     /* initialize lists */
     mk_list_init(&thi->input_coro_list);
@@ -310,8 +321,6 @@ static struct flb_input_thread_instance *input_thread_instance_create(struct flb
     thi->notification_channels_initialized = FLB_TRUE;
     thi->notification_event.type = FLB_ENGINE_EV_NOTIFICATION;
 
-    ins->notification_channel = thi->notification_channels[1];
-
     /* create thread pool, just one worker */
     thi->tp = flb_tp_create(ins->config);
     if (!thi->tp) {
@@ -351,6 +360,7 @@ static void input_thread(void *data)
     sched = flb_sched_create(ins->config, thi->evl);
     if (!sched) {
         flb_plg_error(ins, "could not create thread scheduler");
+        input_thread_instance_set_status(ins, FLB_INPUT_THREAD_ERROR);
         return;
     }
     flb_sched_ctx_set(sched);
@@ -364,6 +374,8 @@ static void input_thread(void *data)
                                     1500, cb_thread_sched_timer, ins, NULL);
     if (ret == -1) {
         flb_error("could not schedule input thread permanent callback");
+        flb_sched_destroy(sched);
+        input_thread_instance_set_status(ins, FLB_INPUT_THREAD_ERROR);
         return;
     }
 
@@ -393,6 +405,11 @@ static void input_thread(void *data)
         goto init_error;
     }
 
+    evl_bktq = flb_bucket_queue_create(FLB_ENGINE_PRIORITY_COUNT);
+    if (!evl_bktq) {
+        goto init_error;
+    }
+
     flb_plg_debug(ins, "[thread init] initialization OK");
     input_thread_instance_set_status(ins, FLB_INPUT_THREAD_OK);
 
@@ -401,14 +418,12 @@ static void input_thread(void *data)
      * get into the event loop
      */
     ret = flb_input_thread_collectors_signal_wait(ins);
-    if (ret == -1) {
-        flb_error("could not retrieve collectors signal from parent thread on '%s'",
-                  flb_input_name(ins));
-        goto init_error;
+    if (ret != 0) {
+        if (ret < 0) {
+            flb_plg_error(ins, "could not retrieve collectors signal");
+        }
+        goto shutdown;
     }
-
-    /* event loop queue */
-    evl_bktq = flb_bucket_queue_create(FLB_ENGINE_PRIORITY_COUNT);
 
     /* Start collectors */
     flb_input_thread_collectors_start(ins);
@@ -511,34 +526,28 @@ static void input_thread(void *data)
 
         /* Check if the instance must exit */
         if (instance_exit) {
-            flb_processor_input_stop(ins->processor);
-            /* Invoke exit callback */
-            if (ins->p->cb_exit && ins->context) {
-                ins->p->cb_exit(ins->context, ins->config);
-            }
-
-            /* break the loop */
             break;
         }
     }
 
-    /* Create the bucket queue (FLB_ENGINE_PRIORITY_COUNT priorities) */
-    flb_bucket_queue_destroy(evl_bktq);
-    flb_sched_destroy(sched);
-    input_thread_instance_destroy(thi);
-    return;
-
-init_error:
+shutdown:
     flb_processor_input_stop(ins->processor);
     if (input_initialized && p->cb_exit && ins->context) {
         p->cb_exit(ins->context, ins->config);
         ins->context = NULL;
     }
     flb_net_dns_lookup_context_cleanup(&dns_ctx);
+    if (evl_bktq) {
+        flb_bucket_queue_destroy(evl_bktq);
+    }
     flb_sched_destroy(sched);
-    input_thread_instance_set_status(ins, FLB_INPUT_THREAD_ERROR);
-}
+    return;
 
+init_error:
+    /* The parent joins this worker before releasing the instance. */
+    input_thread_instance_set_status(ins, FLB_INPUT_THREAD_ERROR);
+    goto shutdown;
+}
 
 /*
  * Signal the thread event loop to pause the running plugin instance. This function
@@ -598,26 +607,45 @@ int flb_input_thread_instance_resume(struct flb_input_instance *ins)
     return 0;
 }
 
+/* Only the parent releases the published instance, after the worker has exited. */
+static int input_thread_join(struct flb_input_instance *ins)
+{
+    int ret;
+    struct flb_input_thread_instance *thi = ins->thi;
+
+    ret = pthread_join(thi->th->tid, NULL);
+    if (ret != 0) {
+        flb_plg_error(ins, "could not join input worker (%i)", ret);
+        return -1;
+    }
+
+    ins->thi = NULL;
+    ins->context = NULL;
+    ins->notification_channel = FLB_INVALID_SOCKET;
+    ins->processor->notification_channel = FLB_INVALID_SOCKET;
+    input_thread_instance_destroy(thi);
+    return 0;
+}
+
 int flb_input_thread_instance_exit(struct flb_input_instance *ins)
 {
     int ret;
     uint64_t val;
     struct flb_input_thread_instance *thi = ins->thi;
-    pthread_t tid;
 
     if (thi == NULL) {
         return 0;
     }
 
-    memcpy(&tid, &thi->th->tid, sizeof(pthread_t));
+    if (thi->join_pending) {
+        return input_thread_join(ins);
+    }
 
     if (ins->p->cb_pre_exit && ins->context) {
         ins->p->cb_pre_exit(ins->context, ins->config);
     }
 
-    /* compose message to pause the thread */
-    val = FLB_BITS_U64_SET(FLB_INPUT_THREAD_TO_THREAD,
-                           FLB_INPUT_THREAD_EXIT);
+    val = FLB_BITS_U64_SET(FLB_INPUT_THREAD_TO_THREAD, FLB_INPUT_THREAD_EXIT);
 
     ret = flb_pipe_w(thi->ch_parent_events[1], &val, sizeof(val));
     if (ret <= 0) {
@@ -625,10 +653,8 @@ int flb_input_thread_instance_exit(struct flb_input_instance *ins)
         return -1;
     }
 
-    pthread_join(tid, NULL);
-    flb_plg_debug(ins, "thread exit instance");
-
-    return 0;
+    thi->join_pending = FLB_TRUE;
+    return input_thread_join(ins);
 }
 
 
@@ -644,9 +670,8 @@ int flb_input_thread_instance_init(struct flb_config *config, struct flb_input_i
     if (!thi) {
         return -1;
     }
-    ins->thi = thi;
 
-    /* Spawn the thread */
+    /* Registration is synchronous. Publish the complete instance before start. */
     th = flb_tp_thread_create(thi->tp, input_thread, thi, config);
     if (!th) {
         flb_plg_error(ins, "could not register worker thread");
@@ -654,51 +679,35 @@ int flb_input_thread_instance_init(struct flb_config *config, struct flb_input_i
         return -1;
     }
     thi->th = th;
+    ins->thi = thi;
+    ins->notification_channel = thi->notification_channels[1];
 
     /* start the thread */
     ret = flb_tp_thread_start(thi->tp, thi->th);
     if (ret != 0) {
+        ins->thi = NULL;
+        ins->notification_channel = FLB_INVALID_SOCKET;
+        input_thread_instance_destroy(thi);
         return -1;
     }
 
     ret = input_thread_instance_get_status(ins);
-    if (ret == -1) {
-        flb_plg_error(ins, "unexpected error loading plugin instance");
-        return -1;
-    }
-    else if (ret == FLB_FALSE) {
+    if (ret != FLB_TRUE) {
         flb_plg_error(ins, "could not initialize threaded plugin instance");
-        pthread_join(th->tid, NULL);
-        input_thread_instance_destroy(thi);
-        ins->thi = NULL;
+        thi->join_pending = FLB_TRUE;
+        input_thread_join(ins);
         return -1;
-    }
-    else if (ret == FLB_TRUE) {
-        flb_plg_info(ins, "thread instance initialized");
     }
 
+    flb_plg_info(ins, "thread instance initialized");
     return 0;
 }
 
 int flb_input_thread_instance_pre_run(struct flb_config *config, struct flb_input_instance *ins)
 {
-    int ret;
-
-    if (ins->p->cb_pre_run) {
-        /*
-         * the pre_run callback is invoked automatically from the instance thread. we just need to check for the
-         * final status.
-         */
-        ret = input_thread_instance_get_status(ins);
-        if (ret == -1) {
-            return -1;
-        }
-        else if (ret == FLB_FALSE) {
-            return -1;
-        }
-        else if (ret == FLB_TRUE) {
-            return 0;
-        }
+    /* The worker invokes cb_pre_run after the collectors start signal. */
+    if (ins->p->cb_pre_run && input_thread_instance_get_status(ins) != FLB_TRUE) {
+        return -1;
     }
 
     return 0;
@@ -722,7 +731,6 @@ static int input_thread_instance_set_status(struct flb_input_instance *ins, uint
 
 static int input_thread_instance_get_status(struct flb_input_instance *ins)
 {
-
     uint32_t status;
     struct flb_input_thread_instance *thi;
 
@@ -733,19 +741,14 @@ static int input_thread_instance_get_status(struct flb_input_instance *ins)
     while (thi->init_status == 0) {
         pthread_cond_wait(&thi->init_condition, &thi->init_mutex);
     }
+    status = thi->init_status;
     pthread_mutex_unlock(&thi->init_mutex);
 
-    /* re-initialize condition */
-    pthread_cond_destroy(&thi->init_condition);
-    pthread_cond_init(&thi->init_condition, NULL);
-
-    /* get the final status */
-    status = thi->init_status;
     if (status == FLB_INPUT_THREAD_OK) {
         return FLB_TRUE;
     }
     else if (status == FLB_INPUT_THREAD_ERROR) {
-        return FLB_FALSE;;
+        return FLB_FALSE;
     }
 
     return -1;
@@ -801,29 +804,36 @@ int flb_input_thread_collectors_signal_start(struct flb_input_instance *ins)
 
 int flb_input_thread_collectors_signal_wait(struct flb_input_instance *ins)
 {
-    size_t bytes;
+    int bytes;
     uint32_t type;
     uint32_t op;
     uint64_t val = 0;
     struct flb_input_thread_instance *thi;
 
     thi = ins->thi;
-    bytes = flb_pipe_r(thi->ch_parent_events[0], &val, sizeof(uint64_t));
-    if (bytes <= 0) {
-        flb_pipe_error();
-        return -1;
+    /* Shutdown can pause an input before another plugin fails startup. */
+    while (1) {
+        bytes = flb_pipe_r(thi->ch_parent_events[0], &val, sizeof(val));
+        if (bytes != sizeof(val)) {
+            flb_pipe_error();
+            return -1;
+        }
+
+        type = FLB_BITS_U64_HIGH(val);
+        op = FLB_BITS_U64_LOW(val);
+        if (type != FLB_INPUT_THREAD_TO_THREAD) {
+            return -1;
+        }
+        if (op == FLB_INPUT_THREAD_START_COLLECTORS) {
+            return 0;
+        }
+        if (op == FLB_INPUT_THREAD_EXIT) {
+            return 1;
+        }
+        if (op != FLB_INPUT_THREAD_PAUSE && op != FLB_INPUT_THREAD_RESUME) {
+            return -1;
+        }
     }
-
-    /* Get type and status */
-    type  = FLB_BITS_U64_HIGH(val);
-    op    = FLB_BITS_U64_LOW(val);
-
-    if (type != FLB_INPUT_THREAD_TO_THREAD || op != FLB_INPUT_THREAD_START_COLLECTORS) {
-        flb_plg_error(ins, "wrong event, type=%i op=%i\n", type, op); fflush(stdout);
-        return -1;
-    }
-
-    return 0;
 }
 
 int flb_input_thread_collectors_start(struct flb_input_instance *ins)
