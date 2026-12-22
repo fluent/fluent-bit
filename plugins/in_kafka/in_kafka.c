@@ -406,6 +406,17 @@ static int in_kafka_init(struct flb_input_instance *ins,
         goto init_error;
     }
 
+    if (ctx->sasl_mechanism && strcasecmp(ctx->sasl_mechanism, "OAUTHBEARER") == 0) {
+        rd_kafka_error_t *sasl_err;
+
+        sasl_err = rd_kafka_sasl_background_callbacks_enable(ctx->kafka.rk);
+        if (sasl_err) {
+            flb_plg_warn(ins, "failed to enable SASL background callbacks: %s",
+                         rd_kafka_error_string(sasl_err));
+            rd_kafka_error_destroy(sasl_err);
+        }
+    }
+
     /* Trigger initial token refresh for OAUTHBEARER */
     rd_kafka_poll(ctx->kafka.rk, 0);
 
