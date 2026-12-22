@@ -33,6 +33,7 @@ struct flb_out_kafka *flb_out_kafka_create(struct flb_output_instance *ins,
                                            struct flb_config *config)
 {
     int ret;
+    int use_sasl_queue = FLB_FALSE;
     const char *tmp;
     char errstr[512];
     struct mk_list *head;
@@ -251,7 +252,16 @@ struct flb_out_kafka *flb_out_kafka_create(struct flb_output_instance *ins,
      * idle producers keep valid tokens without waiting for rd_kafka_poll().
      */
     if (ctx->sasl_mechanism && strcasecmp(ctx->sasl_mechanism, "OAUTHBEARER") == 0) {
-        rd_kafka_conf_enable_sasl_queue(ctx->conf, 1);
+        char sec_proto[32];
+        size_t sec_proto_len = sizeof(sec_proto);
+
+        if (rd_kafka_conf_get(ctx->conf, "security.protocol",
+                              sec_proto, &sec_proto_len) == RD_KAFKA_CONF_OK &&
+            (strcasecmp(sec_proto, "SASL_PLAINTEXT") == 0 ||
+             strcasecmp(sec_proto, "SASL_SSL") == 0)) {
+            use_sasl_queue = FLB_TRUE;
+            rd_kafka_conf_enable_sasl_queue(ctx->conf, 1);
+        }
     }
 
 #ifdef FLB_HAVE_AWS_MSK_IAM
@@ -303,7 +313,7 @@ struct flb_out_kafka *flb_out_kafka_create(struct flb_output_instance *ins,
     /* rd_kafka_new() succeeded, conf ownership transferred to rk */
     ctx->conf = NULL;
 
-    if (ctx->sasl_mechanism && strcasecmp(ctx->sasl_mechanism, "OAUTHBEARER") == 0) {
+    if (use_sasl_queue) {
         rd_kafka_error_t *sasl_err;
 
         sasl_err = rd_kafka_sasl_background_callbacks_enable(ctx->kafka.rk);
