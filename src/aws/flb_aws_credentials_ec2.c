@@ -19,6 +19,7 @@
 
 #include <fluent-bit/flb_info.h>
 #include <fluent-bit/flb_sds.h>
+#include <fluent-bit/flb_engine.h>
 #include <fluent-bit/flb_http_client.h>
 #include <fluent-bit/flb_aws_credentials.h>
 #include <fluent-bit/flb_aws_util.h>
@@ -253,8 +254,15 @@ struct flb_aws_provider *flb_ec2_provider_create(struct flb_config *config,
     provider->provider_vtable = &ec2_provider_vtable;
     provider->implementation = implementation;
 
-    upstream = flb_upstream_create(config, FLB_AWS_IMDS_HOST, FLB_AWS_IMDS_PORT,
-                                   FLB_IO_TCP, NULL);
+    if (flb_engine_evl_get() && flb_engine_evl_get() == config->evl) {
+        upstream = flb_upstream_create(config, FLB_AWS_IMDS_HOST,
+                                       FLB_AWS_IMDS_PORT, FLB_IO_TCP, NULL);
+    }
+    else {
+        upstream = flb_upstream_create_thread_safe(config, FLB_AWS_IMDS_HOST,
+                                                   FLB_AWS_IMDS_PORT,
+                                                   FLB_IO_TCP, NULL);
+    }
     if (!upstream) {
         flb_aws_provider_destroy(provider);
         flb_debug("[aws_credentials] unable to connect to EC2 IMDS.");

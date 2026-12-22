@@ -205,6 +205,12 @@ struct flb_aws_provider *flb_aws_msk_iam_provider_create(struct flb_aws_msk_iam 
     /* managed dependency: released by flb_aws_provider_destroy() */
     provider->cred_tls = cred_tls;
 
+    /*
+     * This provider can run on librdkafka's background SASL thread, which has
+     * no Fluent Bit coroutine or event loop; force blocking I/O.
+     */
+    provider->provider_vtable->sync(provider);
+
     return provider;
 }
 
