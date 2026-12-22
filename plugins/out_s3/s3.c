@@ -4533,19 +4533,7 @@ release_blob_metadata:
                         out_buf,
                         out_size);
 
-        if (ctx->uploader_gate_initialized) {
-            goto blob_send_result;
-        }
-        if (ret != 0) {
-            flb_free(out_buf);
-
-            cfl_sds_destroy(file_tag);
-            cfl_sds_destroy(file_path);
-            cfl_sds_destroy(file_remote_id);
-            cfl_sds_destroy(file_destination);
-
-            return -1;
-        }
+        goto blob_send_result;
     }
     else {
         m_upload = create_blob_upload(ctx, file_tag, cfl_sds_len(file_tag), file_path);
