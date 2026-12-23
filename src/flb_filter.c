@@ -119,6 +119,11 @@ static inline int prop_key_check(const char *key, const char *kv, int k_len)
     return -1;
 }
 
+/*
+ * Legacy filters share one context across matching inputs. Run this chain
+ * on the engine loop, where the ring buffer collector drains threaded inputs.
+ * Processor instances are dispatched separately under their unit locks.
+ */
 void flb_filter_do(struct flb_input_chunk *ic,
                    const void *data, size_t bytes,
                    void **out_data, size_t *out_bytes,
