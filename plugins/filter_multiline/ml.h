@@ -59,8 +59,6 @@ struct ml_ctx {
     struct mk_list *multiline_parsers;
     int flush_ms;
 
-    int timer_created;
-
     int partial_mode;
 
     struct mk_list ml_streams;
@@ -83,7 +81,6 @@ struct ml_ctx {
     size_t emitter_mem_buf_limit;           /* Emitter buffer limit */
     struct flb_input_instance *ins_emitter; /* emitter input plugin instance */
     struct flb_config *config;              /* Fluent Bit context */
-    struct flb_input_instance *i_ins;       /* Fluent Bit input instance (last used)*/
 
 #ifdef FLB_HAVE_METRICS
     struct cmt_counter *cmt_emitted;
