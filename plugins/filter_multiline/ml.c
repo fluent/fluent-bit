@@ -39,6 +39,7 @@
 
 static struct ml_stream *get_by_id(struct ml_ctx *ctx, uint64_t stream_id);
 static void flush_pending_partial_messages(struct ml_ctx *ctx);
+static void partial_timer_cb(struct flb_config *config, void *data);
 
 static void active_callback_leave(struct ml_ctx *ctx)
 {
@@ -250,6 +251,32 @@ static int ingest_inline(struct ml_ctx *ctx,
     return FLB_FALSE;
 }
 
+static int emit_record(struct ml_ctx *ctx, const char *input_name, flb_sds_t tag,
+                       const void *buf, size_t size)
+{
+    struct mk_list *head;
+    struct flb_input_instance *input;
+
+    if (ingest_inline(ctx, tag, buf, size) == FLB_TRUE) {
+        return 0;
+    }
+
+    /*
+     * A timeout can flush several inputs sharing a tag. Resolve the original
+     * sender by its instance name so emitter backpressure reaches that input.
+     */
+    mk_list_foreach(head, &ctx->config->inputs) {
+        input = mk_list_entry(head, struct flb_input_instance, _head);
+        if (strcmp(input->name, input_name) == 0) {
+            return in_emitter_add_record(tag, flb_sds_len(tag), buf, size,
+                                         ctx->ins_emitter, input);
+        }
+    }
+
+    flb_plg_warn(ctx->ins, "cannot emit record for missing input '%s'", input_name);
+    return -1;
+}
+
 static void flush_split_message_packer(struct ml_ctx *ctx,
                                        struct split_message_packer *packer)
 {
@@ -264,21 +291,9 @@ static void flush_split_message_packer(struct ml_ctx *ctx,
         flb_plg_trace(ctx->ins, "emitting from %s to %s",
                       packer->input_name, packer->tag);
 
-        ret = ingest_inline(ctx, packer->tag,
-                            packer->log_encoder.output_buffer,
-                            packer->log_encoder.output_length);
-        if (ret == FLB_FALSE) {
-            ret = in_emitter_add_record(packer->tag,
-                                        flb_sds_len(packer->tag),
-                                        packer->log_encoder.output_buffer,
-                                        packer->log_encoder.output_length,
-                                        ctx->ins_emitter,
-                                        ctx->i_ins);
-        }
-        else {
-            ret = 0;
-        }
-
+        ret = emit_record(ctx, packer->input_name, packer->tag,
+                          packer->log_encoder.output_buffer,
+                          packer->log_encoder.output_length);
         if (ret < 0) {
             flb_plg_warn(ctx->ins,
                          "could not send concatenated record of size %zu "
@@ -307,7 +322,6 @@ static int flush_callback(struct flb_ml_parser *parser,
                           struct flb_ml_stream *mst,
                           void *data, char *buf_data, size_t buf_size)
 {
-    int ret;
     struct ml_ctx *ctx = data;
     struct ml_stream *stream;
 
@@ -330,16 +344,7 @@ static int flush_callback(struct flb_ml_parser *parser,
 
         /* Emit record with original tag */
         flb_plg_trace(ctx->ins, "emitting from %s to %s", stream->input_name, stream->tag);
-        ret = ingest_inline(ctx, stream->tag, buf_data, buf_size);
-        if (!ret) {
-            ret = in_emitter_add_record(stream->tag, flb_sds_len(stream->tag), buf_data, buf_size,
-                                    ctx->ins_emitter, ctx->i_ins);
-        }
-        else {
-            ret = 0;
-        }
-
-        return ret;
+        return emit_record(ctx, stream->input_name, stream->tag, buf_data, buf_size);
     }
 }
 
@@ -352,6 +357,7 @@ static int cb_ml_init(struct flb_filter_instance *ins,
     flb_sds_t tmp;
     flb_sds_t emitter_name = NULL;
     int len;
+    struct flb_sched *sched;
     int64_t limit;
     uint64_t stream_id;
     (void) config;
@@ -364,7 +370,6 @@ static int cb_ml_init(struct flb_filter_instance *ins,
     ctx->ins = ins;
     ctx->debug_flush = FLB_FALSE;
     ctx->config = config;
-    ctx->timer_created = FLB_FALSE;
 
     /*
      * Config map is not yet set at this point in the code
@@ -537,7 +542,17 @@ static int cb_ml_init(struct flb_filter_instance *ins,
         ctx->partial_buffer_limit = FLB_ML_BUFFER_LIMIT_DEFAULT;
     }
 
-    if (ctx->partial_mode == FLB_FALSE) {
+    if (ctx->partial_mode == FLB_TRUE) {
+        /* Bind the timer once to the owning scheduler, as in parser mode. */
+        sched = flb_sched_ctx_get();
+        if (!sched || flb_sched_timer_cb_create(sched, FLB_SCHED_TIMER_CB_PERM,
+                                                ctx->flush_ms / 2, partial_timer_cb,
+                                                ctx, NULL) < 0) {
+            flb_plg_error(ins, "failed to create partial message flush timer");
+            return -1;
+        }
+    }
+    else {
         /* Create multiline context */
         ctx->m = flb_ml_create(config, ctx->ins->name);
         if (!ctx->m) {
@@ -744,12 +759,25 @@ static int partial_pending_has_room(struct ml_ctx *ctx)
 static void partial_timer_cb(struct flb_config *config, void *data)
 {
     struct ml_ctx *ctx = data;
-    (void) config;
+    struct flb_processor_unit *unit = ctx->ins->parent_processor;
     struct mk_list *tmp;
     struct mk_list *head;
     struct split_message_packer *packer;
     unsigned long long now;
     unsigned long long diff;
+
+    (void) config;
+
+    /* Timer callbacks run outside the processor dispatcher. */
+    if (unit && pthread_mutex_trylock(&unit->lock) != 0) {
+        return;
+    }
+    if (active_callback_enter(ctx) == FLB_FALSE) {
+        if (unit) {
+            pthread_mutex_unlock(&unit->lock);
+        }
+        return;
+    }
 
     now = ml_current_timestamp();
 
@@ -762,6 +790,11 @@ static void partial_timer_cb(struct flb_config *config, void *data)
         }
 
         flush_split_message_packer(ctx, packer);
+    }
+
+    active_callback_leave(ctx);
+    if (unit) {
+        pthread_mutex_unlock(&unit->lock);
     }
 }
 
@@ -784,7 +817,6 @@ static int ml_filter_partial(const void *data, size_t bytes,
     struct split_message_packer *packer;
     char *partial_id_str = NULL;
     size_t partial_id_size = 0;
-    struct flb_sched *sched;
     struct flb_log_event_encoder log_encoder;
     struct flb_log_event_decoder log_decoder;
     struct flb_log_event log_event;
@@ -811,28 +843,6 @@ static int ml_filter_partial(const void *data, size_t bytes,
         flb_log_event_decoder_destroy(&log_decoder);
 
         return FLB_FILTER_NOTOUCH;
-    }
-
-    /*
-     * create a timer that will run periodically and check if pending buffers
-     * have expired
-     * this is created once on the first flush
-     */
-    if (ctx->timer_created == FLB_FALSE) {
-        flb_plg_debug(ctx->ins,
-                      "Creating flush timer with frequency %dms",
-                      ctx->flush_ms);
-
-        sched = flb_sched_ctx_get();
-
-        ret = flb_sched_timer_cb_create(sched, FLB_SCHED_TIMER_CB_PERM,
-                                        ctx->flush_ms / 2, partial_timer_cb,
-                                        ctx, NULL);
-        if (ret < 0) {
-            flb_plg_error(ctx->ins, "Failed to create flush timer");
-        } else {
-            ctx->timer_created = FLB_TRUE;
-        }
     }
 
     /*
@@ -1008,15 +1018,6 @@ static int cb_ml_filter(const void *data, size_t bytes,
         if (callback_active == FLB_FALSE) {
             return FLB_FILTER_NOTOUCH;
         }
-    }
-
-    if (ctx->i_ins == NULL){
-        ctx->i_ins = i_ins;
-    }
-    if (ctx->i_ins != i_ins) {
-        flb_plg_trace(ctx->ins, "input instance changed from %s to %s",
-                     ctx->i_ins->name, i_ins->name);
-        ctx->i_ins = i_ins;
     }
 
     /* 'partial_message' mode */
