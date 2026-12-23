@@ -240,3 +240,18 @@ def test_filter_multiline_flushes_pending_partial_message_on_shutdown():
         "partial-shutdown-barrier",
         "partial-shutdown-one..two",
     ]
+
+
+def test_partial_timeout_pauses_both_original_inputs():
+    service = Service(config_name="filter_multiline_sources.yaml")
+    try:
+        service.start()
+        # Both fragments expire after the second input has run. Backpressure
+        # must reach both senders before shutdown pauses all inputs.
+        service.wait_for_log("emitter_for_multiline.0 paused (mem buf overlimit")
+        for source in ("dummy.0", "dummy.1"):
+            service.wait_for_log(f"[input:dummy:{source}] thread pause instance", timeout=5)
+    finally:
+        service.stop()
+
+    assert sorted(record["log"] for record in flattened_records()) == ["first", "second"]
