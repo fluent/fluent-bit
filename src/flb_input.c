@@ -819,7 +819,7 @@ struct mk_event_loop *flb_input_event_loop_get(struct flb_input_instance *ins)
 
     if (flb_input_is_threaded(ins)) {
         thi = ins->thi;
-        return thi->evl;
+        return thi ? thi->evl : NULL;
     }
 
     return ins->config->evl;
@@ -1234,6 +1234,12 @@ void flb_input_instance_destroy(struct flb_input_instance *ins)
     struct mk_list *head;
     struct flb_input_collector *collector;
     struct flb_input_coro *input_coro;
+
+    /* A later startup step can fail after the input worker has started. */
+    if (ins->thi && flb_input_thread_instance_exit(ins) != 0) {
+        flb_plg_error(ins, "cannot destroy input while its worker is active");
+        return;
+    }
 
     /*
      * A collector can still be suspended at this point, e.g. waiting for
@@ -2440,6 +2446,10 @@ static struct flb_input_collector *collector_create(int type,
 
     if (flb_input_is_threaded(ins)) {
         thi = ins->thi;
+        if (!thi) {
+            flb_free(coll);
+            return NULL;
+        }
         coll->evl = thi->evl;
     }
     else {

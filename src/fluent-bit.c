@@ -1901,7 +1901,7 @@ static int flb_main_run(int argc, char **argv)
     }
 #endif
 
-    while (ctx->status == FLB_LIB_OK && exit_signal == 0) {
+    while (flb_lib_status(ctx) == FLB_LIB_OK && exit_signal == 0) {
         sleep(1);
 
 #ifdef FLB_SYSTEM_WINDOWS

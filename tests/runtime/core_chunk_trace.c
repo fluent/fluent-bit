@@ -99,7 +99,10 @@ void do_test_records_trace(void (*records_cb)(struct callback_records *))
 
     flb_router_connect_direct(input, output);
 
+    flb_init_env();
+    flb_context_set(ctx);
     TEST_CHECK(flb_chunk_trace_context_new(input, "lib", "test.", (void *)&cb, NULL) != NULL);
+    TEST_CHECK(flb_context_get() == ctx);
     
     /* Start test */
     TEST_CHECK(flb_start(ctx) == 0);

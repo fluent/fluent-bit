@@ -105,14 +105,6 @@ static void trace_pipeline_stop(struct flb_chunk_pipeline_context *pipeline)
     flb_trace("stop the pipeline");
     flb_stop(pipeline->flb);
 
-    flb_trace("signaling pipeline thread to stop");
-    pthread_mutex_lock(&pipeline->lock);
-    pthread_cond_signal(&pipeline->cond);
-    pthread_mutex_unlock(&pipeline->lock);
-
-    flb_trace("joining pipeline thread...");
-
-    pthread_join(pipeline->thread, NULL);
     flb_destroy(pipeline->flb);
 }
 
@@ -160,28 +152,23 @@ void flb_chunk_trace_context_destroy(void *input)
     pthread_mutex_unlock(&in->chunk_trace_lock);
 }
 
-static void *trace_chunk_pipeline_thread(void *arg)
+static int trace_pipeline_start(struct flb_chunk_pipeline_context *ctx)
 {
     int ret;
-    struct flb_chunk_pipeline_context *ctx = (struct flb_chunk_pipeline_context *)arg;
     struct flb_input_instance *input = NULL;
     struct flb_output_instance *output = NULL;
     struct mk_list *head = NULL;
     struct flb_kv *prop = NULL;
 
-    flb_trace("[pipeline_thead]: waiting for start lock");
-    pthread_mutex_lock(&ctx->lock);
-    flb_trace("[pipeline_thead]: waited for start lock");
-
     ctx->flb = flb_create();
     if (ctx->flb == NULL) {
         flb_errno();
-        goto error_lock;
+        return FLB_FALSE;
     }
 
     flb_service_set(ctx->flb, "flush", "1", "grace", "1", NULL);
 
-    input = (void *)flb_input_new(ctx->flb->config, "emitter", NULL, FLB_FALSE);
+    input = flb_input_new(ctx->flb->config, "emitter", NULL, FLB_FALSE);
     if (input == NULL) {
         flb_error("could not load trace emitter");
         goto error_flb;
@@ -223,13 +210,9 @@ static void *trace_chunk_pipeline_thread(void *arg)
         goto error_output;
     }
 
-    ctx->output = (void *)output;
-    ctx->input = (void *)input;
-
-    flb_trace("[pipeline_thead]: start pipeline in thread");
-
-    if (flb_start(ctx->flb) != 0) {
-        flb_error("[pipeline_thead]: unable to start pipeline");
+    /* The library spawns the engine worker without replacing the caller's context. */
+    if (flb_start_trace(ctx->flb) != 0) {
+        flb_error("unable to start trace pipeline");
         /*
          * the engine already destroyed the input and output instances when
          * it failed to start, only the library context is left.
@@ -237,49 +220,10 @@ static void *trace_chunk_pipeline_thread(void *arg)
         goto error_flb;
     }
 
-    ctx->state = FLB_CHUNK_PIPELINE_RUNNING;
+    ctx->output = output;
+    ctx->input = input;
+    return FLB_TRUE;
 
-    /* signal that we have finally started and we can begin waiting to exit.*/
-    if (pthread_cond_signal(&ctx->cond) != 0) {
-        errno = ret;
-        flb_errno();
-        flb_error("[pipeline_thead]: unable to signal start of pipeline");
-        goto error_start;
-    }
-
-    if (pthread_mutex_unlock(&ctx->lock) != 0) {
-        errno = ret;
-        flb_errno();
-        flb_error("[pipeline_thead]: unable to unlock mutex at start of pipeline");
-        goto error_start;
-    }
-
-    /* simply wait here until the trace context is destroyed. */
-    flb_trace("[pipeline_thead]: wait for exit of pipeline thread");
-
-    if ((ret = pthread_mutex_lock(&ctx->lock)) != 0) {
-        errno = ret;
-        flb_errno();
-        flb_error("[pipeline_thread]: unable to lock when waiting");
-        goto error_start;
-    }
-
-    if ((ret = pthread_cond_wait(&ctx->cond, &ctx->lock)) != 0) {
-        errno = ret;
-        flb_errno();
-        flb_error("[pipeline_thread]: unable to wait for exit");
-        goto error_start;
-    }
-
-    pthread_mutex_unlock(&ctx->lock);
-
-    flb_trace("[pipeline_thead]: exit trace pipeline thread");
-    return NULL;
-
-error_start:
-    /* stopping the engine destroys the input and output instances */
-    flb_stop(ctx->flb);
-    goto error_flb;
 error_output:
     flb_output_instance_destroy(output);
 error_input:
@@ -287,92 +231,21 @@ error_input:
 error_flb:
     flb_destroy(ctx->flb);
     ctx->flb = NULL;
-error_lock:
-    /* let trace_pipeline_start() know the pipeline could not be started */
-    ctx->state = FLB_CHUNK_PIPELINE_FAILED;
-    pthread_cond_signal(&ctx->cond);
-    pthread_mutex_unlock(&ctx->lock);
-    flb_trace("[pipeline_thead]: error: exit trace pipeline thread.");
-    return NULL;
-}
-
-static int trace_pipeline_start(struct flb_chunk_pipeline_context *pipeline)
-{
-    int rc;
-
-    flb_trace("start pipeline thread");
-    /* we open the lock before starting the pipeline thread so it will
-     * wait for us to wait for it...
-     */
-    if (pthread_mutex_lock(&pipeline->lock) != 0) {
-        flb_errno();
-        return FLB_FALSE;
-    }
-
-    errno = 0;
-    rc = pthread_create(&pipeline->thread, NULL, trace_chunk_pipeline_thread,
-                   (void *)pipeline);
-
-    if (rc != 0) {
-
-        /* store the return value in errno if it is zero since . */
-        if (errno == 0) {
-            errno = rc;
-        }
-
-        flb_errno();
-        return FLB_FALSE;
-    }
-
-    flb_trace("waiting for pipeline to start");
-    while (pipeline->state == FLB_CHUNK_PIPELINE_STARTING) {
-        rc = pthread_cond_wait(&pipeline->cond, &pipeline->lock);
-
-        if (rc != 0) {
-
-            /* store the return value in errno if it is zero since . */
-            if (errno == 0) {
-                errno = rc;
-            }
-
-            flb_errno();
-            return FLB_FALSE;
-        }
-    }
-
-    if (pipeline->state != FLB_CHUNK_PIPELINE_RUNNING) {
-        flb_error("pipeline thread failed to start");
-        pthread_mutex_unlock(&pipeline->lock);
-        pthread_join(pipeline->thread, NULL);
-        return FLB_FALSE;
-    }
-
-    rc = pthread_mutex_unlock(&pipeline->lock);
-
-    if (rc != 0) {
-
-        /* store the return value in errno if it is zero since . */
-        if (errno == 0) {
-            errno = rc;
-        }
-
-        flb_errno();
-        return FLB_FALSE;
-    }
-
-    flb_trace("pipeline thread has started");
-
-    return FLB_TRUE;
+    return FLB_FALSE;
 }
 
 static int trace_pipeline_init(struct flb_chunk_pipeline_context *pipeline,
-                           struct flb_config *config, const char *output_name,
-                           void *data, struct mk_list *props)
+                               struct flb_config *config, const char *output_name,
+                               void *data, struct mk_list *props)
 {
     struct flb_output_instance *calyptia = NULL;
 
     pipeline->data = data;
     pipeline->output_name = flb_sds_create(output_name);
+
+    if (!pipeline->output_name) {
+        return FLB_FALSE;
+    }
 
     if (strcmp(pipeline->output_name, "calyptia") == 0) {
         calyptia = find_calyptia_output_instance(config);
@@ -386,10 +259,6 @@ static int trace_pipeline_init(struct flb_chunk_pipeline_context *pipeline,
     else if (props != NULL) {
         pipeline->props = props;
     }
-
-    pthread_mutex_init(&pipeline->lock, NULL);
-    pthread_cond_init(&pipeline->cond, NULL);
-    pipeline->state = FLB_CHUNK_PIPELINE_STARTING;
 
     if (trace_pipeline_start(pipeline) == FLB_FALSE) {
         flb_sds_destroy(pipeline->output_name);
