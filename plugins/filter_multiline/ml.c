@@ -549,6 +549,7 @@ static int cb_ml_init(struct flb_filter_instance *ins,
                                                 ctx->flush_ms / 2, partial_timer_cb,
                                                 ctx, NULL) < 0) {
             flb_plg_error(ins, "failed to create partial message flush timer");
+            flb_free(ctx);
             return -1;
         }
     }
