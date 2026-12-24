@@ -873,7 +873,7 @@ void flb_test_http_failure_400_bad_json(void) {
     test_ctx_destroy(ctx);
 }
 
-static void test_http_failure_400_invalid_array(char *buf)
+static void test_http_json_payload(char *buf, int expected_status, int expected_num)
 {
     struct flb_lib_out_cb cb_data;
     struct test_ctx *ctx;
@@ -926,22 +926,28 @@ static void test_http_failure_400_invalid_array(char *buf)
     else if (!TEST_CHECK(b_sent > 0)){
         TEST_MSG("b_sent size error. b_sent = %lu\n", b_sent);
     }
-    else if (!TEST_CHECK(c->resp.status == 400)) {
-        TEST_MSG("http response code error. expect: %d, got: %d\n", 400, c->resp.status);
+    else if (!TEST_CHECK(c->resp.status == expected_status)) {
+        TEST_MSG("http response code error. expect: %d, got: %d\n",
+                 expected_status, c->resp.status);
     }
 
     /* waiting to flush */
     flb_time_msleep(1500);
 
-    /* nothing from the rejected payload must reach the output */
     num = get_output_num();
-    if (!TEST_CHECK(num == 0))  {
-        TEST_MSG("unexpected output. num=%d", num);
+    if (!TEST_CHECK(num == expected_num))  {
+        TEST_MSG("output number error. expect: %d, got: %d", expected_num, num);
     }
 
     flb_http_client_destroy(c);
     flb_upstream_conn_release(ctx->httpc->u_conn);
     test_ctx_destroy(ctx);
+}
+
+static void test_http_failure_400_invalid_array(char *buf)
+{
+    /* nothing from the rejected payload must reach the output */
+    test_http_json_payload(buf, 400, 0);
 }
 
 void flb_test_http_failure_400_array_of_scalars(void)
@@ -957,6 +963,16 @@ void flb_test_http_failure_400_mixed_array(void)
 void flb_test_http_failure_400_map_then_invalid_array(void)
 {
     test_http_failure_400_invalid_array("{\"test\":\"msg\"}\n[1]");
+}
+
+void flb_test_http_failure_400_array_then_invalid_array(void)
+{
+    test_http_failure_400_invalid_array("[{\"test\":\"msg\"}]\n[1]");
+}
+
+void flb_test_http_concatenated_arrays(void)
+{
+    test_http_json_payload("[{\"test\":\"msg\"}]\n[{\"test\":\"msg\"}]", 201, 2);
 }
 
 void flb_test_http_failure_400_bad_disk_write(void)
@@ -1694,6 +1710,8 @@ TEST_LIST = {
     {"failure_response_code_400_array_of_scalars", flb_test_http_failure_400_array_of_scalars},
     {"failure_response_code_400_mixed_array", flb_test_http_failure_400_mixed_array},
     {"failure_response_code_400_map_then_invalid_array", flb_test_http_failure_400_map_then_invalid_array},
+    {"failure_response_code_400_array_then_invalid_array", flb_test_http_failure_400_array_then_invalid_array},
+    {"concatenated_arrays", flb_test_http_concatenated_arrays},
     {"http_server_empty_property", flb_test_http_server_empty_property},
     {"oauth2_settings_need_validate", flb_test_http_oauth2_settings_need_validate},
     {"decoded_body_limit_default", flb_test_http_decoded_body_limit_default},
