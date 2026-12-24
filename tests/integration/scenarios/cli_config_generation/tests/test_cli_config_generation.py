@@ -226,6 +226,21 @@ def test_generate_config_preserves_quiet_log_level(tmp_path):
     assert generated["service"]["log_level"] == "off"
 
 
+def test_help_lists_accepted_thread_safety_option(tmp_path):
+    match = re.search(r"^\s+-W, (--\S+)", _supported_options(), re.MULTILINE)
+    assert match, "-W is missing from --help"
+
+    result = _run_fluent_bit(
+        ["-i", "dummy", "-o", "null", match.group(1), "-G"],
+        tmp_path,
+        "thread-safety-long-option",
+    )
+
+    assert result.returncode == 0, result.stderr
+    generated = yaml.safe_load(result.stdout)
+    assert generated["service"]["hot_reload.ensure_thread_safety"] == "off"
+
+
 def test_generate_config_rejects_nonportable_cli_options(tmp_path):
     config_path = tmp_path / "source.yaml"
     config_path.write_text("{}\n", encoding="utf-8")

@@ -105,9 +105,9 @@ struct flb_stacktrace flb_st;
 #define PLUGIN_FILTER    3
 #define PLUGIN_OUTPUT    4
 
-#define print_opt(a, b)      printf("  %-24s%s\n", a, b)
-#define print_opt_i(a, b, c) printf("  %-24s%s (default: %i)\n", a, b, c)
-#define print_opt_s(a, b, c) printf("  %-24s%s (default: %s)\n", a, b, c)
+#define print_opt(a, b)      printf("  %-24s %s\n", a, b)
+#define print_opt_i(a, b, c) printf("  %-24s %s (default: %i)\n", a, b, c)
+#define print_opt_s(a, b, c) printf("  %-24s %s (default: %s)\n", a, b, c)
 
 #define get_key(a, b, c)     mk_rconf_section_get_key(a, b, c)
 #define n_get_key(a, b, c)   (intptr_t) get_key(a, b, c)
@@ -241,7 +241,7 @@ static void flb_help(int rc, struct flb_config *config)
     print_opt("-S, --sosreport", "support report for Enterprise customers");
     print_opt("-Y, --enable-hot-reload", "enable for hot reloading");
     print_opt("    --enable-fips", "require OpenSSL FIPS mode at startup");
-    print_opt("-W, --disable-thread-safety-on-hot-reloading", "disable thread safety on hot reloading");
+    print_opt("-W, --disable-thread-safety-on-hot-reload", "disable thread safety on hot reloading");
     print_opt("-V, --version", "show version number");
     print_opt("-h, --help", "print this help");
 
