@@ -307,6 +307,31 @@ def test_generate_config_preserves_control_characters(tmp_path):
     assert validation.returncode == 0, validation.stderr
 
 
+def test_generate_config_ignores_tag_and_property_before_plugin(tmp_path):
+    result = _run_fluent_bit(
+        ["--tag=early", "-p", "early=value", "-i", "dummy", "-o", "null", "-G"],
+        tmp_path,
+        "early-tag-property",
+    )
+    assert result.returncode == 0, result.stderr
+    generated = yaml.safe_load(result.stdout)
+    assert generated["pipeline"]["inputs"][0]["name"] == "dummy"
+    assert "tag" not in generated["pipeline"]["inputs"][0]
+    assert "early" not in result.stdout
+
+    # --version exits without releasing its context, so only check that it
+    # does not crash; the memory checker covers the case above.
+    for option in ["--tag=early", "--prop=early=value"]:
+        result = subprocess.run(
+            [BINARY, option, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+
+
 def test_generate_config_uses_final_service_setting(tmp_path):
     result = _run_fluent_bit(["-f", "1", "-f", "2", "-G"], tmp_path, "repeated-service")
     assert result.returncode == 0, result.stderr
