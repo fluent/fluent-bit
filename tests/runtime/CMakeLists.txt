@@ -50,6 +50,7 @@ if(FLB_OUT_LIB)
   # These plugins works only on Linux
   if(${CMAKE_SYSTEM_NAME} MATCHES "Linux")
     FLB_RT_TEST(FLB_IN_CPU            "in_cpu.c")
+    FLB_RT_TEST(FLB_IN_THERMAL        "in_thermal.c")
     FLB_RT_TEST(FLB_IN_DISK           "in_disk.c")
     FLB_RT_TEST(FLB_IN_MEM            "in_mem.c")
     FLB_RT_TEST(FLB_IN_PROC           "in_proc.c")
@@ -411,6 +412,10 @@ foreach(source_file ${CHECK_PROGRAMS})
     add_sanitizers(${source_file_we})
     if(MSVC AND o_source_file_we STREQUAL "filter_aws")
       target_compile_options(${source_file_we} PRIVATE /Zc:preprocessor)
+    endif()
+    if(o_source_file_we STREQUAL "in_thermal" AND FLB_TEST_LINK_LIBRARY STREQUAL "fluent-bit-static")
+      # The test calls the hwmon reader directly. Resolve its dependencies from the core archive.
+      target_link_libraries(${source_file_we} flb-plugin-in_thermal)
     endif()
     target_link_libraries(${source_file_we}
       ${FLB_TEST_LINK_LIBRARY}

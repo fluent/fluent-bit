@@ -59,7 +59,7 @@
 
 static char *expand_tilde(const char *path)
 {
-    int len;
+    size_t len;
     char user[256];
     char *p = NULL;
     char *dir = NULL;
@@ -83,6 +83,9 @@ static char *expand_tilde(const char *path)
                  * the user name.
                  */
                 len = (p - path) - 1;
+                if (len >= sizeof(user)) {
+                    return path;
+                }
                 memcpy(user, path + 1, len);
                 user[len] = '\0';
 

@@ -28,6 +28,16 @@
 #include <fluent-bit/flb_regex.h>
 #endif
 
+#define IN_THERMAL_FILENAME_LEN   1024
+#define IN_THERMAL_TYPE_LEN       256
+
+struct temp_info
+{
+    char   name[IN_THERMAL_FILENAME_LEN]; /*                     .../thermal_zoneX/...  */
+    char   type[IN_THERMAL_TYPE_LEN];     /* from /sys/class/thermal/thermal_zoneX/type */
+    double temp;                          /* from /sys/class/thermal/thermal_zoneX/temp */
+};
+
 /* Temperature Input configuration & context */
 struct flb_in_thermal_config {
     /* setup */
@@ -45,6 +55,8 @@ struct flb_in_thermal_config {
     struct flb_log_event_encoder *log_encoder;
 };
 
+int in_thermal_read_hwmon(struct flb_in_thermal_config *ctx, struct temp_info *info,
+                          int n, const char *root);
 int in_thermal_pre_run(void *in_context, struct flb_config *config);
 int in_thermal_collect(struct flb_input_instance *i_ins,
                    struct flb_config *config, void *in_context);

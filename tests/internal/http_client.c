@@ -605,6 +605,14 @@ void test_port_443_without_tls_host_header()
 void test_ipv6_zone_id_host_header()
 {
     test_host_header_format("fe80::1%eth0", 8080, "[fe80::1]:8080");
+
+    /* A 45-byte address leaves exactly one byte for the terminator. */
+    test_host_header_format("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255%eth0", 8080,
+                            "[ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255]:8080");
+
+    /* A longer prefix must pass through without truncation or zone stripping. */
+    test_host_header_format("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.2550%eth0", 8080,
+                            "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.2550%eth0:8080");
 }
 
 void test_https_non_standard_port_host_header()
