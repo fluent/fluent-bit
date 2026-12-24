@@ -105,9 +105,9 @@ struct flb_stacktrace flb_st;
 #define PLUGIN_FILTER    3
 #define PLUGIN_OUTPUT    4
 
-#define print_opt(a, b)      printf("  %-24s%s\n", a, b)
-#define print_opt_i(a, b, c) printf("  %-24s%s (default: %i)\n", a, b, c)
-#define print_opt_s(a, b, c) printf("  %-24s%s (default: %s)\n", a, b, c)
+#define print_opt(a, b)      printf("  %-24s %s\n", a, b)
+#define print_opt_i(a, b, c) printf("  %-24s %s (default: %i)\n", a, b, c)
+#define print_opt_s(a, b, c) printf("  %-24s %s (default: %s)\n", a, b, c)
 
 #define get_key(a, b, c)     mk_rconf_section_get_key(a, b, c)
 #define n_get_key(a, b, c)   (intptr_t) get_key(a, b, c)
