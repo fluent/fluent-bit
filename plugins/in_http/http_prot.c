@@ -610,20 +610,22 @@ static int send_response_ng(struct flb_http_response *response,
 /*
  * Check every top-level value of a packed JSON payload before any record is
  * emitted. A value must be a map, or an array whose elements are all maps.
- * process_pack_ng() stops at the first array, so values after it are not
- * checked. Validating up front keeps a payload like [1, 2], [{"a": 1}, 2] or
+ * Validating up front keeps a payload like [1, 2], [{"a": 1}, 2] or
  * {"a": 1} [1] from being partially ingested and then answered with an error.
  */
 static int validate_pack_ng(struct flb_http *ctx, char *buf, size_t size)
 {
     int i;
     int ret = 0;
+    int unpack_ret;
     size_t off = 0;
     msgpack_object *obj;
     msgpack_unpacked result;
 
     msgpack_unpacked_init(&result);
-    while (msgpack_unpack_next(&result, buf, size, &off) == MSGPACK_UNPACK_SUCCESS) {
+    while (ret == 0 &&
+           (unpack_ret = msgpack_unpack_next(&result, buf, size, &off)) ==
+           MSGPACK_UNPACK_SUCCESS) {
         obj = &result.data;
 
         if (obj->type == MSGPACK_OBJECT_MAP) {
@@ -647,9 +649,14 @@ static int validate_pack_ng(struct flb_http *ctx, char *buf, size_t size)
                 break;
             }
         }
-        break;
     }
     msgpack_unpacked_destroy(&result);
+
+    /* MSGPACK_UNPACK_CONTINUE is the regular end of the buffer */
+    if (ret == 0 && unpack_ret != MSGPACK_UNPACK_CONTINUE) {
+        flb_plg_error(ctx->ins, "could not unpack the payload: %i", unpack_ret);
+        ret = -1;
+    }
 
     return ret;
 }
@@ -788,8 +795,6 @@ static int process_pack_ng(struct flb_http *ctx, flb_sds_t tag, char *buf,
 
                 flb_log_event_encoder_reset(encoder);
             }
-
-            break;
         }
         else {
             flb_plg_error(ctx->ins, "skip record from invalid type: %i",
