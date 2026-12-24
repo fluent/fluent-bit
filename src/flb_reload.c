@@ -32,6 +32,7 @@
 #include <fluent-bit/flb_utils.h>
 #include <fluent-bit/flb_plugin.h>
 #include <fluent-bit/flb_reload.h>
+#include <fluent-bit/flb_processor.h>
 #include <fluent-bit/flb_time.h>
 
 #include <cfl/cfl.h>
@@ -40,6 +41,9 @@
 #include <cfl/cfl_kvlist.h>
 
 #include <fluent-bit/flb_pthread.h>
+#ifdef FLB_HAVE_TLS
+#include <fluent-bit/flb_oauth2_jwt.h>
+#endif
 #include <stdlib.h>
 
 static int flb_input_propery_check_all(struct flb_config *config)
@@ -71,6 +75,15 @@ static int flb_input_propery_check_all(struct flb_config *config)
         if (ret == -1) {
             return -1;
         }
+
+#ifdef FLB_HAVE_TLS
+        /* Check that the oauth2 settings enable the validation they configure */
+        ret = flb_oauth2_jwt_properties_check(flb_input_name(ins),
+                                              &ins->oauth2_jwt_properties);
+        if (ret == -1) {
+            return -1;
+        }
+#endif
 
         /* destroy net config map (will be recreated at flb_start) */
         if (ins->net_config_map) {
@@ -205,6 +218,27 @@ static int flb_custom_propery_check_all(struct flb_config *config)
     return 0;
 }
 
+static int processor_property_check_all(struct flb_config *config)
+{
+    struct mk_list *head;
+    struct flb_input_instance *input;
+    struct flb_output_instance *output;
+
+    mk_list_foreach(head, &config->inputs) {
+        input = mk_list_entry(head, struct flb_input_instance, _head);
+        if (flb_processor_preflight(input->processor) != 0) {
+            return -1;
+        }
+    }
+    mk_list_foreach(head, &config->outputs) {
+        output = mk_list_entry(head, struct flb_output_instance, _head);
+        if (flb_processor_preflight(output->processor) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 int flb_reload_property_check_all(struct flb_config *config)
 {
     int ret = 0;
@@ -241,6 +275,11 @@ int flb_reload_property_check_all(struct flb_config *config)
         return -1;
     }
 
+    if (processor_property_check_all(config) != 0) {
+        flb_error("[reload] processor configuration preflight failed");
+        return -1;
+    }
+
     return 0;
 }
 
@@ -264,7 +303,7 @@ static int recreate_cf_section(struct flb_cf_section *s, struct flb_cf *cf)
     struct cfl_variant *var = NULL;
 
     new_s = flb_cf_section_create(cf, s->name, flb_sds_len(s->name));
-    if (cfl_list_size(&s->properties->list) > 0) {
+    if (!cfl_list_is_empty(&s->properties->list)) {
         cfl_list_foreach(p_head, &s->properties->list) {
             var = NULL;
             kv = cfl_list_entry(p_head, struct cfl_kvpair, _head);
@@ -279,7 +318,7 @@ static int recreate_cf_section(struct flb_cf_section *s, struct flb_cf *cf)
         }
     }
 
-    if (mk_list_size(&s->groups) <= 0) {
+    if (mk_list_is_empty(&s->groups) == 0) {
         return 0;
     }
 
@@ -287,7 +326,7 @@ static int recreate_cf_section(struct flb_cf_section *s, struct flb_cf *cf)
         g = mk_list_entry(head, struct flb_cf_group, _head);
         new_g = flb_cf_group_create(cf, new_s, g->name, flb_sds_len(g->name));
 
-        if (cfl_list_size(&g->properties->list) > 0) {
+        if (!cfl_list_is_empty(&g->properties->list)) {
             cfl_list_foreach(p_head, &g->properties->list) {
                 var = NULL;
                 kv = cfl_list_entry(p_head, struct cfl_kvpair, _head);
@@ -483,10 +522,6 @@ int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
         return FLB_RELOAD_NOT_ENABLED;
     }
 
-    if (old_config->ensure_thread_safety_on_hot_reloading) {
-        old_config->grace = -1;
-    }
-
     /* Normally, we should create a service section before using this cf
      * context. However, this context of config format will be used
      * for copying contents from other one. So, we just need to create
@@ -552,8 +587,6 @@ int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
     new_config->verbose = verbose;
     /* Increment and store the number of hot reloaded times */
     reloaded_count = ctx->config->hot_reloaded_count + 1;
-    /* Mark shutdown reason as hot_reloading */
-    ctx->config->shutdown_by_hot_reloading = FLB_TRUE;
     /* Mark hot reloading */
     new_config->hot_reloading = FLB_TRUE;
     /* Mark hot reloading for old ctx to prevent duplicated request via HTTP */
@@ -566,7 +599,12 @@ int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
 
     /* Create another config format context */
     if (file != NULL) {
+        new_cf->entry_file = old_config->hot_reload_config_file;
+        if (new_cf->entry_file != NULL) {
+            rewind(new_cf->entry_file);
+        }
         loaded_cf = flb_cf_create_from_file(new_cf, file);
+        new_cf->entry_file = NULL;
 
         if (!loaded_cf) {
             flb_sds_destroy(file);
@@ -581,7 +619,7 @@ int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
     }
 
     /* Load external plugins via command line */
-    if (mk_list_size(&old_config->external_plugins) > 0) {
+    if (mk_list_is_empty(&old_config->external_plugins) != 0) {
         ret = flb_reload_reinstantiate_external_plugins(old_config, new_config);
         if (ret == -1) {
             if (file != NULL) {
@@ -647,8 +685,19 @@ int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
         new_config->conf_path_file = file;
     }
 
+    /*
+     * The new configuration passed every check and the old context is
+     * replaced from here on: only now change how it shuts down. A reload
+     * halted earlier leaves the running context as it was.
+     */
+    if (old_config->ensure_thread_safety_on_hot_reloading) {
+        old_config->grace = -1;
+    }
+    old_config->shutdown_by_hot_reloading = FLB_TRUE;
+
     flb_info("[reload] stop everything of the old context");
     flb_stop(ctx);
+    new_config->prior_reload_exit_status = old_config->exit_status_code;
     flb_destroy(ctx);
 
     flb_info("[reload] start everything");

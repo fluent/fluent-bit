@@ -67,6 +67,8 @@ struct flb_http_server_options {
     int                                  protocol_version;
     uint64_t                             flags;
     flb_http_server_request_processor_callback request_callback;
+    /* Runs before inflation; nonzero means a rejection response was committed. */
+    flb_http_server_request_processor_callback authorization_callback;
     void                                *user_data;
 
     char                                *address;
@@ -79,6 +81,8 @@ struct flb_http_server_options {
 
     int                                  idle_timeout; /* seconds */
     size_t                               buffer_max_size;
+    size_t                               http1_max_header_size;
+    size_t                               max_decoded_body_size;
     size_t                               buffer_chunk_size;
     size_t                               max_connections;
     uint64_t                            *connection_counter;
@@ -103,6 +107,9 @@ struct flb_http_server_options {
     flb_http_server_worker_callback      cb_worker_exit;
 };
 
+struct flb_http_server_balancer;
+struct flb_http_server_handoff;
+
 struct flb_http_server {
     /* Internal */
     struct mk_event        listener_event;
@@ -123,8 +130,12 @@ struct flb_http_server {
     struct cfl_list                     clients;
     struct cfl_list                     detached_clients;
     flb_http_server_request_processor_callback request_callback;
+    /* Runs before inflation; nonzero means a rejection response was committed. */
+    flb_http_server_request_processor_callback authorization_callback;
     void                               *user_data;
     size_t                              buffer_max_size;
+    size_t                              http1_max_header_size;
+    size_t                              max_decoded_body_size;
     size_t                              buffer_chunk_size;
     size_t                              max_connections;
     uint64_t                            active_connections;
@@ -138,6 +149,9 @@ struct flb_http_server {
     flb_http_server_worker_callback     cb_worker_init;
     flb_http_server_worker_callback     cb_worker_exit;
     struct flb_downstream_worker_runtime *runtime;
+    /* connection balancing between managed workers */
+    struct flb_http_server_balancer     *balancer;
+    struct flb_http_server_handoff      *handoff;
 };
 
 struct flb_http_server_session {
@@ -156,6 +170,7 @@ struct flb_http_server_session {
     int                             drop_pending;
     int                             destroying;
     int                             connection_slot_reserved;
+    int                             balanced_connection;
 
     struct flb_connection          *connection;
     struct flb_http_server         *parent;

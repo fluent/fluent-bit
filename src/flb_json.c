@@ -18,12 +18,14 @@
  */
 
 #include <fluent-bit/flb_json.h>
+#include <fluent-bit/flb_json_tree.h>
 
 #include <fluent-bit/flb_mem.h>
 #include <fluent-bit/flb_pack.h>
 #include <fluent-bit/flb_sds.h>
 
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <msgpack.h>
@@ -377,7 +379,12 @@ static int render_msgpack_object(flb_sds_t *buffer,
         break;
     case MSGPACK_OBJECT_FLOAT32:
     case MSGPACK_OBJECT_FLOAT64:
-        length = snprintf(tmp, sizeof(tmp), "%.17g", object->via.f64);
+        if (!isfinite(object->via.f64)) {
+            /* JSON has no token for NaN or Infinity */
+            *buffer = flb_sds_cat(*buffer, "null", 4);
+            return (*buffer == NULL) ? -1 : 0;
+        }
+        length = flb_pack_double_to_str(object->via.f64, tmp, sizeof(tmp));
         break;
     case MSGPACK_OBJECT_STR:
         return json_append_escaped_string(buffer,
@@ -1083,7 +1090,12 @@ static int render_mutable_value(flb_sds_t *buffer,
         length = snprintf(tmp, sizeof(tmp), "%llu", value->data.uint);
         break;
     case FLB_JSON_MUT_REAL:
-        length = snprintf(tmp, sizeof(tmp), "%.17g", value->data.real);
+        if (!isfinite(value->data.real)) {
+            /* JSON has no token for NaN or Infinity */
+            *buffer = flb_sds_cat(*buffer, "null", 4);
+            return (*buffer == NULL) ? -1 : 0;
+        }
+        length = flb_pack_double_to_str(value->data.real, tmp, sizeof(tmp));
         break;
     case FLB_JSON_MUT_NULL:
         *buffer = flb_sds_cat(*buffer, "null", 4);
@@ -1877,3 +1889,39 @@ int flb_json_mut_obj_add_val(struct flb_json_mut_doc *document,
     return flb_json_mut_obj_add_val_len(document, object, key,
                                         strlen(key), value);
 }
+
+#ifdef FLB_HAVE_YYJSON
+struct flb_json_tree *flb_json_tree_read(const char *input, size_t length)
+{
+    yyjson_alc allocator;
+
+    if (input == NULL) {
+        return NULL;
+    }
+
+    flb_json_yyjson_init_alc(&allocator);
+
+    return (struct flb_json_tree *) yyjson_read_opts((char *) input, length,
+                                                     YYJSON_READ_ALLOW_INVALID_UNICODE |
+                                                     YYJSON_READ_REPLACE_INVALID_UNICODE,
+                                                     &allocator, NULL);
+}
+
+void flb_json_tree_destroy(struct flb_json_tree *tree)
+{
+    yyjson_doc_free((yyjson_doc *) tree);
+}
+#else
+struct flb_json_tree *flb_json_tree_read(const char *input, size_t length)
+{
+    (void) input;
+    (void) length;
+
+    return NULL;
+}
+
+void flb_json_tree_destroy(struct flb_json_tree *tree)
+{
+    (void) tree;
+}
+#endif

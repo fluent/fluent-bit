@@ -637,6 +637,7 @@ ONIG_EXTERN const OnigSyntaxType*   OnigDefaultSyntax;
 #define ONIGERR_UNEXPECTED_BYTECODE                           -14
 #define ONIGERR_MATCH_STACK_LIMIT_OVER                        -15
 #define ONIGERR_PARSE_DEPTH_LIMIT_OVER                        -16
+#define ONIGERR_MATCH_OPERATION_LIMIT_OVER                    -17
 #define ONIGERR_DEFAULT_ENCODING_IS_NOT_SET                   -21
 #define ONIGERR_SPECIFIED_ENCODING_CANT_CONVERT_TO_WIDE_CHAR  -22
 /* general error */
@@ -691,6 +692,7 @@ ONIG_EXTERN const OnigSyntaxType*   OnigDefaultSyntax;
 #define ONIGERR_INVALID_CHAR_PROPERTY_NAME                   -223
 #define ONIGERR_TOO_MANY_RANGE_REPEAT                        -224
 #define ONIGERR_TOO_MANY_NULL_CHECK                          -225
+#define ONIGERR_TOO_BIG_COMPILED_PROGRAM                     -226
 #define ONIGERR_INVALID_CODE_POINT_VALUE                     -400
 #define ONIGERR_INVALID_WIDE_CHAR_VALUE                      -400
 #define ONIGERR_TOO_BIG_WIDE_CHAR_VALUE                      -401
@@ -749,6 +751,8 @@ typedef struct {
 typedef struct {
   int lower;
   int upper;
+  long base_num;
+  long inner_num;
 } OnigRepeatRange;
 
 typedef void (*OnigWarnFunc)(const char* s);
@@ -919,6 +923,13 @@ ONIG_EXTERN
 OnigCaseFoldType onig_get_default_case_fold_flag(void);
 ONIG_EXTERN
 int onig_set_default_case_fold_flag(OnigCaseFoldType case_fold_flag);
+ONIG_EXTERN
+unsigned long onig_get_match_operation_limit(void);
+/* Configure before concurrent use. Zero (the default) disables the limit.
+ * Counts VM instructions across all candidate positions of one match/search.
+ * This is an execution budget, not a wall-clock timeout. */
+ONIG_EXTERN
+int onig_set_match_operation_limit(unsigned long limit);
 ONIG_EXTERN
 unsigned int onig_get_match_stack_limit_size(void);
 ONIG_EXTERN

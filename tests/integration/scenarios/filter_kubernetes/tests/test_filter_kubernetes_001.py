@@ -28,8 +28,8 @@ class _KubeApiHandler(http.server.BaseHTTPRequestHandler):
 
 
 @contextlib.contextmanager
-def _run_kube_api_server():
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _KubeApiHandler)
+def _run_kube_api_server(handler=_KubeApiHandler):
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -318,7 +318,7 @@ def _write_config(tmp_path, name, script_file, kube_api_port):
     return config_file
 
 
-def _write_pod_association_config(tmp_path, servers, cert_file, key_file):
+def _write_pod_association_config(tmp_path, servers, cert_file, key_file, instances_per_host):
     config_lines = [
         "[SERVICE]",
         "    Flush 1",
@@ -339,7 +339,7 @@ def _write_pod_association_config(tmp_path, servers, cert_file, key_file):
         "",
     ]
 
-    for match, server in zip(("application.*", "dataplane.*"), servers):
+    for match, server in list(zip(("application.*", "dataplane.*"), servers)) * instances_per_host:
         config_lines.extend(
             [
                 "[FILTER]",
@@ -405,7 +405,55 @@ def test_filter_kubernetes_token_command_rejects_multiline_output_over_limit(tmp
     assert "kube token command test" in log_text
 
 
-def test_filter_kubernetes_pod_association_is_independent_per_instance(tmp_path):
+@pytest.mark.parametrize("source", [
+    "file",
+    pytest.param("command", marks=pytest.mark.skipif(
+        sys.platform != "linux", reason="Kube_Token_Command test is Linux-only")),
+])
+@pytest.mark.parametrize("ending", [b"", b"\n", b"\r\n"], ids=["none", "lf", "crlf"])
+def test_filter_kubernetes_token_line_ending(tmp_path, source, ending):
+    requests = []
+    pod = json.dumps({
+        "metadata": {"name": "testpod", "namespace": "default", "uid": "token-test-pod"},
+    }).encode()
+
+    class Handler(_KubeApiHandler):
+        def do_GET(self):
+            requests.append((self.path, self.headers.get("Authorization")))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(pod)))
+            self.end_headers()
+            self.wfile.write(pod)
+
+    token_file = tmp_path / "token"
+    token_file.write_bytes(b"regression-token" + ending)
+    config = _probe_config(tmp_path, use_kubelet=False)
+    kube_filter = config["pipeline"]["filters"][0]
+    del kube_filter["kube_meta_preload_cache_dir"]
+    kube_filter["kube_namespace_file"] = str(tmp_path / "no-namespace")
+    if source == "command":
+        kube_filter["kube_token_command"] = f"cat {shlex.quote(str(token_file))}"
+    else:
+        kube_filter["kube_token_file"] = str(token_file)
+
+    with _run_kube_api_server(Handler) as port:
+        kube_filter["kube_url"] = f"http://127.0.0.1:{port}"
+        config_file = tmp_path / "token-line-ending.yaml"
+        config_file.write_text(yaml.safe_dump(config), encoding="utf-8")
+        service = Service(str(config_file))
+        try:
+            service.start()
+            log_text = service.wait_for_log_contains('"malformed-pod-regression"')
+        finally:
+            service.stop()
+
+    assert requests == [("/api/v1/namespaces/default/pods/testpod", "Bearer regression-token")]
+    assert _probe_records(log_text)[0]["kubernetes"]["pod_id"] == "token-test-pod"
+
+
+@pytest.mark.parametrize("instances_per_host", [1, 8])
+def test_filter_kubernetes_pod_association_is_independent_per_instance(tmp_path, instances_per_host):
     cert_dir = os.path.abspath(
         os.path.join(os.path.dirname(__file__), "../../in_splunk/certificate")
     )
@@ -416,21 +464,21 @@ def test_filter_kubernetes_pod_association_is_independent_per_instance(tmp_path)
             _run_pod_association_server(cert_file, key_file) as dataplane_server:
         servers = (application_server, dataplane_server)
         config_file = _write_pod_association_config(
-            tmp_path, servers, cert_file, key_file
+            tmp_path, servers, cert_file, key_file, instances_per_host
         )
         service = Service(str(config_file))
         service.start()
         try:
             service.service.wait_for_condition(
-                lambda: all(server.request_count >= 2 for server in servers),
+                lambda: all(server.request_count >= 3 * instances_per_host for server in servers),
                 timeout=20,
                 interval=0.25,
-                description="two refreshes from each pod association filter",
+                description="repeated refreshes from concurrent pod association filters",
             )
         finally:
             service.stop()
 
-    assert all(server.request_count >= 2 for server in servers)
+    assert all(server.request_count >= 3 * instances_per_host for server in servers)
 
 
 @pytest.mark.parametrize("custom_parser", [False, True])

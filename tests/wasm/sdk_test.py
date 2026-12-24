@@ -5,6 +5,7 @@ import base64
 import hashlib
 import functools
 import io
+import re
 from pathlib import Path
 import subprocess
 import ssl
@@ -12,6 +13,7 @@ import tempfile
 import threading
 
 from playwright.sync_api import sync_playwright
+from browser_page_test import assert_no_sanitizer_errors
 from browser_server import DEFAULT_BUILD_DIR
 from browser_server import BrowserHandler, create_server, development_certificate, server_tls_context
 
@@ -60,6 +62,15 @@ class StorageFaultHandler(BrowserHandler):
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             return io.BytesIO(body)
+        return super().send_head()
+
+
+class WasmFaultHandler(BrowserHandler):
+    def send_head(self):
+        if self.path == '/sdk/fluent-bit-runtime.wasm':
+            self.server.wasm_fault_requests += 1
+            self.send_error(503, 'Injected WASM download failure')
+            return None
         return super().send_head()
 
 
@@ -117,7 +128,7 @@ def check_pthread_bootstrap(page, server, workers):
     ]
     cases = [(name, source, expected, position)
              for name, source, expected in cases
-             for position in ([1, 4] if expected else [0])]
+             for position in ([1, server.pthread_pool_size] if expected else [0])]
     for name, source, expected, position in cases:
         # Nested worker entry requests are not consistently intercepted by
         # Playwright page routing. Inject actual HTTP responses at the server.
@@ -167,6 +178,9 @@ def main():
                              check=True, capture_output=True).stdout
         pin = base64.b64encode(hashlib.sha256(der).digest()).decode()
         with create_server(args.build_dir, 0, tls_context=server_tls_context(cert, key)) as server:
+            worker_source = (args.build_dir / 'sdk/browser/fluent-bit-worker.js').read_text()
+            server.pthread_pool_size = int(re.search(r'const PTHREAD_POOL_SIZE = (\d+);',
+                                                    worker_source).group(1))
             if args.pthread_only:
                 server.RequestHandlerClass = functools.partial(PthreadFaultHandler, build_dir=args.build_dir)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -177,11 +191,18 @@ def main():
                             args=[f'--ignore-certificate-errors-spki-list={pin}']) as browser:
                         page = browser.new_page()
                         page.set_default_timeout(120000)
-                        page.on('console', lambda event: print(event.text, flush=True))
+                        diagnostics = []
+                        def console_message(event):
+                            diagnostics.append(event.text)
+                            print(event.text, flush=True)
+                        page.on('console', console_message)
                         errors = []
                         workers = set()
+                        worker_phases = {}
+                        phase = 'lifecycle'
                         def worker_started(worker):
                             workers.add(worker)
+                            worker_phases[worker] = phase
                             worker.on('close', lambda: workers.discard(worker))
                         page.on('worker', worker_started)
                         page.on('pageerror', lambda event: errors.append(str(event)))
@@ -190,6 +211,7 @@ def main():
                             for _ in range(3):
                                 check_pthread_bootstrap(page, server, workers)
                             assert not errors, errors
+                            assert_no_sanitizer_errors('\n'.join(diagnostics))
                             print('Pthread bootstrap faults and worker cleanup passed', flush=True)
                             return
                         page.evaluate('(value) => { globalThis.ftsOnly = value; }', args.fts_only)
@@ -197,20 +219,27 @@ def main():
                         assert result['passed'] and not errors, errors
                         if not args.fts_only:
                             server.RequestHandlerClass = functools.partial(StorageFaultHandler, build_dir=args.build_dir)
+                            phase = 'storage recovery'
                             check_storage_failure(page)
-                            server.RequestHandlerClass = functools.partial(BrowserHandler, build_dir=args.build_dir)
-                            page.route('**/sdk/fluent-bit-runtime.wasm', lambda route: route.abort())
+                            phase = 'download failure'
+                            server.wasm_fault_requests = 0
+                            server.RequestHandlerClass = functools.partial(
+                                WasmFaultHandler, build_dir=args.build_dir)
                             failure = page.evaluate("""async () => {
                                 const {createFluentBit} = await import('/sdk/fluent-bit.js');
-                                try { await createFluentBit(); return null; }
+                                try { await createFluentBit({initTimeoutMs: 10000}); return null; }
                                 catch (error) { return error.code; }
                             }""")
                             assert failure in ('E_LOAD', 'E_RUNTIME', 'E_WORKER'), failure
+                            assert server.wasm_fault_requests == 1
                         for _ in range(100):
                             if not workers:
                                 break
                             page.wait_for_timeout(50)
-                        assert not workers, f'{len(workers)} SDK workers survived destroy'
+                        assert not workers, (
+                            'SDK workers survived destroy: '
+                            f'{[(worker.url, worker_phases[worker]) for worker in workers]}')
+                        assert_no_sanitizer_errors('\n'.join(diagnostics + result.get('logs', [])))
                         print(result)
             finally:
                 server.shutdown()

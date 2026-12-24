@@ -33,6 +33,7 @@
 #include <sys/select.h>
 #endif
 #include <fcntl.h>
+#include <limits.h>
 #include "flb_tests_runtime.h"
 
 #define DPATH            FLB_TESTS_DATA_PATH "/data/common"
@@ -607,6 +608,7 @@ void flb_test_syslog_unknown_mode()
     flb_free(ctx);
 }
 
+#ifdef FLB_HAVE_UNIX_SOCKET
 void flb_test_syslog_unix_perm()
 {
     struct flb_lib_out_cb cb_data;
@@ -642,12 +644,13 @@ void flb_test_syslog_unix_perm()
     ret = flb_start(ctx->flb);
     TEST_CHECK(ret == 0);
 
-    ret = stat(unix_path, &sb);
+    ret = lstat(unix_path, &sb);
     if (!TEST_CHECK(ret == 0)) {
         TEST_MSG("stat failed. errno=%d", errno);
                 test_ctx_destroy(ctx);
         exit(EXIT_FAILURE);
     }
+    TEST_CHECK(S_ISSOCK(sb.st_mode));
 
 #ifndef _WIN32
     if (!TEST_CHECK((sb.st_mode & S_IRWXO) == 0)) {
@@ -663,6 +666,51 @@ void flb_test_syslog_unix_perm()
 
     test_ctx_destroy(ctx);
 }
+
+void flb_test_syslog_unix_symlink_refused()
+{
+    struct flb_lib_out_cb cb_data;
+    struct test_ctx *ctx;
+    struct stat sb;
+    int fd;
+    int ret;
+    const char *unix_path = "in_syslog_symlink";
+    const char *victim_path = "in_syslog_symlink_victim";
+
+    fd = open(victim_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    TEST_CHECK(fd >= 0);
+    if (fd < 0) {
+        return;
+    }
+    fchmod(fd, 0600);
+    close(fd);
+    unlink(unix_path);
+    ret = symlink(victim_path, unix_path);
+    TEST_CHECK(ret == 0);
+
+    cb_data.cb = cb_check_json_str_list;
+    cb_data.data = NULL;
+    ctx = test_ctx_create(&cb_data);
+    TEST_CHECK(ctx != NULL);
+    if (ctx != NULL) {
+        ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                            "path", unix_path, "unix_perm", "0666",
+                            "parser", PARSER_NAME_RFC5424, NULL);
+        TEST_CHECK(ret == 0);
+        ret = flb_start(ctx->flb);
+        TEST_CHECK(ret != 0);
+        if (ret == 0) {
+            flb_stop(ctx->flb);
+        }
+        flb_destroy(ctx->flb);
+        flb_free(ctx);
+    }
+    ret = stat(victim_path, &sb);
+    TEST_CHECK(ret == 0 && (sb.st_mode & 0777) == 0600);
+    unlink(unix_path);
+    unlink(victim_path);
+}
+#endif
 
 void flb_test_syslog_udp()
 {
@@ -1398,6 +1446,8 @@ static void check_stream_framing(const char *payload, size_t size, int invalid_l
     }
     ret = flb_input_set(ctx->flb, ctx->i_ffd,
                        "mode", "tcp", "parser", "stream_passthrough",
+                       "buffer_chunk_size", invalid_length ? "256" : "8",
+                       "buffer_max_size", "256",
                        "format", invalid_length ? "octet_counting" : "newline", NULL);
     TEST_CHECK(ret == 0);
     ret = flb_start(ctx->flb);
@@ -1478,7 +1528,214 @@ void flb_test_syslog_tcp_octet_counting_leading_zero(void)
     check_stream_framing(payload, sizeof(payload) - 1, FLB_TRUE);
 }
 
+void flb_test_syslog_buffer_limits(void)
+{
+    flb_ctx_t *ctx;
+    int input;
+    int ret;
+    size_t i;
+    char limit[32];
+    char above_limit[32];
+    struct {
+        char *chunk;
+        char *maximum;
+        int valid;
+    } cases[] = {
+        {"0", "0", FLB_FALSE},
+        {"1", "0", FLB_FALSE},
+        {"-1", "0", FLB_FALSE},
+        {above_limit, "0", FLB_FALSE},
+        {"3000000000", "0", FLB_FALSE},
+        {"4294967296", "0", FLB_FALSE},
+        {"4294967304", "0", FLB_FALSE},
+        {"-4294967288", "0", FLB_FALSE},
+        {"8", above_limit, FLB_FALSE},
+        {"8", "4294967296", FLB_FALSE},
+        {"8", "4294967304", FLB_FALSE},
+        {"8", "-4294967296", FLB_FALSE},
+        {"8", "-1", FLB_FALSE},
+        {"2147483648", "4294967296", FLB_FALSE},
+        {"2", "0", FLB_TRUE},
+        {"1k", "2k", FLB_TRUE},
+        {"8", limit, FLB_TRUE},
+        {limit, "0", FLB_TRUE}
+    };
+
+    snprintf(limit, sizeof(limit), "%i", INT_MAX);
+    snprintf(above_limit, sizeof(above_limit), "%zu", (size_t) INT_MAX + 1);
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        ctx = flb_create();
+        if (!TEST_CHECK(ctx != NULL)) {
+            return;
+        }
+        flb_service_set(ctx, "Log_Level", "error", "Grace", "1",
+                        "Parsers_File", DPATH "/parsers.conf", NULL);
+        input = flb_input(ctx, "syslog", NULL);
+        TEST_CHECK(input >= 0);
+        ret = flb_input_set(ctx, input, "mode", "tcp", "listen", "127.0.0.1",
+                            "port", "0", "parser", PARSER_NAME_RFC5424,
+                            "buffer_chunk_size", cases[i].chunk,
+                            "buffer_max_size", cases[i].maximum, NULL);
+        TEST_CHECK(ret == 0);
+
+        /* TCP allocates its buffer only on accept: test large limits cheaply. */
+        ret = flb_start(ctx);
+        TEST_CHECK(cases[i].valid ? ret == 0 : ret != 0);
+        TEST_MSG("chunk=%s maximum=%s start=%i", cases[i].chunk, cases[i].maximum, ret);
+        if (ret == 0) {
+            flb_stop(ctx);
+        }
+        flb_destroy(ctx);
+    }
+}
+
+#define STREAM_DURATION_MS    4000
+#define STREAM_MIN_FLUSHES    2
+#define STREAM_BLOCK_RECORDS  1024
+
+static int cb_count_flush(void *record, size_t size, void *data)
+{
+    (void) size;
+    (void) data;
+
+    set_output_num(get_output_num() + 1);
+    flb_free(record);
+
+    return 0;
+}
+
+/* Write the same block back-to-back on a connection for the given time */
+static int stream_blocks(flb_sockfd_t fd, const char *block, size_t size,
+                         int milliseconds)
+{
+    size_t off;
+    ssize_t bytes;
+    uint64_t end;
+    struct flb_time tm;
+
+    flb_time_get(&tm);
+    end = flb_time_to_nanosec(&tm) + ((uint64_t) milliseconds * 1000000);
+
+    do {
+        off = 0;
+        while (off < size) {
+            bytes = send(fd, block + off, size - off, 0);
+            if (bytes <= 0) {
+                return -1;
+            }
+            off += bytes;
+        }
+        flb_time_get(&tm);
+    } while (flb_time_to_nanosec(&tm) < end);
+
+    return 0;
+}
+
+/*
+ * A client that keeps writing on one connection must not hold the event loop:
+ * the records of another input have to be collected and flushed while the
+ * stream is active.
+ */
+void flb_test_syslog_tcp_sustained_stream()
+{
+    struct flb_lib_out_cb cb_data;
+    struct test_ctx *ctx;
+    flb_sockfd_t fd;
+    int ret;
+    int in_ffd;
+    int out_ffd;
+    int before;
+    int flushes;
+    size_t size;
+    size_t record_size;
+    char *block;
+    char *record = RFC3164_EXAMPLE_1;
+
+    clear_output_num();
+
+    cb_data.cb = cb_count_flush;
+    cb_data.data = NULL;
+
+    ctx = test_ctx_create(&cb_data);
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("test_ctx_create failed");
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                        "tag", "stream",
+                        "mode", "tcp",
+                        "parser", PARSER_NAME_RFC3164,
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    /* only the records of the second input reach the test callback */
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "match", "dummy",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    in_ffd = flb_input(ctx->flb, (char *) "dummy", NULL);
+    TEST_CHECK(in_ffd >= 0);
+    ret = flb_input_set(ctx->flb, in_ffd,
+                        "tag", "dummy",
+                        "rate", "20",
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    out_ffd = flb_output(ctx->flb, (char *) "null", NULL);
+    TEST_CHECK(out_ffd >= 0);
+    ret = flb_output_set(ctx->flb, out_ffd,
+                         "match", "stream",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    /* Start the engine */
+    ret = flb_start(ctx->flb);
+    TEST_CHECK(ret == 0);
+
+    record_size = strlen(record);
+
+    /* a block of complete records, so every write ends on a record boundary */
+    size = record_size * STREAM_BLOCK_RECORDS;
+    block = flb_malloc(size);
+    if (!TEST_CHECK(block != NULL)) {
+        test_ctx_destroy(ctx);
+        exit(EXIT_FAILURE);
+    }
+    for (ret = 0; ret < STREAM_BLOCK_RECORDS; ret++) {
+        memcpy(block + (ret * record_size), record, record_size);
+    }
+
+    /* use default host/port */
+    fd = connect_tcp(NULL, -1);
+    if (!TEST_CHECK(fd >= 0)) {
+        flb_free(block);
+        test_ctx_destroy(ctx);
+        exit(EXIT_FAILURE);
+    }
+
+    before = get_output_num();
+    ret = stream_blocks(fd, block, size, STREAM_DURATION_MS);
+    flushes = get_output_num() - before;
+
+    if (!TEST_CHECK(ret == 0)) {
+        TEST_MSG("failed to send, errno=%d", errno);
+    }
+
+    if (!TEST_CHECK(flushes >= STREAM_MIN_FLUSHES)) {
+        TEST_MSG("only %d flushes observed while the stream was active",
+                 flushes);
+    }
+
+    flb_free(block);
+    flb_socket_close(fd);
+    test_ctx_destroy(ctx);
+}
+
 TEST_LIST = {
+    {"syslog_buffer_limits", flb_test_syslog_buffer_limits},
     {"syslog_tcp_octet_counting_leading_zero", flb_test_syslog_tcp_octet_counting_leading_zero},
     {"syslog_tcp_empty_lines", flb_test_syslog_tcp_empty_lines},
     {"syslog_tcp_empty_nul_frames", flb_test_syslog_tcp_empty_nul_frames},
@@ -1493,6 +1750,7 @@ TEST_LIST = {
     {"syslog_unknown_mode", flb_test_syslog_unknown_mode},
 #ifdef FLB_HAVE_UNIX_SOCKET
     {"syslog_unix_perm", flb_test_syslog_unix_perm},
+    {"syslog_unix_symlink_refused", flb_test_syslog_unix_symlink_refused},
 #endif
     {"syslog_rfc3164", flb_test_syslog_rfc3164},
 #ifdef FLB_HAVE_UNIX_SOCKET
@@ -1505,5 +1763,6 @@ TEST_LIST = {
     {"syslog_tcp_octet_counting_lf", flb_test_syslog_tcp_octet_counting_lf},
     {"syslog_tcp_octet_counting_fragmented", flb_test_syslog_tcp_octet_counting_fragmented},
     {"syslog_tcp_octet_counting_multi", flb_test_syslog_tcp_octet_counting_multi},
+    {"syslog_tcp_sustained_stream", flb_test_syslog_tcp_sustained_stream},
     {NULL, NULL}
 };

@@ -12,6 +12,7 @@ import pytest
 import requests
 
 from server.http_server import data_storage, http_server_run
+from utils.fluent_bit_manager import FluentBitStartupError
 from utils.fluent_bit_manager import fluent_bit_input_supports_config_property
 from utils.test_service import FluentBitTestService
 
@@ -327,7 +328,7 @@ def test_in_tail_discovers_new_files_from_head(workspace):
         service.stop()
 
 
-def write_windows_utf8_path_config(path, tail_path, db_path, exclude_path):
+def write_windows_utf8_path_config(path, tail_path, db_path, exclude_path, follow_symlinks):
     path.write_text(
         f"""service:
   flush: 1
@@ -342,6 +343,7 @@ pipeline:
       path: {tail_path}
       exclude_path: {exclude_path}
       windows.path_encoding: utf-8
+      follow_symlinks: {str(follow_symlinks).lower()}
       read_from_head: true
       read_newly_discovered_files_from_head: true
       refresh_interval: 1
@@ -369,7 +371,8 @@ pipeline:
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows-only path API mode")
-def test_in_tail_windows_utf8_path_encoding_discovers_unicode_file(workspace):
+@pytest.mark.parametrize("follow_symlinks", [True, False], ids=["follow", "no-follow"])
+def test_in_tail_windows_utf8_path_encoding_discovers_unicode_file(workspace, follow_symlinks):
     log_dir = workspace / "utf8-\U0001f600"
     db_path = workspace / "tail.db"
     config_path = workspace / "tail_windows_utf8_path.yaml"
@@ -386,6 +389,7 @@ def test_in_tail_windows_utf8_path_encoding_discovers_unicode_file(workspace):
         log_dir / "*.log",
         db_path,
         excluded_log_file.name,
+        follow_symlinks,
     )
 
     service = Service(
@@ -414,6 +418,75 @@ def test_in_tail_windows_utf8_path_encoding_discovers_unicode_file(workspace):
         db.close()
 
     assert {item[0] for item in row} == {str(log_file), str(long_log_file)}
+
+
+    write_and_sync(log_file, "utf8-path-after-restart\n")
+    try:
+        service.start()
+        resumed = service.wait_for_records(1)
+        service.assert_no_new_records_for(1)
+    finally:
+        service.stop()
+
+    assert_log_set(resumed, ["utf8-path-after-restart"])
+    assert resumed[0]["file"] == str(log_file)
+
+
+def test_in_tail_reads_more_than_8192_files(workspace):
+    file_count = 8193
+    if sys.platform != "win32":
+        import resource
+
+        fd_limit, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        required_fds = file_count + 64
+        if fd_limit != resource.RLIM_INFINITY and fd_limit < required_fds:
+            pytest.skip(f"requires at least {required_fds} open descriptors on POSIX")
+
+    logs = workspace / "logs"
+    logs.mkdir()
+    for index in range(file_count):
+        (logs / f"file-{index}.log").write_bytes(f"record-{index}\n".encode("ascii"))
+
+    config_path = workspace / "tail_many_files.yaml"
+    config_path.write_text(
+        """service:
+  flush: 1
+  grace: 1
+  log_level: error
+  http_server: on
+  http_port: ${FLUENT_BIT_HTTP_MONITORING_PORT}
+
+pipeline:
+  inputs:
+    - name: tail
+      path: ${TAIL_TEST_PATH}
+      follow_symlinks: false
+      read_from_head: true
+      buffer_chunk_size: 4k
+      buffer_max_size: 4k
+  outputs:
+    - name: http
+      match: '*'
+      host: 127.0.0.1
+      port: ${TEST_SUITE_HTTP_PORT}
+      uri: /data
+      format: json
+      json_date_key: false
+""",
+        encoding="utf-8",
+    )
+
+    service = Service(config_path, tail_path=logs / "*.log", db_path=workspace / "unused.db")
+    try:
+        service.start()
+        records = service.wait_for_records(file_count, timeout=60)
+        assert len(records) == file_count
+        assert {record["log"] for record in records} == {
+            f"record-{index}" for index in range(file_count)
+        }
+        service.assert_no_new_records_for(file_count)
+    finally:
+        service.stop()
 
 
 def test_in_tail_newly_discovered_files_can_start_from_tail(workspace):
@@ -901,6 +974,60 @@ def test_in_tail_delete_and_recreate_same_path_is_reingested(workspace):
 
 
 @skip_on_windows
+@pytest.mark.parametrize("reject_delete", [False, True])
+def test_in_tail_restart_stale_inode_cleanup(workspace, reject_delete):
+    db_path = workspace / "tail.db"
+    active = [workspace / "first.log", workspace / "second.log"]
+    stale = workspace / "stale.log"
+    for path in [*active, stale]:
+        write_and_sync(path, f"{path.stem}\n")
+
+    service = Service("tail_stat.yaml", tail_path=workspace / "*.log", db_path=db_path)
+    try:
+        service.start()
+        assert_log_set(service.wait_for_records(3), ["first", "second", "stale"])
+    finally:
+        service.stop()
+
+    stale.unlink()
+    if reject_delete:
+        db = sqlite3.connect(db_path)
+        try:
+            db.execute(
+                "CREATE TRIGGER reject_delete BEFORE DELETE ON in_tail_files "
+                "BEGIN SELECT RAISE(ABORT, 'reject stale inode deletion'); END"
+            )
+            db.commit()
+        finally:
+            db.close()
+
+        try:
+            with pytest.raises(FluentBitStartupError):
+                service.start()
+            logs = Path(service.service.flb.log_file).read_text()
+            assert "cannot execute delete stale inodes" in logs
+        finally:
+            service.stop()
+        return
+
+    for path in active:
+        write_and_sync(path, f"{path.stem}-new\n")
+
+    try:
+        service.start()
+        assert_log_set(service.wait_for_records(2), ["first-new", "second-new"])
+    finally:
+        service.stop()
+
+    db = sqlite3.connect(db_path)
+    try:
+        rows = db.execute("SELECT inode FROM in_tail_files").fetchall()
+    finally:
+        db.close()
+    assert sorted(row[0] for row in rows) == sorted(path.stat().st_ino for path in active)
+
+
+@skip_on_windows
 def test_in_tail_restart_resumes_from_db_offset(workspace):
     log_file = workspace / "resume.log"
     db_path = workspace / "tail.db"
@@ -1159,12 +1286,14 @@ def test_in_tail_ignore_active_older_files_resumes_updated_file(workspace):
     log_file = workspace / "active-aged.log"
     db_path = workspace / "tail.db"
 
-    write_and_sync(log_file, "first-line\n")
+    write_and_sync(log_file, "")
 
     service = Service("tail_ignore_active_older.yaml", tail_path=log_file, db_path=db_path)
 
     try:
         service.start()
+        # Startup under a memory checker can exceed the two-second age limit.
+        write_and_sync(log_file, "first-line\n")
         records = service.wait_for_records(1, timeout=20)
         assert_log_set(records, ["first-line"])
 

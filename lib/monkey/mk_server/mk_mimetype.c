@@ -173,6 +173,7 @@ int mk_mimetype_read_config(struct mk_server *server)
     section = mk_rconf_section_get(cnf, "MIMETYPES");
     if (!section) {
         mk_err("[mime] Invalid mime type file");
+        mk_rconf_free(cnf);
         return -1;
     }
 
@@ -184,6 +185,7 @@ int mk_mimetype_read_config(struct mk_server *server)
 
         if (mk_mimetype_add(server, entry->key, entry->val) != 0) {
             mk_err("[mime] Error loading Mime Types");
+            mk_rconf_free(cnf);
             return -1;
         }
     }

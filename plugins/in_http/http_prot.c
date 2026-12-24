@@ -22,6 +22,7 @@
 #include <fluent-bit/flb_pack.h>
 
 #include <ctype.h>
+#include <limits.h>
 
 #include <fluent-bit/flb_record_accessor.h>
 #include <fluent-bit/flb_ra_key.h>
@@ -400,6 +401,20 @@ static ssize_t parse_payload_urlencoded(struct flb_http *ctx,
     msgpack_packer pck;
     msgpack_sbuffer sbuf;
     const char *field_name;
+    size_t offset;
+    int fields = 1;
+
+    if (size >= INT_MAX) {
+        return FLB_ERR_PARSE_LIMIT;
+    }
+    for (offset = 0; offset < size; offset++) {
+        if (payload[offset] == '&') {
+            if (fields >= ctx->ins->parser_limits.max_form_fields) {
+                return FLB_ERR_PARSE_LIMIT;
+            }
+            fields++;
+        }
+    }
 
     /* initialize buffers */
     msgpack_sbuffer_init(&sbuf);
@@ -523,7 +538,7 @@ static int http_header_lookup(struct flb_http_request *request, char *key,
 
 static int send_response_ng(struct flb_http_response *response,
                             int http_status,
-                            char *message)
+                            const char *message)
 {
     struct mk_list            *header_iterator;
     struct flb_slist_entry    *header_value;
@@ -844,11 +859,15 @@ static ssize_t parse_payload_json_ng(flb_sds_t tag,
     size = cfl_sds_len(request->body);
 
     /* Initialize packer */
-    flb_pack_state_init(&pack_state);
+    ret = flb_pack_state_init(&pack_state);
+    if (ret != 0) {
+        return -1;
+    }
 
     /* Pack JSON as msgpack */
-    ret = flb_pack_json_state(payload, size,
-                              &pack, &out_size, &pack_state);
+    ret = flb_pack_json_state_limit(payload, size, &pack, &out_size, &pack_state,
+                                    ctx->ins->parser_limits.max_json_tokens,
+                                    ctx->ins->parser_limits.max_records);
     flb_pack_state_reset(&pack_state);
 
     /* Handle exceptions */
@@ -860,8 +879,8 @@ static ssize_t parse_payload_json_ng(flb_sds_t tag,
         flb_plg_warn(ctx->ins, "invalid JSON message, skipping");
         return -1;
     }
-    else if (ret == -1) {
-        return -1;
+    else if (ret != 0) {
+        return ret;
     }
 
     /* Process the packaged JSON and return the last byte used */
@@ -873,7 +892,7 @@ static ssize_t parse_payload_json_ng(flb_sds_t tag,
 
 static int process_payload_ng(flb_sds_t tag,
                               struct flb_http_request *request,
-                              struct flb_http_response *response)
+                              const char **error_message)
 {
     int type = -1;
     int ret;
@@ -884,7 +903,7 @@ static int process_payload_ng(flb_sds_t tag,
     ctx = (struct flb_http *) request->stream->user_data;
 
     if (request->content_type == NULL) {
-        send_response_ng(response, 400, "error: header 'Content-Type' is not set\n");
+        *error_message = "error: header 'Content-Type' is not set\n";
         return -1;
     }
 
@@ -897,13 +916,13 @@ static int process_payload_ng(flb_sds_t tag,
     }
 
     if (type == -1) {
-        send_response_ng(response, 400, "error: invalid 'Content-Type'\n");
+        *error_message = "error: invalid 'Content-Type'\n";
         return -1;
     }
 
     if (request->body == NULL ||
         cfl_sds_len(request->body) == 0) {
-        send_response_ng(response, 400, "error: no payload found\n");
+        *error_message = "error: no payload found\n";
         return -1;
     }
 
@@ -935,21 +954,76 @@ static int process_payload_ng(flb_sds_t tag,
     return ret;
 }
 
+static int request_has_body(struct flb_http_request *request)
+{
+    if (request->body != NULL && cfl_sds_len(request->body) > 0) {
+        return FLB_TRUE;
+    }
+
+    if (request->content_length > 0) {
+        return FLB_TRUE;
+    }
+
+    if (flb_http_request_get_header(request, "content-encoding") != NULL) {
+        return FLB_TRUE;
+    }
+
+    return FLB_FALSE;
+}
+
+int http_prot_authorize_ng(struct flb_http_request *request,
+                            struct flb_http_response *response)
+{
+    struct flb_http *ctx;
+    const char *auth_header;
+    size_t auth_len = 0;
+    int ret;
+
+    ctx = (struct flb_http *) response->stream->user_data;
+    if (ctx->enable_health_endpoint == FLB_TRUE && request->method == HTTP_METHOD_GET &&
+        request->path != NULL && strcmp(request->path, "/health") == 0) {
+        /*
+         * The health endpoint takes no input: answer here, before the server
+         * decodes the request body, when the request carries one.
+         */
+        if (request_has_body(request)) {
+            send_response_ng(response, 400,
+                             "error: health endpoint does not accept a request body\n");
+            return -1;
+        }
+
+        return 0;
+    }
+
+    if (ctx->oauth2_ctx) {
+        auth_header = flb_http_request_get_header(request, "authorization");
+        if (auth_header != NULL) {
+            auth_len = strlen(auth_header);
+        }
+
+        ret = flb_oauth2_jwt_validate(ctx->oauth2_ctx, auth_header, auth_len);
+        if (ret != FLB_OAUTH2_JWT_OK) {
+            flb_plg_error(ctx->ins, "OAuth2 validation failed: %s (rejecting request with 401)",
+                         flb_oauth2_jwt_status_message(ret));
+            send_response_ng(response, 401, NULL);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 int http_prot_handle_ng(struct flb_http_request *request,
                         struct flb_http_response *response)
 {
     int                             i;
     int                             ret;
     int                             len;
+    const char                     *error_message;
     flb_sds_t                       health;
     flb_sds_t                       tag;
-    const char                     *auth_header;
-    size_t                          auth_len;
     struct flb_http                *ctx;
 
     ctx = (struct flb_http *) response->stream->user_data;
-    auth_header = NULL;
-    auth_len = 0;
     if (request->path == NULL || request->path[0] != '/') {
         send_response_ng(response, 400, "error: invalid request\n");
         return -1;
@@ -1002,22 +1076,6 @@ int http_prot_handle_ng(struct flb_http_request *request,
         return 0;
     }
 
-    if (ctx->oauth2_ctx) {
-        auth_header = flb_http_request_get_header(request, "authorization");
-        if (auth_header != NULL) {
-            auth_len = strlen(auth_header);
-        }
-
-        ret = flb_oauth2_jwt_validate(ctx->oauth2_ctx, auth_header, auth_len);
-        if (ret != FLB_OAUTH2_JWT_OK) {
-            flb_plg_error(ctx->ins, "OAuth2 validation failed: %s (rejecting request with 401)",
-                         flb_oauth2_jwt_status_message(ret));
-            flb_sds_destroy(tag);
-            send_response_ng(response, 401, NULL);
-            return -1;
-        }
-    }
-
     if (request->method != HTTP_METHOD_POST) {
         send_response_ng(response, 400, "error: invalid HTTP method\n");
         flb_sds_destroy(tag);
@@ -1025,17 +1083,21 @@ int http_prot_handle_ng(struct flb_http_request *request,
         return -1;
     }
 
-    ret = process_payload_ng(tag, request, response);
+    error_message = "error: unable to process records\n";
+    ret = process_payload_ng(tag, request, &error_message);
     flb_sds_destroy(tag);
 
     if (ret == 0) {
         send_response_ng(response, ctx->successful_response_code, NULL);
     }
+    else if (ret == FLB_ERR_PARSE_LIMIT) {
+        send_response_ng(response, 413, "error: request exceeds parser limits\n");
+    }
     else if (ret == FLB_INPUT_INGRESS_BUSY) {
         send_response_ng(response, 503, "error: deferred ingress queue is full\n");
     }
     else {
-        send_response_ng(response, 400, "error: unable to process records\n");
+        send_response_ng(response, 400, error_message);
     }
 
     return ret;

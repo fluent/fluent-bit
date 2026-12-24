@@ -907,6 +907,215 @@ void test_msgpack_rejects_duplicate_fields()
     free(buffer);
 }
 
+#ifdef CTR_TEST_ALLOC_WRAP
+static size_t largest_allocation;
+void *__real_malloc(size_t size);
+void *__real_calloc(size_t count, size_t size);
+void *__real_realloc(void *ptr, size_t size);
+
+void *__wrap_malloc(size_t size)
+{
+    if (size > largest_allocation) {
+        largest_allocation = size;
+    }
+
+    return __real_malloc(size);
+}
+
+void *__wrap_calloc(size_t count, size_t size)
+{
+    if (size != 0 && count > SIZE_MAX / size) {
+        largest_allocation = SIZE_MAX;
+    }
+    else if (count * size > largest_allocation) {
+        largest_allocation = count * size;
+    }
+
+    return __real_calloc(count, size);
+}
+
+void *__wrap_realloc(void *ptr, size_t size)
+{
+    if (size > largest_allocation) {
+        largest_allocation = size;
+    }
+
+    return __real_realloc(ptr, size);
+}
+#endif
+
+#define LENGTH_TEST_PAYLOAD      "abc"
+#define LENGTH_TEST_PAYLOAD_SIZE 3
+
+/*
+ * Writes a str 32 or bin 32 header that announces 'announced_length' bytes
+ * followed by a three bytes payload.
+ */
+static size_t write_length_test_value(char *buffer, int binary,
+                                      uint32_t announced_length)
+{
+    buffer[0] = binary ? (char) 0xc6 : (char) 0xdb;
+    buffer[1] = (char) ((announced_length >> 24) & 0xff);
+    buffer[2] = (char) ((announced_length >> 16) & 0xff);
+    buffer[3] = (char) ((announced_length >> 8) & 0xff);
+    buffer[4] = (char) (announced_length & 0xff);
+    memcpy(&buffer[5], LENGTH_TEST_PAYLOAD, LENGTH_TEST_PAYLOAD_SIZE);
+
+    return 5 + LENGTH_TEST_PAYLOAD_SIZE;
+}
+
+static void check_context_attribute_length(int binary, uint32_t announced_length,
+                                           int expected_success)
+{
+    char value[16];
+    char *buffer;
+    size_t value_size;
+    size_t size;
+    size_t offset;
+    mpack_writer_t writer;
+    struct ctrace *decoded;
+    struct ctrace_resource_span *resource_span;
+    struct cfl_variant *variant;
+    int result;
+
+    value_size = write_length_test_value(value, binary, announced_length);
+
+    mpack_writer_init_growable(&writer, &buffer, &size);
+    mpack_start_map(&writer, 1);
+    mpack_write_cstr(&writer, "resourceSpans");
+    mpack_start_array(&writer, 1);
+    mpack_start_map(&writer, 1);
+    mpack_write_cstr(&writer, "resource");
+    mpack_start_map(&writer, 1);
+    mpack_write_cstr(&writer, "attributes");
+    mpack_start_map(&writer, 1);
+    mpack_write_cstr(&writer, "k");
+    mpack_write_object_bytes(&writer, value, value_size);
+    mpack_finish_map(&writer);
+    mpack_finish_map(&writer);
+    mpack_finish_map(&writer);
+    mpack_finish_array(&writer);
+    mpack_finish_map(&writer);
+    TEST_ASSERT(mpack_writer_destroy(&writer) == mpack_ok);
+
+#ifdef CTR_TEST_ALLOC_WRAP
+    largest_allocation = 0;
+#endif
+
+    offset = 0;
+    decoded = NULL;
+    result = ctr_decode_msgpack_create(&decoded, buffer, size, &offset);
+
+#ifdef CTR_TEST_ALLOC_WRAP
+    /* no allocation may depend on a length the input does not back up */
+    TEST_CHECK(largest_allocation < 4096);
+    TEST_MSG("largest allocation: %zu bytes", largest_allocation);
+#endif
+
+    if (expected_success) {
+        TEST_CHECK(result == CTR_DECODE_MSGPACK_SUCCESS);
+        TEST_ASSERT(decoded != NULL);
+
+        resource_span = cfl_list_entry_first(&decoded->resource_spans,
+                                             struct ctrace_resource_span, _head);
+        variant = cfl_kvlist_fetch(resource_span->resource->attr->kv, "k");
+        TEST_ASSERT(variant != NULL);
+        TEST_CHECK(variant->type == (binary ? CFL_VARIANT_BYTES : CFL_VARIANT_STRING));
+        TEST_CHECK(cfl_sds_len(variant->data.as_string) == LENGTH_TEST_PAYLOAD_SIZE);
+        TEST_CHECK(memcmp(variant->data.as_string, LENGTH_TEST_PAYLOAD,
+                          LENGTH_TEST_PAYLOAD_SIZE) == 0);
+
+        ctr_destroy(decoded);
+    }
+    else {
+        TEST_CHECK(result != CTR_DECODE_MSGPACK_SUCCESS);
+        TEST_CHECK(decoded == NULL);
+    }
+
+    free(buffer);
+}
+
+static void check_consume_tag_length(int binary, uint32_t announced_length,
+                                     int expected_result)
+{
+    char value[16];
+    size_t value_size;
+    mpack_reader_t reader;
+    cfl_sds_t output;
+    int result;
+
+    value_size = write_length_test_value(value, binary, announced_length);
+
+#ifdef CTR_TEST_ALLOC_WRAP
+    largest_allocation = 0;
+#endif
+
+    output = NULL;
+    mpack_reader_init_data(&reader, value, value_size);
+
+    if (binary) {
+        result = ctr_mpack_consume_binary_tag(&reader, &output);
+    }
+    else {
+        result = ctr_mpack_consume_string_tag(&reader, &output);
+    }
+
+#ifdef CTR_TEST_ALLOC_WRAP
+    TEST_CHECK(largest_allocation < 4096);
+    TEST_MSG("largest allocation: %zu bytes", largest_allocation);
+#endif
+
+    TEST_CHECK(result == expected_result);
+    TEST_MSG("result: %d, expected: %d", result, expected_result);
+
+    if (expected_result == CTR_MPACK_SUCCESS) {
+        TEST_ASSERT(output != NULL);
+        TEST_CHECK(cfl_sds_len(output) == LENGTH_TEST_PAYLOAD_SIZE);
+        TEST_CHECK(memcmp(output, LENGTH_TEST_PAYLOAD, LENGTH_TEST_PAYLOAD_SIZE) == 0);
+        TEST_CHECK(mpack_reader_remaining(&reader, NULL) == 0);
+
+        cfl_sds_destroy(output);
+    }
+    else {
+        TEST_CHECK(output == NULL);
+
+        /* the reader ends up in the same state a short read leaves it in */
+        if (expected_result == CTR_MPACK_ENGINE_ERROR) {
+            TEST_CHECK(mpack_reader_error(&reader) != mpack_ok);
+        }
+    }
+
+    mpack_reader_destroy(&reader);
+}
+
+/*
+ * A string or binary value whose announced length is larger than the input
+ * that is left has to be rejected before a buffer of that length is created,
+ * while a value that fits exactly keeps decoding.
+ */
+static void test_msgpack_length_exceeds_input(void)
+{
+    int binary;
+
+    for (binary = 0; binary < 2; binary++) {
+        check_context_attribute_length(binary, LENGTH_TEST_PAYLOAD_SIZE, CFL_TRUE);
+        check_context_attribute_length(binary, LENGTH_TEST_PAYLOAD_SIZE + 1, CFL_FALSE);
+        check_context_attribute_length(binary, 0x80000000U, CFL_FALSE);
+        check_context_attribute_length(binary, UINT32_MAX, CFL_FALSE);
+
+        check_consume_tag_length(binary, LENGTH_TEST_PAYLOAD_SIZE, CTR_MPACK_SUCCESS);
+        check_consume_tag_length(binary, LENGTH_TEST_PAYLOAD_SIZE + 1,
+                                 CTR_MPACK_ENGINE_ERROR);
+        check_consume_tag_length(binary, CTR_MPACK_MAX_STRING_LENGTH,
+                                 CTR_MPACK_ENGINE_ERROR);
+    }
+
+    check_consume_tag_length(CFL_TRUE, 0x80000000U, CTR_MPACK_ENGINE_ERROR);
+    check_consume_tag_length(CFL_TRUE, UINT32_MAX, CTR_MPACK_ENGINE_ERROR);
+    check_consume_tag_length(CFL_FALSE, UINT32_MAX,
+                             CTR_MPACK_CORRUPT_INPUT_DATA_ERROR);
+}
+
 void test_simple_to_msgpack_and_back()
 {
     struct ctrace *ctx;
@@ -1073,5 +1282,6 @@ TEST_LIST = {
     {"msgpack_variant_limits",          test_msgpack_variant_limits},
     {"msgpack_rejects_reference",       test_msgpack_rejects_reference},
     {"msgpack_rejects_duplicate_fields", test_msgpack_rejects_duplicate_fields},
+    {"msgpack_length_exceeds_input",    test_msgpack_length_exceeds_input},
     { 0 }
 };

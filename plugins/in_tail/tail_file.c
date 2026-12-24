@@ -30,6 +30,7 @@
 #endif
 
 #include <fluent-bit/flb_compat.h>
+#include <fluent-bit/flb_file.h>
 #include <fluent-bit/flb_info.h>
 #include <fluent-bit/flb_input_plugin.h>
 #include <fluent-bit/flb_parser.h>
@@ -59,14 +60,16 @@
 #define FLB_TAIL_DB_OFFSET_MARKER_SIZE 32
 
 #ifdef FLB_SYSTEM_WINDOWS
-static inline int tail_file_open(struct flb_tail_config *ctx, const char *path,
-                                 int flags)
+static flb_tail_file_handle tail_file_open(struct flb_tail_config *ctx, const char *path)
 {
-    if (ctx->windows_path_encoding == FLB_TAIL_WINDOWS_PATH_ENCODING_UTF8) {
-        return win32_open_utf8(path, flags);
+    int utf8;
+
+    utf8 = ctx->windows_path_encoding == FLB_TAIL_WINDOWS_PATH_ENCODING_UTF8;
+    if (!ctx->follow_symlinks) {
+        return flb_file_open_safe_for_read(path, utf8 ? CP_UTF8 : CP_ACP);
     }
 
-    return open(path, flags);
+    return win32_open(path, utf8);
 }
 
 static inline int tail_file_stat(struct flb_tail_config *ctx, const char *path,
@@ -89,12 +92,12 @@ static inline int tail_file_lstat(struct flb_tail_config *ctx, const char *path,
     return lstat(path, st);
 }
 #else
-static inline int tail_file_open(struct flb_tail_config *ctx, const char *path,
-                                 int flags)
+static flb_tail_file_handle tail_file_open(struct flb_tail_config *ctx, const char *path)
 {
-    (void) ctx;
-
-    return open(path, flags);
+    if (ctx->follow_symlinks) {
+        return open(path, O_RDONLY);
+    }
+    return flb_file_open_safe(NULL, path, O_RDONLY, 0, 0);
 }
 
 static inline int tail_file_stat(struct flb_tail_config *ctx, const char *path,
@@ -124,8 +127,8 @@ static int compute_offset_marker(struct flb_tail_file *file,
                                  uint64_t *marker,
                                  size_t *marker_size)
 {
-    off_t current;
-    off_t start;
+    int64_t current;
+    int64_t start;
     ssize_t bytes;
     size_t window;
     char buf[FLB_TAIL_DB_OFFSET_MARKER_SIZE];
@@ -137,31 +140,28 @@ static int compute_offset_marker(struct flb_tail_file *file,
         return 0;
     }
 
-    current = lseek(file->fd, 0, SEEK_CUR);
+    current = tail_file_seek(file->fd, 0, SEEK_CUR);
     if (current == -1) {
         flb_errno();
         return -1;
     }
 
-    window = offset;
-    if (window > sizeof(buf)) {
-        window = sizeof(buf);
-    }
+    window = offset > (int64_t) sizeof(buf) ? sizeof(buf) : (size_t) offset;
 
-    start = offset - window;
-    if (lseek(file->fd, start, SEEK_SET) == -1) {
+    start = offset - (int64_t) window;
+    if (tail_file_seek(file->fd, start, SEEK_SET) == -1) {
         flb_errno();
         return -1;
     }
 
-    bytes = read(file->fd, buf, window);
+    bytes = tail_file_read(file->fd, buf, window);
     if (bytes == -1) {
         flb_errno();
-        lseek(file->fd, current, SEEK_SET);
+        tail_file_seek(file->fd, current, SEEK_SET);
         return -1;
     }
 
-    if (lseek(file->fd, current, SEEK_SET) == -1) {
+    if (tail_file_seek(file->fd, current, SEEK_SET) == -1) {
         flb_errno();
         return -1;
     }
@@ -269,7 +269,7 @@ int flb_tail_file_reset_on_truncate(struct flb_tail_file *file,
     int64_t offset;
     struct flb_tail_config *ctx = file->config;
 
-    offset = lseek(file->fd, 0, SEEK_SET);
+    offset = tail_file_seek(file->fd, 0, SEEK_SET);
     if (offset == -1) {
         flb_errno();
         return -1;
@@ -1091,17 +1091,40 @@ static void cb_results(const char *name, const char *value,
 #endif
 
 #ifdef FLB_HAVE_REGEX
+/* Append to the composed tag; on failure the buffer is released */
+static int tag_compose_append(flb_sds_t *composed, const char *data, size_t len)
+{
+    flb_sds_t tmp;
+
+    tmp = flb_sds_cat(*composed, data, len);
+    if (!tmp) {
+        flb_errno();
+        flb_sds_destroy(*composed);
+        *composed = NULL;
+        return -1;
+    }
+    *composed = tmp;
+
+    return 0;
+}
+
+/*
+ * Compose the tag for a file. On success the tag is returned in a newly
+ * allocated and NUL-terminated buffer that the caller must release with
+ * flb_free().
+ */
 static int tag_compose(char *tag, struct flb_regex *tag_regex, char *fname,
-                       char *out_buf, size_t *out_size,
+                       char **out_buf, size_t *out_size,
                        struct flb_tail_config *ctx)
 #else
-static int tag_compose(char *tag, char *fname, char *out_buf, size_t *out_size,
+static int tag_compose(char *tag, char *fname, char **out_buf, size_t *out_size,
                        struct flb_tail_config *ctx)
 #endif
 {
     int i;
     size_t len;
     char *p;
+    char *buf = NULL;
     size_t buf_s = 0;
 #ifdef FLB_HAVE_REGEX
     ssize_t n;
@@ -1112,6 +1135,7 @@ static int tag_compose(char *tag, char *fname, char *out_buf, size_t *out_size,
     int ret;
     const char *tmp;
     size_t tmp_s;
+    flb_sds_t composed;
 #endif
 
 #ifdef FLB_HAVE_REGEX
@@ -1125,13 +1149,32 @@ static int tag_compose(char *tag, char *fname, char *out_buf, size_t *out_size,
         else {
             ht = flb_hash_table_create(FLB_HASH_TABLE_EVICT_NONE,
                                        FLB_HASH_TABLE_SIZE, FLB_HASH_TABLE_SIZE);
+            if (!ht) {
+                flb_regex_results_release(&result);
+                return -1;
+            }
             flb_regex_parse(tag_regex, &result, cb_results, ht);
+
+            /*
+             * A capture can be referenced more than once and its value can be
+             * longer than its placeholder, so the composed size is not bound
+             * by the template and file name lengths: use a growing buffer.
+             */
+            composed = flb_sds_create_size(strlen(tag) + strlen(fname) + 1);
+            if (!composed) {
+                flb_errno();
+                flb_hash_table_destroy(ht);
+                return -1;
+            }
 
             for (p = tag, beg = p; (beg = strchr(p, '<')); p = end + 2) {
                 if (beg != p) {
                     len = (beg - p);
-                    memcpy(out_buf + buf_s, p, len);
-                    buf_s += len;
+                    ret = tag_compose_append(&composed, p, len);
+                    if (ret != 0) {
+                        flb_hash_table_destroy(ht);
+                        return -1;
+                    }
                 }
 
                 beg++;
@@ -1143,12 +1186,15 @@ static int tag_compose(char *tag, char *fname, char *out_buf, size_t *out_size,
                     len = end - beg + 1;
                     ret = flb_hash_table_get(ht, beg, len, (void *) &tmp, &tmp_s);
                     if (ret != -1) {
-                        memcpy(out_buf + buf_s, tmp, tmp_s);
-                        buf_s += tmp_s;
+                        ret = tag_compose_append(&composed, tmp, tmp_s);
                     }
                     else {
-                        memcpy(out_buf + buf_s, "_", 1);
-                        buf_s++;
+                        ret = tag_compose_append(&composed, "_", 1);
+                    }
+
+                    if (ret != 0) {
+                        flb_hash_table_destroy(ht);
+                        return -1;
                     }
                 }
                 else {
@@ -1156,6 +1202,7 @@ static int tag_compose(char *tag, char *fname, char *out_buf, size_t *out_size,
                                   "missing closing angle bracket in tag %s "
                                   "at position %lu", tag, beg - tag);
                     flb_hash_table_destroy(ht);
+                    flb_sds_destroy(composed);
                     return -1;
                 }
             }
@@ -1163,9 +1210,21 @@ static int tag_compose(char *tag, char *fname, char *out_buf, size_t *out_size,
             flb_hash_table_destroy(ht);
             if (*p) {
                 len = strlen(p);
-                memcpy(out_buf + buf_s, p, len);
-                buf_s += len;
+                ret = tag_compose_append(&composed, p, len);
+                if (ret != 0) {
+                    return -1;
+                }
             }
+
+            buf_s = flb_sds_len(composed);
+            buf = flb_malloc(buf_s + 1);
+            if (!buf) {
+                flb_errno();
+                flb_sds_destroy(composed);
+                return -1;
+            }
+            memcpy(buf, composed, buf_s);
+            flb_sds_destroy(composed);
         }
     }
     else {
@@ -1175,63 +1234,71 @@ static int tag_compose(char *tag, char *fname, char *out_buf, size_t *out_size,
             return -1;
         }
 
+        /* The prefix, file name and suffix always fit in this size */
+        buf = flb_malloc(strlen(tag) + strlen(fname) + 1);
+        if (!buf) {
+            flb_errno();
+            return -1;
+        }
+
         /* Copy tag prefix if any */
         len = (p - tag);
         if (len > 0) {
-            memcpy(out_buf, tag, len);
+            memcpy(buf, tag, len);
             buf_s += len;
         }
 
         /* Append file name */
         len = strlen(fname);
-        memcpy(out_buf + buf_s, fname, len);
+        memcpy(buf + buf_s, fname, len);
         buf_s += len;
 
         /* Tag suffix (if any) */
         p++;
         if (*p) {
             len = strlen(tag);
-            memcpy(out_buf + buf_s, p, (len - (p - tag)));
+            memcpy(buf + buf_s, p, (len - (p - tag)));
             buf_s += (len - (p - tag));
         }
 
         /* Sanitize buffer */
         for (i = 0; i < buf_s; i++) {
-            if (out_buf[i] == '/' || out_buf[i] == '\\' || out_buf[i] == ':') {
+            if (buf[i] == '/' || buf[i] == '\\' || buf[i] == ':') {
                 if (i > 0) {
-                    out_buf[i] = '.';
+                    buf[i] = '.';
                 }
                 else {
-                    drop_bytes(out_buf, buf_s, i, 1);
+                    drop_bytes(buf, buf_s, i, 1);
                     buf_s--;
                     i--;
                 }
             }
 
-            if (i > 0 && out_buf[i] == '.') {
-                if (out_buf[i - 1] == '.') {
-                    drop_bytes(out_buf, buf_s, i, 1);
+            if (i > 0 && buf[i] == '.') {
+                if (buf[i - 1] == '.') {
+                    drop_bytes(buf, buf_s, i, 1);
                     buf_s--;
                     i--;
                 }
             }
-            else if (out_buf[i] == '*') {
-                    drop_bytes(out_buf, buf_s, i, 1);
+            else if (buf[i] == '*') {
+                    drop_bytes(buf, buf_s, i, 1);
                     buf_s--;
                     i--;
             }
         }
 
         /* Check for an ending '.' */
-        if (out_buf[buf_s - 1] == '.') {
-            drop_bytes(out_buf, buf_s, buf_s - 1, 1);
+        if (buf[buf_s - 1] == '.') {
+            drop_bytes(buf, buf_s, buf_s - 1, 1);
             buf_s--;
         }
 #ifdef FLB_HAVE_REGEX
     }
 #endif
 
-    out_buf[buf_s] = '\0';
+    buf[buf_s] = '\0';
+    *out_buf = buf;
     *out_size = buf_s;
 
     return 0;
@@ -1293,7 +1360,7 @@ static int set_file_position(struct flb_tail_config *ctx,
             }
 
             if (file->offset > 0) {
-                ret = lseek(file->fd, file->offset, SEEK_SET);
+                ret = tail_file_seek(file->fd, file->offset, SEEK_SET);
                 if (ret == -1) {
                     flb_errno();
                     return -1;
@@ -1303,7 +1370,7 @@ static int set_file_position(struct flb_tail_config *ctx,
                 }
             }
             else if (ctx->read_from_head == FLB_FALSE) {
-                ret = lseek(file->fd, 0, SEEK_END);
+                ret = tail_file_seek(file->fd, 0, SEEK_END);
                 if (ret == -1) {
                     flb_errno();
                     return -1;
@@ -1323,7 +1390,7 @@ static int set_file_position(struct flb_tail_config *ctx,
      * even when read_from_head is true; the flag only governs truly new
      * files that have no prior read position. */
     if (explicit_offset) {
-        ret = lseek(file->fd, file->offset, SEEK_SET);
+        ret = tail_file_seek(file->fd, file->offset, SEEK_SET);
 
         if (ret == -1) {
             flb_errno();
@@ -1342,7 +1409,7 @@ static int set_file_position(struct flb_tail_config *ctx,
         return 0;
     }
 
-    ret = lseek(file->fd, 0, SEEK_END);
+    ret = tail_file_seek(file->fd, 0, SEEK_END);
 
     if (ret == -1) {
         flb_errno();
@@ -1411,13 +1478,12 @@ int flb_tail_file_append(char *path, struct stat *st, int mode,
      * cmt_files_opened/closed pair (the matching opened increment lives at
      * the very end of this function, immediately before return 0).
      */
-    int fd = -1;
+    flb_tail_file_handle fd;
     int ret;
     uint64_t stream_id;
     uint64_t ts;
     uint64_t hash_bits;
     flb_sds_t hash_key;
-    size_t len;
     char *tag;
     char *name;
     size_t tag_len;
@@ -1439,11 +1505,17 @@ int flb_tail_file_append(char *path, struct stat *st, int mode,
     }
     #endif
 
-    fd = tail_file_open(ctx, path, O_RDONLY);
-    if (fd == -1) {
+    fd = tail_file_open(ctx, path);
+    if (fd == FLB_TAIL_FILE_INVALID_HANDLE) {
         flb_errno();
         flb_plg_error(ctx->ins, "cannot open %s", path);
         return -1;
+    }
+
+    /* Use the opened inode, not metadata collected before the open. */
+    if (tail_file_fstat(fd, st) != 0 || !S_ISREG(st->st_mode) ||
+        flb_tail_file_exists(st, ctx) == FLB_TRUE) {
+        goto err_close_fd;
     }
 
     file = flb_calloc(1, sizeof(struct flb_tail_file));
@@ -1458,7 +1530,7 @@ int flb_tail_file_append(char *path, struct stat *st, int mode,
     file->watch_fd  = -1;
     file->tail_mode = mode;
 
-    /* On non-windows environments check if the original path is a link */
+    /* Check if the original path is a link. */
     ret = tail_file_lstat(ctx, path, &lst);
     if (ret == 0) {
         if (S_ISLNK(lst.st_mode)) {
@@ -1616,24 +1688,17 @@ int flb_tail_file_append(char *path, struct stat *st, int mode,
 
     /* Initialize (optional) dynamic tag */
     if (ctx->dynamic_tag == FLB_TRUE) {
-        len = ctx->ins->tag_len + strlen(path) + 1;
-        tag = flb_malloc(len);
-        if (!tag) {
-            flb_errno();
-            flb_plg_error(ctx->ins, "failed to allocate tag buffer");
-            goto err_free_buf_data;
-        }
+        tag = NULL;
 #ifdef FLB_HAVE_REGEX
-        ret = tag_compose(ctx->ins->tag, ctx->tag_regex, path, tag, &tag_len, ctx);
+        ret = tag_compose(ctx->ins->tag, ctx->tag_regex, path, &tag, &tag_len, ctx);
 #else
-        ret = tag_compose(ctx->ins->tag, path, tag, &tag_len, ctx);
+        ret = tag_compose(ctx->ins->tag, path, &tag, &tag_len, ctx);
 #endif
         if (ret == 0) {
             file->tag_len = tag_len;
-            file->tag_buf = flb_strdup(tag);
+            file->tag_buf = tag;
         }
-        flb_free(tag);
-        if (ret != 0) {
+        else {
             flb_plg_error(ctx->ins, "failed to compose tag for file: %s", path);
             goto err_free_buf_data;
         }
@@ -1776,7 +1841,7 @@ err_free_hash_key:
 err_free_file:
     flb_free(file);
 err_close_fd:
-    close(fd);
+    tail_file_close(fd);
     return -1;
 }
 
@@ -1837,9 +1902,8 @@ void flb_tail_file_remove(struct flb_tail_file *file)
     mk_list_del(&file->_head);
     flb_tail_fs_remove(ctx, file);
 
-    /* avoid deleting file with -1 fd */
-    if (file->fd != -1) {
-        close(file->fd);
+    if (file->fd != FLB_TAIL_FILE_INVALID_HANDLE) {
+        tail_file_close(file->fd);
     }
     if (file->tag_buf) {
         flb_free(file->tag_buf);
@@ -1897,7 +1961,7 @@ static int adjust_counters(struct flb_tail_config *ctx, struct flb_tail_file *fi
 
     (void) ctx;
 
-    ret = fstat(file->fd, &st);
+    ret = tail_file_fstat(file->fd, &st);
     if (ret == -1) {
         flb_errno();
         return FLB_TAIL_ERROR;
@@ -2095,7 +2159,7 @@ int flb_tail_file_chunk(struct flb_tail_file *file)
             read_buffer = flb_decompression_context_get_append_buffer(
                             file->decompression_context);
 
-            raw_data_length = read(file->fd, read_buffer, read_size);
+            raw_data_length = tail_file_read(file->fd, read_buffer, read_size);
         }
         else {
             raw_data_length = 0;
@@ -2125,9 +2189,7 @@ int flb_tail_file_chunk(struct flb_tail_file *file)
         }
     }
     else {
-        raw_data_length = read(file->fd,
-                               &file->buf_data[file->buf_len],
-                               read_size);
+        raw_data_length = tail_file_read(file->fd, &file->buf_data[file->buf_len], read_size);
 
         if (raw_data_length > 0) {
             stream_data_length = (size_t) raw_data_length;
@@ -2281,7 +2343,7 @@ int flb_tail_file_to_event(struct flb_tail_file *file)
     struct flb_tail_config *ctx = file->config;
 
     /* Check if the file promoted have pending bytes */
-    ret = fstat(file->fd, &st);
+    ret = tail_file_fstat(file->fd, &st);
     if (ret != 0) {
         flb_errno();
         return -1;
@@ -2341,8 +2403,6 @@ char *flb_tail_file_name(struct flb_tail_file *file)
     char tmp[128];
 #elif defined(__APPLE__)
     char path[PATH_MAX];
-#elif defined(FLB_SYSTEM_WINDOWS)
-    HANDLE h;
 #elif defined(FLB_SYSTEM_FREEBSD)
     struct kinfo_file *file_entries;
     int file_count;
@@ -2364,7 +2424,10 @@ char *flb_tail_file_name(struct flb_tail_file *file)
     }
 
     s = readlink(tmp, buf, PATH_MAX);
-    if (s == -1) {
+    if (s < 0 || s >= PATH_MAX) {
+        if (s >= PATH_MAX) {
+            errno = ENAMETOOLONG;
+        }
         flb_free(buf);
         flb_errno();
         return NULL;
@@ -2389,13 +2452,6 @@ char *flb_tail_file_name(struct flb_tail_file *file)
     int len;
     wchar_t *wide_buf;
 
-    h = (HANDLE) _get_osfhandle(file->fd);
-    if (h == INVALID_HANDLE_VALUE) {
-        flb_errno();
-        flb_free(buf);
-        return NULL;
-    }
-
     /* This function returns the length of the string excluding "\0"
      * and the resulting path has a "\\?\" prefix.
      */
@@ -2406,8 +2462,8 @@ char *flb_tail_file_name(struct flb_tail_file *file)
             return NULL;
         }
 
-        len = GetFinalPathNameByHandleW(h, wide_buf, PATH_MAX,
-                                        FILE_NAME_NORMALIZED);
+        len = GetFinalPathNameByHandleW(file->fd, wide_buf, PATH_MAX,
+                                       FILE_NAME_NORMALIZED);
         if (len == 0 || len >= PATH_MAX) {
             flb_free(wide_buf);
             flb_free(buf);
@@ -2425,7 +2481,7 @@ char *flb_tail_file_name(struct flb_tail_file *file)
         }
     }
     else {
-        len = GetFinalPathNameByHandleA(h, buf, PATH_MAX, FILE_NAME_NORMALIZED);
+        len = GetFinalPathNameByHandleA(file->fd, buf, PATH_MAX, FILE_NAME_NORMALIZED);
         if (len == 0 || len >= PATH_MAX) {
             flb_free(buf);
             return NULL;
@@ -2554,7 +2610,7 @@ static int check_purge_deleted_file(struct flb_tail_config *ctx,
     int64_t mtime;
     struct stat st;
 
-    ret = fstat(file->fd, &st);
+    ret = tail_file_fstat(file->fd, &st);
     if (ret == -1) {
         flb_plg_debug(ctx->ins, "error stat(2) %s, removing", file->name);
         flb_tail_file_remove(file);
@@ -2619,7 +2675,7 @@ int flb_tail_file_purge(struct flb_input_instance *ins,
     mk_list_foreach_safe(head, tmp, &ctx->files_rotated) {
         file = mk_list_entry(head, struct flb_tail_file, _rotate_head);
         if ((file->rotated + ctx->rotate_wait) <= now) {
-            ret = fstat(file->fd, &st);
+            ret = tail_file_fstat(file->fd, &st);
             if (ret == 0) {
                 flb_plg_debug(ctx->ins,
                               "inode=%"PRIu64" purge rotated file %s " \

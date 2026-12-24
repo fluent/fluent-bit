@@ -174,7 +174,7 @@ static int get_token_with_command(const char *command,
 #endif
 
 /* Set K8s Authorization Token and get HTTP Auth Header */
-static int get_http_auth_header(struct flb_kube *ctx)
+int flb_kube_get_http_auth_header(struct flb_kube *ctx)
 {
     int ret;
     char *temp;
@@ -199,6 +199,20 @@ static int get_http_auth_header(struct flb_kube *ctx)
     }
 
     if (ret == -1 || tk == NULL) {
+        return -1;
+    }
+
+    /*
+     * Token commands (e.g. aws-iam-authenticator token --token-only) and
+     * token files commonly end with a newline.
+     */
+    while (tk_size > 0 && (tk[tk_size - 1] == '\n' || tk[tk_size - 1] == '\r')) {
+        tk[--tk_size] = '\0';
+    }
+
+    if (tk_size == 0) {
+        flb_plg_warn(ctx->ins, "kubernetes token is empty");
+        flb_free(tk);
         return -1;
     }
 
@@ -249,7 +263,7 @@ static int refresh_token_if_needed(struct flb_kube *ctx)
     }
 
     if (expired || ctx->kube_token_create == 0) {
-        ret = get_http_auth_header(ctx);
+        ret = flb_kube_get_http_auth_header(ctx);
         if (ret == -1) {
             flb_plg_warn(ctx->ins, "failed to set http auth header");
             return -1;
@@ -317,7 +331,7 @@ static int get_local_pod_info(struct flb_kube *ctx)
 
     /* If a namespace was recognized, a token is mandatory */
     /* Use the token to get HTTP Auth Header*/
-    ret = get_http_auth_header(ctx);
+    ret = flb_kube_get_http_auth_header(ctx);
     if (ret == -1) {
         flb_plg_warn(ctx->ins, "failed to set http auth header");
         return FLB_FALSE;
@@ -2284,17 +2298,17 @@ int flb_kube_pod_association_init(struct flb_kube *ctx, struct flb_config *confi
         flb_plg_error(ctx->ins, "[kube_meta] could not create TLS config for pod association host");
         return -1;
     }
-    ctx->aws_pod_association_upstream = flb_upstream_create(config,
-                                                        ctx->aws_pod_association_host,
-                                                        ctx->aws_pod_association_port,
-                                                        FLB_IO_TLS, ctx->aws_pod_association_tls);
+    flb_tls_set_verify_hostname(ctx->aws_pod_association_tls, ctx->tls_verify_hostname);
+    ctx->aws_pod_association_upstream =
+        flb_upstream_create_thread_safe(config, ctx->aws_pod_association_host,
+                                        ctx->aws_pod_association_port, FLB_IO_TLS,
+                                        ctx->aws_pod_association_tls);
     if (!ctx->aws_pod_association_upstream) {
         flb_plg_error(ctx->ins, "kube network init create pod association upstream failed");
         flb_tls_destroy(ctx->aws_pod_association_tls);
         ctx->aws_pod_association_tls = NULL;
         return -1;
     }
-    flb_upstream_thread_safe(ctx->aws_pod_association_upstream);
     return 0;
 }
 

@@ -1995,6 +1995,52 @@ static int http_client_read_idle_timeout_reached(struct flb_http_client *c,
     return FLB_FALSE;
 }
 
+/*
+ * Remove the first 'bytes_consumed' bytes from the response payload, the bytes
+ * a streaming caller already processed after flb_http_get_response_data()
+ * returned FLB_HTTP_CHUNK_AVAILABLE.
+ *
+ * On chunked responses 'chunk_processed_end' is moved back by the same amount,
+ * so the bytes that were not de-chunked yet stay pending for the decoder.
+ *
+ * Returns FLB_HTTP_OK on success, or FLB_HTTP_ERROR if 'bytes_consumed' is
+ * larger than the payload.
+ */
+int flb_http_client_consume_payload(struct flb_http_client *c, size_t bytes_consumed)
+{
+    size_t pending;
+
+    if (bytes_consumed > c->resp.payload_size) {
+        flb_error("[http_client] attempting to consume more bytes than "
+                  "available. Attempted bytes_consumed=%zu payload_size=%zu ",
+                  bytes_consumed,
+                  c->resp.payload_size);
+        return FLB_HTTP_ERROR;
+    }
+
+    /*
+     * Move everything that follows the consumed bytes. While a chunked trailer
+     * is pending the buffer holds more than 'payload_size' bytes, the raw
+     * trailer bytes after the payload have to move with it.
+     */
+    pending = (c->resp.data + c->resp.data_len) - (c->resp.payload + bytes_consumed);
+
+    c->resp.payload_size -= bytes_consumed;
+    c->resp.data_len -= bytes_consumed;
+    memmove(c->resp.payload, c->resp.payload + bytes_consumed, pending);
+    if (c->resp.chunked_encoding == FLB_TRUE && c->resp.chunk_processed_end != NULL &&
+        c->resp.chunk_processed_end - c->resp.payload >= (ssize_t) bytes_consumed) {
+        /* keep the decoder position; any undecoded tail is still raw chunk framing */
+        c->resp.chunk_processed_end -= bytes_consumed;
+    }
+    else {
+        c->resp.chunk_processed_end = c->resp.payload + c->resp.payload_size;
+    }
+    c->resp.data[c->resp.data_len] = '\0';
+
+    return FLB_HTTP_OK;
+}
+
 int flb_http_get_response_data(struct flb_http_client *c, size_t bytes_consumed)
 {
     /* returns
@@ -2012,6 +2058,8 @@ int flb_http_get_response_data(struct flb_http_client *c, size_t bytes_consumed)
     ssize_t available;
     size_t out_size;
     time_t now;
+    int timeout;
+    int remaining;
 
 #ifdef __EMSCRIPTEN__
     flb_error("[http_client] browser streaming responses are unsupported; use flb_http_do");
@@ -2020,20 +2068,9 @@ int flb_http_get_response_data(struct flb_http_client *c, size_t bytes_consumed)
     /* If the caller has consumed some of the payload (via bytes_consumed)
      * we consume those bytes off the payload
      */
-    if( bytes_consumed > 0 ) {
-        if(bytes_consumed > c->resp.payload_size) {
-            flb_error("[http_client] attempting to consume more bytes than "
-                      "available. Attempted bytes_consumed=%zu payload_size=%zu ",
-                        bytes_consumed,
-                        c->resp.payload_size);
-            return FLB_HTTP_ERROR;
-        }
-
-        c->resp.payload_size -= bytes_consumed;
-        c->resp.data_len -= bytes_consumed;
-        memmove(c->resp.payload, c->resp.payload+bytes_consumed, c->resp.payload_size);
-        c->resp.chunk_processed_end = c->resp.payload+c->resp.payload_size;
-        c->resp.data[c->resp.data_len] = '\0';
+    if (bytes_consumed > 0 &&
+        flb_http_client_consume_payload(c, bytes_consumed) != FLB_HTTP_OK) {
+        return FLB_HTTP_ERROR;
     }
 
     while (ret == FLB_HTTP_MORE) {
@@ -2066,6 +2103,27 @@ int flb_http_get_response_data(struct flb_http_client *c, size_t bytes_consumed)
         }
 
         if (http_client_read_idle_timeout_reached(c, now) == FLB_TRUE) {
+            return FLB_HTTP_ERROR;
+        }
+
+        /* Each blocking read shares the remaining total response budget. */
+        timeout = c->original_net_setup != NULL ? c->original_net_setup->io_timeout :
+                  c->request_net_setup.io_timeout;
+        if (c->response_timeout > 0) {
+            remaining = c->response_timeout - (int) (now - c->ts_start);
+            if (timeout <= 0 || remaining < timeout) {
+                timeout = remaining;
+            }
+        }
+        if (c->read_idle_timeout > 0) {
+            remaining = c->read_idle_timeout - (int) (now - c->last_read_ts);
+            if (timeout <= 0 || remaining < timeout) {
+                timeout = remaining;
+            }
+        }
+        c->request_net_setup.io_timeout = timeout;
+        if (flb_net_socket_set_rcvtimeout(c->u_conn->fd, timeout) != 0) {
+            flb_upstream_conn_recycle(c->u_conn, FLB_FALSE);
             return FLB_HTTP_ERROR;
         }
 
@@ -2385,6 +2443,11 @@ int flb_http_client_ng_init(struct flb_http_client_ng *client,
     }
 
     client->protocol_version = protocol_version;
+    client->max_response_size = FLB_HTTP_CLIENT_NG_RESPONSE_SIZE_MAX;
+    client->max_header_size = FLB_HTTP_CLIENT_NG_HEADER_SIZE_MAX;
+    client->max_wire_size = FLB_HTTP_CLIENT_NG_WIRE_SIZE_MAX;
+    client->max_header_count = FLB_HTTP_CLIENT_NG_HEADER_COUNT_MAX;
+    client->response_timeout = FLB_HTTP_CLIENT_NG_RESPONSE_TIMEOUT;
     client->upstream_ha = upstream_ha;
     client->upstream = upstream;
     client->flags = flags;
@@ -2700,6 +2763,20 @@ void flb_http_client_session_destroy(struct flb_http_client_session *session)
         }
 
         if (session->connection != NULL) {
+            if (session->original_net_setup != NULL) {
+                session->connection->net = session->original_net_setup;
+                if (session->connection->fd > 0) {
+                    flb_net_socket_set_rcvtimeout(
+                        session->connection->fd,
+                        session->original_net_setup->io_timeout);
+                }
+                if (session->original_net_setup->io_timeout > 0) {
+                    flb_connection_reset_io_timeout(session->connection);
+                }
+                else {
+                    flb_connection_unset_io_timeout(session->connection);
+                }
+            }
             flb_upstream_conn_release(session->connection);
         }
 
@@ -2771,6 +2848,66 @@ struct flb_http_request *flb_http_client_request_begin(struct flb_http_client_se
 
     return &stream->request;
 }
+
+#ifndef __EMSCRIPTEN__
+static int flb_http_client_session_arm_timeout(struct flb_http_client_session *session)
+{
+    struct flb_connection *connection;
+    time_t                 elapsed;
+    time_t                 now;
+    int                    timeout;
+
+    connection = session->connection;
+    now = time(NULL);
+
+    if (session->response_start == 0) {
+        session->response_start = now;
+        session->original_net_setup = connection->net;
+        if (session->original_net_setup == NULL) {
+            return -1;
+        }
+
+        session->request_net_setup = *session->original_net_setup;
+        connection->net = &session->request_net_setup;
+    }
+
+    elapsed = now - session->response_start;
+    if (elapsed >= session->parent->response_timeout) {
+        flb_upstream_conn_recycle(connection, FLB_FALSE);
+        return -1;
+    }
+
+    if (elapsed < 0) {
+        elapsed = 0;
+    }
+
+    timeout = session->parent->response_timeout - (int) elapsed;
+    if (session->original_net_setup->io_timeout > 0 &&
+        session->original_net_setup->io_timeout < timeout) {
+        timeout = session->original_net_setup->io_timeout;
+    }
+
+    session->request_net_setup.io_timeout = timeout;
+    if (connection->fd > 0) {
+        flb_net_socket_set_rcvtimeout(connection->fd, timeout);
+    }
+
+    /* Async reads and writes use this timestamp while their coroutine yields. */
+    flb_connection_reset_io_timeout(connection);
+
+    return 0;
+}
+
+static int flb_http_client_session_deadline_reached(struct flb_http_client_session *session)
+{
+    if (time(NULL) - session->response_start >= session->parent->response_timeout) {
+        flb_upstream_conn_recycle(session->connection, FLB_FALSE);
+        return FLB_TRUE;
+    }
+
+    return FLB_FALSE;
+}
+#endif
 
 struct flb_http_response *flb_http_client_request_execute_step(
                             struct flb_http_request *request)
@@ -2871,11 +3008,19 @@ static int flb_http_client_session_read(struct flb_http_client_session *session)
 {
     ssize_t result;
 
+    if (flb_http_client_session_arm_timeout(session) != 0) {
+        return -1;
+    }
+
     result = flb_io_net_read(session->connection,
                              (void *) session->parent->temporary_buffer,
                              cfl_sds_avail(session->parent->temporary_buffer));
 
     if (result <= 0) {
+        return -1;
+    }
+
+    if (flb_http_client_session_deadline_reached(session)) {
         return -1;
     }
 
@@ -2885,6 +3030,7 @@ static int flb_http_client_session_read(struct flb_http_client_session *session)
                             result);
 
     if (result < 0) {
+        flb_upstream_conn_recycle(session->connection, FLB_FALSE);
         return -2;
     }
 
@@ -2928,12 +3074,20 @@ static int flb_http_client_session_write(struct flb_http_client_session *session
     data_length = cfl_sds_len(session->outgoing_data);
 
     if (data_length > 0) {
+        if (flb_http_client_session_arm_timeout(session) != 0) {
+            return -2;
+        }
+
         result = flb_io_net_write(session->connection,
                                   (void *) session->outgoing_data,
                                   data_length,
                                   &data_sent);
 
         if (result == -1) {
+            return -2;
+        }
+
+        if (flb_http_client_session_deadline_reached(session)) {
             return -2;
         }
 
@@ -2960,6 +3114,26 @@ int flb_http_client_session_ingest(struct flb_http_client_session *session,
                                    size_t length)
 {
 #ifndef __EMSCRIPTEN__
+    struct cfl_list        *iterator;
+    struct flb_http_stream *stream;
+
+    /* This independent budget includes chunk and HTTP/2 frame overhead. */
+    if (session->received_bytes > session->parent->max_wire_size ||
+        length > session->parent->max_wire_size - session->received_bytes) {
+        session->response_limit_exceeded = FLB_TRUE;
+        cfl_list_foreach(iterator, &session->streams) {
+            stream = cfl_list_entry(iterator, struct flb_http_stream, _head);
+            stream->status = HTTP_STREAM_STATUS_ERROR;
+        }
+
+        if (session->connection != NULL) {
+            flb_upstream_conn_recycle(session->connection, FLB_FALSE);
+        }
+        return -1;
+    }
+
+    session->received_bytes += length;
+
     if (session->protocol_version == HTTP_PROTOCOL_VERSION_11 ||
         session->protocol_version == HTTP_PROTOCOL_VERSION_10) {
         return flb_http1_client_session_ingest(&session->http1,

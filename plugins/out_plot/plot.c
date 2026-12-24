@@ -27,12 +27,56 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <string.h>
 
 struct flb_plot {
     const char *out_file;
     flb_sds_t key;
     struct flb_output_instance *ins;
 };
+
+/* Maximum length of a file name derived from a Tag */
+#define PLOT_TAG_FILE_MAX   255
+
+/*
+ * When no 'file' is configured, the output file is named after the Tag. A Tag
+ * is not a path: keep only alphanumeric characters, '.', '_' and '-' and
+ * replace anything else (including directory separators) with '_', so the
+ * result is always a plain file name inside the working directory. A leading
+ * '.' is replaced as well to avoid '.', '..' and hidden files.
+ */
+static void plot_tag_to_file_name(const char *tag, char *out, size_t size)
+{
+    size_t i;
+    size_t len = 0;
+    unsigned char c;
+
+    if (tag != NULL) {
+        len = strlen(tag);
+    }
+
+    if (len > size - 1) {
+        len = size - 1;
+    }
+
+    for (i = 0; i < len; i++) {
+        c = (unsigned char) tag[i];
+
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-' ||
+            (c == '.' && i > 0)) {
+            out[i] = (char) c;
+        }
+        else {
+            out[i] = '_';
+        }
+    }
+
+    if (len == 0) {
+        out[len++] = '_';
+    }
+    out[len] = '\0';
+}
 
 static int cb_plot_init(struct flb_output_instance *ins,
                         struct flb_config *config,
@@ -71,7 +115,9 @@ static void cb_plot_flush(struct flb_event_chunk *event_chunk,
     int i;
     int written;
     int fd;
+    int flags;
     const char *out_file;
+    char tag_file[PLOT_TAG_FILE_MAX + 1];
     msgpack_object *map;
     msgpack_object *key = NULL;
     msgpack_object *val = NULL;
@@ -83,16 +129,23 @@ static void cb_plot_flush(struct flb_event_chunk *event_chunk,
     (void) i_ins;
     (void) config;
 
+    flags = O_WRONLY | O_CREAT | O_APPEND;
+
     /* Set the right output */
     if (!ctx->out_file) {
-        out_file = event_chunk->tag;
+        /*
+         * Default file name derived from the Tag: it is always created in
+         * the working directory and an existing symbolic link is not followed.
+         */
+        plot_tag_to_file_name(event_chunk->tag, tag_file, sizeof(tag_file));
+        out_file = tag_file;
+        flags |= O_NOFOLLOW;
     }
     else {
         out_file = ctx->out_file;
     }
 
-    /* Open output file with default name as the Tag */
-    fd = open(out_file, O_WRONLY | O_CREAT | O_APPEND, 0666);
+    fd = open(out_file, flags, 0640);
     if (fd == -1) {
         flb_errno();
         flb_plg_warn(ctx->ins, "could not open %s, switching to STDOUT",

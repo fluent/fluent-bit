@@ -55,6 +55,7 @@ struct flb_config;
 
 #define FLB_CONFIG_MAP_MULT       1
 #define FLB_CONFIG_MAP_DYNAMIC_ENV 2    /* flag: resolve environment variables at runtime */
+#define FLB_CONFIG_MAP_SENSITIVE  4    /* redact the value in configuration reports */
 
 struct flb_config_map_val {
     union {
@@ -137,6 +138,28 @@ static inline int flb_config_map_property_has_dynamic_env(struct flb_config_map 
     while (map && map->name) {
         if (strcasecmp(map->name, name) == 0) {
             return flb_config_map_has_dynamic_env(map);
+        }
+        map++;
+    }
+
+    return FLB_FALSE;
+}
+
+/* Check if a property name is registered in a plugin config map */
+static inline int flb_config_map_property_exists(struct flb_config_map *map,
+                                                 const char *name)
+{
+    size_t len;
+
+    while (map && map->name) {
+        if (map->type == FLB_CONFIG_MAP_STR_PREFIX) {
+            len = strlen(map->name);
+            if (strncasecmp(map->name, name, len) == 0 && strlen(name) > len) {
+                return FLB_TRUE;
+            }
+        }
+        else if (strcasecmp(map->name, name) == 0) {
+            return FLB_TRUE;
         }
         map++;
     }

@@ -27,6 +27,7 @@
 #include <fluent-bit/flb_oauth2_jwt.h>
 #include <fluent-bit/flb_base64.h>
 #include <fluent-bit/flb_slist.h>
+#include <fluent-bit/flb_kv.h>
 #include <fluent-bit/flb_http_client.h>
 #include <fluent-bit/flb_upstream.h>
 #include <fluent-bit/flb_utils.h>
@@ -43,6 +44,11 @@
 #include <time.h>
 #include <fluent-bit/flb_compat.h>
 
+#define OAUTH2_JWKS_BUFFER_DEFAULT_SIZE 1000000
+#define OAUTH2_JWKS_BUFFER_LIMIT_SIZE   16000000
+#define OAUTH2_JWKS_BUFFER_OVERHEAD     2
+#define OAUTH2_JWKS_TIMEOUT_DEFAULT     30
+#define OAUTH2_JWKS_TIMEOUT_LIMIT       300
 
 struct flb_oauth2_jwks_key {
     flb_sds_t kid;
@@ -995,6 +1001,7 @@ static int oauth2_jwks_fetch_keys(struct flb_oauth2_jwt_ctx *ctx)
     int ret_code = -1;
     int port;
     size_t b_sent;
+    size_t response_buffer_size;
     char *protocol = NULL;
     char *host = NULL;
     char *port_str = NULL;
@@ -1066,6 +1073,12 @@ static int oauth2_jwks_fetch_keys(struct flb_oauth2_jwt_ctx *ctx)
         goto cleanup;
     }
 
+    /*
+     * Bound synchronous JWKS I/O before acquiring a connection. TLS uses the
+     * upstream connect deadline; the HTTP client applies its separate response
+     * deadline after sending the request.
+     */
+    u->base.net.io_timeout = ctx->cfg.jwks_response_timeout;
     flb_stream_disable_async_mode(&u->base);
 
     u_conn = flb_upstream_conn_get(u);
@@ -1080,9 +1093,34 @@ static int oauth2_jwks_fetch_keys(struct flb_oauth2_jwt_ctx *ctx)
         goto cleanup;
     }
 
+    /* The HTTP client needs a terminator and one readable byte of headroom. */
+    response_buffer_size = ctx->cfg.jwks_buffer_max_size + OAUTH2_JWKS_BUFFER_OVERHEAD;
+    ret = flb_http_buffer_size(c, response_buffer_size);
+    if (ret != 0) {
+        flb_error("[oauth2_jwt] failed to set JWKS HTTP response buffer limit");
+        goto cleanup;
+    }
+
+    flb_http_set_response_timeout(c, ctx->cfg.jwks_response_timeout);
+
     ret = flb_http_do(c, &b_sent);
     if (ret != 0) {
-        flb_error("[oauth2_jwt] HTTP request failed");
+        if (c->resp.data_size == response_buffer_size &&
+            c->resp.data_len >= ctx->cfg.jwks_buffer_max_size) {
+            flb_error("[oauth2_jwt] JWKS HTTP response exceeded "
+                      "oauth2.jwks_buffer_max_size=%zu bytes (headers and body)",
+                      ctx->cfg.jwks_buffer_max_size);
+        }
+        else {
+            flb_error("[oauth2_jwt] HTTP request failed");
+        }
+        goto cleanup;
+    }
+
+    if (c->resp.data_len > ctx->cfg.jwks_buffer_max_size) {
+        flb_error("[oauth2_jwt] JWKS HTTP response exceeded "
+                  "oauth2.jwks_buffer_max_size=%zu bytes (headers and body)",
+                  ctx->cfg.jwks_buffer_max_size);
         goto cleanup;
     }
 
@@ -1278,6 +1316,42 @@ struct flb_oauth2_jwt_ctx *flb_oauth2_jwt_context_create(struct flb_config *conf
         /* Initialize with defaults when cfg is NULL */
         memset(&ctx->cfg, 0, sizeof(struct flb_oauth2_jwt_cfg));
         ctx->cfg.jwks_refresh_interval = 300; /* Default from config map */
+        ctx->cfg.jwks_buffer_max_size = OAUTH2_JWKS_BUFFER_DEFAULT_SIZE;
+        ctx->cfg.jwks_response_timeout = OAUTH2_JWKS_TIMEOUT_DEFAULT;
+    }
+
+    if (ctx->cfg.validate) {
+        if (ctx->cfg.allow_any_audience && ctx->cfg.allowed_audience) {
+            flb_error("[oauth2_jwt] configure only one of oauth2.allowed_audience "
+                      "and oauth2.allow_any_audience");
+            flb_free(ctx);
+            return NULL;
+        }
+
+        if (ctx->cfg.allow_any_audience) {
+            flb_warn("[oauth2_jwt] oauth2.allow_any_audience is enabled; "
+                     "tokens for other audiences may be accepted");
+        }
+        else if (!ctx->cfg.allowed_audience || ctx->cfg.allowed_audience[0] == '\0') {
+            flb_error("[oauth2_jwt] oauth2.validate requires a non-empty oauth2.allowed_audience");
+            flb_free(ctx);
+            return NULL;
+        }
+    }
+
+    if (ctx->cfg.jwks_buffer_max_size < FLB_HTTP_DATA_SIZE_MAX ||
+        ctx->cfg.jwks_buffer_max_size > OAUTH2_JWKS_BUFFER_LIMIT_SIZE) {
+        flb_error("[oauth2_jwt] oauth2.jwks_buffer_max_size must be between "
+                  "4096 bytes and 16M");
+        flb_free(ctx);
+        return NULL;
+    }
+
+    if (ctx->cfg.jwks_response_timeout <= 0 ||
+        ctx->cfg.jwks_response_timeout > OAUTH2_JWKS_TIMEOUT_LIMIT) {
+        flb_error("[oauth2_jwt] oauth2.jwks_response_timeout must be between 1s and 300s");
+        flb_free(ctx);
+        return NULL;
     }
 
     if (oauth2_jwks_cache_init(&ctx->jwks_cache,
@@ -1453,7 +1527,7 @@ int flb_oauth2_jwt_validate(struct flb_oauth2_jwt_ctx *ctx,
     }
 
     /* Check audience */
-    if (ctx->cfg.allowed_audience) {
+    if (!ctx->cfg.allow_any_audience) {
         /* Check audience by re-parsing the payload to handle both string and array formats.
          * Per JWT spec (RFC 7519), when aud is an array, the token is valid if ANY element
          * in the array matches the expected audience. */
@@ -1468,7 +1542,7 @@ int flb_oauth2_jwt_validate(struct flb_oauth2_jwt_ctx *ctx,
     }
 
     /* Check allowed clients */
-    if (ctx->cfg.allowed_clients && mk_list_size(ctx->cfg.allowed_clients) > 0) {
+    if (ctx->cfg.allowed_clients && mk_list_is_empty(ctx->cfg.allowed_clients) != 0) {
         allowed_client_authorized = FLB_FALSE;
 
         /* Iterate over flb_config_map_val entries (each contains a list of flb_slist_entry) */
@@ -1528,7 +1602,12 @@ static struct flb_config_map oauth2_jwt_config_map[] = {
     {
      FLB_CONFIG_MAP_STR, "oauth2.allowed_audience", NULL,
      0, FLB_TRUE, offsetof(struct flb_oauth2_jwt_cfg, allowed_audience),
-     "Audience claim to enforce for OAuth2 JWT validation"
+     "Expected JWT audience, required when validation is enabled unless allow_any_audience is set"
+    },
+    {
+     FLB_CONFIG_MAP_BOOL, "oauth2.allow_any_audience", "false",
+     0, FLB_TRUE, offsetof(struct flb_oauth2_jwt_cfg, allow_any_audience),
+     "Accept any JWT audience instead of requiring a match with oauth2.allowed_audience"
     },
     {
      FLB_CONFIG_MAP_SLIST_1, "oauth2.allowed_clients", NULL,
@@ -1539,6 +1618,16 @@ static struct flb_config_map oauth2_jwt_config_map[] = {
      FLB_CONFIG_MAP_INT, "oauth2.jwks_refresh_interval", "300",
      0, FLB_TRUE, offsetof(struct flb_oauth2_jwt_cfg, jwks_refresh_interval),
      "JWKS cache refresh interval in seconds for OAuth2 JWT validation"
+    },
+    {
+     FLB_CONFIG_MAP_SIZE, "oauth2.jwks_buffer_max_size", "1M",
+     0, FLB_TRUE, offsetof(struct flb_oauth2_jwt_cfg, jwks_buffer_max_size),
+     "Maximum JWKS HTTP response size, including headers and body (4096 bytes to 16M)"
+    },
+    {
+     FLB_CONFIG_MAP_TIME, "oauth2.jwks_response_timeout", "30s",
+     0, FLB_TRUE, offsetof(struct flb_oauth2_jwt_cfg, jwks_response_timeout),
+     "Maximum total time to receive a JWKS HTTP response (1s to 300s)"
     },
 
     /* EOF */
@@ -1552,4 +1641,54 @@ struct mk_list *flb_oauth2_jwt_get_config_map(struct flb_config *config)
     config_map = flb_config_map_create(config, oauth2_jwt_config_map);
 
     return config_map;
+}
+
+/*
+ * The 'oauth2.*' settings of an input only take effect when oauth2.validate
+ * is enabled. A set of them without it describes a validation that would
+ * never run, so it is refused instead of being ignored. When the option is
+ * explicitly disabled the other settings are kept as inactive and reported.
+ */
+int flb_oauth2_jwt_properties_check(const char *name, struct mk_list *properties)
+{
+    int validate_set = FLB_FALSE;
+    int validate = FLB_FALSE;
+    const char *other = NULL;
+    struct mk_list *head;
+    struct flb_kv *kv;
+
+    if (properties == NULL) {
+        return 0;
+    }
+
+    mk_list_foreach(head, properties) {
+        kv = mk_list_entry(head, struct flb_kv, _head);
+
+        if (strcasecmp(kv->key, "oauth2.validate") == 0) {
+            validate_set = FLB_TRUE;
+            validate = (flb_utils_bool(kv->val) == FLB_TRUE);
+        }
+        else if (other == NULL) {
+            other = kv->key;
+        }
+    }
+
+    if (other == NULL || validate == FLB_TRUE) {
+        return 0;
+    }
+
+    if (validate_set == FLB_TRUE) {
+        flb_warn("[oauth2_jwt] %s: oauth2.validate is disabled, '%s' and the "
+                 "other oauth2 settings are not applied and requests are "
+                 "accepted without a token",
+                 name, other);
+        return 0;
+    }
+
+    flb_error("[oauth2_jwt] %s: '%s' is set but oauth2.validate is not enabled; "
+              "set 'oauth2.validate true' to validate tokens or remove the "
+              "oauth2 settings",
+              name, other);
+
+    return -1;
 }

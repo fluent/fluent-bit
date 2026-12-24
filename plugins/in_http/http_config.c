@@ -37,6 +37,8 @@ struct flb_http *http_config_create(struct flb_input_instance *ins)
     ctx->ins = ins;
 
     ctx->oauth2_cfg.jwks_refresh_interval = 300;
+    ctx->oauth2_cfg.jwks_buffer_max_size = 1000000;
+    ctx->oauth2_cfg.jwks_response_timeout = 30;
 
     /* Load the config map */
     ret = flb_input_config_map_set(ins, (void *) ctx);
@@ -97,25 +99,7 @@ int http_config_destroy(struct flb_http *ctx)
 
     if (ctx->oauth2_ctx) {
         flb_oauth2_jwt_context_destroy(ctx->oauth2_ctx);
-        ctx->oauth2_ctx = NULL;
-        ctx->oauth2_cfg.issuer = NULL;
-        ctx->oauth2_cfg.jwks_url = NULL;
-        ctx->oauth2_cfg.allowed_audience = NULL;
     }
-    else {
-        if (ctx->oauth2_cfg.issuer) {
-            flb_sds_destroy(ctx->oauth2_cfg.issuer);
-        }
-
-        if (ctx->oauth2_cfg.jwks_url) {
-            flb_sds_destroy(ctx->oauth2_cfg.jwks_url);
-        }
-
-        if (ctx->oauth2_cfg.allowed_audience) {
-            flb_sds_destroy(ctx->oauth2_cfg.allowed_audience);
-        }
-    }
-
 
     flb_free(ctx->listen);
     flb_free(ctx->tcp_port);

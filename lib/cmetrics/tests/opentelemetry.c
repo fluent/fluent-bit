@@ -36,6 +36,7 @@
 #include <cmetrics/cmt_encode_opentelemetry.h>
 #include <cmetrics/cmt_encode_msgpack.h>
 #include <cmetrics/cmt_decode_msgpack.h>
+#include <cfl/cfl_time.h>
 
 #include "cmt_tests.h"
 
@@ -1112,6 +1113,107 @@ void test_opentelemetry_encode_scope_attributes_cleanup()
     cmt_destroy(cmt);
 }
 
+/*
+ * Scope and resource entries that only carry metadata, with no attributes
+ * list, are encoded with an empty attribute set.
+ */
+void test_opentelemetry_encode_metadata_without_attributes()
+{
+    struct cmt *cmt;
+    struct cmt_gauge *gauge;
+    struct cfl_kvlist *scope_root;
+    struct cfl_kvlist *scope_metadata;
+    struct cfl_kvlist *resource_root;
+    struct cfl_kvlist *resource_metadata;
+    cfl_sds_t payload;
+    Opentelemetry__Proto__Collector__Metrics__V1__ExportMetricsServiceRequest *request;
+    Opentelemetry__Proto__Metrics__V1__ResourceMetrics *resource_metrics;
+
+    cmt = cmt_create();
+    TEST_CHECK(cmt != NULL);
+    if (cmt == NULL) {
+        return;
+    }
+
+    gauge = cmt_gauge_create(cmt, "ns", "sub", "metadata_only", "g", 0, NULL);
+    TEST_CHECK(gauge != NULL);
+    if (gauge == NULL) {
+        cmt_destroy(cmt);
+        return;
+    }
+    cmt_gauge_set(gauge, 123, 1.5, 0, NULL);
+
+    scope_root = cfl_kvlist_create();
+    scope_metadata = cfl_kvlist_create();
+    resource_root = cfl_kvlist_create();
+    resource_metadata = cfl_kvlist_create();
+    TEST_CHECK(scope_root != NULL && scope_metadata != NULL &&
+               resource_root != NULL && resource_metadata != NULL);
+    if (scope_root == NULL || scope_metadata == NULL ||
+        resource_root == NULL || resource_metadata == NULL) {
+        if (scope_root != NULL) {
+            cfl_kvlist_destroy(scope_root);
+        }
+        if (scope_metadata != NULL) {
+            cfl_kvlist_destroy(scope_metadata);
+        }
+        if (resource_root != NULL) {
+            cfl_kvlist_destroy(resource_root);
+        }
+        if (resource_metadata != NULL) {
+            cfl_kvlist_destroy(resource_metadata);
+        }
+        cmt_destroy(cmt);
+        return;
+    }
+
+    cfl_kvlist_insert_string(scope_metadata, "name", "metadata-only");
+    cfl_kvlist_insert_string(scope_metadata, "version", "1.0");
+    cfl_kvlist_insert_kvlist(scope_root, "metadata", scope_metadata);
+    cfl_kvlist_insert_kvlist(cmt->external_metadata, "scope", scope_root);
+
+    cfl_kvlist_insert_int64(resource_metadata, "dropped_attributes_count", 3);
+    cfl_kvlist_insert_kvlist(resource_root, "metadata", resource_metadata);
+    cfl_kvlist_insert_kvlist(cmt->external_metadata, "resource", resource_root);
+
+    payload = cmt_encode_opentelemetry_create(cmt);
+    TEST_CHECK(payload != NULL);
+    if (payload != NULL) {
+        request = opentelemetry__proto__collector__metrics__v1__export_metrics_service_request__unpack(
+                      NULL, cfl_sds_len(payload), (uint8_t *) payload);
+        TEST_CHECK(request != NULL);
+        if (request != NULL) {
+            TEST_CHECK(request->n_resource_metrics == 1);
+            if (request->n_resource_metrics == 1) {
+                resource_metrics = request->resource_metrics[0];
+
+                TEST_CHECK(resource_metrics->resource != NULL);
+                if (resource_metrics->resource != NULL) {
+                    TEST_CHECK(resource_metrics->resource->n_attributes == 0);
+                    TEST_CHECK(resource_metrics->resource->dropped_attributes_count == 3);
+                }
+
+                TEST_CHECK(resource_metrics->n_scope_metrics == 1);
+                if (resource_metrics->n_scope_metrics == 1) {
+                    TEST_CHECK(resource_metrics->scope_metrics[0]->scope != NULL);
+                    if (resource_metrics->scope_metrics[0]->scope != NULL) {
+                        TEST_CHECK(resource_metrics->scope_metrics[0]->scope->n_attributes == 0);
+                        TEST_CHECK(strcmp(resource_metrics->scope_metrics[0]->scope->name,
+                                          "metadata-only") == 0);
+                        TEST_CHECK(strcmp(resource_metrics->scope_metrics[0]->scope->version,
+                                          "1.0") == 0);
+                    }
+                }
+            }
+            opentelemetry__proto__collector__metrics__v1__export_metrics_service_request__free_unpacked(
+                request, NULL);
+        }
+        cmt_encode_opentelemetry_destroy(payload);
+    }
+
+    cmt_destroy(cmt);
+}
+
 void test_opentelemetry_api_full_roundtrip_with_msgpack()
 {
     int ret;
@@ -1917,6 +2019,634 @@ static void test_opentelemetry_many_attributes(void)
         }
         cfl_sds_destroy(payload);
     }
+}
+
+#define LABEL_LAYOUT_MAX_ATTRIBUTES 4
+
+struct label_layout_point {
+    size_t attribute_count;
+    char  *keys[LABEL_LAYOUT_MAX_ATTRIBUTES];
+    char  *values[LABEL_LAYOUT_MAX_ATTRIBUTES];
+};
+
+/* One int gauge named g_layout, point i has the value and timestamp i + 1. */
+static cfl_sds_t generate_gauge_otlp_payload_from_points(struct label_layout_point *points,
+                                                         size_t point_count)
+{
+    Opentelemetry__Proto__Collector__Metrics__V1__ExportMetricsServiceRequest request;
+    Opentelemetry__Proto__Metrics__V1__ResourceMetrics resource_metrics;
+    Opentelemetry__Proto__Metrics__V1__ScopeMetrics scope_metrics;
+    Opentelemetry__Proto__Metrics__V1__Metric metric;
+    Opentelemetry__Proto__Metrics__V1__Gauge gauge;
+    Opentelemetry__Proto__Metrics__V1__ResourceMetrics *resource_metrics_list[1];
+    Opentelemetry__Proto__Metrics__V1__ScopeMetrics *scope_metrics_list[1];
+    Opentelemetry__Proto__Metrics__V1__Metric *metric_list[1];
+    Opentelemetry__Proto__Metrics__V1__NumberDataPoint *data_points;
+    Opentelemetry__Proto__Metrics__V1__NumberDataPoint **data_point_list;
+    Opentelemetry__Proto__Common__V1__KeyValue *attributes;
+    Opentelemetry__Proto__Common__V1__KeyValue **attribute_list;
+    Opentelemetry__Proto__Common__V1__AnyValue *attribute_values;
+    size_t payload_size;
+    size_t point_index;
+    size_t index;
+    size_t slot;
+    unsigned char *packed_payload;
+    cfl_sds_t payload;
+
+    payload = NULL;
+    data_points = calloc(point_count, sizeof(*data_points));
+    data_point_list = calloc(point_count, sizeof(*data_point_list));
+    attributes = calloc(point_count * LABEL_LAYOUT_MAX_ATTRIBUTES, sizeof(*attributes));
+    attribute_list = calloc(point_count * LABEL_LAYOUT_MAX_ATTRIBUTES, sizeof(*attribute_list));
+    attribute_values = calloc(point_count * LABEL_LAYOUT_MAX_ATTRIBUTES,
+                              sizeof(*attribute_values));
+
+    if (data_points != NULL && data_point_list != NULL && attributes != NULL &&
+        attribute_list != NULL && attribute_values != NULL) {
+        opentelemetry__proto__collector__metrics__v1__export_metrics_service_request__init(&request);
+        opentelemetry__proto__metrics__v1__resource_metrics__init(&resource_metrics);
+        opentelemetry__proto__metrics__v1__scope_metrics__init(&scope_metrics);
+        opentelemetry__proto__metrics__v1__metric__init(&metric);
+        opentelemetry__proto__metrics__v1__gauge__init(&gauge);
+
+        for (point_index = 0; point_index < point_count; point_index++) {
+            opentelemetry__proto__metrics__v1__number_data_point__init(&data_points[point_index]);
+
+            for (index = 0; index < points[point_index].attribute_count; index++) {
+                slot = point_index * LABEL_LAYOUT_MAX_ATTRIBUTES + index;
+
+                opentelemetry__proto__common__v1__key_value__init(&attributes[slot]);
+                opentelemetry__proto__common__v1__any_value__init(&attribute_values[slot]);
+
+                attribute_values[slot].value_case =
+                    OPENTELEMETRY__PROTO__COMMON__V1__ANY_VALUE__VALUE_STRING_VALUE;
+                attribute_values[slot].string_value = points[point_index].values[index];
+                attributes[slot].key = points[point_index].keys[index];
+                attributes[slot].value = &attribute_values[slot];
+                attribute_list[slot] = &attributes[slot];
+            }
+
+            data_points[point_index].time_unix_nano = point_index + 1;
+            data_points[point_index].value_case =
+                OPENTELEMETRY__PROTO__METRICS__V1__NUMBER_DATA_POINT__VALUE_AS_INT;
+            data_points[point_index].as_int = (int64_t) (point_index + 1);
+            data_points[point_index].n_attributes = points[point_index].attribute_count;
+            data_points[point_index].attributes =
+                &attribute_list[point_index * LABEL_LAYOUT_MAX_ATTRIBUTES];
+            data_point_list[point_index] = &data_points[point_index];
+        }
+
+        gauge.n_data_points = point_count;
+        gauge.data_points = data_point_list;
+
+        metric.name = "g_layout";
+        metric.data_case = OPENTELEMETRY__PROTO__METRICS__V1__METRIC__DATA_GAUGE;
+        metric.gauge = &gauge;
+
+        metric_list[0] = &metric;
+        scope_metrics.n_metrics = 1;
+        scope_metrics.metrics = metric_list;
+
+        scope_metrics_list[0] = &scope_metrics;
+        resource_metrics.n_scope_metrics = 1;
+        resource_metrics.scope_metrics = scope_metrics_list;
+
+        resource_metrics_list[0] = &resource_metrics;
+        request.n_resource_metrics = 1;
+        request.resource_metrics = resource_metrics_list;
+
+        payload_size = opentelemetry__proto__collector__metrics__v1__export_metrics_service_request__get_packed_size(&request);
+        packed_payload = calloc(1, payload_size);
+        if (packed_payload != NULL) {
+            opentelemetry__proto__collector__metrics__v1__export_metrics_service_request__pack(&request,
+                                                                                                 packed_payload);
+            payload = cfl_sds_create_len((char *) packed_payload, payload_size);
+            free(packed_payload);
+        }
+    }
+
+    free(data_points);
+    free(data_point_list);
+    free(attributes);
+    free(attribute_list);
+    free(attribute_values);
+
+    return payload;
+}
+
+/* Decode a payload that holds a single gauge and hand out its map. */
+static struct cmt_map *decode_single_gauge_map(struct cfl_list *result_list,
+                                               cfl_sds_t payload)
+{
+    struct cmt       *context;
+    struct cmt_gauge *gauge;
+    size_t            offset;
+    int               ret;
+
+    offset = 0;
+    ret = cmt_decode_opentelemetry_create(result_list, payload,
+                                          cfl_sds_len(payload), &offset);
+    if (!TEST_CHECK(ret == CMT_DECODE_OPENTELEMETRY_SUCCESS)) {
+        return NULL;
+    }
+
+    context = cfl_list_entry_first(result_list, struct cmt, _head);
+    if (!TEST_CHECK(cfl_list_size(&context->gauges) == 1)) {
+        cmt_decode_opentelemetry_destroy(result_list);
+        return NULL;
+    }
+
+    gauge = cfl_list_entry_first(&context->gauges, struct cmt_gauge, _head);
+
+    return gauge->map;
+}
+
+/* CMT_TRUE when the labels of the list are the expected ones, in order; a
+ * NULL entry stands for a placeholder without a value. */
+static int label_list_matches(struct cfl_list *labels, char **expected, size_t count)
+{
+    struct cmt_map_label *label;
+    struct cfl_list      *head;
+    size_t                position;
+
+    position = 0;
+    cfl_list_foreach(head, labels) {
+        label = cfl_list_entry(head, struct cmt_map_label, _head);
+
+        if (position >= count) {
+            return CMT_FALSE;
+        }
+
+        if (expected[position] == NULL) {
+            if (label->name != NULL) {
+                return CMT_FALSE;
+            }
+        }
+        else if (label->name == NULL || strcmp(label->name, expected[position]) != 0) {
+            return CMT_FALSE;
+        }
+
+        position++;
+    }
+
+    return position == count;
+}
+
+static void test_opentelemetry_data_point_many_attributes(void)
+{
+    struct cfl_list       result_list;
+    struct cmt_map       *map;
+    struct cmt_map_label *label;
+    struct cmt_metric    *metric;
+    struct cfl_list      *head;
+    cfl_sds_t             payload;
+    char                  expected[32];
+    size_t                attribute_count;
+    size_t                position;
+    int                   mismatches;
+
+    cmt_initialize();
+
+    attribute_count = 5000;
+    payload = generate_gauge_int_otlp_payload_with_many_attributes(attribute_count);
+    if (!TEST_CHECK(payload != NULL)) {
+        return;
+    }
+
+    map = decode_single_gauge_map(&result_list, payload);
+    if (map != NULL) {
+        TEST_CHECK(map->label_count == attribute_count);
+        TEST_CHECK(cfl_list_size(&map->label_keys) == attribute_count);
+
+        position = 0;
+        mismatches = 0;
+        cfl_list_foreach(head, &map->label_keys) {
+            label = cfl_list_entry(head, struct cmt_map_label, _head);
+            snprintf(expected, sizeof(expected), "attr_%03zu", position);
+            if (label->name == NULL || strcmp(label->name, expected) != 0) {
+                mismatches++;
+            }
+            position++;
+        }
+        TEST_CHECK(mismatches == 0);
+
+        TEST_CHECK(cfl_list_size(&map->metrics) == 1);
+        metric = cfl_list_entry_first(&map->metrics, struct cmt_metric, _head);
+        TEST_CHECK(cfl_list_size(&metric->labels) == attribute_count);
+
+        position = 0;
+        mismatches = 0;
+        cfl_list_foreach(head, &metric->labels) {
+            label = cfl_list_entry(head, struct cmt_map_label, _head);
+            snprintf(expected, sizeof(expected), "value_%03zu", position);
+            if (label->name == NULL || strcmp(label->name, expected) != 0) {
+                mismatches++;
+            }
+            position++;
+        }
+        TEST_CHECK(mismatches == 0);
+
+        cmt_decode_opentelemetry_destroy(&result_list);
+    }
+
+    cfl_sds_destroy(payload);
+}
+
+/*
+ * The keys of a metric keep the order in which its points first bring them.
+ * Every point holds one label per key known once it is decoded: its value, or
+ * a placeholder for a key it does not carry. A key repeated in one point keeps
+ * its position and takes the last value.
+ */
+static void test_opentelemetry_data_point_label_layout(void)
+{
+    struct label_layout_point  mixed[4] = {
+        { 2, { "a", "b" },           { "a0", "b0" } },
+        { 2, { "c", "b" },           { "c1", "b1" } },
+        { 4, { "c", "d", "a", "c" }, { "c2", "d2", "a2", "c2-last" } },
+        { 1, { "b" },                { "b3" } }
+    };
+    char                      *mixed_keys[4] = { "a", "b", "c", "d" };
+    char                      *mixed_labels[4][4] = {
+        { "a0", "b0", NULL, NULL },
+        { NULL, "b1", "c1", NULL },
+        { "a2", NULL, "c2-last", "d2" },
+        { NULL, "b3", NULL, NULL }
+    };
+    size_t                     mixed_label_counts[4] = { 2, 3, 4, 4 };
+    char                      *rotating_keys[5] = { "k0", "k1", "k2", "k3", "k4" };
+    char                      *expected[5];
+    struct label_layout_point *rotating;
+    struct cfl_list            result_list;
+    struct cmt_map            *map;
+    struct cmt_metric         *metric;
+    struct cfl_list           *head;
+    cfl_sds_t                  payload;
+    cfl_sds_t                  text;
+    size_t                     point_count;
+    size_t                     known_keys;
+    size_t                     index;
+    size_t                     key;
+    int                        mismatches;
+
+    cmt_initialize();
+
+    /* mixed and sparse keys, one repeated key */
+    payload = generate_gauge_otlp_payload_from_points(mixed, 4);
+    if (!TEST_CHECK(payload != NULL)) {
+        return;
+    }
+
+    map = decode_single_gauge_map(&result_list, payload);
+    if (map != NULL) {
+        TEST_CHECK(map->label_count == 4);
+        TEST_CHECK(label_list_matches(&map->label_keys, mixed_keys, 4));
+        TEST_CHECK(cfl_list_size(&map->metrics) == 4);
+
+        index = 0;
+        cfl_list_foreach(head, &map->metrics) {
+            metric = cfl_list_entry(head, struct cmt_metric, _head);
+
+            if (index < 4) {
+                TEST_CHECK(label_list_matches(&metric->labels, mixed_labels[index],
+                                              mixed_label_counts[index]));
+                TEST_MSG("point %zu", index);
+                TEST_CHECK(cmt_metric_get_timestamp(metric) == index + 1);
+            }
+            index++;
+        }
+
+        text = cmt_encode_prometheus_create(cfl_list_entry_first(&result_list,
+                                                                 struct cmt, _head),
+                                            CMT_FALSE);
+        TEST_CHECK(text != NULL);
+        if (text != NULL) {
+            TEST_CHECK(strcmp(text,
+                              "# HELP g_layout -\n"
+                              "# TYPE g_layout gauge\n"
+                              "g_layout{a=\"a0\",b=\"b0\"} 1\n"
+                              "g_layout{b=\"b1\",c=\"c1\"} 2\n"
+                              "g_layout{a=\"a2\",c=\"c2-last\",d=\"d2\"} 3\n"
+                              "g_layout{b=\"b3\"} 4\n") == 0);
+            TEST_MSG("%s", text);
+            cmt_encode_prometheus_destroy(text);
+        }
+
+        cmt_decode_opentelemetry_destroy(&result_list);
+    }
+
+    cfl_sds_destroy(payload);
+
+    /* many points over a few keys: point i carries k<i % 5> and k<(i + 1) % 5> */
+    point_count = 500;
+    rotating = calloc(point_count, sizeof(struct label_layout_point));
+    if (!TEST_CHECK(rotating != NULL)) {
+        return;
+    }
+
+    for (index = 0; index < point_count; index++) {
+        rotating[index].attribute_count = 2;
+        rotating[index].keys[0] = rotating_keys[index % 5];
+        rotating[index].values[0] = "first";
+        rotating[index].keys[1] = rotating_keys[(index + 1) % 5];
+        rotating[index].values[1] = "second";
+    }
+
+    payload = generate_gauge_otlp_payload_from_points(rotating, point_count);
+    free(rotating);
+    if (!TEST_CHECK(payload != NULL)) {
+        return;
+    }
+
+    map = decode_single_gauge_map(&result_list, payload);
+    if (map != NULL) {
+        TEST_CHECK(map->label_count == 5);
+        TEST_CHECK(label_list_matches(&map->label_keys, rotating_keys, 5));
+        TEST_CHECK(cfl_list_size(&map->metrics) == point_count);
+
+        index = 0;
+        mismatches = 0;
+        cfl_list_foreach(head, &map->metrics) {
+            metric = cfl_list_entry(head, struct cmt_metric, _head);
+
+            /* k0 and k1 come with the first point, one more key per point
+             * until all five are known */
+            known_keys = index + 2 < 5 ? index + 2 : 5;
+
+            for (key = 0; key < 5; key++) {
+                expected[key] = NULL;
+            }
+            expected[index % 5] = "first";
+            expected[(index + 1) % 5] = "second";
+
+            if (!label_list_matches(&metric->labels, expected, known_keys)) {
+                mismatches++;
+            }
+            index++;
+        }
+        TEST_CHECK(mismatches == 0);
+
+        cmt_decode_opentelemetry_destroy(&result_list);
+    }
+
+    cfl_sds_destroy(payload);
+}
+
+/* Elapsed nanoseconds of the fastest of three decodes of the payload. */
+static uint64_t time_opentelemetry_decode(cfl_sds_t payload)
+{
+    struct cfl_list result_list;
+    uint64_t        started;
+    uint64_t        elapsed;
+    uint64_t        best;
+    size_t          offset;
+    int             round;
+    int             ret;
+
+    best = UINT64_MAX;
+
+    for (round = 0; round < 3; round++) {
+        offset = 0;
+        started = cfl_time_now();
+        ret = cmt_decode_opentelemetry_create(&result_list, payload,
+                                              cfl_sds_len(payload), &offset);
+        elapsed = cfl_time_now() - started;
+
+        TEST_CHECK(ret == CMT_DECODE_OPENTELEMETRY_SUCCESS);
+        if (ret == CMT_DECODE_OPENTELEMETRY_SUCCESS) {
+            cmt_decode_opentelemetry_destroy(&result_list);
+        }
+
+        if (elapsed < best) {
+            best = elapsed;
+        }
+    }
+
+    return best;
+}
+
+/*
+ * Decoding time must grow with the number of attributes of a data point, not
+ * with its square: four times the attributes take about four times as long
+ * with a linear decoder and sixteen times with a quadratic one.
+ */
+static void test_opentelemetry_data_point_attribute_scaling(void)
+{
+    cfl_sds_t small_payload;
+    cfl_sds_t large_payload;
+    uint64_t  small_time;
+    uint64_t  large_time;
+
+    cmt_initialize();
+
+    small_payload = generate_gauge_int_otlp_payload_with_many_attributes(10000);
+    large_payload = generate_gauge_int_otlp_payload_with_many_attributes(40000);
+
+    if (TEST_CHECK(small_payload != NULL) && TEST_CHECK(large_payload != NULL)) {
+        small_time = time_opentelemetry_decode(small_payload);
+        large_time = time_opentelemetry_decode(large_payload);
+
+        if (small_time == 0) {
+            small_time = 1;
+        }
+
+        TEST_CHECK(large_time / small_time < 10);
+        TEST_MSG("10000 attributes: %" PRIu64 " ns, 40000 attributes: %" PRIu64 " ns",
+                 small_time, large_time);
+    }
+
+    if (small_payload != NULL) {
+        cfl_sds_destroy(small_payload);
+    }
+    if (large_payload != NULL) {
+        cfl_sds_destroy(large_payload);
+    }
+}
+
+/*
+ * point_count points of one gauge, each with a single attribute. Point i
+ * carries the key k<i % key_count>, so with key_count == point_count every
+ * point brings a key no earlier point has.
+ */
+static cfl_sds_t generate_gauge_otlp_payload_with_keys_per_point(size_t point_count,
+                                                                 size_t key_count)
+{
+    struct label_layout_point *points;
+    char                     (*names)[24];
+    cfl_sds_t                  payload;
+    size_t                     index;
+
+    payload = NULL;
+    points = calloc(point_count, sizeof(struct label_layout_point));
+    names = calloc(key_count, sizeof(*names));
+
+    if (points != NULL && names != NULL) {
+        for (index = 0; index < key_count; index++) {
+            snprintf(names[index], sizeof(names[index]), "k%zu", index);
+        }
+
+        for (index = 0; index < point_count; index++) {
+            points[index].attribute_count = 1;
+            points[index].keys[0] = names[index % key_count];
+            points[index].values[0] = "v";
+        }
+
+        payload = generate_gauge_otlp_payload_from_points(points, point_count);
+    }
+
+    free(points);
+    free(names);
+
+    return payload;
+}
+
+/*
+ * A data point holds a placeholder label for every key of its metric that it
+ * does not carry. A point may need CMT_DECODE_OPENTELEMETRY_MAX_ABSENT_LABELS
+ * of them, one more rejects the payload.
+ */
+static void test_opentelemetry_data_point_absent_label_limit(void)
+{
+    struct cfl_list       result_list;
+    struct cmt_map       *map;
+    struct cmt_metric    *metric;
+    struct cmt_map_label *label;
+    struct cfl_list      *head;
+    struct cfl_list      *label_head;
+    cfl_sds_t             payload;
+    size_t                point_count;
+    size_t                key_count;
+    size_t                expected_labels;
+    size_t                position;
+    size_t                labels;
+    size_t                values;
+    size_t                offset;
+    size_t                index;
+    int                   mismatches;
+    int                   ret;
+
+    cmt_initialize();
+
+    point_count = 1000;
+
+    /* every point lacks at most the limit: all the points are decoded */
+    key_count = CMT_DECODE_OPENTELEMETRY_MAX_ABSENT_LABELS + 1;
+    payload = generate_gauge_otlp_payload_with_keys_per_point(point_count, key_count);
+    if (!TEST_CHECK(payload != NULL)) {
+        return;
+    }
+
+    map = decode_single_gauge_map(&result_list, payload);
+    if (map != NULL) {
+        TEST_CHECK(map->label_count == key_count);
+        TEST_CHECK(cfl_list_size(&map->label_keys) == key_count);
+        TEST_CHECK(cfl_list_size(&map->metrics) == point_count);
+
+        index = 0;
+        mismatches = 0;
+        cfl_list_foreach(head, &map->metrics) {
+            metric = cfl_list_entry(head, struct cmt_metric, _head);
+
+            /* one more key per point until all of them are known, and the
+             * value of the point at the position of its key */
+            expected_labels = index + 1 < key_count ? index + 1 : key_count;
+            position = 0;
+            labels = 0;
+            values = 0;
+
+            cfl_list_foreach(label_head, &metric->labels) {
+                label = cfl_list_entry(label_head, struct cmt_map_label, _head);
+
+                if (label->name != NULL) {
+                    values++;
+                    if (position != index % key_count || strcmp(label->name, "v") != 0) {
+                        mismatches++;
+                    }
+                }
+                position++;
+                labels++;
+            }
+
+            if (labels != expected_labels || values != 1) {
+                mismatches++;
+            }
+            index++;
+        }
+        TEST_CHECK(mismatches == 0);
+
+        cmt_decode_opentelemetry_destroy(&result_list);
+    }
+
+    cfl_sds_destroy(payload);
+
+    /* one more key: the points decoded once all the keys are known lack one
+     * label more than the limit */
+    key_count = CMT_DECODE_OPENTELEMETRY_MAX_ABSENT_LABELS + 2;
+    payload = generate_gauge_otlp_payload_with_keys_per_point(point_count, key_count);
+    if (!TEST_CHECK(payload != NULL)) {
+        return;
+    }
+
+    offset = 0;
+    ret = cmt_decode_opentelemetry_create(&result_list, payload,
+                                          cfl_sds_len(payload), &offset);
+    TEST_CHECK(ret == CMT_DECODE_OPENTELEMETRY_LABEL_LIMIT_ERROR);
+    TEST_MSG("ret=%d", ret);
+    if (ret == CMT_DECODE_OPENTELEMETRY_SUCCESS) {
+        cmt_decode_opentelemetry_destroy(&result_list);
+    }
+
+    cfl_sds_destroy(payload);
+}
+
+/*
+ * When every data point of a metric brings a key of its own, the labels of
+ * the metric would grow with the square of the number of points. The payload
+ * is rejected as soon as a point lacks too many of the keys, in a time that
+ * does not depend on the points that follow.
+ */
+static void test_opentelemetry_data_point_new_key_per_point(void)
+{
+    struct cfl_list result_list;
+    cfl_sds_t       payload;
+    uint64_t        started;
+    uint64_t        ended;
+    uint64_t        elapsed;
+    size_t          point_count;
+    size_t          offset;
+    int             ret;
+
+    cmt_initialize();
+
+    point_count = 20000;
+    payload = generate_gauge_otlp_payload_with_keys_per_point(point_count, point_count);
+    if (!TEST_CHECK(payload != NULL)) {
+        return;
+    }
+
+    TEST_CHECK(cfl_sds_len(payload) > 500000);
+    TEST_MSG("payload size: %zu", cfl_sds_len(payload));
+
+    offset = 0;
+    started = cfl_time_now();
+    ret = cmt_decode_opentelemetry_create(&result_list, payload,
+                                          cfl_sds_len(payload), &offset);
+    ended = cfl_time_now();
+    /* the wall clock can be set back while the decoder runs */
+    elapsed = ended > started ? ended - started : 0;
+
+    TEST_CHECK(ret == CMT_DECODE_OPENTELEMETRY_LABEL_LIMIT_ERROR);
+    TEST_MSG("ret=%d", ret);
+    if (ret == CMT_DECODE_OPENTELEMETRY_SUCCESS) {
+        cmt_decode_opentelemetry_destroy(&result_list);
+    }
+
+    /* a few milliseconds are enough, the bound leaves room for slow hosts
+     * and for memory checkers */
+    TEST_CHECK(elapsed < 5000000000ULL);
+    TEST_MSG("%zu points: %" PRIu64 " ns", point_count, elapsed);
+
+    cfl_sds_destroy(payload);
 }
 
 static void test_opentelemetry_missing_metric_name_rejected(void)
@@ -4006,7 +4736,95 @@ static void test_otlp_restore_keeps_unbound_legacy_points(void)
     cmt_destroy(ctx);
 }
 
+static void test_resource_expansion_budget(void)
+{
+    Opentelemetry__Proto__Collector__Metrics__V1__ExportMetricsServiceRequest request;
+    Opentelemetry__Proto__Metrics__V1__ResourceMetrics group;
+    Opentelemetry__Proto__Metrics__V1__ScopeMetrics scope;
+    Opentelemetry__Proto__Metrics__V1__ResourceMetrics *groups[] = {&group, &group};
+    Opentelemetry__Proto__Metrics__V1__ScopeMetrics *scopes[] = {&scope, &scope};
+    Opentelemetry__Proto__Resource__V1__Resource resource;
+    Opentelemetry__Proto__Common__V1__AnyValue value;
+    Opentelemetry__Proto__Common__V1__KeyValue attribute;
+    Opentelemetry__Proto__Common__V1__KeyValue *attributes[] = {&attribute};
+    struct cmt_decode_opentelemetry_options options = CMT_DECODE_OPENTELEMETRY_OPTIONS_INIT;
+    struct cfl_list contexts;
+    size_t url_size = 1024 * 1024;
+    size_t size;
+    size_t offset;
+    char *url;
+    char *buffer;
+    int result;
+    int extra;
+
+    opentelemetry__proto__collector__metrics__v1__export_metrics_service_request__init(&request);
+    opentelemetry__proto__metrics__v1__resource_metrics__init(&group);
+    opentelemetry__proto__metrics__v1__scope_metrics__init(&scope);
+    request.resource_metrics = groups;
+    request.n_resource_metrics = 2;
+    group.scope_metrics = scopes;
+    group.n_scope_metrics = 2;
+    opentelemetry__proto__resource__v1__resource__init(&resource);
+    opentelemetry__proto__common__v1__key_value__init(&attribute);
+    opentelemetry__proto__common__v1__any_value__init(&value);
+    value.value_case = OPENTELEMETRY__PROTO__COMMON__V1__ANY_VALUE__VALUE_STRING_VALUE;
+    value.string_value = "v";
+    attribute.key = "k";
+    attribute.value = &value;
+    resource.attributes = attributes;
+    resource.n_attributes = 1;
+    group.resource = &resource;
+    url_size -= protobuf_c_message_get_packed_size(&resource.base);
+    url = malloc(url_size + 1);
+    TEST_ASSERT(url != NULL);
+    memset(url, 'x', url_size);
+    url[url_size] = '\0';
+    group.schema_url = url;
+
+    /* Both groups fit exactly. Growing each attribute by one byte exceeds the sum. */
+    for (extra = 0; extra <= 1; extra++) {
+        value.string_value = extra == 0 ? "v" : "vv";
+        size = protobuf_c_message_get_packed_size(&request.base);
+        buffer = malloc(size);
+        if (!TEST_CHECK(buffer != NULL)) {
+            free(url);
+            return;
+        }
+        protobuf_c_message_pack(&request.base, (unsigned char *) buffer);
+        offset = 0;
+        result = cmt_decode_opentelemetry_create(&contexts, buffer, size, &offset);
+        if (extra == 0) {
+            TEST_CHECK(result == CMT_DECODE_OPENTELEMETRY_SUCCESS);
+            TEST_CHECK(cfl_list_size(&contexts) == 4);
+        }
+        else {
+            TEST_CHECK(result == CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR);
+            TEST_CHECK(cfl_list_is_empty(&contexts));
+        }
+        cmt_decode_opentelemetry_destroy(&contexts);
+        TEST_CHECK(cmt_decode_opentelemetry_set_resource_budget(&options, 0) ==
+                   CMT_DECODE_OPENTELEMETRY_SUCCESS);
+        offset = 0;
+        result = cmt_decode_opentelemetry_create_with_options(&contexts, buffer, size, &offset, &options);
+        TEST_CHECK(result == CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR);
+        TEST_CHECK(cfl_list_is_empty(&contexts));
+        cmt_decode_opentelemetry_destroy(&contexts);
+
+        TEST_CHECK(cmt_decode_opentelemetry_set_resource_budget(
+                       &options, CMT_DECODE_OPENTELEMETRY_DEFAULT_RESOURCE_BUDGET + 2) ==
+                   CMT_DECODE_OPENTELEMETRY_SUCCESS);
+        offset = 0;
+        result = cmt_decode_opentelemetry_create_with_options(&contexts, buffer, size, &offset, &options);
+        TEST_CHECK(result == CMT_DECODE_OPENTELEMETRY_SUCCESS);
+        TEST_CHECK(cfl_list_size(&contexts) == 4);
+        cmt_decode_opentelemetry_destroy(&contexts);
+        free(buffer);
+    }
+    free(url);
+}
+
 TEST_LIST = {
+    {"resource_expansion_budget", test_resource_expansion_budget},
     {"otlp_restore_binds_points_by_identity", test_otlp_restore_binds_points_by_identity},
     {"otlp_restore_drops_stale_observation", test_otlp_restore_drops_stale_observation},
     {"otlp_restore_drops_changed_value", test_otlp_restore_drops_changed_value},
@@ -4026,6 +4844,7 @@ TEST_LIST = {
     {"opentelemetry_api_full_roundtrip_with_msgpack", test_opentelemetry_api_full_roundtrip_with_msgpack},
     {"opentelemetry_encode_multi_resource_scope_containers", test_opentelemetry_encode_multi_resource_scope_containers},
     {"opentelemetry_encode_scope_attributes_cleanup", test_opentelemetry_encode_scope_attributes_cleanup},
+    {"opentelemetry_encode_metadata_without_attributes", test_opentelemetry_encode_metadata_without_attributes},
     {"opentelemetry_exponential_histogram",           test_opentelemetry_exponential_histogram},
     {"opentelemetry_gauge_int_and_unit_decode",       test_opentelemetry_gauge_int_and_unit_decode},
     {"opentelemetry_sum_non_monotonic_int_roundtrip", test_opentelemetry_sum_non_monotonic_int_roundtrip},
@@ -4035,6 +4854,11 @@ TEST_LIST = {
     {"opentelemetry_missing_attribute_value_no_crash", test_opentelemetry_missing_attribute_value_no_crash},
     {"opentelemetry_zero_length_bytes_attribute",      test_opentelemetry_zero_length_bytes_attribute},
     {"opentelemetry_many_attributes",                  test_opentelemetry_many_attributes},
+    {"opentelemetry_data_point_many_attributes",       test_opentelemetry_data_point_many_attributes},
+    {"opentelemetry_data_point_label_layout",          test_opentelemetry_data_point_label_layout},
+    {"opentelemetry_data_point_attribute_scaling",     test_opentelemetry_data_point_attribute_scaling},
+    {"opentelemetry_data_point_absent_label_limit",    test_opentelemetry_data_point_absent_label_limit},
+    {"opentelemetry_data_point_new_key_per_point",     test_opentelemetry_data_point_new_key_per_point},
     {"opentelemetry_missing_metric_name_rejected",     test_opentelemetry_missing_metric_name_rejected},
     {"opentelemetry_missing_metric_data_rejected",     test_opentelemetry_missing_metric_data_rejected},
     {"opentelemetry_omitted_null_key_label_encoded",   test_opentelemetry_omitted_null_key_label_encoded},

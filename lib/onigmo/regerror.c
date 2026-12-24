@@ -57,6 +57,8 @@ onig_error_code_to_format(OnigPosition code)
     p = "undefined bytecode (bug)"; break;
   case ONIGERR_UNEXPECTED_BYTECODE:
     p = "unexpected bytecode (bug)"; break;
+  case ONIGERR_MATCH_OPERATION_LIMIT_OVER:
+    p = "match operation limit over"; break;
   case ONIGERR_MATCH_STACK_LIMIT_OVER:
     p = "match-stack limit over"; break;
   case ONIGERR_PARSE_DEPTH_LIMIT_OVER:
@@ -181,6 +183,8 @@ onig_error_code_to_format(OnigPosition code)
     p = "too many range repeat"; break;
   case ONIGERR_TOO_MANY_NULL_CHECK:
     p = "too many null check"; break;
+  case ONIGERR_TOO_BIG_COMPILED_PROGRAM:
+    p = "too big compiled program"; break;
   case ONIGERR_INVALID_CHAR_PROPERTY_NAME:
     p = "invalid character property name {%n}"; break;
   case ONIGERR_TOO_MANY_CAPTURE_GROUPS:

@@ -31,6 +31,9 @@
 #include <fluent-bit/flb_sds.h>
 #include <fluent-bit/flb_time.h>
 #include <fluent-bit/flb_network.h>
+#include <fluent-bit/flb_output.h>
+#include <cmetrics/cmetrics.h>
+#include <cmetrics/cmt_counter.h>
 #include <float.h>
 #include <math.h>
 #include <msgpack.h>
@@ -107,6 +110,56 @@ struct str_list {
     size_t size;
     char **lists;
 };
+
+struct json_stream_expected {
+    const char *records[2];
+    int seen[2];
+};
+
+/* A flush may contain one or both records. Check each complete JSON object. */
+static void cb_check_json_stream(void *ctx, int ffd, int res_ret,
+                                 void *res_data, size_t res_size, void *data)
+{
+    size_t i;
+    size_t len;
+    size_t offset;
+    flb_sds_t output = res_data;
+    struct json_stream_expected *expected = data;
+
+    if (output == NULL) {
+        set_callback_error("formatter returned no output");
+        return;
+    }
+
+    if (expected == NULL || res_ret != 0) {
+        set_callback_error("formatter returned an error or no callback data");
+        flb_sds_destroy(output);
+        return;
+    }
+
+    offset = 0;
+    while (offset < res_size) {
+        for (i = 0; i < 2; i++) {
+            len = strlen(expected->records[i]);
+            if (len <= res_size - offset &&
+                strncmp(output + offset, expected->records[i], len) == 0) {
+                pthread_mutex_lock(&result_mutex);
+                expected->seen[i]++;
+                num_output++;
+                pthread_mutex_unlock(&result_mutex);
+                offset += len;
+                break;
+            }
+        }
+
+        if (i == 2) {
+            set_callback_error("formatter output contained an unexpected JSON stream record");
+            break;
+        }
+    }
+
+    flb_sds_destroy(output);
+}
 
 /* Callback to check expected results */
 static void cb_check_str_list(void *ctx, int ffd, int res_ret, 
@@ -465,10 +518,12 @@ void flb_test_format_json_stream()
                  "[2, {\"msg\":\"hello world\"}]";
     size_t size1 = strlen(buf1);
 
-    char *expected_strs[] = {"{\"date\":1.0,\"msg\":\"hello world\"}{\"date\":2.0,\"msg\":\"hello world\"}"};
-    struct str_list expected = {
-                                .size = sizeof(expected_strs)/sizeof(char*),
-                                .lists = &expected_strs[0],
+    struct json_stream_expected expected = {
+        .records = {
+            "{\"date\":1.0,\"msg\":\"hello world\"}",
+            "{\"date\":2.0,\"msg\":\"hello world\"}"
+        },
+        .seen = {0, 0}
     };
 
     clear_output_num();
@@ -486,7 +541,7 @@ void flb_test_format_json_stream()
     TEST_CHECK(ret == 0);
 
     ret = flb_output_set_test(ctx->flb, ctx->o_ffd,
-                         "formatter", cb_check_str_list,
+                         "formatter", cb_check_json_stream,
                           &expected, NULL);
     TEST_CHECK(ret == 0);
 
@@ -498,15 +553,20 @@ void flb_test_format_json_stream()
     ret = flb_lib_push(ctx->flb, ctx->i_ffd, (char *) buf1, size1);
     TEST_CHECK(ret >= 0);
 
-    /* waiting to flush */
-    flb_time_msleep(500);
+    /* Wait for both records, whether they arrive in one or two flushes. */
+    for (ret = 0; ret < 50 && get_output_num() < 2; ret++) {
+        flb_time_msleep(100);
+    }
 
     num = get_output_num();
-    if (!TEST_CHECK(num > 0))  {
-        TEST_MSG("no outputs");
+    if (!TEST_CHECK(num == 2)) {
+        TEST_MSG("got %d records, expected 2", num);
     }
 
     test_ctx_destroy(ctx);
+
+    TEST_CHECK(expected.seen[0] == 1);
+    TEST_CHECK(expected.seen[1] == 1);
 }
 
 void flb_test_format_json_lines()
@@ -1484,6 +1544,61 @@ void flb_test_http_method_invalid(void)
 }
 #endif
 
+/*
+ * When the body and headers cannot be extracted from the records, the flush
+ * callback finishes with a result that is not a valid flush status. The
+ * engine must handle it as an error: account it and release the task.
+ */
+void flb_test_body_key_missing_fields(void)
+{
+    int ret;
+    int elapsed;
+    double errors = 0;
+    char *labels[1];
+    char *record = "[1, {\"key\":\"value\"}]";
+    struct test_ctx *ctx;
+    struct flb_output_instance *ins;
+
+    ctx = test_ctx_create();
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("test_ctx_create failed");
+        return;
+    }
+
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "match", "*",
+                         "host", "127.0.0.1",
+                         "port", "1",
+                         "body_key", "$body",
+                         "headers_key", "$headers",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(ctx->flb);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_lib_push(ctx->flb, ctx->i_ffd, record, strlen(record));
+    TEST_CHECK(ret >= 0);
+
+    ins = mk_list_entry_first(&ctx->flb->config->outputs,
+                              struct flb_output_instance, _head);
+    labels[0] = (char *) flb_output_name(ins);
+
+    for (elapsed = 0; elapsed < 5000; elapsed += 100) {
+        ret = cmt_counter_get_val(ins->cmt_errors, 1, labels, &errors);
+        if (ret == 0 && errors >= 1) {
+            break;
+        }
+        flb_time_msleep(100);
+    }
+
+    if (!TEST_CHECK(errors == 1)) {
+        TEST_MSG("output errors: expected 1, got %f", errors);
+    }
+
+    test_ctx_destroy(ctx);
+}
+
 /* Test list */
 TEST_LIST = {
     {"format_msgpack" , flb_test_format_msgpack},
@@ -1501,6 +1616,7 @@ TEST_LIST = {
     {"json_date_format_iso8601" , flb_test_json_date_format_iso8601},
     {"json_date_format_java_sql_timestamp" , flb_test_json_date_format_java_sql_timestamp},
     {"in_http", flb_test_in_http},
+    {"body_key_missing_fields", flb_test_body_key_missing_fields},
 #ifndef _WIN32
     {"http_method_patch", flb_test_http_method_patch},
     {"http_method_invalid", flb_test_http_method_invalid},

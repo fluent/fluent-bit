@@ -31,6 +31,13 @@
 #define FLB_OAUTH2_DEFAULT_SKEW_SECS 60
 #define FLB_OAUTH2_DEFAULT_EXPIRES   300
 
+/*
+ * Upper bound accepted for 'expires_in' (10 years, in seconds): larger
+ * intervals are nonsensical for a token lifetime and cannot be safely
+ * represented by the time_t expiration arithmetic on every platform.
+ */
+#define FLB_OAUTH2_MAX_EXPIRES_IN    315360000
+
 enum flb_oauth2_auth_method {
     FLB_OAUTH2_AUTH_METHOD_BASIC = 0,
     FLB_OAUTH2_AUTH_METHOD_POST  = 1,
@@ -93,10 +100,12 @@ struct flb_oauth2 {
     struct flb_upstream *u;
 };
 
-struct flb_oauth2 *flb_oauth2_create(struct flb_config *config,
+struct flb_output_instance;
+
+struct flb_oauth2 *flb_oauth2_create(struct flb_output_instance *ins,
                                      const char *auth_url, int expire_sec);
 struct flb_oauth2 *flb_oauth2_create_from_config(
-                                struct flb_config *config,
+                                struct flb_output_instance *ins,
                                 const struct flb_oauth2_config *cfg);
 void flb_oauth2_destroy(struct flb_oauth2 *ctx);
 void flb_oauth2_config_destroy(struct flb_oauth2_config *cfg);

@@ -318,31 +318,30 @@ int mk_http_handler_read(struct mk_sched_conn *conn, struct mk_http_session *cs,
         }
 
         /*
-         * Check if the body field still points to the initial body_fixed, if so,
-         * allow the new space required in body, otherwise perform a realloc over
-         * body.
+         * The request goes to a larger buffer: the fixed one is copied the
+         * first time, later ones are replaced. The parser keeps positions
+         * of the chunked body inside the buffer, so they are moved while
+         * the old buffer is still around.
          */
-        if (cs->body == cs->body_fixed) {
-            cs->body = mk_mem_alloc(new_size + 1);
-            cs->body_size = new_size;
-            memcpy(cs->body, cs->body_fixed, cs->body_length);
-            MK_TRACE("[FD %i] New size: %i, length: %i",
-                     socket, new_size, cs->body_length);
+        tmp = mk_mem_alloc(new_size + 1);
+        if (!tmp) {
+            mk_request_premature_close(MK_SERVER_INTERNAL_ERROR, cs,
+                                       server);
+            return -1;
         }
-        else {
-            MK_TRACE("[FD %i] Realloc from %i to %i",
-                     socket, cs->body_size, new_size);
-            tmp = mk_mem_realloc(cs->body, new_size + 1);
-            if (tmp) {
-                cs->body = tmp;
-                cs->body_size = new_size;
-            }
-            else {
-                mk_request_premature_close(MK_SERVER_INTERNAL_ERROR, cs,
-                                           server);
-                return -1;
-            }
+
+        MK_TRACE("[FD %i] New size: %i, length: %i",
+                 socket, new_size, cs->body_length);
+        memcpy(tmp, cs->body, cs->body_length);
+        mk_http_parser_buffer_moved(&cs->parser, cs->body, cs->body_length,
+                                    tmp);
+
+        if (cs->body != cs->body_fixed) {
+            mk_mem_free(cs->body);
         }
+
+        cs->body = tmp;
+        cs->body_size = new_size;
     }
 
     /* Read content */
@@ -1302,7 +1301,11 @@ int mk_http_error(int http_status, struct mk_http_session *cs,
             if (fd == -1) {
                 break;
             }
-            /* This fd seems to be leaked, we need to verify this logic */
+            if (sr->in_file.fd >= 0) {
+                mk_vhost_close(sr, server);
+            }
+            sr->vhost_fdt_enabled = MK_FALSE;
+            sr->file_fd = fd;
 
             /* Outgoing headers */
             sr->headers.content_length = finfo.size;

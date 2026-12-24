@@ -317,7 +317,11 @@ struct mk_net_connection *mk_net_conn_create(char *addr, int port)
         }
     }
 
-    return NULL;
+    MK_EVENT_INIT(&conn->event, fd, NULL, NULL);
+    conn->host = addr;
+    conn->port = port;
+    conn->thread = NULL;
+    return conn;
 }
 
 int mk_net_conn_write(struct mk_channel *channel,

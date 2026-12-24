@@ -85,6 +85,14 @@ function process(record)
         elseif case == "bad_label" then
             record.datapoints:get(1):get("attributes"):set("typed", fb.uint64("18446744073709551615"))
         elseif case == "bad_time" then record.datapoints:get(1):set("time_unix_nano", fb.uint64(0))
+        elseif case == "bad_collide_labels" then
+            for i=1,record.datapoints:len() do
+                record.datapoints:get(i):get("attributes"):remove("method")
+            end
+        elseif case == "bad_collide_start" then
+            for i=1,record.datapoints:len() do
+                record.datapoints:get(i):set("start_time_unix_nano", fb.uint64("2147483648000000000"))
+            end
         end
     else
         if case == "redact" then
@@ -166,7 +174,7 @@ class SignalRunner:
         self.sequence = 0
 
     def run(self, case, kind="gauge", transport="protobuf", points=None, temporality=None,
-            extra_resource=None):
+            extra_resource=None, custom_items=None):
         self.log_offset = len(Path(self.manager.log_file).read_text())
         self.sequence += 1
         request_id = f"{case}-{self.sequence}"
@@ -174,6 +182,8 @@ class SignalRunner:
         resource_key, scope_key, item_key = (("resourceMetrics", "scopeMetrics", "metrics") if metrics else
                                             ("resourceSpans", "scopeSpans", "spans"))
         items = [metric(kind, case), metric(kind, "control")] if metrics else [span(case), span("control")]
+        if custom_items is not None:
+            items = copy.deepcopy(custom_items)
         if points is not None:
             items[0][kind]["dataPoints"] = points
         if temporality is not None:
@@ -466,6 +476,30 @@ def test_aggregation_preserves_distinct_start_times(signal_runner, transport):
     assert [p["startTimeUnixNano"] for p in result] == [p["startTimeUnixNano"] for p in points]
     assert [int(p["asInt"]) for p in result] == [8, 42]
     assert all(attributes(p["attributes"]) == {"region": "east"} for p in result)
+
+
+@pytest.mark.parametrize("edited", [0, 1], ids=["edited-first", "edited-last"])
+@pytest.mark.parametrize("case", ["bad_collide_labels", "bad_collide_start"])
+def test_edit_creating_duplicate_series_is_rejected(signal_runner, case, edited):
+    """An edit that makes two datapoints share labels and window fails in any point order."""
+    if signal_runner.signal != "metrics":
+        pytest.skip("metric series identity")
+    points = [number_point(8), number_point(12)]
+    if case == "bad_collide_labels":
+        points[edited]["attributes"].append(attr("method", "GET"))
+    else:
+        points[edited]["startTimeUnixNano"] = "2147483647000000000"
+    _, rows = signal_runner.run(case, transport="protobuf", points=points)
+    diagnostics = Path(signal_runner.manager.log_file).read_text()[signal_runner.log_offset:]
+    assert "duplicate series/window" in diagnostics
+    # error_mode keep: the metric leaves as it arrived
+    target = next(item for _, _, item in rows if item["name"] == case)
+    exported = target["gauge"]["dataPoints"]
+    assert sorted(int(p["asInt"]) for p in exported) == [8, 12]
+    assert sorted(p["startTimeUnixNano"] for p in exported) == sorted(
+        p["startTimeUnixNano"] for p in points)
+    assert sorted("method" in attributes(p["attributes"]) for p in exported) == sorted(
+        any(a["key"] == "method" for a in p["attributes"]) for p in points)
 
 
 @pytest.mark.parametrize("transport", ["json", "protobuf"])

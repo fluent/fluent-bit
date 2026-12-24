@@ -399,12 +399,12 @@ struct flb_oci_logan *flb_oci_logan_conf_create(struct flb_output_instance *ins,
             return NULL;
         }
 
+        /* the context owns the host name, it is released on destroy */
         ctx->proxy_host = p_host;
         ctx->proxy_port = atoi(p_port);
         flb_free(protocol);
         flb_free(p_port);
         flb_free(p_uri);
-        flb_free(p_host);
     }
 
     if (ctx->proxy) {
@@ -490,6 +490,9 @@ int flb_oci_logan_conf_destroy(struct flb_oci_logan *ctx) {
     }
     if(ctx->region) {
         flb_sds_destroy(ctx->region);
+    }
+    if (ctx->proxy_host) {
+        flb_free(ctx->proxy_host);
     }
     if (ctx->u) {
         flb_upstream_destroy(ctx->u);
