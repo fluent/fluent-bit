@@ -378,9 +378,8 @@ static flb_sds_t help_get_value(msgpack_object map, char *key)
 
 static void help_print_property(int max, msgpack_object k, msgpack_object v)
 {
-    int i;
+    size_t i;
     int len = 0;
-    char buf[32];
     char fmt[32];
     char fmt_prf[32];
     char def[32];
@@ -392,11 +391,11 @@ static void help_print_property(int max, msgpack_object k, msgpack_object v)
     flb_sds_t defv;
 
     /* Convert property type to uppercase and print it */
+    printf(ANSI_BOLD "\n");
     for (i = 0; i < k.via.str.size; i++) {
-        buf[i] = toupper(k.via.str.ptr[i]);
+        putchar(toupper((unsigned char) k.via.str.ptr[i]));
     }
-    buf[k.via.str.size] = '\0';
-    printf(ANSI_BOLD "\n%s\n" ANSI_RESET, buf);
+    printf("\n" ANSI_RESET);
 
     snprintf(fmt, sizeof(fmt) - 1, "%%-%is", max);
     snprintf(fmt_prf, sizeof(fmt_prf) - 1, "%%-%is", max);
