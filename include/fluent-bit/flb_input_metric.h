@@ -24,6 +24,8 @@
 #include <cmetrics/cmetrics.h>
 #include <cmetrics/cmt_encode_msgpack.h>
 
+int flb_input_metrics_append_packed(struct flb_input_instance *ins, const char *buf, size_t size);
+
 int flb_input_metrics_append(struct flb_input_instance *ins,
                              const char *tag, size_t tag_len,
                              struct cmt *cmt);
