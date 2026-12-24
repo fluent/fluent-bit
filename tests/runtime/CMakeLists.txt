@@ -413,6 +413,10 @@ foreach(source_file ${CHECK_PROGRAMS})
     if(MSVC AND o_source_file_we STREQUAL "filter_aws")
       target_compile_options(${source_file_we} PRIVATE /Zc:preprocessor)
     endif()
+    if(o_source_file_we STREQUAL "in_thermal" AND FLB_TEST_LINK_LIBRARY STREQUAL "fluent-bit-static")
+      # The test calls the hwmon reader directly. Resolve its dependencies from the core archive.
+      target_link_libraries(${source_file_we} flb-plugin-in_thermal)
+    endif()
     target_link_libraries(${source_file_we}
       ${FLB_TEST_LINK_LIBRARY}
       ${CMAKE_THREAD_LIBS_INIT}
