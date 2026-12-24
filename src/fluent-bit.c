@@ -1389,7 +1389,7 @@ static int flb_main_run(int argc, char **argv)
     struct flb_cf *cf;
     struct flb_cf *tmp;
     struct flb_cf_section *service;
-    struct flb_cf_section *s;
+    struct flb_cf_section *s = NULL;
     struct flb_cf_section *section;
     struct flb_cf *cf_opts;
     struct flb_cf_group *group = NULL;
