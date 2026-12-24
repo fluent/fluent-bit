@@ -241,7 +241,7 @@ static void flb_help(int rc, struct flb_config *config)
     print_opt("-S, --sosreport", "support report for Enterprise customers");
     print_opt("-Y, --enable-hot-reload", "enable for hot reloading");
     print_opt("    --enable-fips", "require OpenSSL FIPS mode at startup");
-    print_opt("-W, --disable-thread-safety-on-hot-reloading", "disable thread safety on hot reloading");
+    print_opt("-W, --disable-thread-safety-on-hot-reload", "disable thread safety on hot reloading");
     print_opt("-V, --version", "show version number");
     print_opt("-h, --help", "print this help");
 
