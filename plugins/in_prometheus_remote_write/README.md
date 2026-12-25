@@ -20,8 +20,10 @@ concurrent listeners and Fluent Bit's input and output chunks.
 
 A request that fits one batch uses the in-memory ingress queue. For larger
 requests the listener stages MessagePack batches in an automatically removed
-temporary file. Staging needs writable temporary storage and is bounded by
-the request budget and the configured ingress queue byte limit. After the
+temporary file. Staging needs writable temporary storage. Each listener reserves space
+against its input's ingress queue byte limit before writing each frame.
+Concurrent requests share that limit with queued events. Separate inputs
+have independent limits even when they use the same temporary volume. After the
 entire request validates, one queue event admits all staged batches. The
 queue charges the larger of the decoded HTTP body and staged file sizes.
 Queue pressure returns HTTP 503. A malformed later series discards earlier
