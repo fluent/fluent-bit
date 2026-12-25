@@ -1,6 +1,7 @@
 /* -*- Mode: C; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
 
 #include <fluent-bit/flb_input.h>
+#include <fluent-bit/flb_input_ingest.h>
 #include <fluent-bit/flb_input_thread.h>
 #include <fluent-bit/flb_socket.h>
 
@@ -216,7 +217,46 @@ static void test_shutdown_pause_notification_is_opt_in()
     TEST_CHECK(context.pause_calls == 1);
 }
 
+static void test_metric_spool_reservations(void)
+{
+    struct flb_input_instance ins = {0};
+    struct flb_input_metric_spool first = {0};
+    struct flb_input_metric_spool second = {0};
+    size_t limit = sizeof(size_t);
+    int ret;
+
+    pthread_mutex_init(&ins.ingress_queue_lock, NULL);
+    pthread_cond_init(&ins.ingress_queue_space_available, NULL);
+    mk_list_init(&ins.ingress_queue);
+    ins.ingress_queue_enabled = FLB_TRUE;
+    ins.ingress_queue_signal_pending = FLB_TRUE;
+    ins.ingress_queue_byte_limit = limit;
+    first.ins = &ins;
+    second.ins = &ins;
+
+    /* Empty contexts occupy exactly one frame header. */
+    ret = flb_input_metric_spool_write(&first, limit, cmt_create());
+    TEST_ASSERT(ret == 0);
+    TEST_CHECK(ins.ingress_queue_pending_bytes == limit);
+    ret = flb_input_metric_spool_write(&second, limit, cmt_create());
+    TEST_CHECK(ret == FLB_INPUT_INGRESS_BUSY);
+    TEST_CHECK(second.file == NULL);
+    flb_input_metric_spool_discard(&first);
+    TEST_CHECK(ins.ingress_queue_pending_bytes == 0);
+
+    ret = flb_input_metric_spool_write(&second, limit, cmt_create());
+    TEST_ASSERT(ret == 0);
+    ret = flb_input_ingress_queue_metric_spool(&ins, &second, limit);
+    TEST_CHECK(ret == 0);
+    TEST_CHECK(ins.ingress_queue_pending_bytes == limit);
+    TEST_CHECK(ins.ingress_queue_pending_events == 1);
+    flb_input_ingress_destroy(&ins);
+    pthread_cond_destroy(&ins.ingress_queue_space_available);
+    pthread_mutex_destroy(&ins.ingress_queue_lock);
+}
+
 TEST_LIST = {
+    { "metric_spool_reservations", test_metric_spool_reservations },
     { "checked_pause_resume_result_and_metric",
       test_checked_pause_resume_result_and_metric },
     { "threaded_dispatch_failure_preserves_state",

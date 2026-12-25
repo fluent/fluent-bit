@@ -142,6 +142,18 @@ static int input_metrics_append_encoded(struct flb_input_instance *ins,
     return ret;
 }
 
+/* Append a nonempty, already encoded context from a staged request when
+ * there are no input processors to run.
+ */
+int flb_input_metrics_append_packed(struct flb_input_instance *ins, const char *buf, size_t size)
+{
+    const char *tag = NULL;
+    size_t tag_len = 0;
+
+    input_metrics_resolve_tag(ins, &tag, &tag_len);
+    return input_metrics_append_encoded(ins, tag, tag_len, buf, size, 1);
+}
+
 static int input_metrics_append(struct flb_input_instance *ins,
                                 size_t processor_starting_stage,
                                 const char *tag, size_t tag_len,
