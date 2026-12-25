@@ -263,6 +263,8 @@ def test_split_request_admission(tmp_path, queue_limit, request_limit, with_proc
     if request_limit:
         receiver["max_request_decode_allocation_size"] = request_limit
     if with_processor:
+        # Even the first request must see the fallback status and the configured labels.
+        receiver["successful_response_code"] = 500
         receiver["processors"] = {"metrics": [{"name": "labels", "upsert": "host split-test"}]}
     if queue_limit:
         receiver["http_server.ingress_queue_byte_limit"] = queue_limit
