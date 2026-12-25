@@ -27,10 +27,14 @@
  * file. The queue takes ownership of the file on every return path.
  */
 struct flb_input_metric_spool {
-    int needs_processing;
+    struct flb_input_instance *ins;
+    int validate_context;
+    unsigned int allocation_retries;
     FILE *file;
     size_t bytes;
 };
+
+void flb_input_metric_spool_discard(struct flb_input_metric_spool *spool);
 
 /* Consumes context on every return path. */
 int flb_input_metric_spool_write(struct flb_input_metric_spool *spool, size_t limit,
