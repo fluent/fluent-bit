@@ -20,6 +20,7 @@
 
 #include <fluent-bit/flb_input_plugin.h>
 #include <fluent-bit/flb_config.h>
+#include <fluent-bit/flb_processor.h>
 
 #include "prom_rw.h"
 #include "prom_rw_prot.h"
@@ -39,6 +40,19 @@ static int prom_rw_init(struct flb_input_instance *ins,
     if (!ctx) {
         return -1;
     }
+
+    if (ctx->successful_response_code != 200 &&
+        ctx->successful_response_code != 201 &&
+        ctx->successful_response_code != 204) {
+        flb_plg_error(ctx->ins, "%d is not supported response code. Use default 201",
+                      ctx->successful_response_code);
+        ctx->successful_response_code = 201;
+    }
+
+    /* The configured chain is known before workers start. The engine checks
+     * processor activation separately at replay, after initialization.
+     */
+    ctx->validate_spool = mk_list_is_empty(&ins->processor->metrics) != 0;
 
     /* Set the context before starting worker listeners so worker threads
      * always see the final plugin context through the HTTP server user_data.
@@ -83,14 +97,6 @@ static int prom_rw_init(struct flb_input_instance *ins,
                  ins->host.port,
                  ctx->http_server.workers,
                  ctx->http_server.workers == 1 ? "" : "s");
-
-    if (ctx->successful_response_code != 200 &&
-        ctx->successful_response_code != 201 &&
-        ctx->successful_response_code != 204) {
-        flb_plg_error(ctx->ins, "%d is not supported response code. Use default 201",
-                      ctx->successful_response_code);
-        ctx->successful_response_code = 201;
-    }
 
     return 0;
 }

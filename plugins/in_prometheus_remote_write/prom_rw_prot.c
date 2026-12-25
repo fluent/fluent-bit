@@ -18,6 +18,7 @@
  */
 
 #include <fluent-bit/flb_input_plugin.h>
+#include <fluent-bit/flb_error.h>
 #include <fluent-bit/flb_input_ingest.h>
 #include <fluent-bit/http_server/flb_http_server.h>
 
@@ -69,7 +70,6 @@ struct staged_request {
     struct cmt *single_batch;
     size_t spool_limit;
     size_t batch_count;
-    int size_limit_status;
     int status;
 };
 
@@ -85,7 +85,12 @@ static int stage_batch(struct cmt *batch, int final, void *user_data)
     }
     result = flb_input_metric_spool_write(&request->spool, request->spool_limit, batch);
     if (result != 0) {
-        request->status = result == FLB_INPUT_INGRESS_BUSY ? request->size_limit_status : 500;
+        if (result == FLB_ERR_PARSE_LIMIT) {
+            request->status = 413;
+        }
+        else {
+            request->status = result == FLB_INPUT_INGRESS_BUSY ? 503 : 500;
+        }
     }
     return result;
 }
@@ -97,21 +102,14 @@ static int process_payload_metrics_ng(struct flb_prom_remote_write *ctx,
     size_t length = cfl_sds_len(request->body);
     int result;
 
-    staged.spool.needs_processing = flb_processor_is_active(ctx->ins->processor);
+    staged.spool.ins = ctx->ins;
+    staged.spool.validate_context = ctx->validate_spool;
     staged.spool_limit = ctx->max_request_decode_allocation_size;
-    staged.size_limit_status = 413;
-    if (ctx->ins->ingress_queue_byte_limit > 0 &&
-        ctx->ins->ingress_queue_byte_limit < staged.spool_limit) {
-        staged.size_limit_status = 503;
-        staged.spool_limit = ctx->ins->ingress_queue_byte_limit;
-    }
     result = cmt_decode_prometheus_remote_write_batches(
                  (const uint8_t *) request->body, length, ctx->max_decode_allocation_size,
                  ctx->max_request_decode_allocation_size, stage_batch, &staged);
     if (result != CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS) {
-        if (staged.spool.file != NULL) {
-            fclose(staged.spool.file);
-        }
+        flb_input_metric_spool_discard(&staged.spool);
         if (result == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_BUDGET_EXCEEDED) {
             return 413;
         }
