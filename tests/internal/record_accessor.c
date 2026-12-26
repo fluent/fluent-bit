@@ -19,6 +19,9 @@
  */
 
 #include <fluent-bit/flb_info.h>
+#include <fluent-bit/flb_config.h>
+#include <fluent-bit/flb_log.h>
+#include <fluent-bit/flb_worker.h>
 #include <fluent-bit/flb_mem.h>
 #include <fluent-bit/flb_error.h>
 #include <fluent-bit/flb_sds.h>
@@ -1499,6 +1502,87 @@ void cb_ra_translate_check()
     msgpack_unpacked_destroy(&result);
 }
 
+/* Translate `records` times with a new accessor, return the warnings logged so far */
+static int count_missing_key_warnings(struct flb_log *log, char *pattern,
+                                      msgpack_object map, int records)
+{
+    int i;
+    double warnings = 0;
+    flb_sds_t str;
+    struct flb_record_accessor *ra;
+
+    ra = flb_ra_create(pattern, FLB_FALSE);
+    TEST_ASSERT(ra != NULL);
+
+    for (i = 0; i < records; i++) {
+        str = flb_ra_translate_check(ra, NULL, -1, map, NULL, FLB_TRUE);
+        TEST_CHECK(str == NULL);
+        flb_sds_destroy(str);
+    }
+    flb_ra_destroy(ra);
+
+    cmt_counter_get_val(log->metrics->logs_total_counter, 1,
+                        (char *[]) {"warn"}, &warnings);
+    return (int) warnings;
+}
+
+/* https://github.com/aws/aws-for-fluent-bit/issues/599 */
+void cb_ra_translate_check_warns_once_per_key()
+{
+    int i;
+    int ret;
+    int warnings;
+    char *out_buf;
+    msgpack_unpacked result;
+    msgpack_object map;
+    struct mk_list *head;
+    struct flb_config *config;
+    struct flb_log *log;
+    struct flb_log_cache_entry *entry;
+    struct flb_worker *previous_worker;
+    struct {
+        char *pattern;
+        int warnings;
+    } checks[] = {
+        { "$missing_one", 1 },
+        { "$missing_two", 2 },
+        { "$missing", 3 },
+        { "prefix-$missing_one", 3 },
+    };
+
+    ret = create_map("{\"present\": \"something\"}", &map, &out_buf, &result);
+    TEST_ASSERT(ret == 0);
+
+    previous_worker = flb_worker_get();
+    config = flb_config_init();
+    TEST_ASSERT(config != NULL);
+    log = flb_log_create(config, FLB_LOG_STDERR, FLB_LOG_WARN, NULL);
+    TEST_ASSERT(log != NULL);
+
+    for (i = 0; i < sizeof(checks) / sizeof(checks[0]); i++) {
+        warnings = count_missing_key_warnings(log, checks[i].pattern, map, 100);
+        TEST_CHECK(warnings == checks[i].warnings);
+        TEST_MSG("pattern=%s expected=%d got=%d",
+                 checks[i].pattern, checks[i].warnings, warnings);
+    }
+
+    /* once the interval is over, a key that is still missing is reported again */
+    mk_list_foreach(head, &log->worker->log_cache->entries) {
+        entry = mk_list_entry(head, struct flb_log_cache_entry, _head);
+        if (entry->timestamp > 0) {
+            entry->timestamp -= entry->interval;
+        }
+    }
+    warnings = count_missing_key_warnings(log, "$missing_one", map, 100);
+    TEST_CHECK(warnings == 4);
+    TEST_MSG("expected=4 got=%d", warnings);
+
+    flb_config_exit(config);
+    FLB_TLS_SET(flb_worker_ctx, previous_worker);
+    msgpack_unpacked_destroy(&result);
+    flb_free(out_buf);
+}
+
 /*
  * https://github.com/fluent/fluent-bit/issues/5936
  *  If the last nested element is an array, record accessor can't get its value.
@@ -2411,6 +2495,7 @@ TEST_LIST = {
     { "add_root_key_val", cb_add_root_key_val},
     { "issue_4917"      , cb_issue_4917},
     { "flb_ra_translate_check" , cb_ra_translate_check},
+    { "translate_check_warns_once_per_key", cb_ra_translate_check_warns_once_per_key},
     { "issue_5936_last_array"      , cb_issue_5936_last_array},
     { "ra_create_str_from_list", cb_ra_create_str_from_list},
     { "issue_7330_single_character"  , cb_issue_7330_single_char},
