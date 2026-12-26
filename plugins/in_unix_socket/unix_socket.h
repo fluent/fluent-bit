@@ -48,6 +48,7 @@ struct flb_in_unix_socket_config {
     flb_sds_t raw_separator;           /* Unescaped string delimiterr */
     flb_sds_t separator;               /* String delimiter            */
     int collector_id;                  /* Listener collector id       */
+    int paused;                        /* Connections out of the loop */
     struct flb_downstream *downstream; /* Client manager              */
     struct unix_socket_conn *dummy_conn;/* Datagram dummy connection   */
     struct mk_list connections;        /* List of active connections  */

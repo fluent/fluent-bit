@@ -493,6 +493,58 @@ static struct flb_config_map config_map[] = {
 };
 
 /* Plugin reference */
+/*
+ * Stop reading while ingestion is paused, so a hot reload can drain. Stream
+ * connections are only removed from the event loop: a pause can come from a
+ * chunk append inside their read callback, so they can't be released here.
+ */
+static void in_unix_socket_pause(void *data, struct flb_config *config)
+{
+    struct mk_list                   *head;
+    struct unix_socket_conn          *conn;
+    struct flb_in_unix_socket_config *ctx = data;
+
+    (void) config;
+
+    flb_input_collector_pause(ctx->collector_id, ctx->ins);
+
+    if (ctx->dgram_mode_flag || ctx->paused) {
+        return;
+    }
+
+    mk_list_foreach(head, &ctx->connections) {
+        conn = mk_list_entry(head, struct unix_socket_conn, _head);
+        mk_event_del(flb_engine_evl_get(), &conn->connection->event);
+    }
+
+    ctx->paused = FLB_TRUE;
+}
+
+static void in_unix_socket_resume(void *data, struct flb_config *config)
+{
+    struct mk_list                   *head;
+    struct unix_socket_conn          *conn;
+    struct flb_in_unix_socket_config *ctx = data;
+
+    (void) config;
+
+    if (ctx->paused) {
+        mk_list_foreach(head, &ctx->connections) {
+            conn = mk_list_entry(head, struct unix_socket_conn, _head);
+            if (mk_event_add(flb_engine_evl_get(), conn->connection->fd,
+                             FLB_ENGINE_EV_CUSTOM, MK_EVENT_READ,
+                             &conn->connection->event) == -1) {
+                flb_plg_error(ctx->ins, "could not resume connection FD=%i",
+                              conn->connection->fd);
+            }
+        }
+
+        ctx->paused = FLB_FALSE;
+    }
+
+    flb_input_collector_resume(ctx->collector_id, ctx->ins);
+}
+
 struct flb_input_plugin in_unix_socket_plugin = {
     .name         = "unix_socket",
     .description  = "UNIX_SOCKET",
@@ -501,6 +553,8 @@ struct flb_input_plugin in_unix_socket_plugin = {
     .cb_collect   = in_unix_socket_collect,
     .cb_flush_buf = NULL,
     .cb_exit      = in_unix_socket_exit,
+    .cb_pause     = in_unix_socket_pause,
+    .cb_resume    = in_unix_socket_resume,
     .config_map   = config_map,
     .flags        = FLB_INPUT_NET_SERVER | FLB_IO_OPT_TLS
 };
