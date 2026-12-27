@@ -48,6 +48,11 @@ static int in_syslog_conn_accept(struct flb_connection *connection,
 
     ctx = data;
 
+    /* A TLS handshake can complete after the input was paused */
+    if (ctx->paused) {
+        return -1;
+    }
+
     flb_plg_trace(ctx->ins, "new Unix connection arrived FD=%i", connection->fd);
 
     conn = syslog_conn_add(connection, ctx);
@@ -234,6 +239,7 @@ static void in_syslog_pause(void *data, struct flb_config *config)
     (void) config;
 
     flb_input_collector_pause(ctx->collector_id, ctx->ins);
+    ctx->paused = FLB_TRUE;
 
     if (!ctx->dgram_mode_flag) {
         syslog_conn_exit(ctx);
@@ -246,6 +252,7 @@ static void in_syslog_resume(void *data, struct flb_config *config)
 
     (void) config;
 
+    ctx->paused = FLB_FALSE;
     flb_input_collector_resume(ctx->collector_id, ctx->ins);
 }
 

@@ -78,6 +78,7 @@ struct flb_syslog {
     int frame_type;
 
     int dgram_mode_flag;
+    int paused;                       /* Refuse new stream clients */
     int collector_id;
     struct mk_event *collector_event;
     struct flb_downstream *downstream;
