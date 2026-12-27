@@ -515,6 +515,8 @@ static void in_unix_socket_pause(void *data, struct flb_config *config)
     mk_list_foreach(head, &ctx->connections) {
         conn = mk_list_entry(head, struct unix_socket_conn, _head);
         mk_event_del(flb_engine_evl_get(), &conn->connection->event);
+        /* Not reading is not idleness: keep the downstream from expiring it */
+        flb_connection_unset_io_timeout(conn->connection);
     }
 
     ctx->paused = FLB_TRUE;
@@ -523,20 +525,25 @@ static void in_unix_socket_pause(void *data, struct flb_config *config)
 static void in_unix_socket_resume(void *data, struct flb_config *config)
 {
     struct mk_list                   *head;
+    struct mk_list                   *tmp;
     struct unix_socket_conn          *conn;
     struct flb_in_unix_socket_config *ctx = data;
 
     (void) config;
 
     if (ctx->paused) {
-        mk_list_foreach(head, &ctx->connections) {
+        mk_list_foreach_safe(head, tmp, &ctx->connections) {
             conn = mk_list_entry(head, struct unix_socket_conn, _head);
             if (mk_event_add(flb_engine_evl_get(), conn->connection->fd,
                              FLB_ENGINE_EV_CUSTOM, MK_EVENT_READ,
                              &conn->connection->event) == -1) {
+                /* Close it so the client can reconnect */
                 flb_plg_error(ctx->ins, "could not resume connection FD=%i",
                               conn->connection->fd);
+                unix_socket_conn_del(conn);
+                continue;
             }
+            flb_connection_reset_io_timeout(conn->connection);
         }
 
         ctx->paused = FLB_FALSE;
