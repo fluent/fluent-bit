@@ -203,6 +203,11 @@ int flb_base64_decode( unsigned char *dst, size_t dlen, size_t *olen,
         return( 0 );
     }
 
+    if( ( n % 4 ) != 0 )
+    {
+        return( FLB_BASE64_ERR_INVALID_CHARACTER );
+    }
+
     /* The following expression is to calculate the following formula without
      * risk of integer overflow in n:
      *     n = ( ( n * 6 ) + 7 ) >> 3;
