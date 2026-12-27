@@ -605,6 +605,10 @@ int64_t flb_utils_size_to_bytes(const char *size)
     }
 
     if (plen == 0) {
+        /* INT64_MAX rounds to 2^63 as a double, so the upper bound is exclusive. */
+        if (val < -9223372036854775808.0 || val >= 9223372036854775808.0) {
+            return -1;
+        }
         return (int64_t)val;
     }
     else if (plen > 2) {

@@ -56,6 +56,10 @@ void test_unit_sizes()
     TEST_CHECK(to_bytes("12oops3") == -1);
     TEST_CHECK(to_bytes("1.2.3") == -1);
 
+    /* Suffix-free values must fit in int64_t (strtod also admits hex). */
+    TEST_CHECK(to_bytes("0x10") == 16);
+    TEST_CHECK(to_bytes("9223372036854775808") == -1);
+
     /* Invlid prefixes */
     TEST_CHECK(to_bytes("1kX") == -1);
     TEST_CHECK(to_bytes("1kX") == -1);
