@@ -51,6 +51,10 @@ int flb_callback_set(struct flb_callback *ctx, char *name,
     int len;
     struct flb_callback_entry *entry;
 
+    if (!ctx || !name || !cb) {
+        return -1;
+    }
+
     entry = flb_malloc(sizeof(struct flb_callback_entry));
     if (!entry) {
         flb_errno();
@@ -83,6 +87,10 @@ int flb_callback_exists(struct flb_callback *ctx, char *name)
     size_t out_size;
     void *cb_addr;
 
+    if (!ctx || !name) {
+        return FLB_FALSE;
+    }
+
     len = strlen(name);
     ret = flb_hash_table_get(ctx->ht, name, len, &cb_addr, &out_size);
     if (ret == -1) {
@@ -100,7 +108,7 @@ int flb_callback_do(struct flb_callback *ctx, char *name, void *p1, void *p2)
     void *cb_addr;
     struct flb_callback_entry *entry;
 
-    if (!ctx) {
+    if (!ctx || !name) {
         return -1;
     }
 
@@ -120,6 +128,10 @@ void flb_callback_destroy(struct flb_callback *ctx)
     struct mk_list *tmp;
     struct mk_list *head;
     struct flb_callback_entry *entry;
+
+    if (!ctx) {
+        return;
+    }
 
     flb_hash_table_destroy(ctx->ht);
 
