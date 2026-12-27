@@ -1030,6 +1030,10 @@ struct size_to_bytes_check size_to_bytes_checks[] = {
     {"1.2.3MB", -1},
     {"12oops3", -1},
     {"1.2.3", -1},
+    /* Negatives must not become huge size_t limits at callers */
+    {"-0xAB", -1},
+    {"-5M", -1},
+    {"-1", -1},
 };
 
 void test_size_to_bytes()
