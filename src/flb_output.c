@@ -1799,7 +1799,7 @@ int flb_output_set_property(struct flb_output_instance *ins,
         }
         else {
             limit = flb_utils_size_to_bytes(tmp);
-            if (limit == -1) {
+            if (limit < 0) {
                 flb_sds_destroy(tmp);
                 return -1;
             }

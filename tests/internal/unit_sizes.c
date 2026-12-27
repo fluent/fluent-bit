@@ -60,6 +60,11 @@ void test_unit_sizes()
     TEST_CHECK(to_bytes("0x10") == 16);
     TEST_CHECK(to_bytes("9223372036854775808") == -1);
 
+    /* Negative sizes must not become huge size_t limits at callers. */
+    TEST_CHECK(to_bytes("-0xAB") == -1);
+    TEST_CHECK(to_bytes("-5M") == -1);
+    TEST_CHECK(to_bytes("-1") == -1);
+
     /* Invlid prefixes */
     TEST_CHECK(to_bytes("1kX") == -1);
     TEST_CHECK(to_bytes("1kX") == -1);
