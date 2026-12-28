@@ -27,6 +27,7 @@
 #include <fluent-bit/flb_metrics.h>
 
 #define FLB_RTAG_METRIC_EMITTED    200
+#define FLB_RTAG_METRIC_REJECTED   201
 #define FLB_RTAG_MEM_BUF_LIMIT_DEFAULT  "10M"
 
 /* Rewrite rule  */
@@ -52,6 +53,7 @@ struct flb_rewrite_tag {
 
 #ifdef FLB_HAVE_METRICS
     struct cmt_counter *cmt_emitted;
+    struct cmt_counter *cmt_rejected;
 #endif
 };
 
