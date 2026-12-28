@@ -3678,7 +3678,8 @@ void flb_input_chunk_ring_buffer_collector(struct flb_config *ctx, void *data)
         cr = NULL;
 
         for (count = 0; count < FLB_INPUT_CHUNK_RING_BUFFER_BATCH; count++) {
-            if (flb_input_paused(ins) == FLB_TRUE) {
+            if (flb_input_paused(ins) == FLB_TRUE &&
+                !(ctx->is_shutting_down && (ins->flags & FLB_INPUT_SHUTDOWN_FLUSH))) {
                 break;
             }
 
@@ -3714,7 +3715,8 @@ void flb_input_chunk_ring_buffer_collector(struct flb_config *ctx, void *data)
         }
 
         /* Paused inputs are revisited by the periodic collector after resume. */
-        if (flb_input_paused(ins) == FLB_FALSE) {
+        if (flb_input_paused(ins) == FLB_FALSE ||
+            (ctx->is_shutting_down && (ins->flags & FLB_INPUT_SHUTDOWN_FLUSH))) {
             flb_ring_buffer_mark_flushed(ins->rb);
         }
     }
