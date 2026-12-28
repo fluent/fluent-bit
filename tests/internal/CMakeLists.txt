@@ -479,11 +479,12 @@ if(TARGET flb-it-input_ingest_alloc)
       flb_input_ingress_${ingress_api}=flb_test_ingress_${ingress_api})
   endforeach()
   target_compile_definitions(flb-it-input_ingest_alloc PRIVATE
+    flb_input_metrics_append_packed=flb_test_metrics_append_packed
     flb_input_metric_spool_append=flb_test_metric_spool_append
     flb_input_metric_spool_discard=flb_test_metric_spool_discard
     flb_input_metric_spool_write=flb_test_metric_spool_write)
   target_link_options(flb-it-input_ingest_alloc PRIVATE
-    "-Wl,--wrap=calloc" "-Wl,--wrap=flb_sds_create_len")
+    "-Wl,--wrap=malloc" "-Wl,--wrap=calloc" "-Wl,--wrap=flb_sds_create_len")
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv")
     # LLD before 17 can corrupt wrapped symbol addresses during relaxation.
     target_link_options(flb-it-input_ingest_alloc PRIVATE "-Wl,--no-relax")
