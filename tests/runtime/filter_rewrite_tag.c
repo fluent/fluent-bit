@@ -26,6 +26,7 @@
 #include <fluent-bit/flb_log_event_encoder.h>
 #include <msgpack.h>
 #include "flb_tests_runtime.h"
+#include "../../plugins/filter_rewrite_tag/rewrite_tag.h"
 
 struct filter_test {
     flb_ctx_t *flb;    /* Fluent Bit library context */
@@ -442,6 +443,107 @@ static void flb_test_busy_emitter_keeps_original()
 
     filter_test_destroy(ctx);
 }
+
+#ifdef FLB_HAVE_METRICS
+static double get_filter_counter(struct filter_test *ctx, struct cmt_counter *counter)
+{
+    int ret;
+    double value = 0;
+    struct flb_filter_instance *ins;
+
+    ins = mk_list_entry_first(&ctx->flb->config->filters,
+                              struct flb_filter_instance, _head);
+    ret = cmt_counter_get_val(counter, 1,
+                              (char *[]) {(char *) flb_filter_name(ins)}, &value);
+    if (ret != 0) {
+        return 0;
+    }
+
+    return value;
+}
+
+/*
+ * Every record matches the rule, so each one must be counted either as emitted
+ * or as rejected by the busy emitter, and only the emitted ones get a copy.
+ */
+static void flb_test_busy_emitter_counts_rejected()
+{
+    struct flb_lib_out_cb cb_data;
+    struct filter_test *ctx;
+    struct flb_filter_instance *ins;
+    struct flb_rewrite_tag *rtag;
+    int ret;
+    int not_used = 0;
+    int bytes;
+    int heavy_loop = 100000;
+    int got;
+    int retry;
+    double emitted = 0;
+    double rejected = 0;
+    char p[256];
+    int i;
+
+    cb_data.cb = cb_count_msgpack;
+    cb_data.data = &not_used;
+
+    ctx = filter_test_create((void *) &cb_data);
+    if (!ctx) {
+        exit(EXIT_FAILURE);
+    }
+    clear_output_num();
+
+    ret = flb_filter_set(ctx->flb, ctx->f_ffd,
+                         "Rule", "$key ^(rewrite)$ updated true",
+                         "Emitter_Mem_Buf_Limit", "1kb",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "Match", "*",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_service_set(ctx->flb, "Log_Level", "Off", NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(ctx->flb);
+    TEST_CHECK(ret == 0);
+
+    ins = mk_list_entry_first(&ctx->flb->config->filters,
+                              struct flb_filter_instance, _head);
+    rtag = (struct flb_rewrite_tag *) ins->context;
+
+    for (i = 0; i < heavy_loop; i++) {
+        memset(p, '\0', sizeof(p));
+        snprintf(p, sizeof(p), "[%d, {\"val\": \"%d\",\"key\": \"rewrite\"}]", i, i);
+        bytes = flb_lib_push(ctx->flb, ctx->i_ffd, p, strlen(p));
+        TEST_CHECK(bytes == strlen(p));
+    }
+
+    for (retry = 0; retry < 300; retry++) {
+        emitted = get_filter_counter(ctx, rtag->cmt_emitted);
+        rejected = get_filter_counter(ctx, rtag->cmt_rejected);
+        if (emitted + rejected >= heavy_loop) {
+            break;
+        }
+        flb_time_msleep(100);
+    }
+
+    TEST_CHECK(rejected > 0);
+    if (!TEST_CHECK(emitted + rejected == heavy_loop)) {
+        TEST_MSG("expect: %d emitted: %.0f rejected: %.0f",
+                 heavy_loop, emitted, rejected);
+    }
+
+    /* all originals plus one copy per emitted record */
+    wait_for_output_num(30000, heavy_loop + (int) emitted, &got);
+    if (!TEST_CHECK(got == heavy_loop + (int) emitted)) {
+        TEST_MSG("expect: %d got: %d", heavy_loop + (int) emitted, got);
+    }
+
+    filter_test_destroy(ctx);
+}
+#endif
 
 static void flb_test_issue_4793()
 {
@@ -957,6 +1059,9 @@ TEST_LIST = {
     {"keep_true",        flb_test_keep_true},
     {"heavy_input_pause_emitter", flb_test_heavy_input_pause_emitter},
     {"busy_emitter_keeps_original", flb_test_busy_emitter_keeps_original},
+#ifdef FLB_HAVE_METRICS
+    {"busy_emitter_counts_rejected", flb_test_busy_emitter_counts_rejected},
+#endif
     {"issue_4518", flb_test_issue_4518},
     {"issue_4793", flb_test_issue_4793},
     {"sigsegv_issue_5846", flb_test_issue_5846},
