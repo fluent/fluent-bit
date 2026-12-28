@@ -153,7 +153,7 @@ static int processes_thread_update(struct flb_ne *ctx, flb_sds_t pid_str, flb_sd
                                    struct proc_state *tstate)
 {
     int ret;
-    flb_sds_t tmp;
+    char *comm_end;
     flb_sds_t tid_str;
     flb_sds_t state_str;
     const char *pattern = "/[0-9]*";
@@ -203,16 +203,16 @@ static int processes_thread_update(struct flb_ne *ctx, flb_sds_t pid_str, flb_sd
         mk_list_foreach(ehead, &stat_list) {
             entry = mk_list_entry(ehead, struct flb_slist_entry, _head);
 
-            /* split with the close parenthesis.
-             * The entry of processes stat will start after that. */
-            tmp = strstr(entry->str, ")");
-            if (tmp == NULL) {
+            /* The comm field can itself contain spaces and closing parentheses. */
+            comm_end = strrchr(entry->str, ')');
+            if (comm_end == NULL || comm_end[1] != ' ') {
                 continue;
             }
 
             mk_list_init(&split_list);
-            ret = flb_slist_split_string(&split_list, tmp+2, ' ', -1);
-            if (ret == -1) {
+            ret = flb_slist_split_string(&split_list, comm_end + 2, ' ', -1);
+            if (ret < 1) {
+                flb_slist_destroy(&split_list);
                 continue;
             }
 
@@ -234,7 +234,7 @@ static int processes_thread_update(struct flb_ne *ctx, flb_sds_t pid_str, flb_sd
 static int processes_update(struct flb_ne *ctx)
 {
     int ret;
-    flb_sds_t tmp;
+    char *comm_end;
     flb_sds_t pid_str;
     flb_sds_t state_str;
     flb_sds_t thread_str;
@@ -321,16 +321,16 @@ static int processes_update(struct flb_ne *ctx)
         mk_list_foreach(ehead, &stat_list) {
             entry = mk_list_entry(ehead, struct flb_slist_entry, _head);
 
-            /* split with the close parenthesis.
-             * The entry of processes stat will start after that. */
-            tmp = strstr(entry->str, ")");
-            if (tmp == NULL) {
+            /* The comm field can itself contain spaces and closing parentheses. */
+            comm_end = strrchr(entry->str, ')');
+            if (comm_end == NULL || comm_end[1] != ' ') {
                 continue;
             }
 
             mk_list_init(&split_list);
-            ret = flb_slist_split_string(&split_list, tmp+2, ' ', -1);
-            if (ret == -1) {
+            ret = flb_slist_split_string(&split_list, comm_end + 2, ' ', -1);
+            if (ret < 18) {
+                flb_slist_destroy(&split_list);
                 continue;
             }
 
