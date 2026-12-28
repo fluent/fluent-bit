@@ -12,6 +12,8 @@ from utils.test_service import FluentBitTestService
 @pytest.mark.parametrize("comm, thread_comm", [
     ("db pool", "worker"),
     ("db (io) pool", "worker) one"),
+    # The first line looks like a stat record ending just after the state.
+    ("db pool", "a) R\nb"),
 ])
 def test_processes_parentheses_in_comm(tmp_path, comm, thread_comm):
     proc = tmp_path / "proc"
@@ -27,6 +29,10 @@ def test_processes_parentheses_in_comm(tmp_path, comm, thread_comm):
     fields = "0 " * 16 + "2 0 0\n"
     (proc / "42/stat").write_text(f"42 ({comm}) S " + fields)
     (task / "43/stat").write_text(f"43 ({thread_comm}) R " + fields)
+
+    # A truncated stat still counts as a PID, but contributes no state or threads.
+    (proc / "44").mkdir()
+    (proc / "44/stat").write_text("44 (partial) D\n")
 
     config = tmp_path / "processes.yaml"
     config.write_text(yaml.safe_dump({
@@ -59,6 +65,8 @@ def test_processes_parentheses_in_comm(tmp_path, comm, thread_comm):
     try:
         service.start()
         metrics = service.wait_for_condition(scrape, timeout=30, description="process metrics")
+        assert metrics["node_processes_pids"] == 2
+        assert metrics['node_processes_state{state="D"}'] == 0
         assert metrics["node_processes_threads"] == 2
         assert metrics['node_processes_state{state="S"}'] == 1
         assert metrics['node_processes_threads_state{thread_state="S"}'] == 1
