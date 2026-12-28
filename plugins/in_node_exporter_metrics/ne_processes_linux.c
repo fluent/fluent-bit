@@ -211,7 +211,10 @@ static int processes_thread_update(struct flb_ne *ctx, flb_sds_t pid_str, flb_sd
 
             mk_list_init(&split_list);
             ret = flb_slist_split_string(&split_list, comm_end + 2, ' ', -1);
-            if (ret < 1) {
+            /* Require fields through num_threads as in the process path.
+             * A newline in comm can leave a fragment that looks like a state.
+             */
+            if (ret < 18) {
                 flb_slist_destroy(&split_list);
                 continue;
             }
