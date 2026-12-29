@@ -480,11 +480,15 @@ def test_fleet_bootstrap_numeric_config_yaml_path_fetches_immediately(tmp_path):
     assert marker in log_text
 
 
-def test_fleet_yaml_download_places_config_next_to_fleet_files(tmp_path):
+@pytest.mark.parametrize("relative", [False, True], ids=["absolute", "relative"])
+def test_fleet_yaml_download_places_config_next_to_fleet_files(tmp_path, monkeypatch, relative):
     api_port = find_available_port()
     cache_dir = tmp_path / "fleet-cache"
     marker = "fresh-fleet-relative-include-ok"
-    config_path = _write_bootstrap_config(tmp_path, cache_dir, api_port)
+    config_path = _write_bootstrap_config(tmp_path, cache_dir.name if relative else cache_dir, api_port)
+    if relative:
+        monkeypatch.chdir(tmp_path)
+        _set_follow_symlinks(config_path, True)
     fleet_config = _fleet_config(cache_dir, api_port, marker)
 
     with FleetAPIServer(api_port, fleet_config, _fleet_files_payload()) as api:
@@ -497,6 +501,28 @@ def test_fleet_yaml_download_places_config_next_to_fleet_files(tmp_path):
     assert any(request["path"] == f"/v1/fleets/{FLEET_ID}/config" for request in api.requests)
     assert any(request["path"] == f"/v1/fleets/{FLEET_ID}/files" for request in api.requests)
     assert marker in log_text
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows forbids colons and quotes in filenames")
+def test_fleet_yaml_quotes_resolved_paths(tmp_path, monkeypatch):
+    workdir = tmp_path / 'site: "west" #1'
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+    api_port = find_available_port()
+    cache_dir = workdir / "fleet-cache"
+    config_path = _write_bootstrap_config(tmp_path, cache_dir.name, api_port)
+    marker = "quoted-fleet-path-loaded"
+    candidate = _fleet_config(cache_dir, api_port, marker)
+
+    with FleetAPIServer(api_port, candidate, _fleet_files_payload()):
+        _run_service(config_path, marker)
+
+    base_dir = _fleet_base_dir(cache_dir)
+    header = base_dir / "header.yaml"
+    assert f"fleet.config_dir: {_yaml_string(cache_dir)}" in header.read_text()
+    current = _read_ref_path(base_dir / "cur.ref")
+    assert current.parent.parent == base_dir
+    assert f"- {_yaml_string(header)}" in current.read_text()
 
 
 def test_fleet_yaml_download_preserves_absolute_includes(tmp_path):
@@ -625,7 +651,19 @@ def test_fleet_retries_halted_reload(tmp_path, cached):
             pid = service.flb.target_pid or service.flb.process.pid
             if cached:
                 _wait_for_log_contains(service, "running-revision")
+                # Block the first restore after Fleet has moved cur to old.
+                cur = base_dir / "cur.ref"
+                service.wait_for_condition(
+                    lambda: (base_dir / "new.ref").is_file() and not cur.exists(),
+                    timeout=20, interval=0.1, description="staged Fleet update",
+                )
+                cur.mkdir()
             _wait_for_log_contains(service, "missing-revision.yaml")
+            if cached:
+                _wait_for_log_contains(service, "failed to roll back rejected configuration")
+                assert not (base_dir / "new.ref").exists()
+                assert (base_dir / "old.ref").is_file()
+                cur.rmdir()
 
             # A rejected download must not suppress a correction with the same timestamp.
             api.httpd.fleet_config = _fleet_config(cache_dir, api_port, "corrected-revision")
@@ -642,6 +680,59 @@ def test_fleet_retries_halted_reload(tmp_path, cached):
     assert requests[1]["headers"]["Fleet-Config-Version"] == active_version
     assert not (base_dir / "new.ref").exists()
     assert not (base_dir / "old.ref").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="SIGHUP requires POSIX")
+def test_fleet_sighup_during_pending_reload(tmp_path):
+    api_port = find_available_port()
+    cache_dir = tmp_path / "fleet-cache"
+    paths = _write_nested_cache(cache_dir, api_port, "cur", "active-revision")
+    active = _fleet_config(cache_dir, api_port, "active-revision", include_custom=True,
+                           include_path=paths["parser_config"], interval_sec="2")
+    paths["nested_config"].write_text(
+        active.replace("  flush: 1", "  flush: 1\n  hot_reload: on"), encoding="utf-8"
+    )
+    config_path = _write_bootstrap_config(tmp_path, cache_dir, api_port)
+    service = FluentBitTestService(str(config_path))
+    candidate = _fleet_config(cache_dir, api_port, "pending-revision", interval_sec="2")
+    with FleetAPIServer(api_port, candidate, _fleet_files_payload()) as api:
+        try:
+            service.start()
+            _wait_for_log_contains(service, "active-revision")
+            new_ref = paths["base_dir"] / "new.ref"
+            service.wait_for_condition(new_ref.is_file, timeout=20, interval=0.1,
+                                       description="pending Fleet revision")
+            pending = _read_ref_path(new_ref)
+            _wait_for_log_contains(service, f"loading configuration from {pending}.")
+            service.flb.send_sighup()
+            _wait_for_log_contains(service, "pending-revision", timeout=25)
+            _assert_fleet_cwd(service, pending.parent)
+
+            api.httpd.fleet_config = _fleet_config(cache_dir, api_port, "later-revision")
+            api.httpd.last_modified = "Fri, 19 Jun 2026 17:00:00 GMT"
+            _wait_for_log_contains(service, "later-revision", timeout=25)
+            _assert_fleet_cwd(service, _read_ref_path(paths["ref_file"]).parent)
+        finally:
+            service.stop()
+
+
+def test_fleet_rejects_missing_revision_directory(tmp_path):
+    api_port = find_available_port()
+    cache_dir = tmp_path / "fleet-cache"
+    base_dir = _fleet_base_dir(cache_dir)
+    base_dir.mkdir(parents=True)
+    missing = base_dir / "1234567890" / "config.yaml"
+    (base_dir / "cur.ref").write_text(f"{missing}\n", encoding="utf-8")
+    config_path = _write_bootstrap_config(tmp_path, cache_dir, api_port)
+    _set_follow_symlinks(config_path, True)
+    service = FluentBitTestService(str(config_path))
+
+    try:
+        service.start()
+        log_text = _wait_for_log_contains(service, "unable to change to configuration directory")
+        assert f"loading configuration from {missing}." not in log_text
+    finally:
+        service.stop()
 
 
 def test_fleet_startup_keeps_nested_cur_ref_for_relative_includes(tmp_path):
@@ -695,6 +786,59 @@ def test_fleet_startup_uses_existing_nested_config_when_ref_is_flat(tmp_path):
     assert _read_ref_path(paths["ref_file"]) == paths["nested_config"]
     assert nested_marker in log_text
     assert flat_marker not in log_text
+
+
+def test_fleet_relative_cache_path_survives_chdir(tmp_path, monkeypatch):
+    api_port = find_available_port()
+    cache_dir = tmp_path / "fleet-cache"
+    marker = "relative-cache-loaded"
+    paths = _write_nested_cache(cache_dir, api_port, "cur", marker)
+    relative = paths["nested_config"].relative_to(tmp_path)
+    paths["ref_file"].write_text(f"{relative}\n", encoding="utf-8")
+    config_path = _write_bootstrap_config(tmp_path, cache_dir.name, api_port)
+    _set_follow_symlinks(config_path, True)
+    monkeypatch.chdir(tmp_path)
+
+    _run_service(config_path, marker, expected_dir=paths["nested_config"].parent)
+    assert _read_ref_path(paths["ref_file"]) == paths["nested_config"]
+
+
+def test_fleet_manual_reload_loads_cache_offline(tmp_path):
+    api_port = find_available_port()
+    cache_dir = tmp_path / "fleet-cache"
+    marker = "cached-after-manual-reload"
+    paths = _write_nested_cache(cache_dir, api_port, "cur", marker)
+    config_path = tmp_path / "bootstrap.yaml"
+    initial = _fleet_config(cache_dir, api_port, "before-fleet", include_path=paths["parser_config"])
+    config_path.write_text(initial.replace("  flush: 1", "  flush: 1\n  hot_reload: on"))
+    service = FluentBitTestService(str(config_path))
+
+    try:
+        service.start()
+        _wait_for_log_contains(service, "before-fleet")
+        config_path.write_text(_bootstrap_config(cache_dir, api_port))
+        service.flb.trigger_http_reload()
+        _wait_for_log_contains(service, marker, timeout=40)
+        _assert_fleet_cwd(service, paths["nested_config"].parent)
+    finally:
+        service.stop()
+
+
+@pytest.mark.parametrize("ref_name", ["cur", "old"])
+def test_fleet_startup_uses_cwd_for_bare_yaml_ref(tmp_path, monkeypatch, ref_name):
+    api_port = find_available_port()
+    cache_dir = tmp_path / "fleet-cache"
+    marker = "bare-filename-relative-include-ok"
+    paths = _write_external_config_ref(tmp_path, cache_dir, api_port, ref_name, marker)
+    config_path = _write_bootstrap_config(tmp_path, cache_dir, api_port)
+    paths["ref_file"].write_text(paths["config_path"].name + "\n", encoding="utf-8")
+    monkeypatch.chdir(paths["config_path"].parent)
+
+    log_text = _run_service(config_path, marker, expected_dir=paths["config_path"].parent)
+
+    assert _read_ref_path(paths["ref_file"]) == paths["config_path"]
+    assert log_text.count("loading configuration from ") == 1
+    assert "updating initial configuration with oneshot interval" not in log_text
 
 
 def test_fleet_startup_keeps_external_flat_yaml_ref(tmp_path):

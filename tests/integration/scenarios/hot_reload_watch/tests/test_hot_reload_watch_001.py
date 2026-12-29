@@ -167,6 +167,32 @@ def test_hot_reload_sighup_yaml_config_change():
         service.stop()
 
 
+def test_hot_reload_exits_on_replacement_start_failure(tmp_path):
+    config = tmp_path / "reload.yaml"
+    config.write_text("""service:
+  hot_reload: on
+  http_server: on
+  http_port: ${FLUENT_BIT_HTTP_MONITORING_PORT}
+pipeline:
+  inputs:
+    - name: dummy
+  outputs:
+    - name: 'null'
+      match: '*'
+""")
+    flb = FluentBitManager(str(config))
+    try:
+        flb.start()
+        # Tail without a path passes property validation but fails during init.
+        config.write_text(config.read_text().replace("name: dummy", "name: tail"))
+        flb.trigger_http_reload()
+        assert flb.process.wait(timeout=30) > 0
+        with open(flb.log_file, encoding="utf-8") as log:
+            assert "Reloading is aborted" in log.read()
+    finally:
+        flb.stop()
+
+
 def test_hot_reload_http_yaml_config_change():
     service = Service("fluent-bit-manual-before.yaml", "fluent-bit-manual-after.yaml")
 
