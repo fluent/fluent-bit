@@ -107,6 +107,14 @@ struct cw_flush {
     /* current log stream that we are sending records too */
     struct log_stream *current_stream;
 
+    /*
+     * Used to track the "time span" of a single PutLogEvents payload
+     * Which can not exceed 24 hours. This belongs to the batch, not to
+     * the log stream, because concurrent flushes share the stream.
+     */
+    unsigned long long oldest_event;
+    unsigned long long newest_event;
+
     /* marks a delivery failure that must not be retried */
     int non_retriable_error;
 };
@@ -128,13 +136,6 @@ struct log_stream {
      * of them are periodically cleaned up if they have been unused for too long
      */
     time_t expiration;
-
-    /*
-     * Used to track the "time span" of a single PutLogEvents payload
-     * Which can not exceed 24 hours.
-     */
-    unsigned long long oldest_event;
-    unsigned long long newest_event;
 
     /*
      * PutLogEvents entity object

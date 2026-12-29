@@ -1,5 +1,7 @@
 /* -*- Mode: C; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
 #include <time.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <fluent-bit.h>
 #include <fluent-bit/flb_output.h>
 #include <fluent-bit/flb_thread_pool.h>
@@ -836,11 +838,109 @@ cleanup:
     flb_destroy(ctx);
 }
 
+
+/* A flush that owns an empty batch must not be blocked by a time span
+ * another flush set on the same log stream. */
+extern struct cw_flush *new_buffer();
+extern int add_event(struct flb_cloudwatch *ctx, struct cw_flush *buf,
+                     struct log_stream *stream, const msgpack_object *obj,
+                     struct flb_time *tms, struct flb_config *config);
+
+static sigjmp_buf span_loop_jmp;
+
+static void span_loop_alarm(int sig)
+{
+    (void) sig;
+    siglongjmp(span_loop_jmp, 1);
+}
+
+static void flb_test_cloudwatch_empty_flush_time_span_isolation(void)
+{
+    flb_ctx_t *ctx;
+    struct flb_output_instance *ins;
+    struct flb_cloudwatch *cw;
+    struct cw_flush *buf_a;
+    struct cw_flush *buf_b;
+    struct log_stream *stream;
+    struct flb_time tm;
+    struct sigaction sa;
+    msgpack_object_kv kv;
+    msgpack_object map;
+    flb_sds_t tag;
+    int out_id;
+    int ret;
+    time_t now;
+
+    ctx = create_stream_cache_test_context("0", &out_id);
+    if (!ctx) {
+        return;
+    }
+    ins = flb_output_get_instance(ctx->config, out_id);
+    cw = ins->context;
+    memset(&kv, 0, sizeof(kv));
+    memset(&map, 0, sizeof(map));
+    map.type = MSGPACK_OBJECT_MAP;
+    kv.key.type = MSGPACK_OBJECT_STR;
+    kv.key.via.str.ptr = "message";
+    kv.key.via.str.size = 7;
+    kv.val.type = MSGPACK_OBJECT_STR;
+    kv.val.via.str.ptr = "hello";
+    kv.val.via.str.size = 5;
+    map.via.map.size = 1;
+    map.via.map.ptr = &kv;
+
+    tag = flb_sds_create("span");
+    stream = get_log_stream(cw, tag, map);
+    TEST_CHECK(stream != NULL);
+    if (!stream) {
+        goto cleanup;
+    }
+
+    buf_a = new_buffer();
+    buf_b = new_buffer();
+    TEST_CHECK(buf_a != NULL && buf_b != NULL);
+    if (!buf_a || !buf_b) {
+        goto cleanup;
+    }
+
+    now = time(NULL);
+
+    /* Flush B adds a current record: the batch now spans "now". */
+    flb_time_set(&tm, now, 0);
+    ret = add_event(cw, buf_b, stream, &map, &tm, ins->config);
+    TEST_CHECK(ret == 0);
+
+    /* Flush A has an empty batch and gets a record 25 hours older.
+     * It must start its own batch instead of retrying forever. */
+    flb_time_set(&tm, now - (25 * 3600), 0);
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = span_loop_alarm;
+    sigaction(SIGALRM, &sa, NULL);
+    if (sigsetjmp(span_loop_jmp, 1) == 0) {
+        alarm(5);
+        ret = add_event(cw, buf_a, stream, &map, &tm, ins->config);
+        alarm(0);
+        TEST_CHECK(ret == 0);
+    }
+    else {
+        TEST_CHECK_(0, "add_event stuck in the retry loop for an empty batch");
+    }
+
+    cw_flush_destroy(buf_a);
+    cw_flush_destroy(buf_b);
+cleanup:
+    flb_sds_destroy(tag);
+    flb_stop(ctx);
+    flb_destroy(ctx);
+}
+
 /* Test list */
 TEST_LIST = {
     {"stream_cache_no_workers", flb_test_cloudwatch_stream_cache_no_workers},
     {"stream_cache_one_worker", flb_test_cloudwatch_stream_cache_one_worker},
     {"stream_cache_worker_expiry", flb_test_cloudwatch_stream_cache_worker_expiry},
+    {"empty_flush_time_span_isolation", flb_test_cloudwatch_empty_flush_time_span_isolation},
     {"success", flb_test_cloudwatch_success },
     {"success_with_metrics", flb_test_cloudwatch_success_with_metrics},
     {"group_already_exists", flb_test_cloudwatch_already_exists_create_group },

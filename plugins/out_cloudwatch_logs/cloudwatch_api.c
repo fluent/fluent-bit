@@ -582,28 +582,28 @@ static int end_put_payload(struct flb_cloudwatch *ctx, struct cw_flush *buf,
     return 0;
 }
 
-static unsigned long long stream_time_span(struct log_stream *stream,
+static unsigned long long stream_time_span(struct cw_flush *buf,
                                            struct cw_event *event)
 {
-    if (stream->oldest_event == 0 || stream->newest_event == 0) {
+    if (buf->oldest_event == 0 || buf->newest_event == 0) {
         return 0;
     }
 
-    if (stream->oldest_event > event->timestamp) {
-        return stream->newest_event - event->timestamp;
+    if (buf->oldest_event > event->timestamp) {
+        return buf->newest_event - event->timestamp;
     }
-    else if (stream->newest_event < event->timestamp) {
-        return event->timestamp - stream->oldest_event;
+    else if (buf->newest_event < event->timestamp) {
+        return event->timestamp - buf->oldest_event;
     }
 
-    return stream->newest_event - stream->oldest_event;
+    return buf->newest_event - buf->oldest_event;
 }
 
 /* returns FLB_TRUE if time span is less than 24 hours, FLB_FALSE if greater */
-static int check_stream_time_span(struct log_stream *stream,
+static int check_stream_time_span(struct cw_flush *buf,
                                   struct cw_event *event)
 {
-    unsigned long long span = stream_time_span(stream, event);
+    unsigned long long span = stream_time_span(buf, event);
 
     if (span < ONE_DAY_IN_MILLISECONDS) {
         return FLB_TRUE;
@@ -613,14 +613,14 @@ static int check_stream_time_span(struct log_stream *stream,
 }
 
 /* sets the oldest_event and newest_event fields */
-static void set_stream_time_span(struct log_stream *stream, struct cw_event *event)
+static void set_stream_time_span(struct cw_flush *buf, struct cw_event *event)
 {
-    if (stream->oldest_event == 0 || stream->oldest_event > event->timestamp) {
-        stream->oldest_event = event->timestamp;
+    if (buf->oldest_event == 0 || buf->oldest_event > event->timestamp) {
+        buf->oldest_event = event->timestamp;
     }
 
-    if (stream->newest_event == 0 || stream->newest_event < event->timestamp) {
-        stream->newest_event = event->timestamp;
+    if (buf->newest_event == 0 || buf->newest_event < event->timestamp) {
+        buf->newest_event = event->timestamp;
     }
 }
 
@@ -840,6 +840,8 @@ void reset_flush_buf(struct flb_cloudwatch *ctx, struct cw_flush *buf) {
     buf->event_index = 0;
     buf->tmp_buf_offset = 0;
     buf->event_index = 0;
+    buf->oldest_event = 0;
+    buf->newest_event = 0;
     buf->data_size = PUT_LOG_EVENTS_HEADER_LEN + PUT_LOG_EVENTS_FOOTER_LEN;
     if (buf->current_stream != NULL) {
         ret = escape_stream_names(buf->current_stream, &group_name, &group_name_size,
@@ -868,8 +870,8 @@ int send_log_events(struct flb_cloudwatch *ctx, struct cw_flush *buf) {
     qsort(buf->events, buf->event_index, sizeof(struct cw_event), compare_events);
 
 retry:
-    buf->current_stream->newest_event = 0;
-    buf->current_stream->oldest_event = 0;
+    buf->newest_event = 0;
+    buf->oldest_event = 0;
 
     offset = 0;
     ret = flb_cloudwatch_init_put_payload(ctx, buf, buf->current_stream, &offset);
@@ -971,7 +973,7 @@ retry_add_event:
     event = &buf->events[buf->event_index];
     event_bytes = event->len + PUT_LOG_EVENTS_PER_EVENT_LEN;
 
-    if (check_stream_time_span(stream, event) == FLB_FALSE) {
+    if (check_stream_time_span(buf, event) == FLB_FALSE) {
         /* do not send this event */
         retry_add = FLB_TRUE;
         goto send;
@@ -989,7 +991,7 @@ retry_add_event:
     }
 
     buf->data_size += event_bytes;
-    set_stream_time_span(stream, event);
+    set_stream_time_span(buf, event);
     buf->event_index++;
 
     if (buf->event_index == MAX_EVENTS_PER_PUT) {
