@@ -65,7 +65,7 @@
 
 #define DEFAULT_MAX_HTTP_BUFFER_SIZE "10485760"
 
-static int fleet_cur_chdir(struct flb_in_calyptia_fleet_config *ctx);
+static int fleet_cur_chdir(struct flb_in_calyptia_fleet_config *ctx, time_t timestamp);
 static flb_sds_t fleet_gendir(struct flb_in_calyptia_fleet_config *ctx, time_t timestamp);
 static int fleet_mkdir(struct flb_in_calyptia_fleet_config *ctx, time_t timestamp);
 static time_t fleet_config_path_timestamp(struct flb_in_calyptia_fleet_config *ctx,
@@ -1045,7 +1045,7 @@ static int execute_reload(struct flb_in_calyptia_fleet_config *ctx,
         goto file_error;
     }
 
-    if (fleet_cur_chdir(ctx) == -1) {
+    if (fleet_cur_chdir(ctx, timestamp) == -1) {
         flb_errno();
         flb_plg_error(ctx->ins, "unable to change to configuration directory");
     }
@@ -2642,12 +2642,12 @@ static int fleet_mkdir(struct flb_in_calyptia_fleet_config *ctx, time_t timestam
     return ret;
 }
 
-static int fleet_cur_chdir(struct flb_in_calyptia_fleet_config *ctx)
+static int fleet_cur_chdir(struct flb_in_calyptia_fleet_config *ctx, time_t timestamp)
 {
     flb_sds_t fleetcurdir;
     int ret;
 
-    fleetcurdir = fleet_gendir(ctx, ctx->config_timestamp);
+    fleetcurdir = fleet_gendir(ctx, timestamp);
     if (fleetcurdir == NULL) {
         return -1;
     }
