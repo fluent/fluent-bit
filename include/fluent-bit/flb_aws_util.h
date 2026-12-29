@@ -209,7 +209,7 @@ flb_sds_t flb_get_s3_blob_key(const char *format, const char *tag,
 /*
  * This function is an extension to strftime which can support milliseconds with %3N,
  * support nanoseconds with %9N or %L. The return value is the length of formatted
- * time string.
+ * time string, or zero with *out_buf set to NULL on failure.
  */
 size_t flb_aws_strftime_precision(char **out_buf, const char *time_format,
                                   struct flb_time *tms);

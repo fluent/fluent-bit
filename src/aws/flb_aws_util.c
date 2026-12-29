@@ -1312,15 +1312,16 @@ size_t flb_aws_strftime_precision(char **out_buf, const char *time_format,
     size_t time_format_len;
     struct tm timestamp;
     struct tm *tmp;
-    int i;
+    size_t i;
 
-    /*
-     * Guess the max length needed for tmp_parsed_time_str and tmp_out_buf. The
-     * upper bound is 12*strlen(time_format) because the worst scenario will be only
-     * %c in time_format, and %c will be transfer to 24 chars long by function strftime().
-     */
+    *out_buf = NULL;
     time_format_len = strlen(time_format);
-    tmp_parsed_time_str_len = 12*time_format_len;
+    if (time_format_len == 0 || time_format_len > (SIZE_MAX - 1) / 12) {
+        return 0;
+    }
+
+    /* Allow 24 bytes per %c in the C locale, plus the terminating NUL. */
+    tmp_parsed_time_str_len = 12 * time_format_len + 1;
 
     /*
      * Use tmp_parsed_time_str to buffer when replace %3N with milliseconds, replace
