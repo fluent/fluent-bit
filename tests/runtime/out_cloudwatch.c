@@ -1,7 +1,9 @@
 /* -*- Mode: C; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
 #include <time.h>
+#ifndef FLB_SYSTEM_WINDOWS
 #include <setjmp.h>
 #include <signal.h>
+#endif
 #include <fluent-bit.h>
 #include <fluent-bit/flb_output.h>
 #include <fluent-bit/flb_thread_pool.h>
@@ -841,6 +843,9 @@ cleanup:
 
 /* A flush that owns an empty batch must not be blocked by a time span
  * another flush set on the same log stream. */
+#ifndef FLB_SYSTEM_WINDOWS
+/* The watchdog below uses POSIX alarm()/sigaction(); the test is skipped on
+ * Windows like the other runtime tests that need a POSIX watchdog. */
 extern struct cw_flush *new_buffer();
 extern int add_event(struct flb_cloudwatch *ctx, struct cw_flush *buf,
                      struct log_stream *stream, const msgpack_object *obj,
@@ -934,13 +939,16 @@ cleanup:
     flb_stop(ctx);
     flb_destroy(ctx);
 }
+#endif
 
 /* Test list */
 TEST_LIST = {
     {"stream_cache_no_workers", flb_test_cloudwatch_stream_cache_no_workers},
     {"stream_cache_one_worker", flb_test_cloudwatch_stream_cache_one_worker},
     {"stream_cache_worker_expiry", flb_test_cloudwatch_stream_cache_worker_expiry},
+#ifndef FLB_SYSTEM_WINDOWS
     {"empty_flush_time_span_isolation", flb_test_cloudwatch_empty_flush_time_span_isolation},
+#endif
     {"success", flb_test_cloudwatch_success },
     {"success_with_metrics", flb_test_cloudwatch_success_with_metrics},
     {"group_already_exists", flb_test_cloudwatch_already_exists_create_group },
