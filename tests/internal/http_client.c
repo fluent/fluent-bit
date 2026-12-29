@@ -1456,7 +1456,334 @@ void test_http1_empty_header_serialization(void)
     flb_free(request);
 }
 
+struct http2_test {
+    struct test_ctx *ctx;
+    struct flb_http_client_ng client;
+    struct flb_http_client_session session;
+    struct flb_http_stream *stream;
+    nghttp2_session *server;
+    unsigned char pending[1024];
+    size_t pending_size;
+};
+
+/* Buffer complete frames so the test controls the boundaries between reads. */
+static void http2_collect(struct http2_test *test)
+{
+    const uint8_t *data;
+    ssize_t size;
+
+    while ((size = nghttp2_session_mem_send(test->server, &data)) > 0) {
+        TEST_ASSERT((size_t) size <= sizeof(test->pending) - test->pending_size);
+        memcpy(test->pending + test->pending_size, data, size);
+        test->pending_size += size;
+    }
+    TEST_ASSERT(size == 0);
+}
+
+static void http2_ingest(struct http2_test *test)
+{
+    int ret;
+
+    http2_collect(test);
+    TEST_ASSERT(test->pending_size > 0);
+    ret = flb_http2_client_session_ingest(&test->session.http2, test->pending, test->pending_size);
+    TEST_CHECK(ret == HTTP_CLIENT_SUCCESS);
+    TEST_MSG("ingest returned %d", ret);
+    test->pending_size = 0;
+}
+
+static void http2_test_init(struct http2_test *test, int keep_upload_open)
+{
+    int ret;
+    ssize_t consumed;
+    struct flb_http_request *request;
+    nghttp2_session_callbacks *callbacks;
+    nghttp2_settings_entry window = {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, 0};
+
+    memset(test, 0, sizeof(*test));
+
+    test->ctx = test_ctx_create();
+    TEST_ASSERT(test->ctx != NULL);
+    ret = flb_http_client_ng_init(&test->client, NULL, test->ctx->u, HTTP_PROTOCOL_VERSION_20, 0);
+    TEST_ASSERT(ret == 0);
+    ret = flb_http_client_session_init(&test->session, &test->client, HTTP_PROTOCOL_VERSION_20,
+                                       test->ctx->u_conn);
+    TEST_ASSERT(ret == 0);
+    TEST_ASSERT(nghttp2_session_callbacks_new(&callbacks) == 0);
+    ret = nghttp2_session_server_new(&test->server, callbacks, NULL);
+    nghttp2_session_callbacks_del(callbacks);
+    TEST_ASSERT(ret == 0);
+
+    /* A zero stream window lets the server reply before the POST body is sent. */
+    ret = nghttp2_submit_settings(test->server, NGHTTP2_FLAG_NONE, &window,
+                                  keep_upload_open ? 1 : 0);
+    TEST_ASSERT(ret == 0);
+    http2_ingest(test);
+
+    request = flb_http_client_request_begin(&test->session);
+    TEST_ASSERT(request != NULL);
+    test->stream = request->stream;
+    request->host = cfl_sds_create("localhost");
+    request->port = 80;
+    request->path = cfl_sds_create("/");
+    request->method = HTTP_METHOD_GET;
+    if (keep_upload_open) {
+        request->method = HTTP_METHOD_POST;
+        TEST_ASSERT(flb_http_request_set_body(request, (unsigned char *) "x", 1, NULL) == 0);
+    }
+    TEST_ASSERT(flb_http2_request_commit(request) == 0);
+    TEST_ASSERT(test->stream->id == 1);
+    consumed = nghttp2_session_mem_recv(test->server, (uint8_t *) test->session.outgoing_data,
+                                        cfl_sds_len(test->session.outgoing_data));
+    TEST_ASSERT(consumed == (ssize_t) cfl_sds_len(test->session.outgoing_data));
+    TEST_ASSERT(nghttp2_session_get_stream_remote_close(test->server, 1) == !keep_upload_open);
+}
+
+static void http2_test_destroy(struct http2_test *test)
+{
+    nghttp2_session_del(test->server);
+    flb_http_stream_destroy(test->stream);
+    TEST_CHECK(cfl_list_is_empty(&test->session.response_queue));
+    /* The test context owns the mock connection. */
+    test->session.connection = NULL;
+    flb_http_client_session_destroy(&test->session);
+    flb_http_client_ng_destroy(&test->client);
+    test_ctx_destroy(test->ctx);
+}
+
+static void http2_start_response(struct http2_test *test)
+{
+    int ret;
+    nghttp2_nv headers[] = {
+        {(uint8_t *) ":status", (uint8_t *) "200", 7, 3, NGHTTP2_NV_FLAG_NONE},
+        {(uint8_t *) "content-length", (uint8_t *) "6", 14, 1, NGHTTP2_NV_FLAG_NONE}
+    };
+
+    ret = nghttp2_submit_headers(test->server, NGHTTP2_FLAG_NONE, 1, NULL, headers, 2, NULL);
+    TEST_ASSERT(ret == 0);
+    http2_collect(test);
+}
+
+static ssize_t http2_read_data(nghttp2_session *session, int32_t stream_id, uint8_t *buf,
+                               size_t length, uint32_t *flags, nghttp2_data_source *source,
+                               void *user_data)
+{
+    size_t size;
+
+    size = strlen(source->ptr);
+    TEST_ASSERT(size <= length);
+    memcpy(buf, source->ptr, size);
+    *flags = NGHTTP2_DATA_FLAG_EOF;
+    return size;
+}
+
+static void http2_data(struct http2_test *test, const char *body, uint8_t flags)
+{
+    nghttp2_data_provider provider;
+
+    provider.source.ptr = (void *) body;
+    provider.read_callback = http2_read_data;
+    TEST_ASSERT(nghttp2_submit_data(test->server, flags, 1, &provider) == 0);
+    http2_collect(test);
+}
+
+static void http2_check_complete(struct http2_test *test, int status)
+{
+    struct cfl_list *queue = &test->session.response_queue;
+    struct cfl_list *entry = &test->stream->response._head;
+
+    TEST_CHECK(test->stream->status == HTTP_STREAM_STATUS_CLOSED);
+    TEST_CHECK(test->stream->response.status == status);
+    /* Check both links directly. Walking a double-inserted entry would hang. */
+    TEST_CHECK(queue->next == entry && queue->prev == entry);
+    TEST_CHECK(entry->next == queue && entry->prev == queue);
+}
+
+static void http2_check_body(struct http2_test *test)
+{
+    struct flb_http_response *response = &test->stream->response;
+
+    http2_check_complete(test, 200);
+    TEST_CHECK(response->content_length == 6);
+    TEST_CHECK(response->body_read_offset == 6);
+    TEST_MSG("received %zu of 6 bytes", response->body_read_offset);
+    TEST_CHECK(response->body != NULL && strcmp(response->body, "abcdef") == 0);
+}
+
+static void test_http2_multi_frame(void)
+{
+    int split;
+    struct http2_test test = {0};
+
+    for (split = 0; split <= 1; split++) {
+        TEST_CASE(split ? "separate ingests" : "one ingest");
+        http2_test_init(&test, FLB_FALSE);
+        http2_start_response(&test);
+        http2_data(&test, "abc", NGHTTP2_FLAG_NONE);
+        if (split) {
+            http2_ingest(&test);
+            TEST_CHECK(test.stream->status == HTTP_STREAM_STATUS_RECEIVING_DATA);
+            TEST_CHECK(cfl_list_is_empty(&test.session.response_queue));
+            TEST_CHECK(test.stream->response.body_read_offset == 3);
+        }
+        http2_data(&test, "def", NGHTTP2_FLAG_END_STREAM);
+        http2_ingest(&test);
+        http2_check_body(&test);
+        http2_test_destroy(&test);
+    }
+}
+
+static void test_http2_single_frame(void)
+{
+    struct http2_test test = {0};
+
+    http2_test_init(&test, FLB_FALSE);
+    http2_start_response(&test);
+    http2_data(&test, "abcdef", NGHTTP2_FLAG_END_STREAM);
+    http2_ingest(&test);
+    http2_check_body(&test);
+    http2_test_destroy(&test);
+}
+
+static void test_http2_trailers(void)
+{
+    char *status;
+    struct http2_test test = {0};
+    nghttp2_nv trailer = {(uint8_t *) "grpc-status", (uint8_t *) "0", 11, 1, NGHTTP2_NV_FLAG_NONE};
+
+    http2_test_init(&test, FLB_FALSE);
+    http2_start_response(&test);
+    http2_data(&test, "abcdef", NGHTTP2_FLAG_NONE);
+    http2_ingest(&test);
+    TEST_CHECK(test.stream->status == HTTP_STREAM_STATUS_RECEIVING_DATA);
+    TEST_CHECK(cfl_list_is_empty(&test.session.response_queue));
+    TEST_CHECK(flb_http_response_get_header(&test.stream->response, "grpc-status") == NULL);
+
+    TEST_ASSERT(nghttp2_submit_trailer(test.server, 1, &trailer, 1) == 0);
+    http2_ingest(&test);
+    http2_check_body(&test);
+    status = flb_http_response_get_header(&test.stream->response, "grpc-status");
+    TEST_CHECK(status != NULL && strcmp(status, "0") == 0);
+    http2_test_destroy(&test);
+}
+
+static void http2_check_error(struct http2_test *test)
+{
+    TEST_CHECK(test->stream->status == HTTP_STREAM_STATUS_ERROR);
+    TEST_MSG("stream status was %d", test->stream->status);
+    TEST_CHECK(cfl_list_is_empty(&test->session.response_queue));
+    TEST_CHECK(cfl_list_entry_is_orphan(&test->stream->response._head));
+}
+
+static void http2_reset(struct http2_test *test, uint32_t code)
+{
+    TEST_ASSERT(nghttp2_submit_rst_stream(test->server, NGHTTP2_FLAG_NONE, 1, code) == 0);
+    http2_ingest(test);
+}
+
+static void test_http2_abnormal_close(void)
+{
+    int ret;
+    struct http2_test test = {0};
+
+    TEST_CASE("REFUSED_STREAM before headers");
+    http2_test_init(&test, FLB_FALSE);
+    http2_reset(&test, NGHTTP2_REFUSED_STREAM);
+    http2_check_error(&test);
+    http2_test_destroy(&test);
+
+    TEST_CASE("INTERNAL_ERROR after partial body");
+    http2_test_init(&test, FLB_FALSE);
+    http2_start_response(&test);
+    http2_data(&test, "abc", NGHTTP2_FLAG_NONE);
+    http2_reset(&test, NGHTTP2_INTERNAL_ERROR);
+    TEST_CHECK(test.stream->response.status == 200);
+    TEST_CHECK(test.stream->response.body_read_offset == 3);
+    http2_check_error(&test);
+    http2_test_destroy(&test);
+
+    TEST_CASE("NO_ERROR before END_STREAM");
+    http2_test_init(&test, FLB_FALSE);
+    http2_start_response(&test);
+    http2_reset(&test, NGHTTP2_NO_ERROR);
+    http2_check_error(&test);
+    http2_test_destroy(&test);
+
+    TEST_CASE("GOAWAY rejects stream 1");
+    http2_test_init(&test, FLB_FALSE);
+    ret = nghttp2_submit_goaway(test.server, NGHTTP2_FLAG_NONE, 0, NGHTTP2_NO_ERROR, NULL, 0);
+    TEST_ASSERT(ret == 0);
+    http2_ingest(&test);
+    http2_check_error(&test);
+    http2_test_destroy(&test);
+
+    TEST_CASE("END_STREAM before Content-Length");
+    http2_test_init(&test, FLB_FALSE);
+    http2_start_response(&test);
+    http2_data(&test, "abc", NGHTTP2_FLAG_END_STREAM);
+    http2_ingest(&test);
+    http2_check_error(&test);
+    http2_test_destroy(&test);
+}
+
+static void test_http2_headers_only(void)
+{
+    struct http2_test test = {0};
+    struct cfl_list requests;
+    struct cfl_list responses;
+    nghttp2_nv header = {(uint8_t *) ":status", (uint8_t *) "204", 7, 3, NGHTTP2_NV_FLAG_NONE};
+
+    http2_test_init(&test, FLB_FALSE);
+    /* Only the response should move to the completion queue. */
+    cfl_list_init(&requests);
+    cfl_list_init(&responses);
+    cfl_list_add(&test.stream->request._head, &requests);
+    cfl_list_add(&test.stream->response._head, &responses);
+    TEST_ASSERT(nghttp2_submit_response(test.server, 1, &header, 1, NULL) == 0);
+    http2_ingest(&test);
+    http2_check_complete(&test, 204);
+    TEST_CHECK(requests.next == &test.stream->request._head);
+    TEST_CHECK(cfl_list_is_empty(&responses));
+    http2_test_destroy(&test);
+}
+
+static void http2_check_early_response(uint32_t code)
+{
+    struct http2_test test = {0};
+    nghttp2_nv header = {(uint8_t *) ":status", (uint8_t *) "413", 7, 3, NGHTTP2_NV_FLAG_NONE};
+
+    http2_test_init(&test, FLB_TRUE);
+    TEST_ASSERT(nghttp2_submit_response(test.server, 1, &header, 1, NULL) == 0);
+    http2_ingest(&test);
+    TEST_CHECK(test.stream->status == HTTP_STREAM_STATUS_READY);
+    TEST_CHECK(test.stream->response.status == 413);
+    TEST_CHECK(test.session.response_queue.next == &test.stream->response._head);
+
+    http2_reset(&test, code);
+    if (code == NGHTTP2_NO_ERROR) {
+        http2_check_complete(&test, 413);
+    }
+    else {
+        http2_check_error(&test);
+    }
+    http2_test_destroy(&test);
+}
+
+static void test_http2_early_response(void)
+{
+    TEST_CASE("NO_ERROR after 413");
+    http2_check_early_response(NGHTTP2_NO_ERROR);
+    TEST_CASE("CANCEL after 413");
+    http2_check_early_response(NGHTTP2_CANCEL);
+}
+
 TEST_LIST = {
+    { "http2_multi_frame", test_http2_multi_frame},
+    { "http2_single_frame", test_http2_single_frame},
+    { "http2_trailers", test_http2_trailers},
+    { "http2_abnormal_close", test_http2_abnormal_close},
+    { "http2_headers_only", test_http2_headers_only},
+    { "http2_early_response", test_http2_early_response},
     { "http1_empty_header_serialization", test_http1_empty_header_serialization},
     { "http1_header_serialization_validation", test_http1_header_serialization_validation},
     { "header_validation", test_http_header_validation},
