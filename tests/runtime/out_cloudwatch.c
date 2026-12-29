@@ -1,8 +1,9 @@
 /* -*- Mode: C; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
 #include <time.h>
 #ifndef FLB_SYSTEM_WINDOWS
-#include <setjmp.h>
 #include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 #include <fluent-bit.h>
 #include <fluent-bit/flb_output.h>
@@ -844,20 +845,12 @@ cleanup:
 /* A flush that owns an empty batch must not be blocked by a time span
  * another flush set on the same log stream. */
 #ifndef FLB_SYSTEM_WINDOWS
-/* The watchdog below uses POSIX alarm()/sigaction(); the test is skipped on
+/* The test forks a child and waits on it with a timeout; it is skipped on
  * Windows like the other runtime tests that need a POSIX watchdog. */
 extern struct cw_flush *new_buffer();
 extern int add_event(struct flb_cloudwatch *ctx, struct cw_flush *buf,
                      struct log_stream *stream, const msgpack_object *obj,
                      struct flb_time *tms, struct flb_config *config);
-
-static sigjmp_buf span_loop_jmp;
-
-static void span_loop_alarm(int sig)
-{
-    (void) sig;
-    siglongjmp(span_loop_jmp, 1);
-}
 
 static void flb_test_cloudwatch_empty_flush_time_span_isolation(void)
 {
@@ -868,13 +861,15 @@ static void flb_test_cloudwatch_empty_flush_time_span_isolation(void)
     struct cw_flush *buf_b;
     struct log_stream *stream;
     struct flb_time tm;
-    struct sigaction sa;
     msgpack_object_kv kv;
     msgpack_object map;
     flb_sds_t tag;
     int out_id;
     int ret;
     time_t now;
+    pid_t pid;
+    int status;
+    int waited;
 
     ctx = create_stream_cache_test_context("0", &out_id);
     if (!ctx) {
@@ -919,17 +914,31 @@ static void flb_test_cloudwatch_empty_flush_time_span_isolation(void)
      * It must start its own batch instead of retrying forever. */
     flb_time_set(&tm, now - (25 * 3600), 0);
 
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = span_loop_alarm;
-    sigaction(SIGALRM, &sa, NULL);
-    if (sigsetjmp(span_loop_jmp, 1) == 0) {
-        alarm(5);
+    /* Run the call in a child so a retry loop can be killed instead of
+     * jumping out of it. The child inherits buf_a, the stream and the
+     * span set above. */
+    pid = fork();
+    TEST_CHECK(pid >= 0);
+    if (pid == 0) {
         ret = add_event(cw, buf_a, stream, &map, &tm, ins->config);
-        alarm(0);
-        TEST_CHECK(ret == 0);
+        _exit(ret == 0 ? 0 : 3);
     }
-    else {
-        TEST_CHECK_(0, "add_event stuck in the retry loop for an empty batch");
+
+    if (pid > 0) {
+        for (waited = 0; waited < 50; waited++) {
+            if (waitpid(pid, &status, WNOHANG) == pid) {
+                break;
+            }
+            usleep(100 * 1000);
+        }
+        if (waited == 50) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+            TEST_CHECK_(0, "add_event stuck in the retry loop for an empty batch");
+        }
+        else {
+            TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        }
     }
 
     cw_flush_destroy(buf_a);
