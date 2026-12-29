@@ -1030,7 +1030,7 @@ static void test_ec2_imds_create_and_destroy()
  * upstream. It must give the output instance back its own 'tls' setting
  * instead of forcing it on.
  */
-static void test_ec2_provider_upstream_set_keeps_use_tls()
+static void check_upstream_set_keeps_use_tls(int use_tls)
 {
     struct flb_aws_provider *ec2_provider;
     struct flb_output_instance *ins;
@@ -1054,18 +1054,21 @@ static void test_ec2_provider_upstream_set_keeps_use_tls()
         return;
     }
 
-    ins->use_tls = FLB_FALSE;
+    ins->use_tls = use_tls;
     ec2_provider->provider_vtable->upstream_set(ec2_provider, ins);
-    TEST_CHECK(ins->use_tls == FLB_FALSE);
-
-    ins->use_tls = FLB_TRUE;
-    ec2_provider->provider_vtable->upstream_set(ec2_provider, ins);
-    TEST_CHECK(ins->use_tls == FLB_TRUE);
+    TEST_CHECK(ins->use_tls == use_tls);
 
     /* the provider upstream is linked to the instance, destroy it first */
     flb_aws_provider_destroy(ec2_provider);
     flb_output_instance_destroy(ins);
     flb_config_exit(cfg);
+}
+
+static void test_ec2_provider_upstream_set_keeps_use_tls()
+{
+    /* upstream_set() initializes the upstream mutex, so call it once per provider */
+    check_upstream_set_keeps_use_tls(FLB_FALSE);
+    check_upstream_set_keeps_use_tls(FLB_TRUE);
 }
 
 TEST_LIST = {

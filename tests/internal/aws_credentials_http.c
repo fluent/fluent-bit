@@ -31,8 +31,14 @@ static int flb_test_setenv(const char *name, const char *value, int overwrite)
 
     return _putenv_s(name, value);
 }
+
+static int flb_test_unsetenv(const char *name)
+{
+    return _putenv_s(name, "");
+}
 #else
 #define flb_test_setenv(name, value, overwrite) setenv(name, value, overwrite)
+#define flb_test_unsetenv(name) unsetenv(name)
 #endif
 
 #define ACCESS_KEY_HTTP "http_akid"
@@ -1039,24 +1045,20 @@ static void test_http_mock_optional_values()
  * credentials upstream. It must give the output instance back its own
  * 'tls' setting instead of forcing it on.
  */
-static void test_http_provider_upstream_set_keeps_use_tls()
+static void check_upstream_set_keeps_use_tls(int use_tls)
 {
     struct flb_aws_provider *http_provider;
     struct flb_output_instance *ins;
     struct flb_config *cfg;
 
-    setenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/iam_credentials/pod1", 1);
-
     cfg = flb_config_init();
     if (!TEST_CHECK(cfg != NULL)) {
-        unsetenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI");
         return;
     }
 
     http_provider = flb_http_provider_create(cfg, flb_aws_client_generator());
     if (!TEST_CHECK(http_provider != NULL)) {
         flb_config_exit(cfg);
-        unsetenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI");
         return;
     }
 
@@ -1064,23 +1066,28 @@ static void test_http_provider_upstream_set_keeps_use_tls()
     if (!TEST_CHECK(ins != NULL)) {
         flb_aws_provider_destroy(http_provider);
         flb_config_exit(cfg);
-        unsetenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI");
         return;
     }
 
-    ins->use_tls = FLB_FALSE;
+    ins->use_tls = use_tls;
     http_provider->provider_vtable->upstream_set(http_provider, ins);
-    TEST_CHECK(ins->use_tls == FLB_FALSE);
-
-    ins->use_tls = FLB_TRUE;
-    http_provider->provider_vtable->upstream_set(http_provider, ins);
-    TEST_CHECK(ins->use_tls == FLB_TRUE);
+    TEST_CHECK(ins->use_tls == use_tls);
 
     /* the provider upstream is linked to the instance, destroy it first */
     flb_aws_provider_destroy(http_provider);
     flb_output_instance_destroy(ins);
     flb_config_exit(cfg);
-    unsetenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI");
+}
+
+static void test_http_provider_upstream_set_keeps_use_tls()
+{
+    flb_test_setenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/iam_credentials/pod1", 1);
+
+    /* upstream_set() initializes the upstream mutex, so call it once per provider */
+    check_upstream_set_keeps_use_tls(FLB_FALSE);
+    check_upstream_set_keeps_use_tls(FLB_TRUE);
+
+    flb_test_unsetenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI");
 }
 
 TEST_LIST = {
