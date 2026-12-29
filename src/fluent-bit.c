@@ -1927,6 +1927,10 @@ static int flb_main_run(int argc, char **argv)
             flb_dump(ctx->config);
         }
 
+        if (!exit_signal && ctx && ctx->config && flb_reload_pending(ctx->config)) {
+            flb_bin_restarting = FLB_RELOAD_IN_PROGRESS;
+        }
+
         if (flb_bin_restarting == FLB_RELOAD_IN_PROGRESS) {
             if (supervisor_reload_notified == FLB_FALSE &&
                 ctx != NULL && ctx->config != NULL) {
