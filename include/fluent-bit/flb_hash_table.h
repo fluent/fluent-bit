@@ -73,6 +73,8 @@ void flb_hash_table_set_case_sensitivity(struct flb_hash_table *ht, int status);
 int flb_hash_table_add(struct flb_hash_table *ht,
                        const char *key, int key_len,
                        void *val, ssize_t val_size);
+/* Read immutable tables without updating hit counts or evicting entries. */
+void *flb_hash_table_peek(struct flb_hash_table *ht, const char *key, int key_len);
 int flb_hash_table_get(struct flb_hash_table *ht,
                        const char *key, int key_len,
                        void **out_buf, size_t *out_size);

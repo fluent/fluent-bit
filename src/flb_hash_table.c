@@ -493,6 +493,15 @@ int flb_hash_table_add(struct flb_hash_table *ht, const char *key, int key_len,
     return id;
 }
 
+void *flb_hash_table_peek(struct flb_hash_table *ht, const char *key, int key_len)
+{
+    int id;
+    struct flb_hash_table_entry *entry;
+
+    entry = hash_get_entry(ht, key, key_len, &id);
+    return entry ? entry->val : NULL;
+}
+
 int flb_hash_table_get(struct flb_hash_table *ht,
                        const char *key, int key_len,
                        void **out_buf, size_t *out_size)
