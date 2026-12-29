@@ -562,6 +562,10 @@ static void test_pending_reload(void)
         return;
     }
 
+    config->hot_reloading = FLB_TRUE;
+    TEST_CHECK(flb_reload_schedule(config, path, stream, 0) == -1);
+    TEST_CHECK(config->hot_reload_config_file == NULL);
+    config->hot_reloading = FLB_FALSE;
     TEST_CHECK(flb_reload_schedule(config, path, stream, 0) == 0);
     path[0] = 'X';
     TEST_CHECK(flb_reload_pending(config));
@@ -574,6 +578,9 @@ static void test_pending_reload(void)
     TEST_CHECK(!flb_reload_in_progress(config));
     TEST_CHECK(config->hot_reload_config_file == NULL);
     TEST_CHECK(strcmp(config->conf_path_file, FLB_YAML) == 0);
+    TEST_CHECK(flb_reload(ctx, NULL) == FLB_RELOAD_IN_PROGRESS);
+    TEST_CHECK(flb_reload_schedule(config, FLB_YAML, NULL, 0) == -1);
+    flb_reload_cleanup_complete(config);
     TEST_CHECK(flb_reload(ctx, NULL) == FLB_RELOAD_NOT_ENABLED);
 
     /* Only one producer can transfer its stream. Shutdown must release it
@@ -584,6 +591,16 @@ static void test_pending_reload(void)
         TEST_CHECK((other == config) != (result == config));
         TEST_CHECK(config->hot_reload_config_file != NULL);
         TEST_CHECK(!flb_reload_pending(config));
+
+        /* An early manual reload must leave the delayed request intact. */
+        config->enable_hot_reload = FLB_TRUE;
+        flb_sds_destroy(config->conf_path_file);
+        config->conf_path_file = flb_sds_create(FLB_YAML_MISSING_INCLUDE);
+        stream = config->hot_reload_config_file;
+        TEST_CHECK(flb_reload(ctx, NULL) == FLB_RELOAD_IN_PROGRESS);
+        TEST_CHECK(config->hot_reload_config_file == stream);
+        TEST_CHECK(strcmp(config->pending_reload_path, FLB_YAML) == 0);
+        TEST_CHECK(!flb_reload_in_progress(config));
     }
     flb_destroy(ctx);
 }
