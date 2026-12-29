@@ -931,7 +931,7 @@ static void flb_test_cloudwatch_empty_flush_time_span_isolation(void)
             }
             usleep(100 * 1000);
         }
-        if (waited == 50) {
+        if (waited == 50 && waitpid(pid, &status, WNOHANG) != pid) {
             kill(pid, SIGKILL);
             waitpid(pid, &status, 0);
             TEST_CHECK_(0, "add_event stuck in the retry loop for an empty batch");
