@@ -42,6 +42,7 @@ struct flb_in_calyptia_fleet_config {
      * has been updated.
      */
     long config_timestamp;
+    char *previous_dir; /* Restored if this instance survives a scheduled reload. */
 
     flb_sds_t api_key;
 
