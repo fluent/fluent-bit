@@ -497,11 +497,64 @@ static void flb_reload_watchdog_cleanup(struct flb_reload_watchdog_ctx *watchdog
     flb_free(watchdog_ctx);
 }
 
-int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
+int flb_reload_schedule(struct flb_config *config, const char *path, FILE *stream,
+                        unsigned int delay_seconds)
+{
+    flb_sds_t copy;
+
+    if (!config || !path || !*path) {
+        return -1;
+    }
+    copy = flb_sds_create(path);
+    if (!copy) {
+        return -1;
+    }
+
+    pthread_mutex_lock(&config->reload_mutex);
+    if (config->pending_reload_path) {
+        pthread_mutex_unlock(&config->reload_mutex);
+        flb_sds_destroy(copy);
+        return -1;
+    }
+    config->pending_reload_path = copy;
+    config->hot_reload_config_file = stream;
+    config->pending_reload_at = flb_time_now() + delay_seconds;
+    pthread_mutex_unlock(&config->reload_mutex);
+    return 0;
+}
+
+int flb_reload_pending(struct flb_config *config)
+{
+    int ready;
+
+    pthread_mutex_lock(&config->reload_mutex);
+    ready = config->pending_reload_path && flb_time_now() >= config->pending_reload_at;
+    pthread_mutex_unlock(&config->reload_mutex);
+    return ready;
+}
+
+int flb_reload_in_progress(struct flb_config *config)
+{
+    int active;
+
+    pthread_mutex_lock(&config->reload_mutex);
+    active = config->hot_reloading;
+    pthread_mutex_unlock(&config->reload_mutex);
+    return active;
+}
+
+static void finish_reload(struct flb_config *config, int succeeded)
+{
+    pthread_mutex_lock(&config->reload_mutex);
+    config->hot_reloading = FLB_FALSE;
+    config->hot_reload_succeeded = succeeded;
+    pthread_mutex_unlock(&config->reload_mutex);
+}
+
+static int reload_config(flb_ctx_t *ctx, struct flb_cf *cf_opts, flb_sds_t file, FILE *stream)
 {
     int ret;
-    flb_sds_t file = NULL;
-    struct flb_config *old_config;
+    struct flb_config *old_config = ctx->config;
     struct flb_config *new_config;
     flb_ctx_t *new_ctx = NULL;
     struct flb_cf *new_cf;
@@ -511,17 +564,6 @@ int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
     int reloaded_count = 0;
     struct flb_reload_watchdog_ctx *watchdog_ctx = NULL;
 
-    if (ctx == NULL) {
-        flb_error("[reload] given flb context is NULL");
-        return FLB_RELOAD_INVALID_CONTEXT;
-    }
-
-    old_config = ctx->config;
-    if (old_config->enable_hot_reload != FLB_TRUE) {
-        flb_warn("[reload] hot reloading is not enabled");
-        return FLB_RELOAD_NOT_ENABLED;
-    }
-
     /* Normally, we should create a service section before using this cf
      * context. However, this context of config format will be used
      * for copying contents from other one. So, we just need to create
@@ -529,6 +571,7 @@ int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
      */
     new_cf = flb_cf_create();
     if (!new_cf) {
+        flb_sds_destroy(file);
         return FLB_RELOAD_HALTED;
     }
 
@@ -539,9 +582,6 @@ int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
     /* Start the watchdog thread */
     watchdog_ctx = flb_reload_watchdog_start(old_config);
 
-    if (old_config->conf_path_file) {
-        file = flb_sds_create(old_config->conf_path_file);
-    }
     if (cf_opts != NULL) {
         if (flb_reload_reconstruct_cf(cf_opts, new_cf) != 0) {
             if (file != NULL) {
@@ -589,8 +629,6 @@ int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
     reloaded_count = ctx->config->hot_reloaded_count + 1;
     /* Mark hot reloading */
     new_config->hot_reloading = FLB_TRUE;
-    /* Mark hot reloading for old ctx to prevent duplicated request via HTTP */
-    old_config->hot_reloading = FLB_TRUE;
 
 #ifdef FLB_HAVE_STREAM_PROCESSOR
     /* Inherit stream processor definitions from command line */
@@ -599,7 +637,7 @@ int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
 
     /* Create another config format context */
     if (file != NULL) {
-        new_cf->entry_file = old_config->hot_reload_config_file;
+        new_cf->entry_file = stream;
         if (new_cf->entry_file != NULL) {
             rewind(new_cf->entry_file);
         }
@@ -610,7 +648,6 @@ int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
             flb_sds_destroy(file);
             flb_cf_destroy(new_cf);
             flb_destroy(new_ctx);
-            old_config->hot_reloading = FLB_FALSE;
             flb_reload_watchdog_cleanup(watchdog_ctx);
             return FLB_RELOAD_HALTED;
         }
@@ -627,7 +664,6 @@ int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
             }
             flb_cf_destroy(new_cf);
             flb_destroy(new_ctx);
-            old_config->hot_reloading = FLB_FALSE;
             flb_error("[reload] reloaded config is invalid. Reloading is halted");
             flb_reload_watchdog_cleanup(watchdog_ctx);
             return FLB_RELOAD_HALTED;
@@ -640,7 +676,6 @@ int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
         flb_sds_destroy(file);
         flb_cf_destroy(new_cf);
         flb_destroy(new_ctx);
-        old_config->hot_reloading = FLB_FALSE;
 
         flb_error("[reload] reloaded config format is invalid. Reloading is halted");
         flb_reload_watchdog_cleanup(watchdog_ctx);
@@ -653,7 +688,6 @@ int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
         }
         flb_cf_destroy(new_cf);
         flb_destroy(new_ctx);
-        old_config->hot_reloading = FLB_FALSE;
 
         flb_error("[reload] security.fips_mode cannot be changed by hot reload");
         flb_reload_watchdog_cleanup(watchdog_ctx);
@@ -666,7 +700,6 @@ int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
         flb_sds_destroy(file);
         flb_cf_destroy(new_cf);
         flb_destroy(new_ctx);
-        old_config->hot_reloading = FLB_FALSE;
 
         flb_error("[reload] reloaded config is invalid. Reloading is halted");
         flb_reload_watchdog_cleanup(watchdog_ctx);
@@ -702,6 +735,7 @@ int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
 
     flb_info("[reload] start everything");
 
+    new_config->hot_reloaded_count = reloaded_count;
     ret = flb_start(new_ctx);
 
     if (ret != 0) {
@@ -709,7 +743,7 @@ int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
          * 'ctx' and its config were already destroyed above, so do not
          * dereference old_config here.
          */
-        new_config->hot_reloading = FLB_FALSE;
+        finish_reload(new_config, FLB_FALSE);
         flb_destroy(new_ctx);
 
         flb_error("[reload] loaded configuration contains error(s). Reloading is aborted");
@@ -717,11 +751,8 @@ int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
         return FLB_RELOAD_ABORTED;
     }
 
-    /* Store the new value of hot reloading times into the new context */
-    new_config->hot_reloaded_count = reloaded_count;
     flb_debug("[reload] hot reloaded %d time(s)", reloaded_count);
-    new_config->hot_reloading = FLB_FALSE;
-    new_config->hot_reload_succeeded = FLB_TRUE;
+    finish_reload(new_config, FLB_TRUE);
     
     /* Cancel the watchdog thread since reload completed successfully */
     flb_debug("[reload] cleanup watchdog");
@@ -729,4 +760,61 @@ int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
 
     flb_info("[reload] successful reload done.");
     return 0;
+}
+
+int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
+{
+    struct flb_config *config;
+    flb_sds_t file = NULL;
+    FILE *stream = NULL;
+    int previous_success;
+    int ret;
+
+    if (!ctx || !ctx->config) {
+        flb_error("[reload] given flb context is NULL");
+        return FLB_RELOAD_INVALID_CONTEXT;
+    }
+
+    config = ctx->config;
+    /* Claim the path and its pinned stream together. The old config may be
+     * destroyed inside reload_config, including on a failed restart. */
+    pthread_mutex_lock(&config->reload_mutex);
+    if (config->hot_reloading) {
+        pthread_mutex_unlock(&config->reload_mutex);
+        return FLB_RELOAD_IN_PROGRESS;
+    }
+
+    previous_success = config->hot_reload_succeeded;
+    if (config->pending_reload_path && flb_time_now() >= config->pending_reload_at) {
+        file = config->pending_reload_path;
+        stream = config->hot_reload_config_file;
+        config->pending_reload_path = NULL;
+        config->hot_reload_config_file = NULL;
+        /* A failed Fleet update must never commit the new revision. */
+        previous_success = FLB_FALSE;
+    }
+    else if (config->enable_hot_reload != FLB_TRUE) {
+        pthread_mutex_unlock(&config->reload_mutex);
+        flb_warn("[reload] hot reloading is not enabled");
+        return FLB_RELOAD_NOT_ENABLED;
+    }
+    else if (config->conf_path_file) {
+        file = flb_sds_create(config->conf_path_file);
+        if (!file) {
+            pthread_mutex_unlock(&config->reload_mutex);
+            return FLB_RELOAD_HALTED;
+        }
+    }
+    config->hot_reloading = FLB_TRUE;
+    pthread_mutex_unlock(&config->reload_mutex);
+
+    ret = reload_config(ctx, cf_opts, file, stream);
+    /* Only a halt before replacement leaves the old config alive. */
+    if (ret == FLB_RELOAD_HALTED) {
+        finish_reload(config, previous_success);
+    }
+    if (stream) {
+        fclose(stream);
+    }
+    return ret;
 }

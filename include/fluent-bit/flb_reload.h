@@ -32,6 +32,11 @@
 #define FLB_RELOAD_NOT_ENABLED     -3
 #define FLB_RELOAD_INVALID_CONTEXT -4
 
+/* On success the config owns the stream and a copy of the path. */
+int flb_reload_schedule(struct flb_config *config, const char *path, FILE *stream,
+                        unsigned int delay_seconds);
+int flb_reload_pending(struct flb_config *config);
+int flb_reload_in_progress(struct flb_config *config);
 int flb_reload_property_check_all(struct flb_config *config);
 int flb_reload_reconstruct_cf(struct flb_cf *src_cf, struct flb_cf *dest_cf);
 int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts);
