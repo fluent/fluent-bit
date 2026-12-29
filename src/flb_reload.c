@@ -32,6 +32,7 @@
 #include <fluent-bit/flb_utils.h>
 #include <fluent-bit/flb_plugin.h>
 #include <fluent-bit/flb_reload.h>
+#include <fluent-bit/flb_supervisor.h>
 #include <fluent-bit/flb_processor.h>
 #include <fluent-bit/flb_time.h>
 
@@ -511,7 +512,7 @@ int flb_reload_schedule(struct flb_config *config, const char *path, FILE *strea
     }
 
     pthread_mutex_lock(&config->reload_mutex);
-    if (config->pending_reload_path) {
+    if (config->hot_reloading || config->pending_reload_path || config->reload_cleanup_pending) {
         pthread_mutex_unlock(&config->reload_mutex);
         flb_sds_destroy(copy);
         return -1;
@@ -521,6 +522,13 @@ int flb_reload_schedule(struct flb_config *config, const char *path, FILE *strea
     config->pending_reload_at = flb_time_now() + delay_seconds;
     pthread_mutex_unlock(&config->reload_mutex);
     return 0;
+}
+
+void flb_reload_cleanup_complete(struct flb_config *config)
+{
+    pthread_mutex_lock(&config->reload_mutex);
+    config->reload_cleanup_pending = FLB_FALSE;
+    pthread_mutex_unlock(&config->reload_mutex);
 }
 
 int flb_reload_pending(struct flb_config *config)
@@ -723,6 +731,7 @@ static int reload_config(flb_ctx_t *ctx, struct flb_cf *cf_opts, flb_sds_t file,
      * replaced from here on: only now change how it shuts down. A reload
      * halted earlier leaves the running context as it was.
      */
+    flb_supervisor_child_signal_shutdown(old_config->grace, old_config->grace_input);
     if (old_config->ensure_thread_safety_on_hot_reloading) {
         old_config->grace = -1;
     }
@@ -779,15 +788,25 @@ int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts)
     /* Claim the path and its pinned stream together. The old config may be
      * destroyed inside reload_config, including on a failed restart. */
     pthread_mutex_lock(&config->reload_mutex);
-    if (config->hot_reloading) {
+    if (config->hot_reloading || config->reload_cleanup_pending) {
         pthread_mutex_unlock(&config->reload_mutex);
         return FLB_RELOAD_IN_PROGRESS;
     }
 
     previous_success = config->hot_reload_succeeded;
-    if (config->pending_reload_path && flb_time_now() >= config->pending_reload_at) {
+    if (config->pending_reload_path) {
+        /* Fleet has already entered the candidate directory. Reloading the
+         * active file now would discard that directory during startup. */
+        if (flb_time_now() < config->pending_reload_at) {
+            pthread_mutex_unlock(&config->reload_mutex);
+            return FLB_RELOAD_IN_PROGRESS;
+        }
+
         file = config->pending_reload_path;
         stream = config->hot_reload_config_file;
+        /* Only a halted reload leaves this config alive. Keep other reloads
+         * out until the producer has restored the working directory. */
+        config->reload_cleanup_pending = FLB_TRUE;
         config->pending_reload_path = NULL;
         config->hot_reload_config_file = NULL;
         /* A failed Fleet update must never commit the new revision. */

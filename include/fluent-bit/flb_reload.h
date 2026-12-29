@@ -32,9 +32,11 @@
 #define FLB_RELOAD_NOT_ENABLED     -3
 #define FLB_RELOAD_INVALID_CONTEXT -4
 
-/* On success the config owns the stream and a copy of the path. */
+/* On success the config owns the stream and a copy of the path. If validation
+ * halts, the producer must call flb_reload_cleanup_complete after rollback. */
 int flb_reload_schedule(struct flb_config *config, const char *path, FILE *stream,
                         unsigned int delay_seconds);
+void flb_reload_cleanup_complete(struct flb_config *config);
 int flb_reload_pending(struct flb_config *config);
 int flb_reload_in_progress(struct flb_config *config);
 int flb_reload_property_check_all(struct flb_config *config);
