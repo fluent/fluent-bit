@@ -606,6 +606,44 @@ def test_fleet_migrates_flat_cache_then_applies_server_update(tmp_path):
     assert new_marker in log_text
 
 
+@pytest.mark.parametrize("cached", [False, True], ids=["bootstrap", "update"])
+def test_fleet_retries_halted_reload(tmp_path, cached):
+    api_port = find_available_port()
+    cache_dir = tmp_path / "fleet-cache"
+    base_dir = _fleet_base_dir(cache_dir)
+    active_version = "-1"
+    if cached:
+        paths = _write_old_cache(cache_dir, api_port, "cur", "running-revision", interval_sec="2")
+        active_version = paths["nested_config"].parent.name
+    config_path = _write_bootstrap_config(tmp_path, cache_dir, api_port, interval_sec="2")
+    invalid = _fleet_config(cache_dir, api_port, "rejected", include_path="missing-revision.yaml")
+    service = FluentBitTestService(str(config_path))
+
+    with FleetAPIServer(api_port, invalid, _fleet_files_payload()) as api:
+        try:
+            service.start()
+            pid = service.flb.target_pid or service.flb.process.pid
+            if cached:
+                _wait_for_log_contains(service, "running-revision")
+            _wait_for_log_contains(service, "missing-revision.yaml")
+
+            # A rejected download must not suppress a correction with the same timestamp.
+            api.httpd.fleet_config = _fleet_config(cache_dir, api_port, "corrected-revision")
+            log_text = _wait_for_log_contains(service, "corrected-revision", timeout=35)
+            if cached:
+                assert "rolled back to previous config" in log_text
+            assert (service.flb.target_pid or service.flb.process.pid) == pid
+            _assert_fleet_cwd(service, _read_ref_path(base_dir / "cur.ref").parent)
+        finally:
+            service.stop()
+
+    requests = [r for r in api.requests if r["path"] == f"/v1/fleets/{FLEET_ID}/config"]
+    assert len(requests) >= 2
+    assert requests[1]["headers"]["Fleet-Config-Version"] == active_version
+    assert not (base_dir / "new.ref").exists()
+    assert not (base_dir / "old.ref").exists()
+
+
 def test_fleet_startup_keeps_nested_cur_ref_for_relative_includes(tmp_path):
     api_port = find_available_port()
     cache_dir = tmp_path / "fleet-cache"
