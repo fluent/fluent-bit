@@ -69,9 +69,37 @@ static bool apply_suffix (double *x, char suffix_char)
 }
 
 
+/* Match the clock used for timed waits to the condition variable. */
+#if defined(CLOCK_MONOTONIC) && !defined(FLB_SYSTEM_WINDOWS) && !defined(FLB_SYSTEM_MACOS)
+#define THROTTLE_MONOTONIC_WAIT
+#endif
+
+static int ticker_wakeup_init(pthread_cond_t *wakeup)
+{
+#ifdef THROTTLE_MONOTONIC_WAIT
+    int ret;
+    pthread_condattr_t attr;
+
+    ret = pthread_condattr_init(&attr);
+    if (ret != 0) {
+        return ret;
+    }
+
+    ret = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    if (ret == 0) {
+        ret = pthread_cond_init(wakeup, &attr);
+    }
+    pthread_condattr_destroy(&attr);
+    return ret;
+#else
+    return pthread_cond_init(wakeup, NULL);
+#endif
+}
+
 static void *time_ticker(void *args)
 {
     struct flb_time ftm;
+    struct timespec deadline;
     long timestamp;
     struct flb_filter_throttle_ctx *ctx = args;
     int ret;
@@ -92,10 +120,18 @@ static void *time_ticker(void *args)
                          ctx->window_size,
                          ctx->hash->total / ctx->hash->size);
         }
-        ftm.tm.tv_sec += ctx->ticker_data.seconds;
+#ifdef THROTTLE_MONOTONIC_WAIT
+        if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) {
+            flb_errno();
+            break;
+        }
+#else
+        deadline = ftm.tm;
+#endif
+        deadline.tv_sec += ctx->ticker_data.seconds;
         do {
             ret = pthread_cond_timedwait(&ctx->ticker_data.wakeup, &ctx->hash->result_mutex,
-                                         &ftm.tm);
+                                         &deadline);
         } while (ret == 0 && !ctx->ticker_data.stop);
         if (ret != 0 && ret != ETIMEDOUT) {
             flb_plg_error(ctx->ins, "ticker wait failed: %d", ret);
@@ -188,7 +224,7 @@ static int cb_throttle_init(struct flb_filter_instance *f_ins,
     if (ret != 0) {
         goto error;
     }
-    ret = pthread_cond_init(&ctx->ticker_data.wakeup, NULL);
+    ret = ticker_wakeup_init(&ctx->ticker_data.wakeup);
     if (ret != 0) {
         pthread_mutex_destroy(&ctx->hash->result_mutex);
         goto error;
