@@ -36,7 +36,9 @@
 
 struct ticker {
     pthread_t thr;
-    double seconds;
+    pthread_cond_t wakeup;
+    int stop;
+    int seconds;
 };
 
 struct flb_filter_throttle_ctx {
