@@ -148,6 +148,7 @@ struct flb_aws_test_case cases[] =
 
     flb_aws_compress_truncate_b64_test_cases__gzip_decode(cases,
         41);
+    flb_aws_compress_truncate_b64_test_cases__gzip_decode(cases, SIZE_MAX);
 }
 
 void test_b64_truncated_zstd()
