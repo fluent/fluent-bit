@@ -21,7 +21,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
-#include <signal.h>
 #include <sys/stat.h>
 #include <errno.h>
 #include <limits.h>
@@ -972,38 +971,6 @@ static int exists_header_fleet_config(struct flb_in_calyptia_fleet_config *ctx)
     return ret;
 }
 
-static void *do_reload(void *data)
-{
-    struct reload_ctx *reload = (struct reload_ctx *)data;
-
-    if (reload == NULL) {
-        return NULL;
-    }
-
-    /* avoid reloading the current configuration... just use our new one! */
-    flb_context_set(reload->flb);
-    reload->flb->config->enable_hot_reload = FLB_TRUE;
-    reload->flb->config->hot_reload_succeeded = FLB_FALSE;
-    if (reload->flb->config->conf_path_file) {
-        flb_sds_destroy(reload->flb->config->conf_path_file);
-    }
-    reload->flb->config->conf_path_file = reload->cfg_path;
-    if (reload->flb->config->hot_reload_config_file != NULL) {
-        fclose(reload->flb->config->hot_reload_config_file);
-    }
-    reload->flb->config->hot_reload_config_file = reload->config_file;
-
-    sleep(5);
-    flb_info("reloading configuration from path: %s", reload->cfg_path);
-    flb_free(reload);
-#ifndef FLB_SYSTEM_WINDOWS
-    kill(getpid(), SIGHUP);
-#else
-    GenerateConsoleCtrlEvent(1 /* CTRL_BREAK_EVENT_1 */, 0);
-#endif
-    return NULL;
-}
-
 static int parse_config_name_timestamp(struct flb_in_calyptia_fleet_config *ctx,
                                       const char *cfgpath,
                                       long *config_timestamp)
@@ -1065,11 +1032,7 @@ static int parse_config_timestamp(struct flb_in_calyptia_fleet_config *ctx,
 static int execute_reload(struct flb_in_calyptia_fleet_config *ctx,
                           flb_sds_t cfg_path, FILE *config_file)
 {
-    struct reload_ctx *reload;
-    pthread_t pth;
-    pthread_attr_t ptha;
-    flb_ctx_t *flb = flb_context_get();
-    int ret;
+    long timestamp;
 
     if (!ctx->follow_symlinks && config_file == NULL) {
         config_file = flb_file_fopen_safe(NULL, cfg_path, "rb", 0);
@@ -1078,77 +1041,28 @@ static int execute_reload(struct flb_in_calyptia_fleet_config *ctx,
             return FLB_FALSE;
         }
     }
-    if (parse_config_name_timestamp(ctx, cfg_path, &ctx->config_timestamp) != FLB_TRUE) {
+    if (parse_config_name_timestamp(ctx, cfg_path, &timestamp) != FLB_TRUE) {
         goto file_error;
     }
-
-    reload = flb_calloc(1, sizeof(struct reload_ctx));
-    if (reload == NULL) {
-        flb_errno();
-        goto file_error;
-    }
-    reload->flb = flb;
-    reload->config_file = config_file;
-    reload->cfg_path = flb_sds_create(cfg_path);
-    if (reload->cfg_path == NULL) {
-        flb_free(reload);
-        goto file_error;
-    }
-
-    if (ctx->collect_fd > 0) {
-        flb_input_collector_pause(ctx->collect_fd, ctx->ins);
-    }
-
-    if (flb == NULL) {
-        flb_plg_error(ctx->ins, "unable to get fluent-bit context.");
-
-        if (ctx->collect_fd > 0) {
-            flb_input_collector_resume(ctx->collect_fd, ctx->ins);
-        }
-
-        flb_sds_destroy(reload->cfg_path);
-        flb_free(reload);
-        goto file_error;
-    }
-
-    /* fix execution in valgrind...
-     * otherwise flb_reload errors out with:
-     *    [error] [reload] given flb context is NULL
-     */
-    flb_plg_info(ctx->ins, "loading configuration from %s.", reload->cfg_path);
 
     if (fleet_cur_chdir(ctx) == -1) {
         flb_errno();
         flb_plg_error(ctx->ins, "unable to change to configuration directory");
     }
 
-    if (pthread_attr_init(&ptha) != 0) {
-        flb_plg_error(ctx->ins, "unable to initialize pthread attributes");
-        goto thread_error;
+    /* The main loop owns reload and can discard a pending request on shutdown. */
+    if (flb_reload_schedule(ctx->ins->config, cfg_path, config_file, 5) != 0) {
+        flb_plg_error(ctx->ins, "unable to schedule reload of %s", cfg_path);
+        goto file_error;
     }
 
-    if (pthread_attr_setdetachstate(&ptha, PTHREAD_CREATE_DETACHED) != 0) {
-        flb_plg_error(ctx->ins, "unable to set pthread detach state");
-        pthread_attr_destroy(&ptha);
-        goto thread_error;
+    ctx->config_timestamp = timestamp;
+    if (ctx->collect_fd >= 0) {
+        flb_input_collector_pause(ctx->collect_fd, ctx->ins);
     }
-
-    ret = pthread_create(&pth, &ptha, do_reload, reload);
-    pthread_attr_destroy(&ptha);  /* Always destroy attributes after use */
-    if (ret != 0) {
-        flb_plg_error(ctx->ins, "pthread_create error creating reload thread: %d", ret);
-        goto thread_error;
-    }
-
+    flb_plg_info(ctx->ins, "loading configuration from %s.", cfg_path);
     return FLB_TRUE;
 
-thread_error:
-    if (ctx->collect_fd > 0) {
-        flb_input_collector_resume(ctx->collect_fd, ctx->ins);
-    }
-
-    flb_sds_destroy(reload->cfg_path);
-    flb_free(reload);
 file_error:
     if (config_file != NULL) {
         fclose(config_file);
@@ -2257,14 +2171,12 @@ static int commit_config_if_reloaded(struct flb_in_calyptia_fleet_config *ctx)
        return FLB_TRUE;
    }
 
-   if (config->hot_reloading == FLB_TRUE) {
+   pthread_mutex_lock(&config->reload_mutex);
+   if (config->hot_reloading || !config->hot_reload_succeeded || config->pending_reload_path) {
+       pthread_mutex_unlock(&config->reload_mutex);
        return FLB_TRUE;
    }
-
-   if (config->hot_reload_succeeded != FLB_TRUE) {
-       /* The config either hasn't been reloaded yet or the reload failed */
-       return FLB_TRUE;
-   }
+   pthread_mutex_unlock(&config->reload_mutex);
 
    /* Check if the current config is from a new fleet config file */
    if (exists_fleet_config(ctx, "new") == FLB_FALSE) {

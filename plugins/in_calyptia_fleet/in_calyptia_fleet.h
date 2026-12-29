@@ -74,12 +74,6 @@ struct flb_in_calyptia_fleet_config {
     int initial_retries;
 };
 
-struct reload_ctx {
-    flb_ctx_t *flb;
-    flb_sds_t cfg_path;
-    FILE *config_file;
-};
-
 flb_sds_t fleet_config_filename(struct flb_in_calyptia_fleet_config *ctx, char *fname);
 flb_sds_t time_fleet_config_filename(struct flb_in_calyptia_fleet_config *ctx, time_t t);
 
