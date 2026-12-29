@@ -1,3 +1,4 @@
+import psutil
 import pytest
 import os
 import base64
@@ -436,12 +437,19 @@ def _assert_no_include_error(log_text):
     assert f"including file '{PARSER_FILE}'" not in log_text
 
 
-def _run_service(config_path, marker, timeout=30):
+def _assert_fleet_cwd(service, expected_dir):
+    process = psutil.Process(service.flb.target_pid or service.flb.process.pid)
+    assert Path(process.cwd()).samefile(expected_dir)
+
+
+def _run_service(config_path, marker, timeout=30, *, expected_dir=None):
     service = FluentBitTestService(str(config_path))
 
     try:
         service.start()
         log_text = _wait_for_log_contains(service, marker, timeout=timeout)
+        if expected_dir is not None:
+            _assert_fleet_cwd(service, expected_dir)
     finally:
         service.stop()
 
@@ -541,7 +549,7 @@ def test_fleet_startup_migrates_flat_cur_ref_for_relative_includes(tmp_path):
     paths = _write_old_cache(cache_dir, api_port, "cur", marker)
     config_path = _write_bootstrap_config(tmp_path, cache_dir, api_port)
 
-    log_text = _run_service(config_path, marker)
+    log_text = _run_service(config_path, marker, expected_dir=paths["nested_config"].parent)
 
     assert paths["nested_config"].is_file()
     assert not paths["flat_config"].exists()
@@ -580,6 +588,7 @@ def test_fleet_migrates_flat_cache_then_applies_server_update(tmp_path):
                 interval=0.5,
                 description="updated fleet config commit and old config cleanup",
             )
+            _assert_fleet_cwd(service, _read_ref_path(paths["ref_file"]).parent)
         finally:
             service.stop()
 
