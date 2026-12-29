@@ -446,7 +446,27 @@ static void test_flb_get_s3_key_mixed_timestamp()
     flb_sds_destroy(s3_key_format);
 }
 
+static void test_strftime_precision(void)
+{
+    struct flb_time timestamp = {0};
+    struct tm utc;
+    char expected[128];
+    char *out = expected;
+    size_t len;
+
+    TEST_CHECK(flb_aws_strftime_precision(&out, "", &timestamp) == 0);
+    TEST_CHECK(out == NULL);
+
+    TEST_CHECK(gmtime_r(&timestamp.tm.tv_sec, &utc) != NULL);
+    len = strftime(expected, sizeof(expected), "%c%c", &utc);
+    TEST_CHECK(len > 0);
+    TEST_CHECK(flb_aws_strftime_precision(&out, "%c%c", &timestamp) == len);
+    TEST_CHECK(out != NULL && strcmp(out, expected) == 0);
+    flb_free(out);
+}
+
 TEST_LIST = {
+    {"strftime_precision", test_strftime_precision},
     { "parse_api_error" , test_flb_aws_error},
     { "flb_aws_is_auth_error", test_flb_aws_is_auth_error},
     { "flb_aws_endpoint" , test_flb_aws_endpoint},
