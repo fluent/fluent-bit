@@ -20,6 +20,8 @@
 #include <fluent-bit.h>
 #include <fluent-bit/flb_time.h>
 #include <fluent-bit/flb_chunk_trace.h>
+#include <fluent-bit/flb_input_chunk.h>
+#include <chunkio/cio_stream.h>
 #include <fluent-bit/flb_kv.h>
 #include <fluent-bit/flb_router.h>
 #include <fluent-bit/flb_compat.h>
@@ -203,9 +205,27 @@ void flb_test_trace_time_limit_unlocks(void)
     pthread_mutex_destroy(&input.chunk_trace_lock);
 }
 
+static void flb_test_trace_read_failure(void)
+{
+    struct cio_stream stream = {0};
+    struct cio_chunk chunk = {0};
+    struct flb_input_chunk ic = {0};
+    struct flb_chunk_trace trace = {0};
+
+    /* An unsupported backend fails without populating the content or size. */
+    stream.type = -1;
+    chunk.st = &stream;
+    ic.chunk = &chunk;
+    trace.ic = &ic;
+
+    TEST_CHECK(flb_chunk_trace_input(&trace) == -1);
+    TEST_CHECK(flb_chunk_trace_pre_output(&trace) == -1);
+}
+
 /* Test list */
 TEST_LIST = {
 #ifdef FLB_HAVE_CHUNK_TRACE
+    {"trace_read_failure", flb_test_trace_read_failure},
     {"trace",    flb_test_trace},
     {"trace_output_empty_property", flb_test_trace_output_empty_property},
     {"trace_time_limit_unlocks", flb_test_trace_time_limit_unlocks},
