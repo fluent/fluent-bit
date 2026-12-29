@@ -54,6 +54,13 @@ void flb_test_filter_throttle(void)
     ret = flb_filter_set(ctx, filter_ffd, "print_status", "true", NULL);
     TEST_CHECK(ret == 0);
 
+    /* Start a second ticker while the first is active. Shutdown must wake
+     * both tickers even when the next interval is an hour away. */
+    filter_ffd = flb_filter(ctx, "throttle", NULL);
+    TEST_CHECK(filter_ffd >= 0);
+    ret = flb_filter_set(ctx, filter_ffd, "match", "*", "interval", "1h", "rate", "20", NULL);
+    TEST_CHECK(ret == 0);
+
     ret = flb_start(ctx);
     TEST_CHECK(ret == 0);
 
@@ -93,6 +100,7 @@ void flb_test_filter_window_0(void)
     TEST_CHECK(filter_ffd >= 0);
     ret = flb_filter_set(ctx, filter_ffd, "match", "*",
                          "window", "0",
+                         "interval", "0",
                          NULL);
 
     ret = flb_start(ctx);
