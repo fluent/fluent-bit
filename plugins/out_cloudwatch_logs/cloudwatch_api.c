@@ -2093,6 +2093,11 @@ int create_log_group(struct flb_cloudwatch *ctx, struct log_stream *stream)
                     flb_sds_destroy(body);
                     flb_sds_destroy(error);
                     flb_http_client_destroy(c);
+                    if (ctx->log_retention_enforce == FLB_TRUE) {
+                        /* another worker may have created the group just now */
+                        enforce_log_group_retention(ctx, stream);
+                        return 0;
+                    }
                     ret = set_log_group_retention(ctx, stream);
                     return ret;
                 }
