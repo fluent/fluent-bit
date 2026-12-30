@@ -1083,7 +1083,6 @@ static inline int flb_engine_manager(flb_pipefd_t fd, struct flb_config *config)
     }
 #endif
 
-    /* Flush all remaining data */
     if (type == 1) {                  /* Engine type */
         if (key == FLB_ENGINE_STOP) {
             /*
@@ -1096,8 +1095,6 @@ static inline int flb_engine_manager(flb_pipefd_t fd, struct flb_config *config)
                 flb_debug("[engine] duplicate STOP ignored");
                 return 0;
             }
-            flb_trace("[engine] flush enqueued data");
-            flb_engine_flush(config, NULL);
             return FLB_ENGINE_STOP;
         }
     }
@@ -1610,6 +1607,12 @@ int flb_engine_start(struct flb_config *config)
                  * Also timer with shutdown event will be created.
                  */
                 if (ret == FLB_ENGINE_STOP) {
+                    /* A short grace period may leave no further flush opportunity. */
+                    flb_input_chunk_ring_buffer_collector(config, NULL);
+                    rb_flush_flag = FLB_FALSE;
+                    flb_trace("[engine] flush enqueued data");
+                    flb_engine_flush(config, NULL);
+
                     if (config->grace_count == 0) {
                         if (config->grace >= 0) {
                             flb_warn("[engine] service will shutdown in max %u seconds",
