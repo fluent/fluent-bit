@@ -192,8 +192,8 @@ struct flb_cloudwatch {
     int log_retention_enforce;
 
     /*
-     * Names of the log groups whose retention policy was already set by this
-     * instance. The list is shared by all the output workers.
+     * Names of the log groups whose retention policy was set, or is being set,
+     * by this instance. The list is shared by all the output workers.
      */
     struct mk_list retention_groups;
     pthread_mutex_t retention_groups_lock;

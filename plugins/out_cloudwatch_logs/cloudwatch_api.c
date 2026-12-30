@@ -1825,8 +1825,14 @@ struct log_stream *get_log_stream(struct flb_cloudwatch *ctx, flb_sds_t tag,
 }
 
 
-static int is_retention_group_set(struct flb_cloudwatch *ctx, const char *group)
+/*
+ * Reserve a log group before setting its retention policy, so that concurrent
+ * workers do not send duplicate requests. Returns FLB_FALSE if the group is
+ * already reserved.
+ */
+static int reserve_retention_group(struct flb_cloudwatch *ctx, const char *group)
 {
+    int ret = 0;
     int found = FLB_FALSE;
     struct mk_list *head;
     struct flb_slist_entry *entry;
@@ -1839,17 +1845,9 @@ static int is_retention_group_set(struct flb_cloudwatch *ctx, const char *group)
             break;
         }
     }
-    pthread_mutex_unlock(&ctx->retention_groups_lock);
-
-    return found;
-}
-
-static void add_retention_group(struct flb_cloudwatch *ctx, const char *group)
-{
-    int ret;
-
-    pthread_mutex_lock(&ctx->retention_groups_lock);
-    ret = flb_slist_add(&ctx->retention_groups, group);
+    if (found == FLB_FALSE) {
+        ret = flb_slist_add(&ctx->retention_groups, group);
+    }
     pthread_mutex_unlock(&ctx->retention_groups_lock);
 
     if (ret == -1) {
@@ -1857,15 +1855,31 @@ static void add_retention_group(struct flb_cloudwatch *ctx, const char *group)
         flb_plg_warn(ctx->ins, "Could not track retention policy of log group %s",
                      group);
     }
+
+    return found == FLB_FALSE;
 }
 
-static int set_log_group_retention(struct flb_cloudwatch *ctx, struct log_stream *stream)
+static void release_retention_group(struct flb_cloudwatch *ctx, const char *group)
 {
-    if (ctx->log_retention_days <= 0) {
-        /* no need to set */
-        return 0;
-    }
+    struct mk_list *tmp;
+    struct mk_list *head;
+    struct flb_slist_entry *entry;
 
+    pthread_mutex_lock(&ctx->retention_groups_lock);
+    mk_list_foreach_safe(head, tmp, &ctx->retention_groups) {
+        entry = mk_list_entry(head, struct flb_slist_entry, _head);
+        if (strcmp(entry->str, group) == 0) {
+            mk_list_del(&entry->_head);
+            flb_sds_destroy(entry->str);
+            flb_free(entry);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&ctx->retention_groups_lock);
+}
+
+static int put_retention_policy(struct flb_cloudwatch *ctx, struct log_stream *stream)
+{
     struct flb_http_client *c = NULL;
     struct flb_aws_client *cw_client;
     flb_sds_t body;
@@ -1905,9 +1919,6 @@ static int set_log_group_retention(struct flb_cloudwatch *ctx, struct log_stream
         if (c->resp.status == 200) {
             /* success */
             flb_plg_info(ctx->ins, "Set retention policy to %d", ctx->log_retention_days);
-            if (ctx->log_retention_enforce == FLB_TRUE) {
-                add_retention_group(ctx, stream->group);
-            }
             flb_sds_destroy(body);
             flb_http_client_destroy(c);
             return 0;
@@ -1930,6 +1941,31 @@ static int set_log_group_retention(struct flb_cloudwatch *ctx, struct log_stream
     return -1;
 }
 
+static int set_log_group_retention(struct flb_cloudwatch *ctx, struct log_stream *stream)
+{
+    int ret;
+
+    if (ctx->log_retention_days <= 0) {
+        /* no need to set */
+        return 0;
+    }
+
+    if (ctx->log_retention_enforce == FLB_TRUE) {
+        /*
+         * The result is ignored: a log group that was deleted and created again
+         * is already reserved, but its retention policy has to be set.
+         */
+        reserve_retention_group(ctx, stream->group);
+    }
+
+    ret = put_retention_policy(ctx, stream);
+    if (ret < 0 && ctx->log_retention_enforce == FLB_TRUE) {
+        release_retention_group(ctx, stream->group);
+    }
+
+    return ret;
+}
+
 /*
  * Set the retention policy of a log group that is known to exist, once per
  * group. A failure must not prevent the delivery of logs, so it is only
@@ -1944,7 +1980,7 @@ static void enforce_log_group_retention(struct flb_cloudwatch *ctx,
         return;
     }
 
-    if (is_retention_group_set(ctx, stream->group) == FLB_TRUE) {
+    if (reserve_retention_group(ctx, stream->group) == FLB_FALSE) {
         return;
     }
 
