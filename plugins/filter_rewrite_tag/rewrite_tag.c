@@ -334,6 +334,10 @@ static int cb_rewrite_tag_init(struct flb_filter_instance *ins,
                                           "fluentbit", "filter", "emit_records_total",
                                           "Total number of emitted records",
                                           1, (char *[]) {"name"});
+    if (!ctx->cmt_emitted) {
+        flb_plg_error(ins, "cannot create the emitted records counter");
+        goto error;
+    }
 
     /* OLD api */
     flb_metrics_add(FLB_RTAG_METRIC_EMITTED,
