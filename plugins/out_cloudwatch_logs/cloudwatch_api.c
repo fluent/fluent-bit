@@ -100,6 +100,8 @@ static struct flb_aws_header put_log_events_header[] = {
     },
 };
 
+/* the mocked API can be called by several workers at the same time */
+static pthread_mutex_t mock_calls_lock = PTHREAD_MUTEX_INITIALIZER;
 static int mock_create_log_stream_calls;
 static int mock_put_log_events_calls;
 static int mock_put_retention_policy_calls;
@@ -107,30 +109,42 @@ static int mock_create_log_stream_after_put_calls;
 
 void cloudwatch_mock_call_count_reset(void)
 {
+    pthread_mutex_lock(&mock_calls_lock);
     mock_create_log_stream_calls = 0;
     mock_put_log_events_calls = 0;
     mock_put_retention_policy_calls = 0;
     mock_create_log_stream_after_put_calls = 0;
+    pthread_mutex_unlock(&mock_calls_lock);
 }
 
 int cloudwatch_mock_call_count_get(const char *api)
 {
+    int calls = 0;
+
+    pthread_mutex_lock(&mock_calls_lock);
     if (strcmp(api, "CreateLogStream") == 0) {
-        return mock_create_log_stream_calls;
+        calls = mock_create_log_stream_calls;
     }
     else if (strcmp(api, "PutLogEvents") == 0) {
-        return mock_put_log_events_calls;
+        calls = mock_put_log_events_calls;
     }
     else if (strcmp(api, "PutRetentionPolicy") == 0) {
-        return mock_put_retention_policy_calls;
+        calls = mock_put_retention_policy_calls;
     }
+    pthread_mutex_unlock(&mock_calls_lock);
 
-    return 0;
+    return calls;
 }
 
 int cloudwatch_mock_create_after_put_count_get(void)
 {
-    return mock_create_log_stream_after_put_calls;
+    int calls;
+
+    pthread_mutex_lock(&mock_calls_lock);
+    calls = mock_create_log_stream_after_put_calls;
+    pthread_mutex_unlock(&mock_calls_lock);
+
+    return calls;
 }
 
 int plugin_under_test()
@@ -171,6 +185,7 @@ struct flb_http_client *mock_http_call(char *error_env_var, char *api)
     struct flb_http_client *c = NULL;
     char *error = mock_error_response(error_env_var);
 
+    pthread_mutex_lock(&mock_calls_lock);
     if (strcmp(api, "CreateLogStream") == 0) {
         mock_create_log_stream_calls++;
         if (mock_put_log_events_calls > 0) {
@@ -183,6 +198,7 @@ struct flb_http_client *mock_http_call(char *error_env_var, char *api)
     else if (strcmp(api, "PutRetentionPolicy") == 0) {
         mock_put_retention_policy_calls++;
     }
+    pthread_mutex_unlock(&mock_calls_lock);
 
     c = flb_calloc(1, sizeof(struct flb_http_client));
     if (!c) {
