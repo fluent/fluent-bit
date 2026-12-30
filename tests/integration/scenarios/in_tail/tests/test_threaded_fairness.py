@@ -1,8 +1,9 @@
-"""Keep flushing while a threaded producer outruns main-thread filtering."""
+"""Check threaded tail output under load and at shutdown."""
 
 import pytest
 
 from test_in_tail_001 import Service, flatten_records
+from test_tail_copytruncate import wait_for_db_offsets
 from server.http_server import data_storage
 
 
@@ -89,3 +90,46 @@ pipeline:
         assert all(record["log"] == "x" * 240 for record in records)
     finally:
         service.stop()
+
+
+def test_threaded_tail_flushes_pending_record_on_stop(tmp_path):
+    log_path = tmp_path / "input.log"
+    db_path = tmp_path / "tail.db"
+    log_path.write_text("pending\n", encoding="utf-8")
+    config_path = tmp_path / "shutdown.yaml"
+    config_path.write_text(
+        f"""service:
+  flush: 60
+  grace: 1
+  http_server: on
+  http_port: ${{FLUENT_BIT_HTTP_MONITORING_PORT}}
+pipeline:
+  inputs:
+    - name: tail
+      path: {log_path}
+      db: {db_path}
+      read_from_head: true
+      threaded: true
+      thread.ring_buffer.window: 100
+  outputs:
+    - name: http
+      match: '*'
+      host: 127.0.0.1
+      port: ${{TEST_SUITE_HTTP_PORT}}
+      uri: /data
+      format: json
+      json_date_key: false
+""",
+        encoding="utf-8",
+    )
+    service = Service(str(config_path), tail_path=log_path, db_path=db_path)
+    # Keep the record below the notification window and out of reach of both timers.
+    service.service.extra_env["FLB_DEV_RB_MS"] = "60000"
+    try:
+        service.start()
+        wait_for_db_offsets(db_path, [log_path])
+        assert not data_storage["requests"]
+    finally:
+        service.stop()
+
+    assert flatten_records(data_storage["payloads"]) == [{"log": "pending"}]
