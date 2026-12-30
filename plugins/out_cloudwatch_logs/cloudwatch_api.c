@@ -102,12 +102,14 @@ static struct flb_aws_header put_log_events_header[] = {
 
 static int mock_create_log_stream_calls;
 static int mock_put_log_events_calls;
+static int mock_put_retention_policy_calls;
 static int mock_create_log_stream_after_put_calls;
 
 void cloudwatch_mock_call_count_reset(void)
 {
     mock_create_log_stream_calls = 0;
     mock_put_log_events_calls = 0;
+    mock_put_retention_policy_calls = 0;
     mock_create_log_stream_after_put_calls = 0;
 }
 
@@ -118,6 +120,9 @@ int cloudwatch_mock_call_count_get(const char *api)
     }
     else if (strcmp(api, "PutLogEvents") == 0) {
         return mock_put_log_events_calls;
+    }
+    else if (strcmp(api, "PutRetentionPolicy") == 0) {
+        return mock_put_retention_policy_calls;
     }
 
     return 0;
@@ -174,6 +179,9 @@ struct flb_http_client *mock_http_call(char *error_env_var, char *api)
     }
     else if (strcmp(api, "PutLogEvents") == 0) {
         mock_put_log_events_calls++;
+    }
+    else if (strcmp(api, "PutRetentionPolicy") == 0) {
+        mock_put_retention_policy_calls++;
     }
 
     c = flb_calloc(1, sizeof(struct flb_http_client));
@@ -1817,6 +1825,40 @@ struct log_stream *get_log_stream(struct flb_cloudwatch *ctx, flb_sds_t tag,
 }
 
 
+static int is_retention_group_set(struct flb_cloudwatch *ctx, const char *group)
+{
+    int found = FLB_FALSE;
+    struct mk_list *head;
+    struct flb_slist_entry *entry;
+
+    pthread_mutex_lock(&ctx->retention_groups_lock);
+    mk_list_foreach(head, &ctx->retention_groups) {
+        entry = mk_list_entry(head, struct flb_slist_entry, _head);
+        if (strcmp(entry->str, group) == 0) {
+            found = FLB_TRUE;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&ctx->retention_groups_lock);
+
+    return found;
+}
+
+static void add_retention_group(struct flb_cloudwatch *ctx, const char *group)
+{
+    int ret;
+
+    pthread_mutex_lock(&ctx->retention_groups_lock);
+    ret = flb_slist_add(&ctx->retention_groups, group);
+    pthread_mutex_unlock(&ctx->retention_groups_lock);
+
+    if (ret == -1) {
+        /* not fatal: the policy is set again with the next log stream */
+        flb_plg_warn(ctx->ins, "Could not track retention policy of log group %s",
+                     group);
+    }
+}
+
 static int set_log_group_retention(struct flb_cloudwatch *ctx, struct log_stream *stream)
 {
     if (ctx->log_retention_days <= 0) {
@@ -1863,6 +1905,9 @@ static int set_log_group_retention(struct flb_cloudwatch *ctx, struct log_stream
         if (c->resp.status == 200) {
             /* success */
             flb_plg_info(ctx->ins, "Set retention policy to %d", ctx->log_retention_days);
+            if (ctx->log_retention_enforce == FLB_TRUE) {
+                add_retention_group(ctx, stream->group);
+            }
             flb_sds_destroy(body);
             flb_http_client_destroy(c);
             return 0;
@@ -1883,6 +1928,31 @@ static int set_log_group_retention(struct flb_cloudwatch *ctx, struct log_stream
     flb_sds_destroy(body);
 
     return -1;
+}
+
+/*
+ * Set the retention policy of a log group that is known to exist, once per
+ * group. A failure must not prevent the delivery of logs, so it is only
+ * reported; it is attempted again when the next log stream is created.
+ */
+static void enforce_log_group_retention(struct flb_cloudwatch *ctx,
+                                        struct log_stream *stream)
+{
+    int ret;
+
+    if (ctx->log_retention_enforce == FLB_FALSE || ctx->log_retention_days <= 0) {
+        return;
+    }
+
+    if (is_retention_group_set(ctx, stream->group) == FLB_TRUE) {
+        return;
+    }
+
+    ret = set_log_group_retention(ctx, stream);
+    if (ret < 0) {
+        flb_plg_warn(ctx->ins, "Could not enforce retention policy on log group %s, "
+                     "logs will still be sent", stream->group);
+    }
 }
 
 int create_log_group(struct flb_cloudwatch *ctx, struct log_stream *stream)
@@ -2103,6 +2173,7 @@ int create_log_stream(struct flb_cloudwatch *ctx, struct log_stream *stream,
             flb_plg_info(ctx->ins, "Created log stream %s", stream->name);
             flb_sds_destroy(body);
             flb_http_client_destroy(c);
+            enforce_log_group_retention(ctx, stream);
             return 0;
         }
 
@@ -2116,6 +2187,7 @@ int create_log_stream(struct flb_cloudwatch *ctx, struct log_stream *stream,
                     flb_sds_destroy(body);
                     flb_sds_destroy(error);
                     flb_http_client_destroy(c);
+                    enforce_log_group_retention(ctx, stream);
                     return 0;
                 }
 

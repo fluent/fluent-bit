@@ -28,6 +28,7 @@
 #include <fluent-bit/flb_output_plugin.h>
 
 #include <fluent-bit/flb_sds.h>
+#include <fluent-bit/flb_slist.h>
 #include <fluent-bit/flb_aws_credentials.h>
 #include <fluent-bit/flb_aws_util.h>
 #include <fluent-bit/flb_mem.h>
@@ -95,6 +96,8 @@ static int cb_cloudwatch_init(struct flb_output_instance *ins,
     }
 
     mk_list_init(&ctx->streams);
+    flb_slist_create(&ctx->retention_groups);
+    pthread_mutex_init(&ctx->retention_groups_lock, NULL);
 
     ctx->ins = ins;
 
@@ -238,6 +241,11 @@ static int cb_cloudwatch_init(struct flb_output_instance *ins,
     tmp = flb_output_get_property("log_retention_days", ins);
     if (tmp) {
         ctx->log_retention_days = atoi(tmp);
+    }
+
+    if (ctx->log_retention_enforce == FLB_TRUE && ctx->log_retention_days <= 0) {
+        flb_plg_warn(ctx->ins, "`log_retention_enforce` has no effect because "
+                     "`log_retention_days` is not set");
     }
 
     tmp = flb_output_get_property("role_arn", ins);
@@ -556,6 +564,8 @@ void flb_cloudwatch_ctx_destroy(struct flb_cloudwatch *ctx)
             }
         }
         flb_free(ctx->worker_streams);
+        flb_slist_destroy(&ctx->retention_groups);
+        pthread_mutex_destroy(&ctx->retention_groups_lock);
         flb_free(ctx);
     }
 }
@@ -703,6 +713,14 @@ static struct flb_config_map config_map[] = {
      "If set to a number greater than zero, and newly create log group's "
      "retention policy is set to this many days. "
      "Valid values are: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1827, 3653]"
+    },
+
+    {
+     FLB_CONFIG_MAP_BOOL, "log_retention_enforce", "false",
+     0, FLB_TRUE, offsetof(struct flb_cloudwatch, log_retention_enforce),
+     "Also apply log_retention_days to log groups that already exist, replacing "
+     "their current retention policy. By default, the retention policy is only "
+     "set when Fluent Bit creates the log group."
     },
 
     {

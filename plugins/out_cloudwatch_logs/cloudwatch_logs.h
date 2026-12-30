@@ -26,6 +26,7 @@
 #include <fluent-bit/flb_http_client.h>
 #include <fluent-bit/flb_aws_util.h>
 #include <fluent-bit/flb_signv4.h>
+#include <fluent-bit/flb_pthread.h>
 
 #include <fluent-bit/flb_record_accessor.h>
 #include <fluent-bit/record_accessor/flb_ra_parser.h>
@@ -186,6 +187,16 @@ struct flb_cloudwatch {
 
     /* If set to a number greater than zero, and newly create log group's retention policy is set to this many days. */
     int log_retention_days;
+
+    /* Also apply log_retention_days to log groups that already exist */
+    int log_retention_enforce;
+
+    /*
+     * Names of the log groups whose retention policy was already set by this
+     * instance. The list is shared by all the output workers.
+     */
+    struct mk_list retention_groups;
+    pthread_mutex_t retention_groups_lock;
 
     /* must be freed on shutdown if custom_endpoint is not set */
     char *endpoint;
