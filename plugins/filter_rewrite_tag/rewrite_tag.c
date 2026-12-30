@@ -339,6 +339,13 @@ static int cb_rewrite_tag_init(struct flb_filter_instance *ins,
         goto error;
     }
 
+    ret = cmt_counter_set(ctx->cmt_emitted, cfl_time_now(), 0,
+                          1, (char *[]) {(char *) flb_filter_name(ins)});
+    if (ret == -1) {
+        flb_plg_error(ins, "cannot initialize the emitted records counter");
+        goto error;
+    }
+
     /* OLD api */
     flb_metrics_add(FLB_RTAG_METRIC_EMITTED,
                     "emit_records", ctx->ins->metrics);
