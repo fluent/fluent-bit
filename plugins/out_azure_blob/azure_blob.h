@@ -54,6 +54,9 @@
 #define AZURE_BLOB_AUTH_KEY 0
 #define AZURE_BLOB_AUTH_SAS 1
 
+/* azure_blob_format(): the chunk has nothing to send, drop it */
+#define AZB_FORMAT_EMPTY 1
+
 struct flb_azure_blob {
     int follow_symlinks;
     int auto_create_container;
@@ -68,6 +71,9 @@ struct flb_azure_blob {
     flb_sds_t path;
     int path_templating_enabled;
     flb_sds_t date_key;
+    flb_sds_t log_key;
+    int out_format;
+    int json_date_format;
     flb_sds_t auth_type;
     flb_sds_t sas_token;
     flb_sds_t database_file;
