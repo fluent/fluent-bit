@@ -22,10 +22,12 @@
 #include <fluent-bit/flb_time.h>
 #include <fluent-bit/flb_input.h>
 #include <fluent-bit/flb_input_chunk.h>
+#include <fluent-bit/flb_processor.h>
 #include <fluent-bit/flb_log_event_decoder.h>
 #include <fluent-bit/flb_log_event_encoder.h>
 #include <msgpack.h>
 #include "flb_tests_runtime.h"
+#include "../../plugins/filter_rewrite_tag/rewrite_tag.h"
 
 struct filter_test {
     flb_ctx_t *flb;    /* Fluent Bit library context */
@@ -442,6 +444,209 @@ static void flb_test_busy_emitter_keeps_original()
 
     filter_test_destroy(ctx);
 }
+
+#ifdef FLB_HAVE_METRICS
+static double get_filter_counter(struct flb_filter_instance *ins,
+                                 struct cmt_counter *counter)
+{
+    int ret;
+    double value = 0;
+
+    ret = cmt_counter_get_val(counter, 1,
+                              (char *[]) {(char *) flb_filter_name(ins)}, &value);
+    /* the counters are initialized to zero, so a missing one is an error */
+    TEST_ASSERT_(ret == 0, "lookup of counter '%s'", counter->opts.name);
+
+    return value;
+}
+
+/*
+ * Every record matches the rule, so each one must be counted either as emitted
+ * or as rejected by the busy emitter, and only the emitted ones get a copy.
+ */
+static void flb_test_busy_emitter_counts_rejected()
+{
+    struct flb_lib_out_cb cb_data;
+    struct filter_test *ctx;
+    struct flb_filter_instance *ins;
+    struct flb_rewrite_tag *rtag;
+    int ret;
+    int not_used = 0;
+    int bytes;
+    int heavy_loop = 100000;
+    int got;
+    int retry;
+    double emitted = 0;
+    double rejected = 0;
+    char p[256];
+    int i;
+
+    cb_data.cb = cb_count_msgpack;
+    cb_data.data = &not_used;
+
+    ctx = filter_test_create((void *) &cb_data);
+    if (!ctx) {
+        exit(EXIT_FAILURE);
+    }
+    clear_output_num();
+
+    ret = flb_filter_set(ctx->flb, ctx->f_ffd,
+                         "Rule", "$key ^(rewrite)$ updated true",
+                         "Emitter_Mem_Buf_Limit", "1kb",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "Match", "*",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_service_set(ctx->flb, "Log_Level", "Off", NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(ctx->flb);
+    TEST_CHECK(ret == 0);
+
+    ins = mk_list_entry_first(&ctx->flb->config->filters,
+                              struct flb_filter_instance, _head);
+    rtag = (struct flb_rewrite_tag *) ins->context;
+
+    for (i = 0; i < heavy_loop; i++) {
+        memset(p, '\0', sizeof(p));
+        snprintf(p, sizeof(p), "[%d, {\"val\": \"%d\",\"key\": \"rewrite\"}]", i, i);
+        bytes = flb_lib_push(ctx->flb, ctx->i_ffd, p, strlen(p));
+        TEST_CHECK(bytes == strlen(p));
+    }
+
+    for (retry = 0; retry < 300; retry++) {
+        emitted = get_filter_counter(ins, rtag->cmt_emitted);
+        rejected = get_filter_counter(ins, rtag->cmt_rejected);
+        if (emitted + rejected >= heavy_loop) {
+            break;
+        }
+        flb_time_msleep(100);
+    }
+
+    TEST_CHECK(rejected > 0);
+    if (!TEST_CHECK(emitted + rejected == heavy_loop)) {
+        TEST_MSG("expect: %d emitted: %.0f rejected: %.0f",
+                 heavy_loop, emitted, rejected);
+    }
+
+    /* all originals plus one copy per emitted record */
+    wait_for_output_num(30000, heavy_loop + (int) emitted, &got);
+    if (!TEST_CHECK(got == heavy_loop + (int) emitted)) {
+        TEST_MSG("expect: %d got: %d", heavy_loop + (int) emitted, got);
+    }
+
+    filter_test_destroy(ctx);
+}
+
+/*
+ * Batched records are only offered to the emitter if the source input doesn't
+ * take them. Use limits that are exceeded by any record: ingesting the records
+ * of the first tag pauses the input, so the ones of the second tag go to the
+ * emitter, which rejects them.
+ *
+ * Without batching, the second record of the first tag would be rejected too.
+ */
+static void flb_test_batch_counts_rejected()
+{
+    struct flb_lib_out_cb cb_data;
+    struct filter_test *ctx;
+    struct flb_processor *proc;
+    struct flb_processor_unit *pu;
+    struct flb_filter_instance *ins;
+    struct flb_rewrite_tag *rtag;
+    int ret;
+    int not_used = 0;
+    int bytes;
+    int got;
+    int retry;
+    double emitted = 0;
+    double rejected = 0;
+    char *p = "[0, {\"key\":\"first\"}][1, {\"key\":\"second\"}]"
+              "[2, {\"key\":\"first\"}][3, {\"key\":\"second\"}]";
+
+    cb_data.cb = cb_count_msgpack;
+    cb_data.data = &not_used;
+
+    ctx = flb_calloc(1, sizeof(struct filter_test));
+    if (!ctx) {
+        flb_errno();
+        exit(EXIT_FAILURE);
+    }
+    clear_output_num();
+
+    ctx->flb = flb_create();
+    ret = flb_service_set(ctx->flb,
+                          "Flush", "0.200000000",
+                          "Grace", "1",
+                          "Log_Level", "error",
+                          NULL);
+    TEST_CHECK(ret == 0);
+
+    ctx->i_ffd = flb_input(ctx->flb, (char *) "lib", NULL);
+    TEST_CHECK(ctx->i_ffd >= 0);
+    ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                        "tag", "rewrite",
+                        "mem_buf_limit", "1",
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    proc = flb_processor_create(ctx->flb->config, "unit_test", NULL, 0);
+    TEST_ASSERT(proc != NULL);
+    pu = flb_processor_unit_create(proc, FLB_PROCESSOR_LOGS, "rewrite_tag");
+    TEST_ASSERT(pu != NULL);
+    ret = flb_processor_unit_set_property_str(pu, "rule",
+                                              "$key ^(first|second)$ updated.$1 false");
+    TEST_CHECK(ret == 0);
+    ret = flb_processor_unit_set_property_str(pu, "batch_size", "16");
+    TEST_CHECK(ret == 0);
+    ret = flb_processor_unit_set_property_str(pu, "emitter_mem_buf_limit", "1");
+    TEST_CHECK(ret == 0);
+    ret = flb_input_set_processor(ctx->flb, ctx->i_ffd, proc);
+    TEST_CHECK(ret == 0);
+
+    ctx->o_ffd = flb_output(ctx->flb, (char *) "lib", (void *) &cb_data);
+    TEST_CHECK(ctx->o_ffd >= 0);
+    ret = flb_output_set(ctx->flb, ctx->o_ffd,
+                         "Match", "updated.*",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(ctx->flb);
+    TEST_ASSERT(ret == 0);
+
+    ins = (struct flb_filter_instance *) pu->ctx;
+    rtag = (struct flb_rewrite_tag *) ins->context;
+
+    /* a single push, so that all records are part of the same batch */
+    bytes = flb_lib_push(ctx->flb, ctx->i_ffd, p, strlen(p));
+    TEST_CHECK(bytes == strlen(p));
+
+    for (retry = 0; retry < 100; retry++) {
+        emitted = get_filter_counter(ins, rtag->cmt_emitted);
+        rejected = get_filter_counter(ins, rtag->cmt_rejected);
+        if (emitted + rejected >= 4) {
+            break;
+        }
+        flb_time_msleep(100);
+    }
+
+    if (!TEST_CHECK(emitted == 2 && rejected == 2)) {
+        TEST_MSG("expect: 2 emitted, 2 rejected got: %.0f emitted, %.0f rejected",
+                 emitted, rejected);
+    }
+
+    wait_for_output_num(10000, 2, &got);
+    if (!TEST_CHECK(got == 2)) {
+        TEST_MSG("expect: %d got: %d", 2, got);
+    }
+
+    filter_test_destroy(ctx);
+}
+#endif
 
 static void flb_test_issue_4793()
 {
@@ -957,6 +1162,10 @@ TEST_LIST = {
     {"keep_true",        flb_test_keep_true},
     {"heavy_input_pause_emitter", flb_test_heavy_input_pause_emitter},
     {"busy_emitter_keeps_original", flb_test_busy_emitter_keeps_original},
+#ifdef FLB_HAVE_METRICS
+    {"busy_emitter_counts_rejected", flb_test_busy_emitter_counts_rejected},
+    {"batch_counts_rejected", flb_test_batch_counts_rejected},
+#endif
     {"issue_4518", flb_test_issue_4518},
     {"issue_4793", flb_test_issue_4793},
     {"sigsegv_issue_5846", flb_test_issue_5846},

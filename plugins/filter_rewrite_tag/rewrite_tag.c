@@ -334,10 +334,43 @@ static int cb_rewrite_tag_init(struct flb_filter_instance *ins,
                                           "fluentbit", "filter", "emit_records_total",
                                           "Total number of emitted records",
                                           1, (char *[]) {"name"});
+    if (!ctx->cmt_emitted) {
+        flb_plg_error(ins, "cannot create the emitted records counter");
+        goto error;
+    }
+
+    ret = cmt_counter_set(ctx->cmt_emitted, cfl_time_now(), 0,
+                          1, (char *[]) {(char *) flb_filter_name(ins)});
+    if (ret == -1) {
+        flb_plg_error(ins, "cannot initialize the emitted records counter");
+        goto error;
+    }
 
     /* OLD api */
     flb_metrics_add(FLB_RTAG_METRIC_EMITTED,
                     "emit_records", ctx->ins->metrics);
+
+    ctx->cmt_rejected = cmt_counter_create(ins->cmt,
+                                           "fluentbit", "filter",
+                                           "emit_rejected_records_total",
+                                           "Total number of records that matched a rule "
+                                           "but were not accepted by the emitter",
+                                           1, (char *[]) {"name"});
+    if (!ctx->cmt_rejected) {
+        flb_plg_error(ins, "cannot create the rejected records counter");
+        goto error;
+    }
+
+    ret = cmt_counter_set(ctx->cmt_rejected, cfl_time_now(), 0,
+                          1, (char *[]) {(char *) flb_filter_name(ins)});
+    if (ret == -1) {
+        flb_plg_error(ins, "cannot initialize the rejected records counter");
+        goto error;
+    }
+
+    /* OLD api */
+    flb_metrics_add(FLB_RTAG_METRIC_REJECTED,
+                    "emit_rejected_records", ctx->ins->metrics);
 #endif
 
     return 0;
@@ -465,6 +498,18 @@ static int process_record(const char *tag, int tag_len, msgpack_object map,
     return FLB_TRUE;
 }
 
+static void count_rejected(struct flb_rewrite_tag *ctx, int rejected)
+{
+#ifdef FLB_HAVE_METRICS
+    if (rejected > 0) {
+        cmt_counter_add(ctx->cmt_rejected, cfl_time_now(), rejected,
+                        1, (char *[]) {(char *) flb_filter_name(ctx->ins)});
+        /* OLD api */
+        flb_metrics_sum(FLB_RTAG_METRIC_REJECTED, rejected, ctx->ins->metrics);
+    }
+#endif
+}
+
 /* Each emitted record must carry a complete group, independent of its tag. */
 static int encode_grouped_record(struct flb_log_event_encoder *encoder,
                                  struct flb_log_event *event,
@@ -524,6 +569,7 @@ static int rewrite_tag_batch(struct flb_rewrite_tag *ctx,
     int ret;
     int status = -1;
     int emitted = 0;
+    int rejected = 0;
     int decoder_ready = FLB_FALSE;
     int encoder_ready = FLB_FALSE;
     size_t count;
@@ -652,6 +698,7 @@ static int rewrite_tag_batch(struct flb_rewrite_tag *ctx,
             }
             if (ret < 0) {
                 entry->keep = FLB_TRUE;
+                rejected++;
             }
             else {
                 emitted++;
@@ -663,6 +710,8 @@ static int rewrite_tag_batch(struct flb_rewrite_tag *ctx,
             retained += entry->length;
         }
     }
+
+    count_rejected(ctx, rejected);
 
     status = FLB_FILTER_NOTOUCH;
     if (emitted > 0) {
@@ -708,6 +757,7 @@ static int cb_rewrite_tag_filter(const void *data, size_t bytes,
 {
     int keep;
     int emitted_num = 0;
+    int rejected_num = 0;
     int is_matched = FLB_FALSE;
     int is_emitted = FLB_FALSE;
     const char *record;
@@ -798,6 +848,9 @@ static int cb_rewrite_tag_filter(const void *data, size_t bytes,
             /* A record with the new tag was emitted */
             emitted_num++;
         }
+        else if (is_matched == FLB_TRUE) {
+            rejected_num++;
+        }
 
         /*
          * Here we decide if the original record must be preserved or not:
@@ -816,6 +869,8 @@ static int cb_rewrite_tag_filter(const void *data, size_t bytes,
     }
 
     flb_log_event_encoder_destroy(&group_encoder);
+
+    count_rejected(ctx, rejected_num);
 
     if (emitted_num == 0) {
         flb_log_event_decoder_destroy(&log_decoder);
