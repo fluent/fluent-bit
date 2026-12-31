@@ -46,6 +46,9 @@ static int compare_label_keys(struct cmt_map *src, const char *label_key,
 
     cfl_list_foreach(head, &src->label_keys) {
         label = cfl_list_entry(head, struct cmt_map_label, _head);
+        if (label->name == NULL) {
+            continue;
+        }
         /* compare label_keys for prefix */
         if (flags & CMT_FILTER_PREFIX) {
             if (strncmp(label->name, label_key, label_key_size) == 0) {
@@ -186,7 +189,7 @@ static int filter_get_label_index(struct cmt_map *src, const char *label_key)
 
     cfl_list_foreach(head, &src->label_keys) {
         label = cfl_list_entry(head, struct cmt_map_label, _head);
-        if (strcmp(label->name, label_key) == 0) {
+        if (label->name != NULL && strcmp(label->name, label_key) == 0) {
            return index;
         }
 
