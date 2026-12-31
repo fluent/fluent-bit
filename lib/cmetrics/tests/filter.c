@@ -24,6 +24,7 @@
 #include <cmetrics/cmt_histogram.h>
 #include <cmetrics/cmt_summary.h>
 #include <cmetrics/cmt_encode_text.h>
+#include <cmetrics/cmt_map.h>
 #include <cmetrics/cmt_filter.h>
 
 #include "cmt_tests.h"
@@ -503,9 +504,44 @@ void test_filter_label_pair_exact_and_all_matches()
 }
 
 
+void test_filter_null_label_key(void)
+{
+    struct cmt *src;
+    struct cmt *dst;
+    struct cmt_counter *counter;
+    struct cmt_map_label *label;
+    int ret;
+
+    src = cmt_create();
+    dst = cmt_create();
+    TEST_ASSERT(src != NULL);
+    TEST_ASSERT(dst != NULL);
+
+    counter = cmt_counter_create(src, "ns", "ss", "c", "desc", 1, (char *[]) {"k1"});
+    TEST_ASSERT(counter != NULL);
+    TEST_ASSERT(cmt_counter_set(counter, 1, 1.0, 1, (char *[]) {"v1"}) == 0);
+
+    label = cfl_list_entry_first(&counter->map->label_keys, struct cmt_map_label, _head);
+    cfl_sds_destroy(label->name);
+    label->name = NULL;
+
+    ret = cmt_filter(dst, src, NULL, "k1", NULL, NULL, CMT_FILTER_PREFIX);
+    TEST_CHECK(ret == CMT_FILTER_SUCCESS);
+    cmt_destroy(dst);
+
+    dst = cmt_create();
+    TEST_ASSERT(dst != NULL);
+    ret = cmt_filter_with_label_pair(dst, src, "k1", "v1");
+    TEST_CHECK(ret == CMT_FILTER_SUCCESS);
+
+    cmt_destroy(dst);
+    cmt_destroy(src);
+}
+
 TEST_LIST = {
     {"filter", test_filter},
     {"filter_with_label_pair", test_filter_with_label_key_value_pairs},
     {"filter_label_pair_exact_and_all_matches", test_filter_label_pair_exact_and_all_matches},
+    {"filter_null_label_key", test_filter_null_label_key},
     { 0 }
 };

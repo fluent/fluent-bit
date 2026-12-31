@@ -1452,6 +1452,43 @@ static void test_remote_write_unsupported_type_budget(void)
     cfl_sds_destroy(payload);
 }
 
+void test_statsd_in_size_bounds(void)
+{
+    const char *sample = "gorets:1|c|#env:prod";
+    size_t len = strlen(sample);
+    char *buf;
+    struct cmt *cmt = NULL;
+    int ret;
+
+    /* Non-NUL-terminated exact-size buffer must not over-read */
+    buf = malloc(len);
+    TEST_ASSERT(buf != NULL);
+    memcpy(buf, sample, len);
+
+    ret = cmt_decode_statsd_create(&cmt, buf, len, 0);
+    TEST_CHECK(ret == CMT_DECODE_STATSD_SUCCESS);
+    TEST_ASSERT(cmt != NULL);
+    TEST_CHECK(cfl_list_size(&cmt->counters) == 1);
+    cmt_decode_statsd_destroy(cmt);
+    free(buf);
+
+    /* Zero-length input succeeds with an empty context */
+    cmt = NULL;
+    ret = cmt_decode_statsd_create(&cmt, NULL, 0, 0);
+    TEST_CHECK(ret == CMT_DECODE_STATSD_SUCCESS);
+    TEST_ASSERT(cmt != NULL);
+    cmt_decode_statsd_destroy(cmt);
+
+    /* Invalid NULL arguments are rejected */
+    ret = cmt_decode_statsd_create(NULL, (char *) sample, len, 0);
+    TEST_CHECK(ret == CMT_DECODE_STATSD_INVALID_ARGUMENT_ERROR);
+
+    cmt = NULL;
+    ret = cmt_decode_statsd_create(&cmt, NULL, 5, 0);
+    TEST_CHECK(ret == CMT_DECODE_STATSD_INVALID_ARGUMENT_ERROR);
+    TEST_CHECK(cmt == NULL);
+}
+
 TEST_LIST = {
     {"remote_write_batches", test_remote_write_batches},
     {"remote_write_batches_malformed", test_remote_write_batches_malformed},
@@ -1473,5 +1510,6 @@ TEST_LIST = {
     {"statsd", test_statsd},
     {"statsd_many_tags", test_statsd_many_tags},
     {"statsd_malformed_lines", test_statsd_malformed_lines},
+    {"statsd_in_size_bounds", test_statsd_in_size_bounds},
     { 0 }
 };

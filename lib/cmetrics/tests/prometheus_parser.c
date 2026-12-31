@@ -2105,6 +2105,37 @@ void test_embedded_nul()
     TEST_CHECK(status == CMT_DECODE_PROMETHEUS_SYNTAX_ERROR);
 }
 
+void test_finish_metric_error_before_help(void)
+{
+    const char *input =
+        "# TYPE my_hist histogram\n"
+        "my_hist_bucket{le=\"bad\"} 1\n"
+        "# HELP next_metric docstring that must not leak\n"
+        "next_metric 1\n";
+    struct cmt *cmt = NULL;
+    struct cmt_decode_prometheus_parse_opts opts;
+    char errbuf[256] = {0};
+    int ret;
+
+    memset(&opts, 0, sizeof(opts));
+    opts.errbuf = errbuf;
+    opts.errbuf_size = sizeof(errbuf);
+
+    ret = cmt_decode_prometheus_create(&cmt, input, strlen(input), &opts);
+    TEST_CHECK(ret != CMT_DECODE_PROMETHEUS_SUCCESS);
+    TEST_CHECK(cmt == NULL);
+
+    /* Also cover direct transition to next sample (mid-rule YYABORT) */
+    const char *input2 =
+        "# TYPE my_hist histogram\n"
+        "my_hist_bucket{le=\"bad\"} 1\n"
+        "next_metric 1\n";
+    cmt = NULL;
+    ret = cmt_decode_prometheus_create(&cmt, input2, strlen(input2), &opts);
+    TEST_CHECK(ret != CMT_DECODE_PROMETHEUS_SUCCESS);
+    TEST_CHECK(cmt == NULL);
+}
+
 TEST_LIST = {
     {"header_help", test_header_help},
     {"header_type", test_header_type},
@@ -2149,5 +2180,6 @@ TEST_LIST = {
     {"histogram_summary_shorter_instance", test_histogram_summary_shorter_instance},
     {"duplicate_label_and_help", test_duplicate_label_and_help},
     {"embedded_nul", test_embedded_nul},
+    {"finish_metric_error_before_help", test_finish_metric_error_before_help},
     { 0 }
 };
