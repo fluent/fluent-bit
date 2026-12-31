@@ -63,7 +63,7 @@ static struct sb_out_chunk *sb_allocate_chunk(struct cio_chunk *chunk,
 
 static void sb_destroy_chunk(struct sb_out_chunk *chunk);
 
-static void sb_destroy_backlog(struct sb_out_queue *backlog, struct flb_sb *context);
+static void sb_destroy_backlog(struct sb_out_queue *backlog);
 
 static int  sb_allocate_backlogs(struct flb_sb *ctx);
 
@@ -133,7 +133,11 @@ static void sb_destroy_chunk(struct sb_out_chunk *chunk)
     flb_free(chunk);
 }
 
-static void sb_destroy_backlog(struct sb_out_queue *backlog, struct flb_sb *context)
+/*
+ * Only release the references: on shutdown, the output instances are destroyed
+ * before this plugin exits.
+ */
+static void sb_destroy_backlog(struct sb_out_queue *backlog)
 {
     struct mk_list      *chunk_iterator_tmp;
     struct mk_list      *chunk_iterator;
@@ -142,7 +146,8 @@ static void sb_destroy_backlog(struct sb_out_queue *backlog, struct flb_sb *cont
     mk_list_foreach_safe(chunk_iterator, chunk_iterator_tmp, &backlog->chunks) {
         chunk = mk_list_entry(chunk_iterator, struct sb_out_chunk, _head);
 
-        sb_remove_chunk_from_segregated_backlogs(chunk->chunk, context);
+        mk_list_del(&chunk->_head);
+        sb_destroy_chunk(chunk);
     }
 }
 
@@ -187,7 +192,7 @@ static void sb_destroy_backlogs(struct flb_sb *context)
 
         mk_list_del(&backlog->_head);
 
-        sb_destroy_backlog(backlog, context);
+        sb_destroy_backlog(backlog);
 
         flb_free(backlog);
     }
@@ -373,6 +378,49 @@ static inline int sb_is_rejected_stream(struct flb_config *config,
     return strcmp(stream->name, rp) == 0;
 }
 
+/*
+ * Bring up the chunks owned by the input instances, so the shutdown flush can
+ * dispatch them even if the chunks of a blocked output use all the slots of
+ * storage.max_chunks_up. A running flush might be reading a chunk that is
+ * already up, so never put chunks down here.
+ */
+static void sb_raise_input_chunks(struct flb_sb *context)
+{
+    ssize_t                    size;
+    size_t                     total;
+    struct mk_list            *input_iterator;
+    struct mk_list            *chunk_iterator;
+    struct flb_input_chunk    *input_chunk;
+    struct flb_input_instance *input_plugin;
+
+    total = 0;
+
+    mk_list_foreach(input_iterator, &context->ins->config->inputs) {
+        input_plugin = mk_list_entry(input_iterator,
+                                     struct flb_input_instance,
+                                     _head);
+
+        mk_list_foreach(chunk_iterator, &input_plugin->chunks) {
+            input_chunk = mk_list_entry(chunk_iterator, struct flb_input_chunk, _head);
+
+            if (cio_chunk_is_up(input_chunk->chunk) == CIO_TRUE) {
+                continue;
+            }
+
+            size = cio_chunk_get_real_size(input_chunk->chunk);
+            if (size > 0) {
+                total += size;
+            }
+
+            if (total > context->mem_limit) {
+                return;
+            }
+
+            cio_chunk_up_force(input_chunk->chunk);
+        }
+    }
+}
+
 int sb_segregate_chunks(struct flb_config *config)
 {
     int                ret;
@@ -388,6 +436,17 @@ int sb_segregate_chunks(struct flb_config *config)
     context = sb_get_context(config);
 
     if (context == NULL) {
+        return 0;
+    }
+
+    /*
+     * The engine calls this function again on shutdown. All chunks are already
+     * tracked by then, either by a backlog queue or by an input instance.
+     * Registering them twice would leave dangling references in the queues once
+     * the owner destroys the chunk.
+     */
+    if (mk_list_is_empty(&context->backlogs) != 0) {
+        sb_raise_input_chunks(context);
         return 0;
     }
 
