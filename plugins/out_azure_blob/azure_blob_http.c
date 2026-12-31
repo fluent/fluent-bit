@@ -102,6 +102,8 @@ static flb_sds_t canonical_resource(struct flb_azure_blob *ctx,
     flb_sds_t cr;
     flb_sds_t dec_uri;
     flb_sds_t tmp;
+    const char *query;
+    size_t path_len;
 
     len = strlen(c->uri);
     size = flb_sds_len(ctx->account_name) + len + 64;
@@ -111,14 +113,37 @@ static flb_sds_t canonical_resource(struct flb_azure_blob *ctx,
         return NULL;
     }
 
-    dec_uri = azb_uri_decode(c->uri, len);
-    tmp = flb_sds_printf(&cr, "/%s%s", ctx->account_name, dec_uri);
+    /*
+     * Shared Key signs the encoded URI path exactly as sent in the request,
+     * so only the query string is decoded. A blob name that contains a
+     * percent-encoded character (for example a space) must sign '%20' and not
+     * the decoded character, otherwise Azure answers 403.
+     */
+    query = strchr(c->uri, '?');
+    path_len = query ? (size_t) (query - c->uri) : (size_t) len;
+
+    tmp = flb_sds_printf(&cr, "/%s%.*s", ctx->account_name, (int) path_len,
+                         c->uri);
     if (!tmp) {
-        flb_sds_destroy(dec_uri);
         flb_sds_destroy(cr);
         return NULL;
     }
-    flb_sds_destroy(dec_uri);
+    cr = tmp;
+
+    if (query) {
+        dec_uri = azb_uri_decode(query, len - path_len);
+        if (!dec_uri) {
+            flb_sds_destroy(cr);
+            return NULL;
+        }
+        tmp = flb_sds_cat(cr, dec_uri, strlen(dec_uri));
+        flb_sds_destroy(dec_uri);
+        if (!tmp) {
+            flb_sds_destroy(cr);
+            return NULL;
+        }
+        cr = tmp;
+    }
 
     pos = 1 + flb_sds_len(ctx->account_name);
 
