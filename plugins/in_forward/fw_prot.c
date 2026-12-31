@@ -27,6 +27,7 @@
 #include <fluent-bit/flb_random.h>
 #include <fluent-bit/flb_hash.h>
 #include <fluent-bit/flb_crypto.h>
+#include <fluent-bit/flb_mp_preflight.h>
 
 #include <fluent-bit/flb_input_metric.h>
 #include <fluent-bit/flb_input_trace.h>
@@ -141,12 +142,16 @@ static int secure_forward_read(struct flb_input_instance *in,
                                char *buf, size_t size, size_t *out_len)
 {
     int ret;
-    size_t off;
     size_t avail;
     size_t buf_off = 0;
-    msgpack_unpacked result;
+    size_t consumed;
+    size_t cost;
+    struct flb_mp_preflight *scan;
 
-    msgpack_unpacked_init(&result);
+    scan = flb_mp_preflight_create(65536, size);
+    if (scan == NULL) {
+        return -1;
+    }
     while (1) {
         avail = size - buf_off;
         if (avail < 1) {
@@ -161,22 +166,24 @@ static int secure_forward_read(struct flb_input_instance *in,
         }
         buf_off += ret;
 
-        /* Validate */
-        off = 0;
-        ret = msgpack_unpack_next(&result, buf, buf_off, &off);
+        /* Bound MessagePack zone allocations before check_ping decodes PING. */
+        ret = flb_mp_preflight_scan(scan, buf, buf_off, &consumed, &cost);
         switch (ret) {
-        case MSGPACK_UNPACK_SUCCESS:
-            msgpack_unpacked_destroy(&result);
+        case 1:
+            flb_mp_preflight_destroy(scan);
             *out_len = buf_off;
             return 0;
+        case -1:
+            flb_plg_warn(in, "invalid PING frame or MessagePack allocation budget exceeded");
+            goto error;
         default:
-            print_msgpack_error_code(in, ret, "handshake");
+            print_msgpack_error_code(in, MSGPACK_UNPACK_CONTINUE, "handshake");
             goto error;
         };
     }
 
  error:
-    msgpack_unpacked_destroy(&result);
+    flb_mp_preflight_destroy(scan);
     return -1;
 }
 
@@ -569,7 +576,7 @@ static int check_ping(struct flb_input_instance *ins,
         return -1;
     }
 
-    if (strncmp(o.via.str.ptr, "PING", 4) != 0 || o.via.str.size != 4) {
+    if (o.via.str.size != 4 || strncmp(o.via.str.ptr, "PING", 4) != 0) {
         flb_free(serverside);
         msgpack_unpacked_destroy(&result);
         return -1;
@@ -605,6 +612,17 @@ static int check_ping(struct flb_input_instance *ins,
         flb_plg_error(ins, "Invalid shared_key_digest type message");
         flb_free(serverside);
         flb_sds_destroy(hostname);
+        flb_sds_destroy(shared_key_salt);
+        msgpack_unpacked_destroy(&result);
+        return -1;
+    }
+
+    /* The digest is a SHA-512 hex string, any other length cannot match */
+    if (o.via.str.size != 128) {
+        flb_plg_error(ins, "Invalid shared_key_digest length");
+        flb_free(serverside);
+        flb_sds_destroy(hostname);
+        flb_sds_destroy(shared_key_salt);
         msgpack_unpacked_destroy(&result);
         return -1;
     }
@@ -1797,6 +1815,7 @@ int fw_prot_process(struct flb_input_instance *ins, struct fw_conn *conn)
                     uint8_t *append_ptr;
                     size_t available_space;
                     size_t decomp_len;
+                    size_t previous_input_length;
                     size_t total_decompressed;
                     int decomp_ret;
                     size_t required_size;
@@ -1847,18 +1866,18 @@ int fw_prot_process(struct flb_input_instance *ins, struct fw_conn *conn)
                     }
 
                     do {
+                        previous_input_length = conn->d_ctx->input_buffer_length;
                         decomp_len = ctx->buffer_chunk_size;
                         decomp_ret = flb_decompress(conn->d_ctx, decomp_buf, &decomp_len);
 
-                        if (decomp_ret == FLB_DECOMPRESSOR_FAILURE) {
-                            if (decomp_len > 0) {
-                                flb_plg_error(ctx->ins, "decompression failed, data may be corrupt");
-                                flb_free(decoded_payload);
-                                flb_free(decomp_buf);
+                        if (decomp_ret != FLB_DECOMPRESSOR_SUCCESS ||
+                            (decomp_len == 0 &&
+                             conn->d_ctx->input_buffer_length == previous_input_length)) {
+                            flb_plg_error(ctx->ins, "invalid compressed payload");
+                            flb_free(decoded_payload);
+                            flb_free(decomp_buf);
 
-                                goto cleanup_decompress;
-                            }
-                            break;
+                            goto cleanup_decompress;
                         }
 
                         if (decomp_len > 0) {
@@ -1887,9 +1906,18 @@ int fw_prot_process(struct flb_input_instance *ins, struct fw_conn *conn)
                                    decomp_buf,
                                    decomp_len);
                         }
-                    } while (decomp_len > 0);
+                    } while (conn->d_ctx->input_buffer_length > 0);
 
                     flb_free(decomp_buf);
+
+                    /* Only append gzip records once the last member's footer has been verified. */
+                    if (conn->compression_type == FLB_COMPRESSION_ALGORITHM_GZIP &&
+                        conn->d_ctx->state != FLB_DECOMPRESSOR_STATE_EXPECTING_HEADER) {
+                        flb_plg_error(ctx->ins, "incomplete compressed payload");
+                        flb_free(decoded_payload);
+
+                        goto cleanup_decompress;
+                    }
 
                     if (total_decompressed > 0) {
                         if (append_log(ins,

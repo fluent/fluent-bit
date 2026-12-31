@@ -1,5 +1,6 @@
 import json
 import os
+import socket
 import time
 
 import pytest
@@ -185,6 +186,22 @@ def test_in_splunk_rejects_invalid_requests(method, endpoint):
     service.stop()
 
     assert result["status_code"] >= 400
+
+
+def test_in_splunk_raw_sends_one_response_for_missing_content_type():
+    service = Service("splunk_http1_keepalive.yaml")
+    try:
+        service.start()
+        with socket.create_connection(("127.0.0.1", service.flb_listener_port), timeout=5) as connection:
+            connection.sendall(b"POST /services/collector/raw HTTP/1.0\r\nHost: localhost\r\n"
+                               b"Content-Length: 9\r\n\r\nraw event")
+            with connection.makefile("rb") as response:
+                headers, body = response.read().split(b"\r\n\r\n", 1)
+    finally:
+        service.stop()
+
+    assert headers.startswith(b"HTTP/1.1 400 ")
+    assert body == b"error: header 'Content-Type' is not set\n"
 
 
 def test_in_splunk_accepts_missing_authorization_header_by_default():
