@@ -336,6 +336,7 @@ static void cb_prom_flush(struct flb_event_chunk *event_chunk,
         if (encoded_chunk == NULL) {
             flb_plg_error(ctx->ins,
                           "Error encoding context as prometheus remote write");
+            cmt_destroy(cmt);
             result = FLB_ERROR;
             goto exit;
         }
