@@ -1,0 +1,37 @@
+service:
+  flush: 60
+  grace: 5
+  log_level: debug
+  http_server: on
+  http_port: ${FLUENT_BIT_HTTP_MONITORING_PORT}
+
+pipeline:
+  inputs:
+    - name: dummy
+      threaded: true
+      tag: multiline.integration
+      samples: 1
+      dummy: '{"log":"first","partial_message":"true","partial_id":"same","partial_last":"false"}'
+    - name: dummy
+      threaded: true
+      tag: multiline.integration
+      samples: 1
+      dummy: '{"log":"second","partial_message":"true","partial_id":"same","partial_last":"false"}'
+
+  filters:
+    - name: multiline
+      match: multiline.integration
+      multiline.key_content: log
+      mode: partial_message
+      buffer: on
+      flush_ms: 1000
+      emitter_mem_buf_limit: 1
+
+  outputs:
+    - name: http
+      match: multiline.integration
+      host: 127.0.0.1
+      port: ${TEST_SUITE_HTTP_PORT}
+      uri: /data
+      format: json
+      json_date_key: false

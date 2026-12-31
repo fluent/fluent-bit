@@ -129,8 +129,8 @@ int flb_aws_compression_b64_truncate_compress(int compression_type, size_t max_o
     size_t truncated_in_len_prev;
     size_t truncated_in_len;
     void *truncated_in_buf;
-    void *compressed_buf;
-    size_t compressed_len;
+    void *compressed_buf = NULL;
+    size_t compressed_len = 0;
     size_t original_b64_compressed_len;
 
     unsigned char *b64_compressed_buf;
@@ -141,9 +141,8 @@ int flb_aws_compression_b64_truncate_compress(int compression_type, size_t max_o
     truncated_in_len = in_len;
     truncated_in_buf = in_data;
     is_truncated = FLB_FALSE;
-    b64_compressed_len = SIZE_MAX;
     compression_attempts = 0;
-    while (max_out_len < b64_compressed_len - 1) {
+    do {
 
         /* Limit compression truncation attempts, just to be safe */
         if (compression_attempts >= truncation_compression_max_attempts) {
@@ -220,7 +219,7 @@ int flb_aws_compression_b64_truncate_compress(int compression_type, size_t max_o
             memcpy((char *) truncated_in_buf + truncated_in_len - truncation_suffix_len,
                   truncation_suffix, truncation_suffix_len);
         }
-    }
+    } while (max_out_len < b64_compressed_len - 1);
 
     /* Truncate buffer free and compression buffer allocation */
     if (is_truncated) {
@@ -233,6 +232,7 @@ int flb_aws_compression_b64_truncate_compress(int compression_type, size_t max_o
     b64_compressed_buf = flb_malloc(b64_compressed_len);
     if (!b64_compressed_buf) {
         flb_errno();
+        flb_free(compressed_buf);
         return -1;
     }
 

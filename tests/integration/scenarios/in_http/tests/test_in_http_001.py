@@ -1,12 +1,19 @@
+import base64
 import gzip
+import hashlib
 import http.client
 import json
 import os
 import logging
 from pathlib import Path
 import re
+import shutil
 import socket
+import ssl
+import subprocess
+import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 import pytest
 import requests
@@ -16,7 +23,7 @@ from flask import Response
 from server.http_server import MOCK_JWKS_BODY, app, data_storage, http_server_run
 from utils.fluent_bit_manager import FluentBitStartupError
 from utils.http_matrix import PROTOCOL_CASES, run_curl_request
-from utils.oauth2 import duplicate_header_token, duplicate_jwks_body, track_jwks_requests
+from utils.oauth2 import duplicate_header_token, duplicate_jwks_body, start_jwks_server, track_jwks_requests
 from utils.input_pause_resume import (
     assert_connection_closed,
     assert_pause_resume_cycles,
@@ -33,6 +40,27 @@ MOCK_VALID_JWT = (
     "eyJhbGciOiJSUzI1NiIsImtpZCI6InRlc3QiLCJ0eXAiOiJKV1QifQ."
     "eyJleHAiOjE4OTM0NTYwMDAsImlzcyI6Imlzc3VlciIsImF1ZCI6ImF1ZGllbmNlIiwiYXpwIjoiY2xpZW50MSJ9."
     "TqWs06LUpQa0FGLejnOkWAD6v562d5CUh2NwsJ7iAuae9-WNFBKU6mP1zAaoafla6o5npee7RfbSzZNFI4PKhqAj69789JjAYV7IW-GSuMwJejHdVOWmCc5lmcZPH0EVxEkHA6lFQxYQwDCrfQ8Sd4Q3vYCV6sLPENcuNpQi9ytjVjaZs_7ONH2oA-sZ7EUchqJJoIBPfjit2yYsq9NeemxCzYMtngiC-IX12eEfaQ1cVYPIjhhN_NaMvapznp-BW4gnXkNoAZ1S-p1axWWY-6UgRdMYOr0Hy5PHQ9fCuHJ6Z-blYdtuGavCUGHK5ghX-JdH1WJ51F89992dQ5yF_w"
+)
+
+# Independent test-only signing key for rotation. Keep only the public JWK and signed fixture.
+MOCK_NEXT_JWK = {
+    "kty": "RSA",
+    "kid": "next",
+    "e": "AQAB",
+    "n": (
+        "7BEAS8_N1kInh138C0TJZleLp18QAKJKFeOW1InnluwJDcG5kZk1EPI5H1Wp10jLFm8RhSfoLtKVJ4LH8NUe2eOc"
+        "b95Jtzuq4xbkjP3aIs1f0eBBo5OpXYvBFF3cxV6IqPT-QiYiwQ4qIppqkrdQImPw81Dl8Ddi3aTyZk7yghO_Y5YQ"
+        "yXEcvdU0yPe9mB5qxkmTXDz_XqRfsoWGFc-tJ-joNX5qAsd9ErqNQ-chrVKrh7Qs1BAY8YhKXT1hksI1l6dU-qFE"
+        "F9m0GxBxdmuFIk1xQ5iWY5l3fnSkLjt--DkcquUhvdcU_xUH-PQ60bJMBM3S8vDKMx2yuBtn06APRQ"
+    ),
+}
+MOCK_NEXT_JWT = (
+    "eyJhbGciOiJSUzI1NiIsImtpZCI6Im5leHQiLCJ0eXAiOiJKV1QifQ."
+    "eyJleHAiOjE4OTM0NTYwMDAsImlzcyI6Imlzc3VlciIsImF1ZCI6ImF1ZGllbmNlIiwiYXpwIjoiY2xpZW50MSJ9."
+    "beoEIUGGhbXJ6_O0zEum5tYnhXx53qskienlzD13dHCxRvO1fOFtuSKkHX6wTnbv1Rd_cXs3Ye3X376Pj2hYQFIw"
+    "hhdOupKb9FUlEIcgXSnoiMOvxRK6G7AcaV7yBTmf5Jsq7LGpnzsWoOKKB3BJ0FdRMz1jD5EF26l6RrY3T9saX_cZ"
+    "L138HM3PiiDYm0XbBw-A__3Z6cPV89l4KxFi2Bq-RV0F1sBXIFRNPHpQr0kF8xpj24ktvfRyLBA-wi6RPLzFJjv0"
+    "0HUlxPfs2zRHeJdiQBYyiYFNqbotNjpznYf_5kW5c34QJR0WYHN1eNpJNB5eP-w0vL2CQUcghx1jcA"
 )
 
 IN_HTTP_PROTOCOL_CONFIGS = {
@@ -745,15 +773,19 @@ def test_in_http_health_endpoint(case):
 @pytest.mark.parametrize("policy,error", [
     ({}, "requires a non-empty oauth2.allowed_audience"),
     ({"oauth2.allowed_audience": ""}, "oauth2.allowed_audience"),
+    ({"oauth2.allowed_audience": "audience", "oauth2.jwks_key_thumbprint": "bad"},
+     "oauth2.jwks_key_thumbprint must be"),
+    ({"oauth2.allowed_audience": "audience", "oauth2.jwks_ca_path": "dir",
+      "oauth2.jwks_ca_file": "file"}, "configure only one of oauth2.jwks_ca_file"),
     ({"oauth2.allowed_audience": "audience", "oauth2.allow_any_audience": True},
      "configure only one of oauth2.allowed_audience and oauth2.allow_any_audience"),
 ])
-def test_oauth2_audience_startup(tmp_path, plugin, policy, error):
+def test_oauth2_policy_startup(tmp_path, plugin, policy, error):
     config = {
         "pipeline": {
             "inputs": [{
                 "name": plugin, "oauth2.validate": True, "oauth2.issuer": "issuer",
-                "oauth2.jwks_url": "http://127.0.0.1/keys", **policy,
+                "oauth2.jwks_url": "https://127.0.0.1/keys", **policy,
             }],
             "outputs": [{"name": "null", "match": "*"}],
         },
@@ -767,11 +799,78 @@ def test_oauth2_audience_startup(tmp_path, plugin, policy, error):
 
 
 @pytest.mark.parametrize("plugin", ["http", "opentelemetry"])
+@pytest.mark.parametrize("url", [
+    "ftp://idp.example/keys", "httpx://idp.example:80/keys",
+    "htps://idp.example:443/keys", "httpsx://idp.example:443/keys",
+    "https://idp.example:443x/keys", "https://idp.example:65536/keys",
+])
+def test_oauth2_jwks_url_startup(tmp_path, plugin, url):
+    config = {
+        "pipeline": {
+            "inputs": [{
+                "name": plugin, "oauth2.validate": True, "oauth2.issuer": "issuer",
+                "oauth2.allowed_audience": "audience", "oauth2.jwks_url": url,
+            }],
+            "outputs": [{"name": "null", "match": "*"}],
+        },
+    }
+    path = tmp_path / "oauth.yaml"
+    path.write_text(yaml.safe_dump(config))
+    service = FluentBitTestService(str(path))
+    with pytest.raises(FluentBitStartupError, match="exited early"):
+        service.start()
+    assert "oauth2.jwks_url" in Path(service.flb.log_file).read_text()
+
+
+@pytest.mark.parametrize("plugin", ["http", "opentelemetry"])
+def test_oauth2_http_jwks_migration_warning(tmp_path, monkeypatch, plugin):
+    source = Path(__file__).resolve().parents[1] / "config" / "in_http_oauth2.yaml"
+    config = yaml.safe_load(source.read_text())
+    settings = config["pipeline"]["inputs"][0]
+    settings["name"] = plugin
+    del settings["enable_health_endpoint"]
+    del settings["oauth2.jwks_ca_file"]
+    settings["oauth2.jwks_url"] = "HtTp://127.0.0.1:${TEST_SUITE_HTTP_PORT}/jwks?private=redact"
+    settings["oauth2.jwks_refresh_interval"] = 1
+    config["pipeline"]["outputs"] = [{"name": "null", "match": "*"}]
+    path = tmp_path / "http-jwks.yaml"
+    path.write_text(yaml.safe_dump(config))
+    seen = track_jwks_requests(monkeypatch)
+    service = Service(str(path))
+    service.start()
+    try:
+        endpoint = "/"
+        payload = {"message": "migration"}
+        if plugin == "opentelemetry":
+            endpoint = "/v1/logs"
+            record = {"body": {"stringValue": "migration"}}
+            payload = {"resourceLogs": [{"scopeLogs": [{"logRecords": [record]}]}]}
+        for attempt in range(2):
+            if attempt:
+                time.sleep(1.1)
+            response = requests.post(f"http://127.0.0.1:{service.flb_listener_port}{endpoint}",
+                                     json=payload, headers={"Authorization": f"Bearer {MOCK_VALID_JWT}"},
+                                     timeout=10)
+            assert response.status_code == 201
+        assert len(seen) == 2
+    finally:
+        service.stop()
+
+    log = Path(service.flb.log_file).read_text()
+    warnings = [line for line in log.splitlines() if "oauth2.jwks_url uses insecure HTTP" in line]
+    assert len(warnings) == 3
+    assert f"{plugin}.0:" in warnings[0]
+    assert all("JWKS fetch" in line for line in warnings[1:])
+    assert all("warn" in line and "Migrate oauth2.jwks_url to HTTPS" in line for line in warnings)
+    assert "private=redact" not in log
+
+
+@pytest.mark.parametrize("plugin", ["http", "opentelemetry"])
 @pytest.mark.parametrize("settings", [
     {"oauth2.issuer": "issuer"},
-    {"oauth2.jwks_url": "http://127.0.0.1/keys"},
+    {"oauth2.jwks_url": "https://127.0.0.1/keys"},
     {"oauth2.allowed_audience": "audience"},
-    {"oauth2.issuer": "issuer", "oauth2.jwks_url": "http://127.0.0.1/keys",
+    {"oauth2.issuer": "issuer", "oauth2.jwks_url": "https://127.0.0.1/keys",
      "oauth2.allowed_audience": "audience"},
 ])
 def test_oauth2_settings_need_validate(tmp_path, plugin, settings):
@@ -905,6 +1004,7 @@ def test_in_http_oauth2_accepts_valid_jwt():
     service.stop()
 
     assert result["status_code"] == 201
+    assert "oauth2.jwks_url uses insecure HTTP" not in Path(service.flb.log_file).read_text()
     assert len(forwarded_payloads) == 1
     assert forwarded_payloads[0][0]["message"] == "Este es un mensaje de prueba"
 
@@ -954,9 +1054,12 @@ def test_in_http_oauth2_jwks_response_limit_boundary(monkeypatch, response_size,
         jwks_requests.append(True)
         return jwks_body[0], 200, {"Content-Type": "application/json"}
 
-    def get_raw_jwks(port):
+    def get_raw_jwks():
         response = bytearray()
-        with socket.create_connection(("127.0.0.1", port), timeout=3) as conn:
+        context = ssl.create_default_context(cafile=service.tls_crt_file)
+        address = ("127.0.0.1", service.jwks_server.server_port)
+        with socket.create_connection(address, timeout=3) as sock, \
+                context.wrap_socket(sock, server_hostname=address[0]) as conn:
             conn.sendall(b"GET /jwks HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
             while True:
                 part = conn.recv(16384)
@@ -971,15 +1074,15 @@ def test_in_http_oauth2_jwks_response_limit_boundary(monkeypatch, response_size,
     try:
         key = {**MOCK_JWKS_BODY["keys"][0], "x5c": [""]}
         jwks_body[0] = json.dumps({"keys": [key]})
-        raw_response = get_raw_jwks(service.test_suite_http_port)
+        raw_response = get_raw_jwks()
         padding = response_size - len(raw_response)
         key["x5c"][0] = "A" * padding
         jwks_body[0] = json.dumps({"keys": [key]})
-        raw_response = get_raw_jwks(service.test_suite_http_port)
+        raw_response = get_raw_jwks()
         padding += response_size - len(raw_response)
         key["x5c"][0] = "A" * padding
         jwks_body[0] = json.dumps({"keys": [key]})
-        assert len(get_raw_jwks(service.test_suite_http_port)) == response_size
+        assert len(get_raw_jwks()) == response_size
 
         result = run_curl_request(
             f"http://localhost:{service.flb_listener_port}/",
@@ -1060,7 +1163,7 @@ def test_in_http_oauth2_rejects_duplicate_header(monkeypatch, field):
         service.stop()
 
 
-@pytest.mark.parametrize("field", ["kid", "n", "e"])
+@pytest.mark.parametrize("field", ["kty", "kid", "n", "e"])
 @pytest.mark.parametrize("first_value", ["earlier-value", "", None, []])
 def test_in_http_oauth2_rejects_duplicate_jwks(monkeypatch, field, first_value):
     jwks_requests = track_jwks_requests(monkeypatch, duplicate_jwks_body(field, first_value))
@@ -1081,6 +1184,233 @@ def test_in_http_oauth2_rejects_duplicate_jwks(monkeypatch, field, first_value):
         service.stop()
 
 
+def test_oauth2_jwks_skips_unindexed_keys(monkeypatch):
+    current = MOCK_JWKS_BODY["keys"][0]
+    unindexed = {k: v for k, v in current.items() if k != "kid"}
+    # RSA-specific field types don't apply to other key types, even when kty comes last.
+    unsupported = {"e": 17, "n": [], "kid": 42, "kty": "other"}
+    body = json.dumps({"keys": [unsupported, unindexed, {**current, "kid": ""}, current]})
+    seen = track_jwks_requests(monkeypatch, body)
+    service = Service("in_http_oauth2.yaml")
+    service.start()
+    try:
+        response = requests.post(f"http://127.0.0.1:{service.flb_listener_port}/",
+                                 json={"message": "mixed keys"},
+                                 headers={"Authorization": f"Bearer {MOCK_VALID_JWT}"}, timeout=10)
+        assert response.status_code == 201
+        assert len(seen) == 1
+    finally:
+        service.stop()
+
+
+@pytest.mark.parametrize("source", ["SSL_CERT_FILE", "SSL_CERT_DIR", "oauth2.jwks_ca_path"])
+def test_oauth2_jwks_ca_sources(tmp_path, source):
+    template = Path(__file__).resolve().parents[1] / "config" / "in_http_oauth2.yaml"
+    config = yaml.safe_load(template.read_text())
+    settings = config["pipeline"]["inputs"][0]
+    del settings["oauth2.jwks_ca_file"]
+    cert = template.parents[2] / "in_splunk" / "certificate" / "certificate.pem"
+    environment = {"SSL_CERT_FILE": "", "SSL_CERT_DIR": ""}
+    if source == "SSL_CERT_FILE":
+        environment[source] = str(cert)
+    else:
+        openssl = shutil.which("openssl")
+        if openssl is None:
+            pytest.skip("JWKS CA directory tests require the openssl command")
+        ca_hash = subprocess.check_output(
+            [openssl, "x509", "-in", str(cert), "-noout", "-hash"], text=True
+        ).strip()
+        (tmp_path / f"{ca_hash}.0").write_bytes(cert.read_bytes())
+        if source == "SSL_CERT_DIR":
+            environment[source] = str(tmp_path)
+        else:
+            settings[source] = str(tmp_path)
+    path = tmp_path / "ca.yaml"
+    path.write_text(yaml.safe_dump(config))
+    service = Service(str(path), extra_env=environment)
+    service.start()
+    try:
+        response = requests.post(f"http://127.0.0.1:{service.flb_listener_port}/",
+                                 json={"message": "ca"},
+                                 headers={"Authorization": f"Bearer {MOCK_VALID_JWT}"}, timeout=10)
+        assert response.status_code == 201
+    finally:
+        service.stop()
+
+
+@pytest.mark.parametrize("matches", [True, False])
+def test_oauth2_jwks_key_thumbprint(tmp_path, monkeypatch, matches):
+    source = Path(__file__).resolve().parents[1] / "config" / "in_http_oauth2.yaml"
+    config = yaml.safe_load(source.read_text())
+    settings = config["pipeline"]["inputs"][0]
+    key = MOCK_JWKS_BODY["keys"][0]
+    # Both documents use the same kid. Only the RSA parameters determine the pin.
+    pinned = {name: key[name] for name in ("e", "kty", "n")}
+    if not matches:
+        pinned["n"] = "y" + key["n"][1:]
+    canonical = json.dumps(pinned, sort_keys=True, separators=(",", ":")).encode()
+    digest = hashlib.sha256(canonical).digest()
+    settings["oauth2.jwks_key_thumbprint"] = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+    path = tmp_path / "pin.yaml"
+    path.write_text(yaml.safe_dump(config))
+    seen = track_jwks_requests(monkeypatch)
+    service = Service(str(path))
+    service.start()
+    try:
+        response = requests.post(f"http://127.0.0.1:{service.flb_listener_port}/",
+                                 json={"message": "pin"},
+                                 headers={"Authorization": f"Bearer {MOCK_VALID_JWT}"}, timeout=10)
+        assert seen
+        assert response.status_code == (201 if matches else 401)
+    finally:
+        service.stop()
+
+
+@pytest.mark.parametrize("invalid", ["port", "missing_directory", "regular_file"])
+def test_oauth2_jwks_invalid_reload_keeps_input(tmp_path, monkeypatch, invalid):
+    template = Path(__file__).resolve().parents[1] / "config" / "in_http_oauth2.yaml"
+    config = yaml.safe_load(template.read_text())
+    config["service"]["hot_reload"] = True
+    config["pipeline"]["outputs"] = [{"name": "null", "match": "*"}]
+    path = tmp_path / "reload.yaml"
+    path.write_text(yaml.safe_dump(config))
+    seen = track_jwks_requests(monkeypatch)
+    service = Service(str(path))
+    service.start()
+    try:
+        settings = config["pipeline"]["inputs"][0]
+        if invalid == "port":
+            settings["oauth2.jwks_url"] = "https://idp.example:65536/keys"
+            expected = "invalid host, port or path"
+        else:
+            del settings["oauth2.jwks_ca_file"]
+            settings["oauth2.jwks_ca_path"] = str(path if invalid == "regular_file" else tmp_path / "missing")
+            expected = "oauth2.jwks_ca_path must point to an existing directory"
+        path.write_text(yaml.safe_dump(config))
+        service.flb.trigger_http_reload()
+        service.service.wait_for_condition(
+            lambda: "Reloading is halted" in read_fluent_bit_log(service),
+            timeout=10, interval=0.1, description="invalid JWKS reload rejected",
+        )
+        assert expected in read_fluent_bit_log(service)
+        assert service.flb.get_reload_status()["hot_reload_count"] == 0
+        assert not seen
+        response = requests.post(f"http://127.0.0.1:{service.flb_listener_port}/",
+                                 json={"message": "original input"},
+                                 headers={"Authorization": f"Bearer {MOCK_VALID_JWT}"}, timeout=10)
+        assert response.status_code == 201
+        assert len(seen) == 1
+    finally:
+        service.stop()
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_oauth2_jwks_concurrent_refresh(tmp_path, monkeypatch, stale):
+    template = Path(__file__).resolve().parents[1] / "config" / "in_http_oauth2.yaml"
+    config = yaml.safe_load(template.read_text())
+    settings = config["pipeline"]["inputs"][0]
+    settings["http_server.workers"] = 4
+    if stale:
+        settings["oauth2.jwks_refresh_interval"] = 1
+        settings["oauth2.jwks_max_stale"] = "30s"
+    config["pipeline"]["outputs"] = [{"name": "null", "match": "*"}]
+    path = tmp_path / "concurrent.yaml"
+    path.write_text(yaml.safe_dump(config))
+    started = threading.Event()
+    release = threading.Event()
+    fetches = []
+
+    def jwks():
+        fetches.append(True)
+        if not stale or len(fetches) > 1:
+            started.set()
+            assert release.wait(10)
+        return MOCK_JWKS_BODY
+
+    def post():
+        return requests.post(f"http://127.0.0.1:{service.flb_listener_port}/",
+                             json={"message": "concurrent"},
+                             headers={"Authorization": f"Bearer {MOCK_VALID_JWT}"},
+                             timeout=15).status_code
+
+    monkeypatch.setitem(app.view_functions, "jwks", jwks)
+    service = Service(str(path))
+    service.start()
+    try:
+        if stale:
+            assert post() == 201
+            time.sleep(1.1)
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            first = pool.submit(post)
+            try:
+                assert started.wait(5)
+                others = [pool.submit(post) for _ in range(4)]
+                done, _ = wait(others, timeout=3 if stale else 0.5, return_when=FIRST_COMPLETED)
+                # Only a worker with a usable stale key can finish before the response.
+                assert bool(done) == stale
+            finally:
+                release.set()
+            assert first.result() == 201
+            assert all(other.result() == 201 for other in others)
+        assert len(fetches) == (2 if stale else 1)
+    finally:
+        service.stop()
+
+
+@pytest.mark.parametrize("stale", [0, 3])
+def test_oauth2_jwks_refresh_is_atomic(tmp_path, monkeypatch, stale):
+    source = Path(__file__).resolve().parents[1] / "config" / "in_http_oauth2.yaml"
+    config = yaml.safe_load(source.read_text())
+    settings = config["pipeline"]["inputs"][0]
+    settings["oauth2.jwks_refresh_interval"] = 1
+    if stale:
+        settings["oauth2.jwks_max_stale"] = f"{stale}s"
+    config["pipeline"]["outputs"] = [{"name": "null", "match": "*"}]
+    path = tmp_path / "refresh.yaml"
+    path.write_text(yaml.safe_dump(config))
+
+    current = MOCK_JWKS_BODY["keys"][0]
+    keys = [current]
+    fetches = []
+
+    def jwks():
+        fetches.append(True)
+        return {"keys": keys}
+
+    def post(token=MOCK_VALID_JWT):
+        return requests.post(f"http://127.0.0.1:{service.flb_listener_port}/",
+                             json={"message": "refresh"},
+                             headers={"Authorization": f"Bearer {token}"},
+                             timeout=10).status_code
+
+    monkeypatch.setitem(app.view_functions, "jwks", jwks)
+    service = Service(str(path))
+    service.start()
+    try:
+        assert post() == 201
+        # A valid first key must not cause a partially parsed set to be published.
+        keys[:] = [MOCK_NEXT_JWK, {**current, "n": "!"}]
+        time.sleep(1.1)
+        assert post() == (201 if stale else 401)
+        assert len(fetches) == 2
+        if stale:
+            # The previous set is usable, but the candidate key must be absent.
+            assert post(MOCK_NEXT_JWT) == 401
+            time.sleep(stale)
+            assert post() == 401
+        # A successful rotation removes the old key even during the grace period.
+        keys[:] = [MOCK_NEXT_JWK]
+        time.sleep(1.1)
+        assert post(MOCK_NEXT_JWT) == 201
+        assert post() == 401
+        if stale:
+            keys[:] = []
+            time.sleep(1.1)
+            assert post(MOCK_NEXT_JWT) == 401
+    finally:
+        service.stop()
+
+
 class Service:
     def __init__(self, config_file, extra_env=None):
         self.config_file = os.path.abspath(os.path.join(os.path.dirname(__file__), '../config/', config_file))
@@ -1088,6 +1418,7 @@ class Service:
         cert_dir = os.path.abspath(os.path.join(test_path, "../../in_splunk/certificate"))
         self.tls_crt_file = os.path.join(cert_dir, "certificate.pem")
         self.tls_key_file = os.path.join(cert_dir, "private_key.pem")
+        self.jwks_server = None
         self.service = FluentBitTestService(
             self.config_file,
             data_storage=data_storage,
@@ -1102,6 +1433,8 @@ class Service:
         )
 
     def _start_receiver(self, service):
+        if "TEST_SUITE_JWKS_PORT" in Path(self.config_file).read_text():
+            self.jwks_server = start_jwks_server(service, self.tls_crt_file, self.tls_key_file)
         http_server_run(service.test_suite_http_port)
         self.service.wait_for_http_endpoint(
             f"http://127.0.0.1:{service.test_suite_http_port}/ping",
@@ -1110,6 +1443,9 @@ class Service:
         )
 
     def _stop_receiver(self, service):
+        if self.jwks_server is not None:
+            self.jwks_server.shutdown()
+            self.jwks_server.server_close()
         try:
             requests.post(f"http://127.0.0.1:{service.test_suite_http_port}/shutdown", timeout=2)
         except requests.RequestException:

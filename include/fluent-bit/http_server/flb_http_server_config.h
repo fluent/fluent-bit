@@ -27,6 +27,7 @@
 #define HTTP_SERVER_DECODED_BODY_SIZE_FACTOR   4
 #define HTTP_SERVER_DEFAULT_HTTP1_MAX_HEADER_SIZE (32 * 1024)
 #define HTTP_SERVER_DEFAULT_HTTP1_MAX_HEADER_SIZE_STR "32KiB"
+#define HTTP_SERVER_DEFAULT_HTTP1_BUFFER_LIMIT (256 * 1024 * 1024)
 #define HTTP_SERVER_DEFAULT_IDLE_TIMEOUT       10  /* seconds */
 
 #define FLB_HTTP_SERVER_INGRESS_QUEUE_EVENT_LIMIT 8192
@@ -36,6 +37,7 @@ struct flb_http_server_config {
     int    http2;
     int    idle_timeout; /* seconds */
     size_t buffer_max_size;
+    char  *http1_buffer_limit;
     size_t max_decoded_body_size;
     char  *http1_max_header_size;
     size_t buffer_chunk_size;

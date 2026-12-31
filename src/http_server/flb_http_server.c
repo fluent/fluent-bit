@@ -27,6 +27,7 @@
 #include <fluent-bit/flb_downstream_worker.h>
 #include <fluent-bit/flb_pipe.h>
 #include <fluent-bit/flb_utils.h>
+#include <limits.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -164,6 +165,40 @@ static void flb_http_server_counter_add(uint64_t *counter, int64_t delta)
     }
 }
 
+/* Charge wire bytes before growing the receive SDS. Keep them charged while
+ * the request owns the buffer, including during dispatch on a worker. */
+static int http1_buffer_reserve(struct flb_http_server_session *session, size_t length)
+{
+    struct flb_http_server *server;
+    uint64_t used;
+
+    server = session->parent;
+    if (server->http1_buffer_counter == NULL) {
+        return FLB_TRUE;
+    }
+
+    do {
+        used = cfl_atomic_load(server->http1_buffer_counter);
+        if (used > server->http1_buffer_limit || length > server->http1_buffer_limit - used) {
+            return FLB_FALSE;
+        }
+    } while (!cfl_atomic_compare_exchange(server->http1_buffer_counter, used, used + length));
+
+    session->http1_reserved_bytes += length;
+    return FLB_TRUE;
+}
+
+static void http1_buffer_release(struct flb_http_server_session *session, size_t remaining)
+{
+    size_t released;
+
+    if (session->http1_reserved_bytes > remaining) {
+        released = session->http1_reserved_bytes - remaining;
+        session->http1_reserved_bytes = remaining;
+        flb_http_server_counter_add(session->parent->http1_buffer_counter, -(int64_t) released);
+    }
+}
+
 static int flb_http_server_connection_slot_reserve(struct flb_http_server *server)
 {
     uint64_t connection_count;
@@ -237,6 +272,9 @@ static int flb_http_server_apply_options(struct flb_http_server *session,
     session->buffer_max_size = options->buffer_max_size;
     session->max_decoded_body_size = options->max_decoded_body_size;
     session->http1_max_header_size = options->http1_max_header_size;
+    session->http1_buffer_limit = options->http1_buffer_limit;
+    cfl_atomic_store(&session->http1_buffered_bytes, 0);
+    session->http1_buffer_counter = &session->http1_buffered_bytes;
     session->buffer_chunk_size = options->buffer_chunk_size;
     session->max_connections = options->max_connections;
     cfl_atomic_store(&session->active_connections, 0);
@@ -270,34 +308,43 @@ static int flb_http_server_apply_options(struct flb_http_server *session,
 
 static int flb_http_server_session_read(struct flb_http_server_session *session)
 {
+    unsigned char *read_buffer;
     size_t sent;
     size_t read_buffer_size;
     ssize_t result;
-    char *request_too_large = "HTTP/1.1 413 Request Entity Too Large\r\n"
-                              "Content-Length: 0\r\n"
-                              "Connection: close\r\n\r\n";
+    const char *busy = "HTTP/1.1 503 Service Unavailable\r\n"
+                       "Content-Length: 0\r\n"
+                       "Connection: close\r\n\r\n";
+    const char *request_too_large = "HTTP/1.1 413 Request Entity Too Large\r\n"
+                                    "Content-Length: 0\r\n"
+                                    "Connection: close\r\n\r\n";
 
-    if (session->read_buffer == NULL) {
-        if (session->parent != NULL &&
-            session->parent->buffer_chunk_size > 0) {
-            read_buffer_size = session->parent->buffer_chunk_size;
-        }
-        else {
-            read_buffer_size = HTTP_SERVER_INITIAL_BUFFER_SIZE;
-        }
+    read_buffer_size = session->parent->buffer_chunk_size;
+    if (read_buffer_size == 0) {
+        read_buffer_size = HTTP_SERVER_INITIAL_BUFFER_SIZE;
+    }
 
-        session->read_buffer = flb_malloc(read_buffer_size);
-        if (session->read_buffer == NULL) {
+    /* Limit read-ahead before the HTTP/1 header callback, even when the
+     * configured read chunk is large enough for an entire upload. */
+    if (session->version <= HTTP_PROTOCOL_VERSION_11 && !session->http1.headers_complete &&
+        session->parent->authorization_callback != NULL &&
+        read_buffer_size > HTTP_SERVER_DEFAULT_HTTP1_MAX_HEADER_SIZE) {
+        read_buffer_size = HTTP_SERVER_DEFAULT_HTTP1_MAX_HEADER_SIZE;
+    }
+
+    if (session->read_buffer_size < read_buffer_size) {
+        read_buffer = flb_realloc(session->read_buffer, read_buffer_size);
+        if (read_buffer == NULL) {
             flb_errno();
             return -1;
         }
-
+        session->read_buffer = read_buffer;
         session->read_buffer_size = read_buffer_size;
     }
 
     result = flb_io_net_read(session->connection,
                              (void *) session->read_buffer,
-                             session->read_buffer_size);
+                             read_buffer_size);
 
     if (result <= 0) {
         return -1;
@@ -310,6 +357,10 @@ static int flb_http_server_session_read(struct flb_http_server_session *session)
                                                       session->read_buffer,
                                                       result);
 
+    if (result == HTTP_SERVER_BUFFER_BUDGET_EXCEEDED) {
+        flb_io_net_write(session->connection, (void *) busy, strlen(busy), &sent);
+        return -1;
+    }
     if (result == HTTP_SERVER_BUFFER_LIMIT_EXCEEDED) {
         flb_io_net_write(session->connection,
                          (void *) request_too_large,
@@ -448,6 +499,20 @@ static int flb_http_server_request_callback_dispatch(void *data)
     return context->callback(context->request, context->response);
 }
 
+int flb_http_server_authorize(struct flb_http_server_session *session,
+                              struct flb_http_stream *stream)
+{
+    struct flb_http_server_request_callback_context context;
+
+    context.callback = session->parent->authorization_callback;
+    context.request = &stream->request;
+    context.response = &stream->response;
+
+    return flb_downstream_conn_event_call_parent(session->connection,
+                                                 flb_http_server_request_callback_dispatch,
+                                                 &context);
+}
+
 static int flb_http_server_session_is_idle(struct flb_http_server_session *session)
 {
     if (!cfl_list_is_empty(&session->request_queue) ||
@@ -552,7 +617,18 @@ static int flb_http_server_client_activity_event_handler(void *data)
 
         stream = (struct flb_http_stream *) request->stream;
 
-        response = flb_http_response_begin(session, stream);
+        if (session->version == HTTP_PROTOCOL_VERSION_20) {
+            response = flb_http_response_begin(session, stream);
+            if (response == NULL) {
+                goto request_complete;
+            }
+        }
+        else {
+            response = &stream->response;
+            if (session->http1.response_complete) {
+                goto request_complete;
+            }
+        }
 
         if (request->body != NULL && request->content_length == 0) {
             request->content_length = cfl_sds_len(request->body);
@@ -560,15 +636,10 @@ static int flb_http_server_client_activity_event_handler(void *data)
 
         callback_context.request = request;
         callback_context.response = response;
-        if (server->authorization_callback != NULL) {
-            callback_context.callback = server->authorization_callback;
-            result = flb_downstream_conn_event_call_parent(
-                         connection,
-                         flb_http_server_request_callback_dispatch,
-                         &callback_context);
-            if (result != 0) {
-                goto request_complete;
-            }
+        if (session->version == HTTP_PROTOCOL_VERSION_20 &&
+            server->authorization_callback != NULL &&
+            flb_http_server_authorize(session, stream) != 0) {
+            goto request_complete;
         }
 
         if ((server->flags & FLB_HTTP_SERVER_FLAG_AUTO_INFLATE) != 0) {
@@ -600,6 +671,10 @@ request_complete:
         else {
             flb_http_request_destroy(&stream->request);
             flb_http_response_destroy(&stream->response);
+            http1_buffer_release(session, cfl_sds_len(session->incoming_data));
+            if (session->http1.close_after_response) {
+                close_connection = FLB_TRUE;
+            }
         }
     }
 
@@ -1078,6 +1153,7 @@ static int flb_http_server_worker_initialize(struct flb_downstream_worker *worke
     options.buffer_max_size = parent->buffer_max_size;
     options.max_decoded_body_size = parent->max_decoded_body_size;
     options.http1_max_header_size = parent->http1_max_header_size;
+    options.http1_buffer_limit = parent->http1_buffer_limit;
     options.buffer_chunk_size = parent->buffer_chunk_size;
     options.max_connections = parent->max_connections;
     options.connection_counter = parent->connection_counter;
@@ -1092,6 +1168,7 @@ static int flb_http_server_worker_initialize(struct flb_downstream_worker *worke
         return result;
     }
 
+    context->server.http1_buffer_counter = parent->http1_buffer_counter;
     context->server.managed_worker = FLB_TRUE;
 
     result = flb_http_server_start(&context->server);
@@ -1312,7 +1389,7 @@ int flb_http_server_options_init_from_input(struct flb_http_server_options *opti
 }
 
 /* The binary-size helper accepts numeric prefixes; require a complete value here. */
-static int http_server_header_size_is_valid(const char *value)
+static int http_server_size_is_valid(const char *value)
 {
     char *suffix;
 
@@ -1328,6 +1405,28 @@ static int http_server_header_size_is_valid(const char *value)
            strcasecmp(suffix, "MiB") == 0 ||
            strcasecmp(suffix, "G") == 0 || strcasecmp(suffix, "GB") == 0 ||
            strcasecmp(suffix, "GiB") == 0;
+}
+
+static int http_server_parse_limit(const char *value, size_t *limit)
+{
+    int64_t bytes;
+
+    if (value == NULL) {
+        return 0;
+    }
+
+    if (!http_server_size_is_valid(value)) {
+        return -1;
+    }
+
+    bytes = flb_utils_size_to_binary_bytes(value);
+    if (bytes < 0 || (uint64_t) bytes > SIZE_MAX) {
+        return -1;
+    }
+    if (bytes > 0) {
+        *limit = (size_t) bytes;
+    }
+    return 0;
 }
 
 /* Without an explicit limit, scale the decoded body budget with the wire limit. */
@@ -1347,7 +1446,6 @@ int flb_input_http_server_options_init(struct flb_http_server_options *options,
                                        void *user_data)
 {
     int protocol_version;
-    int64_t header_limit;
     size_t buffer_max_size;
     int result;
     struct flb_http_server_config *server_config;
@@ -1394,19 +1492,15 @@ int flb_input_http_server_options_init(struct flb_http_server_options *options,
             options->max_decoded_body_size =
                 http_server_derived_decoded_body_size(buffer_max_size);
         }
-        if (server_config->http1_max_header_size != NULL) {
-            if (!http_server_header_size_is_valid(server_config->http1_max_header_size)) {
-                flb_error("[http_server] invalid http_server.http1_max_header_size");
-                return -1;
-            }
-            header_limit = flb_utils_size_to_binary_bytes(server_config->http1_max_header_size);
-            if (header_limit < 0 || (uint64_t) header_limit > SIZE_MAX) {
-                flb_error("[http_server] invalid http_server.http1_max_header_size");
-                return -1;
-            }
-            if (header_limit > 0) {
-                options->http1_max_header_size = (size_t) header_limit;
-            }
+        if (http_server_parse_limit(server_config->http1_max_header_size,
+                                    &options->http1_max_header_size) != 0) {
+            flb_error("[http_server] invalid http_server.http1_max_header_size");
+            return -1;
+        }
+        if (http_server_parse_limit(server_config->http1_buffer_limit,
+                                    &options->http1_buffer_limit) != 0) {
+            flb_error("[http_server] invalid http_server.http1_buffer_limit");
+            return -1;
         }
         if (server_config->buffer_chunk_size > 0) {
             options->buffer_chunk_size = server_config->buffer_chunk_size;
@@ -1435,6 +1529,17 @@ int flb_http_server_init_with_options(
     }
     else if (options->max_decoded_body_size == SIZE_MAX) {
         flb_error("[http server] invalid http_server.max_decoded_body_size");
+        return -1;
+    }
+
+    if (options->http1_buffer_limit == 0) {
+        options->http1_buffer_limit = HTTP_SERVER_DEFAULT_HTTP1_BUFFER_LIMIT;
+        if (options->buffer_max_size > options->http1_buffer_limit) {
+            options->http1_buffer_limit = options->buffer_max_size;
+        }
+    }
+    else if (options->http1_buffer_limit == SIZE_MAX) {
+        flb_error("[http server] invalid http_server.http1_buffer_limit");
         return -1;
     }
 
@@ -1856,6 +1961,7 @@ void flb_http_server_session_destroy(struct flb_http_server_session *session)
         }
 
         flb_http1_server_session_destroy(&session->http1);
+        http1_buffer_release(session, 0);
         flb_http2_server_session_destroy(&session->http2);
 
         if (session->releasable) {
@@ -1864,49 +1970,84 @@ void flb_http_server_session_destroy(struct flb_http_server_session *session)
     }
 }
 
-int flb_http_server_session_ingest(struct flb_http_server_session *session,
-                            unsigned char *buffer,
-                            size_t length)
+/* Detect the protocol before reserving HTTP/1 bytes. Until the decision,
+ * at most one partial HTTP/2 preface fits in the initial receive buffer. */
+static int http_server_detect_protocol(cfl_sds_t pending, unsigned char *buffer, size_t length)
 {
-    int       result;
-    size_t    max_size;
+    static const char preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    char prefix[sizeof(preface) - 1];
+    size_t buffered;
+
+    buffered = cfl_sds_len(pending);
+    if (buffered + length < 4) {
+        return HTTP_PROTOCOL_VERSION_AUTODETECT;
+    }
+
+    if (buffered > sizeof(prefix)) {
+        return HTTP_PROTOCOL_VERSION_11;
+    }
+    if (length > sizeof(prefix) - buffered) {
+        length = sizeof(prefix) - buffered;
+    }
+    memcpy(prefix, pending, buffered);
+    memcpy(prefix + buffered, buffer, length);
+
+    if (memcmp(prefix, "PRI ", 4) != 0) {
+        return HTTP_PROTOCOL_VERSION_11;
+    }
+    if (buffered + length < sizeof(prefix)) {
+        return HTTP_PROTOCOL_VERSION_AUTODETECT;
+    }
+    if (memcmp(prefix, preface, sizeof(prefix)) == 0) {
+        return HTTP_PROTOCOL_VERSION_20;
+    }
+    return HTTP_PROTOCOL_VERSION_11;
+}
+
+int flb_http_server_session_ingest(struct flb_http_server_session *session,
+                                   unsigned char *buffer,
+                                   size_t length)
+{
+    int result;
+    int version;
+    size_t buffered;
+    size_t max_size;
+    size_t charge;
     cfl_sds_t resized_buffer;
 
+    buffered = cfl_sds_len(session->incoming_data);
     max_size = flb_http_server_get_buffer_max_size(session->parent);
-    if (session->parent != NULL && cfl_sds_len(session->incoming_data) + length > max_size) {
+    if (buffered > max_size || length > max_size - buffered) {
         return HTTP_SERVER_BUFFER_LIMIT_EXCEEDED;
     }
 
-    if (session->version == HTTP_PROTOCOL_VERSION_AUTODETECT ||
-        session->version <= HTTP_PROTOCOL_VERSION_11) {
-        resized_buffer = cfl_sds_cat(session->incoming_data,
-                                     (const char *) buffer,
-                                     length);
-
-        if (resized_buffer == NULL) {
-            return HTTP_SERVER_ALLOCATION_ERROR;
+    version = session->version;
+    if (version <= HTTP_PROTOCOL_VERSION_11) {
+        if (buffered + length > INT_MAX) {
+            return HTTP_SERVER_BUFFER_LIMIT_EXCEEDED;
         }
 
+        charge = length;
+        if (version == HTTP_PROTOCOL_VERSION_AUTODETECT) {
+            version = http_server_detect_protocol(session->incoming_data, buffer, length);
+            charge += buffered;
+        }
+
+        if (version >= HTTP_PROTOCOL_VERSION_09 && version <= HTTP_PROTOCOL_VERSION_11 &&
+            !http1_buffer_reserve(session, charge)) {
+            return HTTP_SERVER_BUFFER_BUDGET_EXCEEDED;
+        }
+
+        resized_buffer = cfl_sds_cat(session->incoming_data, (const char *) buffer, length);
+        if (resized_buffer == NULL) {
+            http1_buffer_release(session, buffered);
+            return HTTP_SERVER_ALLOCATION_ERROR;
+        }
         session->incoming_data = resized_buffer;
     }
 
     if (session->version == HTTP_PROTOCOL_VERSION_AUTODETECT) {
-        if (cfl_sds_len(session->incoming_data) >= 24) {
-            if (strncmp(session->incoming_data,
-                        "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
-                        24) == 0) {
-                session->version = HTTP_PROTOCOL_VERSION_20;
-            }
-            else {
-                session->version = HTTP_PROTOCOL_VERSION_11;
-            }
-        }
-        else if (cfl_sds_len(session->incoming_data) >= 4) {
-            if (strncmp(session->incoming_data, "PRI ", 4) != 0) {
-                session->version = HTTP_PROTOCOL_VERSION_11;
-            }
-        }
-
+        session->version = version;
         if (session->version == HTTP_PROTOCOL_VERSION_AUTODETECT) {
             /* Wait for the remainder of a split HTTP/2 connection preface. */
             return HTTP_SERVER_SUCCESS;
@@ -1932,9 +2073,12 @@ int flb_http_server_session_ingest(struct flb_http_server_session *session,
     }
 
     if (session->version <= HTTP_PROTOCOL_VERSION_11) {
-        return flb_http1_server_session_ingest(&session->http1,
-                                               buffer,
-                                               length);
+        result = flb_http1_server_session_ingest(&session->http1, buffer, length);
+        if (cfl_list_is_empty(&session->request_queue)) {
+            /* Leading empty lines may have been discarded. */
+            http1_buffer_release(session, cfl_sds_len(session->incoming_data));
+        }
+        return result;
     }
     else if (session->version == HTTP_PROTOCOL_VERSION_20) {
         return flb_http2_server_session_ingest(&session->http2,

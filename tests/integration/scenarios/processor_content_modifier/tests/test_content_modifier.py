@@ -204,6 +204,19 @@ def test_body_actions(tmp_path, action, location, storage):
 
 
 @pytest.mark.parametrize("location", ["input", "output"])
+def test_conditional_conversion(tmp_path, location):
+    records = [{"id": 1, "value": "-42"}, {"id": 2, "value": "17"}]
+    processor = {
+        "name": "content_modifier", "action": "convert", "key": "value",
+        "converted_type": "int",
+        "condition": {"op": "and", "rules": [{"field": "$value", "op": "eq", "value": "-42"}]},
+    }
+    expected = deepcopy(records)
+    expected[0]["value"] = -42
+    run_pipeline(tmp_path, [processor], expected, location=location, records=records)
+
+
+@pytest.mark.parametrize("location", ["input", "output"])
 def test_mixed_processor_chain_and_condition(tmp_path, location):
     processors = [
         {"name": "content_modifier", "action": "insert", "key": "inserted", "value": "yes"},

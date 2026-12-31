@@ -1,5 +1,7 @@
+import http.client
 import logging
 import os
+import select
 import socket
 import time
 
@@ -317,4 +319,58 @@ def test_in_http_hold_connection_retries_closed_preface(monkeypatch):
     finally:
         if held_connection:
             held_connection.close()
+        service.stop()
+
+
+def test_http1_buffer_limit_shared_across_workers(tmp_path):
+    """Two incomplete uploads fit individually but cannot both stay buffered."""
+    config = tmp_path / "http1_budget.yaml"
+    config.write_text("""service:
+  flush: 1
+  grace: 1
+  http_server: on
+  http_port: ${FLUENT_BIT_HTTP_MONITORING_PORT}
+pipeline:
+  inputs:
+    - name: http
+      listen: 127.0.0.1
+      port: ${FLUENT_BIT_TEST_LISTENER_PORT}
+      http_server.workers: 2
+      http_server.http1_buffer_limit: 32KiB
+      http_server.buffer_max_size: 65536
+  outputs:
+    - name: null
+      match: '*'
+""")
+    service = FluentBitTestService(str(config))
+    body = b'{"message":"' + b'a' * 20000 + b'"}'
+    request = (b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+               + f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+    service.start()
+    try:
+        address = ("127.0.0.1", service.flb_listener_port)
+        with (socket.create_connection(address, timeout=5) as first,
+              socket.create_connection(address, timeout=5) as second):
+            for sock in (first, second):
+                sock.sendall(request[:-1])
+            readable, _, _ = select.select([first, second], [], [], 5)
+            assert len(readable) == 1
+            rejected = readable[0]
+            response = http.client.HTTPResponse(rejected)
+            response.begin()
+            assert response.status == 503
+            assert response.getheader("Connection") == "close"
+            response.read()
+            assert rejected.recv(1) == b""
+
+            # Completing the surviving request must release its bytes even
+            # though its keep-alive connection remains open.
+            accepted = second if rejected is first else first
+            for data in (request[-1:], request):
+                accepted.sendall(data)
+                response = http.client.HTTPResponse(accepted)
+                response.begin()
+                assert response.status == 201
+                response.read()
+    finally:
         service.stop()

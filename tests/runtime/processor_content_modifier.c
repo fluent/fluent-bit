@@ -871,6 +871,35 @@ static void flb_logs_action_convert_from_int_to_string()
     processor_test_destroy(ctx);
 }
 
+static void test_variant_conversion_ownership(void)
+{
+    struct cfl_variant input = {
+        .type = CFL_VARIANT_STRING,
+        .referenced = CFL_TRUE,
+        .data.as_string = "-42x",
+        .size = 4
+    };
+    struct cfl_variant *output = &input;
+
+    /* A failed conversion must leave the caller's pointer untouched. */
+    TEST_CHECK(cm_utils_variant_convert(&input, &output, CFL_VARIANT_INT) == CFL_FALSE);
+    TEST_CHECK(output == &input);
+    TEST_CHECK(cm_utils_variant_convert(&input, &output, CFL_VARIANT_ARRAY) == CFL_FALSE);
+    TEST_CHECK(output == &input);
+
+    input.size = 3;
+    TEST_ASSERT(cm_utils_variant_convert(&input, &output, CFL_VARIANT_INT) == CFL_TRUE);
+    TEST_ASSERT(output != NULL && output != &input);
+    TEST_CHECK(output->type == CFL_VARIANT_INT && output->data.as_int64 == -42);
+    cfl_variant_destroy(output);
+
+    input.data.as_string = "4294967296";
+    input.size = 10;
+    output = NULL;
+    TEST_CHECK(cm_utils_variant_convert(&input, &output, CFL_VARIANT_INT) == CFL_FALSE);
+    TEST_CHECK(output == NULL);
+}
+
 static void test_referenced_string_to_double(void)
 {
     struct cfl_variant input = {
@@ -2347,6 +2376,7 @@ static void flb_logs_raw_results(void)
 }
 
 TEST_LIST = {
+    {"variant_conversion_ownership", test_variant_conversion_ownership},
     {"referenced_string_to_double", test_referenced_string_to_double},
     {"logs.raw.chain_equivalence", flb_logs_raw_chain_equivalence},
     {"logs.raw.results", flb_logs_raw_results},

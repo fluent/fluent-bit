@@ -23,6 +23,7 @@
 #include <fluent-bit/flb_mem.h>
 #include <fluent-bit/flb_pack.h>
 #include <fluent-bit/flb_processor.h>
+#include <fluent-bit/flb_kv.h>
 #include <fluent-bit/flb_engine.h>
 #include <fluent-bit/flb_scheduler.h>
 #include <fluent-bit/flb_event_loop.h>
@@ -1819,6 +1820,50 @@ static int preflight_probe_init(struct flb_processor_instance *ins, void *source
     return 0;
 }
 
+static void processor_check_preserves_condition(void)
+{
+    struct flb_config *config;
+    struct flb_processor_plugin plugin = {
+        .name = "condition_probe",
+        .config_map = preflight_probe_map
+    };
+    struct flb_processor_instance ins = {.p = &plugin};
+    struct flb_kv *condition;
+    struct flb_kv *rules;
+
+    flb_init_env();
+    config = flb_config_init();
+    TEST_ASSERT(config != NULL);
+    flb_kv_init(&ins.properties);
+    /* The unit setter normally consumes condition before instance validation. */
+    condition = flb_kv_item_create(&ins.properties, "Condition", "test");
+    TEST_ASSERT(condition != NULL);
+    rules = flb_kv_item_create(&ins.properties, "rules", "value");
+    TEST_ASSERT(rules != NULL);
+
+    TEST_CHECK(flb_processor_instance_check_properties(&ins, config) == 0);
+    TEST_ASSERT(ins.config_map != NULL);
+    TEST_CHECK(ins.properties.next == &condition->_head);
+    TEST_CHECK(condition->_head.next == &rules->_head);
+    flb_config_map_destroy(ins.config_map);
+    ins.config_map = NULL;
+
+    TEST_ASSERT(flb_kv_item_create(&ins.properties, "unknown", "bad") != NULL);
+    TEST_CHECK(flb_processor_instance_check_properties(&ins, config) == -1);
+    TEST_CHECK(ins.config_map == NULL);
+    TEST_CHECK(ins.properties.next == &condition->_head);
+    TEST_CHECK(condition->_head.next == &rules->_head);
+
+    plugin.config_map = NULL;
+    TEST_CHECK(flb_processor_instance_check_properties(&ins, config) == 0);
+    TEST_CHECK(ins.config_map == NULL);
+    TEST_CHECK(ins.properties.next == &condition->_head);
+    TEST_CHECK(mk_list_size(&ins.properties) == 3);
+
+    flb_kv_release(&ins.properties);
+    flb_config_exit(config);
+}
+
 static void processor_preflight_is_repeatable_and_preserves_variants(void)
 {
     size_t i;
@@ -2141,6 +2186,7 @@ static void processor_filter_empty_allocated_result(void)
 }
 
 TEST_LIST = {
+    {"processor_check_preserves_condition", processor_check_preserves_condition},
     { "processor_filter_empty_allocated_result", processor_filter_empty_allocated_result },
     {"log_hold_bounds", test_log_hold_bounds},
     {"input_stop_idempotent_and_opt_in", test_input_stop_idempotent_and_opt_in},

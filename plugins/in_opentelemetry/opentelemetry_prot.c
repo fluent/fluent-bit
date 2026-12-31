@@ -17,6 +17,8 @@
  *  limitations under the License.
  */
 
+#include <ctype.h>
+#include <msgpack/unpack_define.h>
 #include <fluent-bit/flb_input_plugin.h>
 #include <fluent-bit/flb_version.h>
 #include <fluent-bit/flb_error.h>
@@ -429,6 +431,9 @@ static int process_payload_metrics_ng(struct flb_opentelemetry *ctx,
 
     /* note: if the content type is gRPC, it was already decoded */
     if (opentelemetry_is_json_content_type(request->content_type) == FLB_TRUE) {
+        if (!opentelemetry_payload_starts_with_json_object(payload, payload_size)) {
+            return -1;
+        }
         result = flb_opentelemetry_metrics_json_to_cmt(&decoded_contexts,
                                                        payload,
                                                        payload_size);
@@ -902,6 +907,88 @@ int opentelemetry_prot_authorize_ng(struct flb_http_request *request,
 }
 
 /*
+ * Count keys and values before either JSON decoder allocates a tree. Charge
+ * containers on entry, even if an incomplete request never closes them.
+ * Leave syntax and schema validation to the decoders.
+ */
+static int check_json_limits(const char *payload, size_t size, int remaining)
+{
+    size_t i;
+    size_t j;
+    int depth = 0;
+    int in_string = FLB_FALSE;
+    int in_primitive = FLB_FALSE;
+    char c;
+
+    for (i = 0; i < size; i++) {
+        c = payload[i];
+        if (in_string) {
+            if (c == '\\') {
+                i++;
+                if (i < size && payload[i] == 'u') {
+                    /* Unicode repair may consume a backslash after a short
+                     * escape, making the next quote ambiguous. */
+                    for (j = 1; j <= 4 && j < size - i; j++) {
+                        if (payload[i + j] == '\\') {
+                            return FLB_ERR_JSON_INVAL;
+                        }
+                        if (!isxdigit((unsigned char) payload[i + j])) {
+                            break;
+                        }
+                    }
+                }
+            }
+            else if (c == '"') {
+                in_string = FLB_FALSE;
+            }
+            continue;
+        }
+
+        if (c == ',' || c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            in_primitive = FLB_FALSE;
+            continue;
+        }
+        if (c == '}' || c == ']') {
+            if (depth == 0) {
+                return FLB_ERR_JSON_INVAL;
+            }
+            depth--;
+            in_primitive = FLB_FALSE;
+            continue;
+        }
+        if (in_primitive) {
+            if (c == '"' || c == '[' || c == '{' || c == ':') {
+                return FLB_ERR_JSON_INVAL;
+            }
+            continue;
+        }
+        if (c == ':') {
+            continue;
+        }
+
+        if (remaining == 0) {
+            return FLB_ERR_PARSE_LIMIT;
+        }
+        remaining--;
+        if (c == '{' || c == '[') {
+            if (++depth > MSGPACK_EMBED_STACK_SIZE) {
+                return FLB_ERR_PARSE_LIMIT;
+            }
+        }
+        else if (c == '"') {
+            in_string = FLB_TRUE;
+        }
+        else {
+            /* Only inside a container do primitives require separators.
+             * The packer can read consecutive values after the root. */
+            in_primitive = depth > 0;
+        }
+    }
+
+    return 0;
+}
+
+/*
  * Protocol handle for requests coming from HTTP/2 server backend. Note that
  * if the payload is compressed (Content-Encoding) it will be decompressed
  * before this function is called.
@@ -914,6 +1001,8 @@ int opentelemetry_prot_handle_ng(struct flb_http_request *request,
 {
     int ret = -1;
     int grpc_request = FLB_FALSE;
+    int trace_request;
+    int raw_trace_fallback = FLB_FALSE;
     flb_sds_t tag = NULL;
     char payload_type;
     char *payload = NULL;
@@ -935,6 +1024,10 @@ int opentelemetry_prot_handle_ng(struct flb_http_request *request,
         send_response_ng(response, 400, "error: invalid request\n");
         return -1;
     }
+
+    trace_request = strcmp(request->path, "/v1/traces") == 0 ||
+                    strcmp(request->path, "/opentelemetry.proto.collector.trace.v1.TraceService/Export") == 0 ||
+                    strcmp(request->path, "/opentelemetry.proto.collector.traces.v1.TracesService/Export") == 0;
 
     if (strcmp(request->path, "/v1/metrics") == 0 ||
         strcmp(request->path, "/v1/traces") == 0  ||
@@ -1035,6 +1128,28 @@ next_grpc_message:
             send_response_ng(response, 413, "OTLP request size exceeds limit\n");
             return -1;
         }
+        /* Untyped raw traces can contain arbitrary bytes. Only an object
+         * can become a structured log, so skip JSON entirely for other data. */
+        if (trace_request && context->raw_traces && request->content_type == NULL &&
+            !opentelemetry_payload_starts_with_json_object(payload, payload_size)) {
+            raw_trace_fallback = FLB_TRUE;
+        }
+        else if (request->content_type == NULL ||
+                 opentelemetry_is_json_content_type(request->content_type)) {
+            ret = check_json_limits(payload, payload_size, context->json_max_tokens);
+            if (ret == FLB_ERR_PARSE_LIMIT) {
+                send_response_ng(response, 413, "OTLP JSON token or nesting limit exceeded\n");
+                return -1;
+            }
+            if (ret == FLB_ERR_JSON_INVAL) {
+                if (!trace_request || !context->raw_traces ||
+                    !opentelemetry_payload_starts_with_json_object(payload, payload_size)) {
+                    send_response_ng(response, 400, "invalid JSON payload\n");
+                    return -1;
+                }
+                raw_trace_fallback = FLB_TRUE;
+            }
+        }
         descriptor = protobuf_request_descriptor(request);
         decode_remaining = context->protobuf_decode_max_size;
         ret = descriptor == NULL ? 0 : flb_opentelemetry_protobuf_validate_with_budget(
@@ -1066,9 +1181,7 @@ next_grpc_message:
         ret = process_payload_metrics_ng(context, tag, request,
                                          payload, payload_size);
     }
-    else if (strcmp(request->path, "/v1/traces") == 0 ||
-             strcmp(request->path, "/opentelemetry.proto.collector.trace.v1.TraceService/Export") == 0 ||
-             strcmp(request->path, "/opentelemetry.proto.collector.traces.v1.TracesService/Export") == 0) {
+    else if (trace_request) {
         payload_type = 'T';
         tag = opentelemetry_prot_create_request_tag(context, "v1_traces");
         if (tag == NULL) {
@@ -1082,9 +1195,15 @@ next_grpc_message:
             goto cleanup;
         }
 
-        ret = opentelemetry_process_traces(context, request->content_type,
-                                           tag, flb_sds_len(tag),
-                                           payload, payload_size);
+        if (raw_trace_fallback) {
+            ret = opentelemetry_traces_process_raw_traces(context, tag, flb_sds_len(tag),
+                                                          payload, payload_size, FLB_FALSE);
+        }
+        else {
+            ret = opentelemetry_process_traces(context, request->content_type,
+                                               tag, flb_sds_len(tag),
+                                               payload, payload_size);
+        }
     }
     else if (strcmp(request->path, "/v1/logs") == 0 ||
              strcmp(request->path, "/opentelemetry.proto.collector.log.v1.LogService/Export") == 0 ||

@@ -46,6 +46,7 @@ struct flb_opentelemetry {
     size_t protobuf_decode_max_size;
     size_t request_max_size;
     int grpc_max_frames;
+    int json_max_tokens;
     int profile_support_enabled;
     int encode_profiles_as_log;
     struct flb_oauth2_jwt_cfg oauth2_cfg;
@@ -59,7 +60,7 @@ struct flb_opentelemetry {
 static inline int opentelemetry_uses_worker_ingress_queue(
     struct flb_opentelemetry *ctx)
 {
-    return ctx->http_server.workers > 1;
+    return !ctx->http_server.use_caller_event_loop;
 }
 
 static inline int opentelemetry_ingest_logs(struct flb_opentelemetry *ctx,

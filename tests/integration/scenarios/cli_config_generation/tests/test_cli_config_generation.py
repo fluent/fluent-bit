@@ -98,6 +98,23 @@ def _supported_options():
     return result.stdout
 
 
+@pytest.mark.parametrize("option,kind", [
+    ("-C", "custom"), ("-i", "input"), ("-r", "processor"),
+    ("-F", "filter"), ("-o", "output"),
+])
+def test_invalid_plugin_help(tmp_path, option, kind):
+    result = _run_fluent_bit([option, "nope", "-h"], tmp_path, f"invalid-{kind}-help")
+    assert result.returncode == 1
+    assert f"invalid {kind} plugin 'nope'" in result.stderr
+    assert "[engine] started" not in result.stderr
+
+
+def test_input_plugin_help_json(tmp_path):
+    result = _run_fluent_bit(["-i", "dummy", "-J"], tmp_path, "input-help-json")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["name"] == "dummy"
+
+
 def test_generate_config_preserves_cli_configuration(tmp_path):
     help_text = _supported_options()
     storage_path = tmp_path / "storage"

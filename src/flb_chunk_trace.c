@@ -597,7 +597,7 @@ int flb_chunk_trace_input(struct flb_chunk_trace *trace)
     msgpack_unpacked result;
     msgpack_object *record = NULL;
     char *buf = NULL;
-    size_t buf_size;
+    size_t buf_size = 0;
     struct flb_time tm;
     struct flb_time tm_end;
     struct flb_input_instance *input = (struct flb_input_instance *)trace->ic->in;
@@ -615,7 +615,10 @@ int flb_chunk_trace_input(struct flb_chunk_trace *trace)
     msgpack_packer_init(&mp_pck, &mp_sbuf, msgpack_sbuffer_write);
     msgpack_unpacked_init(&result);
 
-    cio_chunk_get_content(trace->ic->chunk, &buf, &buf_size);
+    if (cio_chunk_get_content(trace->ic->chunk, &buf, &buf_size) != CIO_OK) {
+        flb_error("[chunk trace] unable to read chunk content");
+        goto sbuffer_error;
+    }
 
     msgpack_pack_array(&mp_pck, 2);
     flb_pack_time_now(&mp_pck);
@@ -695,7 +698,7 @@ int flb_chunk_trace_pre_output(struct flb_chunk_trace *trace)
     msgpack_unpacked result;
     msgpack_object *record = NULL;
     char *buf = NULL;
-    size_t buf_size;
+    size_t buf_size = 0;
     struct flb_time tm;
     struct flb_time tm_end;
     struct flb_input_instance *input = (struct flb_input_instance *)trace->ic->in;
@@ -713,7 +716,10 @@ int flb_chunk_trace_pre_output(struct flb_chunk_trace *trace)
     msgpack_packer_init(&mp_pck, &mp_sbuf, msgpack_sbuffer_write);
     msgpack_unpacked_init(&result);
 
-    cio_chunk_get_content(trace->ic->chunk, &buf, &buf_size);
+    if (cio_chunk_get_content(trace->ic->chunk, &buf, &buf_size) != CIO_OK) {
+        flb_error("[chunk trace] unable to read chunk content");
+        goto sbuffer_error;
+    }
 
     msgpack_pack_array(&mp_pck, 2);
     flb_pack_time_now(&mp_pck);

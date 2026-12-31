@@ -58,139 +58,86 @@ static void dummy_mk_http_request_init(struct mk_http_session *session,
     mk_http_request_init(session, request, session->server);
 }
 
-/*
- * Length of the body of the request that was just parsed when it is
- * delimited by Content-Length.
- *
- * The parser reports as body every byte that is buffered after the
- * headers. When the client pipelines requests, the buffer can also hold
- * the next request, so the body is limited here to the declared length.
- */
-static size_t http1_request_body_length(struct flb_http1_server_session *session)
+/* Monkey exports this iterator but only declares its copying wrapper in
+ * mk_http_parser.h. The wrapper uses memcpy, which cannot compact in place. */
+int mk_http_parser_read_chunked_content(struct mk_http_parser *parser,
+                                        char *buffer, size_t length,
+                                        int (*callback)(char *, size_t, char *, size_t, size_t *),
+                                        char *output, size_t capacity, size_t *written);
+
+static int http1_move_chunk(char *chunk, size_t length, char *output,
+                            size_t capacity, size_t *written)
 {
-    size_t   body_length;
-    long int content_length;
-
-    body_length = session->inner_request.data.len;
-    content_length = session->inner_parser.header_content_length;
-
-    if (content_length >= 0 && (size_t) content_length < body_length) {
-        body_length = (size_t) content_length;
+    if (length > capacity - *written) {
+        return -1;
     }
 
-    return body_length;
+    memmove(output + *written, chunk, length);
+    *written += length;
+    return 0;
 }
 
-/*
- * Remove the empty lines found at the beginning of the receive buffer.
- *
- * Some clients send an extra CRLF after a request body. Those bytes are not
- * part of the body, and a server should ignore empty lines received where
- * a request line is expected (RFC 9112, section 2.2).
- */
-static void http1_skip_empty_lines(struct flb_http1_server_session *session)
+/* Discard a consumed prefix and any extra CRLFs before the next request.
+ * Retain at most the initial allocation or the actual pipelined suffix. */
+static int http1_consume(struct flb_http1_server_session *session, size_t offset)
 {
-    size_t    length;
-    size_t    offset;
     cfl_sds_t buffer;
+    cfl_sds_t next;
+    size_t length;
+    size_t remaining;
+    size_t capacity;
+    int transferred;
 
     buffer = session->parent->incoming_data;
-
-    if (buffer == NULL) {
-        return;
+    length = cfl_sds_len(buffer);
+    if (offset > length) {
+        return -1;
     }
 
-    length = cfl_sds_len(buffer);
-    offset = 0;
-
-    while (offset + 1 < length &&
-           buffer[offset] == '\r' && buffer[offset + 1] == '\n') {
+    while (offset + 1 < length && buffer[offset] == '\r' && buffer[offset + 1] == '\n') {
         offset += 2;
     }
 
     if (offset == 0) {
-        return;
+        return 0;
     }
 
-    length -= offset;
+    remaining = length - offset;
+    capacity = remaining > HTTP_SERVER_INITIAL_BUFFER_SIZE ?
+               remaining : HTTP_SERVER_INITIAL_BUFFER_SIZE;
+    transferred = session->stream.request.body == buffer;
+    next = buffer;
 
-    if (length > 0) {
-        memmove(buffer, &buffer[offset], length);
+    if (transferred || cfl_sds_alloc(buffer) > capacity) {
+        next = cfl_sds_create_size(capacity);
+        if (next == NULL) {
+            return -1;
+        }
     }
 
-    buffer[length] = '\0';
-    cfl_sds_set_len(buffer, length);
-}
-
-static int http1_evict_request(struct flb_http1_server_session *session)
-{
-    size_t    session_buffer_length;
-    cfl_sds_t session_buffer;
-    size_t    request_length;
-
-    session_buffer = session->parent->incoming_data;
-
-    if (session_buffer == NULL) {
-        return -1;
+    if (remaining > 0) {
+        memmove(next, buffer + offset, remaining);
     }
+    cfl_sds_set_len(next, remaining);
+    session->parent->incoming_data = next;
 
-    session_buffer_length = cfl_sds_len(session_buffer);
-
-    if (!mk_http_parser_is_content_chunked(&session->inner_parser) &&
-        session->inner_request.data.data != NULL &&
-        session->inner_request.data.data >= session_buffer) {
-        /*
-         * The request ends where its Content-Length body ends. The bytes
-         * after it belong to the next request and stay in the buffer.
-         */
-        request_length = (session->inner_request.data.data - session_buffer) +
-                         http1_request_body_length(session);
-    }
-    else {
-        request_length = mk_http_parser_request_size(&session->inner_parser,
-                                                     session_buffer,
-                                                     session_buffer_length);
-    }
-
-    if (request_length == -1 ||
-        request_length > session_buffer_length) {
-        cfl_sds_set_len(session_buffer, 0);
-
-        return -1;
-    }
-
-    if ((session_buffer_length - request_length) > 0) {
-        session_buffer_length -= request_length;
-
-        memmove(session_buffer,
-                &session_buffer[request_length],
-                session_buffer_length);
-
-        session_buffer[session_buffer_length] = '\0';
-        cfl_sds_set_len(session_buffer, session_buffer_length);
-
-        /* the remaining bytes are the beginning of the next request */
-        http1_skip_empty_lines(session);
-    }
-    else {
-        cfl_sds_set_len(session_buffer, 0);
+    if (next != buffer && !transferred) {
+        cfl_sds_destroy(buffer);
     }
 
     return 0;
 }
 
-static int http1_session_process_request(struct flb_http1_server_session *session)
+static int http1_session_process_headers(struct flb_http1_server_session *session)
 {
     struct mk_list         *iterator;
     struct mk_http_header  *header;
     int                     result;
-    size_t chunked_size;
-    size_t written_bytes = 0;
 
     result = flb_http_request_init(&session->stream.request);
 
     if (result != 0) {
-      return -1;
+        return -1;
     }
 
     session->stream.request.stream = &session->stream;
@@ -262,7 +209,9 @@ static int http1_session_process_request(struct flb_http1_server_session *sessio
             break;
     }
 
-    session->stream.request.content_length = session->inner_request.content_length;
+    if (session->inner_parser.header_content_length > 0) {
+        session->stream.request.content_length = session->inner_parser.header_content_length;
+    }
 
     mk_list_foreach(iterator,
                     &session->inner_parser.header_list) {
@@ -316,50 +265,89 @@ static int http1_session_process_request(struct flb_http1_server_session *sessio
         }
     }
 
-    /* If the content comes in chunks (transfer-encoding: chunked) */
-    if (mk_http_parser_is_content_chunked(&session->inner_parser)) {
-        /* Get the total size of all the chunks */
-        chunked_size = mk_http_parser_content_length(&session->inner_parser);
-        if (chunked_size == 0) {
-            session->stream.status = HTTP_STREAM_STATUS_ERROR;
+    if (flb_http1_response_begin(session, &session->stream) == NULL) {
+        return -1;
+    }
+
+    session->response_complete = FLB_FALSE;
+    if (session->parent->parent->authorization_callback != NULL &&
+        flb_http_server_authorize(session->parent, &session->stream) != 0) {
+        /* Some plugins also answer bodyless health checks in this callback. */
+        session->response_complete = FLB_TRUE;
+        if (cfl_sds_len(session->parent->outgoing_data) == 0) {
             return -1;
         }
+    }
 
-        /* allocate a buffer to get a copy of the decoded chunks */
-        session->stream.request.body = cfl_sds_create_size(chunked_size);
-        if (!session->stream.request.body) {
-            session->stream.status = HTTP_STREAM_STATUS_ERROR;
+    return 0;
+}
+
+static int http1_session_process_body(struct flb_http1_server_session *session)
+{
+    cfl_sds_t buffer;
+    cfl_sds_t body;
+    size_t request_length;
+    size_t body_length;
+    size_t written;
+    int chunked;
+    int result;
+
+    buffer = session->parent->incoming_data;
+    chunked = mk_http_parser_is_content_chunked(&session->inner_parser);
+    if (!chunked && session->inner_parser.header_content_length <= 0) {
+        return http1_consume(session, session->header_scan_offset);
+    }
+
+    request_length = mk_http_parser_request_size(&session->inner_parser, buffer,
+                                                  cfl_sds_len(buffer));
+    body_length = mk_http_parser_content_length(&session->inner_parser);
+    if (request_length > cfl_sds_len(buffer) || request_length < session->header_scan_offset ||
+        body_length == 0 || body_length > request_length - session->header_scan_offset) {
+        return -1;
+    }
+
+    /* Transfer large bodies to the request. The output cursor always trails
+     * the input cursor, so compaction cannot overwrite subsequent chunks. */
+    if (body_length > HTTP_SERVER_INITIAL_BUFFER_SIZE) {
+        body = buffer;
+    }
+    else {
+        body = cfl_sds_create_size(body_length);
+        if (body == NULL) {
             return -1;
         }
+    }
 
-        /* decode the data into the new buffer */
-        result = mk_http_parser_chunked_decode_buf(&session->inner_parser,
-                                                   session->parent->incoming_data,
-                                                   cfl_sds_len(session->parent->incoming_data),
-                                                   session->stream.request.body,
-                                                   chunked_size,
-                                                   &written_bytes);
-        if (result == -1) {
-            session->stream.status = HTTP_STREAM_STATUS_ERROR;
-            cfl_sds_destroy(session->stream.request.body);
+    if (chunked) {
+        written = 0;
+        result = mk_http_parser_read_chunked_content(&session->inner_parser, buffer,
+                                                     cfl_sds_len(buffer), http1_move_chunk,
+                                                     body, body_length, &written);
+        if (result != MK_HTTP_PARSER_OK || written != body_length) {
+            if (body != buffer) {
+                cfl_sds_destroy(body);
+            }
+            return -1;
+        }
+    }
+    else {
+        memmove(body, session->inner_request.data.data, body_length);
+    }
+
+    session->stream.request.body = body;
+    if (http1_consume(session, request_length) != 0) {
+        if (body == buffer) {
             session->stream.request.body = NULL;
-            return -1;
         }
-
-        cfl_sds_len_set(session->stream.request.body, written_bytes);
-    }
-    else if (session->inner_request.data.data != NULL) {
-        session->stream.request.body = \
-            cfl_sds_create_len(session->inner_request.data.data,
-                               http1_request_body_length(session));
-
-        if (session->stream.request.body == NULL) {
-            session->stream.status = HTTP_STREAM_STATUS_ERROR;
-
-            return -1;
-        }
+        return -1;
     }
 
+    cfl_sds_set_len(body, body_length);
+    return 0;
+}
+
+static void http1_queue_request(struct flb_http1_server_session *session)
+{
     session->stream.status = HTTP_STREAM_STATUS_READY;
 
     if (!cfl_list_entry_is_orphan(&session->stream.request._head)) {
@@ -368,8 +356,6 @@ static int http1_session_process_request(struct flb_http1_server_session *sessio
 
     cfl_list_add(&session->stream.request._head,
                  &session->parent->request_queue);
-
-    return 0;
 }
 
 /* RESPONSE */
@@ -418,6 +404,15 @@ int flb_http1_response_commit(struct flb_http_response *response)
 
     if (stream == NULL) {
         return -2;
+    }
+
+    /* An early reply must never turn an unread body into another request. */
+    if (session->headers_complete &&
+        (session->inner_parser.level == REQ_LEVEL_BODY || response->status >= 400)) {
+        session->close_after_response = FLB_TRUE;
+        if (flb_http_response_set_header(response, "connection", 0, "close", 0) != 0) {
+            return -1;
+        }
     }
 
     response_buffer = cfl_sds_create_size(128);
@@ -631,20 +626,26 @@ int flb_http1_server_session_ingest(struct flb_http1_server_session *session,
                                     size_t length)
 {
     int result;
+    int first_parse;
+    size_t parse_length;
     size_t available;
     size_t header_limit;
     size_t offset;
-    const char *data;
+    char *data;
+    char saved_byte;
 
     /*
      * Wait for a complete, bounded header block before invoking Monkey. Keep
      * only an offset across reads: incoming_data can move when the SDS grows.
      * Each new byte is examined once, even when CRLFCRLF spans several reads.
      */
-    if (!session->headers_complete) {
+    first_parse = !session->headers_complete;
+    if (first_parse) {
         if (session->header_scan_offset == 0) {
             /* a new request starts here, empty lines before it are ignored */
-            http1_skip_empty_lines(session);
+            if (http1_consume(session, 0) != 0) {
+                return HTTP_SERVER_ALLOCATION_ERROR;
+            }
 
             /* a lone CR can be the first half of an empty line, wait for more */
             if (cfl_sds_len(session->parent->incoming_data) == 1 &&
@@ -722,55 +723,67 @@ int flb_http1_server_session_ingest(struct flb_http1_server_session *session,
         }
     }
 
-    result = mk_http_parser(&session->inner_request,
-                            &session->inner_parser,
-                            session->parent->incoming_data,
-                            cfl_sds_len(session->parent->incoming_data),
-                            &session->inner_server);
+    data = session->parent->incoming_data;
+    available = cfl_sds_len(data);
+    parse_length = available;
+    if (first_parse && session->parent->parent->authorization_callback != NULL) {
+        /* Validate framing with the same parser, even for a coalesced body. */
+        parse_length = session->header_scan_offset;
+    }
 
-    if (result == MK_HTTP_PARSER_OK) {
-        result = http1_session_process_request(session);
-
-        if (result != 0) {
-            session->stream.status = HTTP_STREAM_STATUS_ERROR;
-
-            return HTTP_SERVER_PROVIDER_ERROR;
+    for (;;) {
+        /*
+         * Monkey uses a NUL-terminated search when no chunk bytes remain.
+         * Hide any coalesced body until the header-only parse returns.
+         */
+        if (parse_length < available) {
+            saved_byte = data[parse_length];
+            data[parse_length] = '\0';
         }
 
-        http1_evict_request(session);
-        session->header_scan_offset = 0;
-        session->request_line_version_offset = 0;
-        session->request_line_state = MK_ST_REQ_METHOD;
-        session->headers_complete = FLB_FALSE;
-    }
-    else if (result == MK_HTTP_PARSER_PENDING) {
-        /*
-         * The header block is complete, so the parser can only be waiting
-         * for the body. Any other state means it did not see the end of the
-         * headers where the scan above did: reject the request instead of
-         * parsing the whole buffer again on every read.
-         */
-        if (session->inner_parser.level != REQ_LEVEL_BODY) {
-            session->stream.status = HTTP_STREAM_STATUS_ERROR;
+        result = mk_http_parser(&session->inner_request, &session->inner_parser,
+                                data, parse_length, &session->inner_server);
 
-            return HTTP_SERVER_PROVIDER_ERROR;
+        if (parse_length < available) {
+            data[parse_length] = saved_byte;
         }
 
-        /*
-         * The body is incomplete. Reset Monkey's pointers before the receive
-         * buffer can move. Header reparsing is bounded by the independent header
-         * limit; incomplete headers never reach this parser.
-         */
+        if (result != MK_HTTP_PARSER_OK &&
+            (result != MK_HTTP_PARSER_PENDING || session->inner_parser.level != REQ_LEVEL_BODY)) {
+            goto error;
+        }
+
+        /* The copied headers and callback result survive receive SDS moves.
+         * No Monkey pointers survive a read, and authorization runs only once. */
+        if (first_parse && http1_session_process_headers(session) != 0) {
+            goto error;
+        }
+
+        if (result == MK_HTTP_PARSER_OK || session->response_complete) {
+            if (!session->close_after_response && http1_session_process_body(session) != 0) {
+                goto error;
+            }
+
+            http1_queue_request(session);
+            session->header_scan_offset = 0;
+            session->request_line_version_offset = 0;
+            session->request_line_state = MK_ST_REQ_METHOD;
+            session->headers_complete = FLB_FALSE;
+        }
+
+        dummy_mk_http_request_init(&session->inner_session, &session->inner_request);
+        mk_http_parser_init(&session->inner_parser);
+
+        if (result == MK_HTTP_PARSER_OK || session->response_complete || parse_length == available) {
+            return HTTP_SERVER_SUCCESS;
+        }
+
+        /* Authorized body bytes arrived in the same read as the headers. */
+        first_parse = FLB_FALSE;
+        parse_length = available;
     }
-    else if (result == MK_HTTP_PARSER_ERROR) {
-        /* The caller closes the session when a parser error is returned. */
-        session->stream.status = HTTP_STREAM_STATUS_ERROR;
 
-        return HTTP_SERVER_PROVIDER_ERROR;
-    }
-
-    dummy_mk_http_request_init(&session->inner_session, &session->inner_request);
-    mk_http_parser_init(&session->inner_parser);
-
-    return HTTP_SERVER_SUCCESS;
+error:
+    session->stream.status = HTTP_STREAM_STATUS_ERROR;
+    return HTTP_SERVER_PROVIDER_ERROR;
 }

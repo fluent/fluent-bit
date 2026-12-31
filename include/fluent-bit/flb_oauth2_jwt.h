@@ -76,6 +76,10 @@ struct flb_oauth2_jwt_cfg {
     int         jwks_refresh_interval;    /* refresh cadence in seconds */
     size_t      jwks_buffer_max_size;     /* maximum JWKS HTTP response size */
     int         jwks_response_timeout;    /* maximum JWKS response time in seconds */
+    flb_sds_t   jwks_ca_file;             /* trusted CA bundle for the JWKS server */
+    flb_sds_t   jwks_ca_path;             /* trusted CA directory for the JWKS server */
+    flb_sds_t   jwks_key_thumbprint;      /* optional SHA-256 RSA JWK thumbprint */
+    int         jwks_max_stale;           /* extra seconds allowed after a failed refresh */
 };
 
 struct flb_oauth2_jwt_validation_request {
