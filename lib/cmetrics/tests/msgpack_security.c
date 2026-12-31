@@ -533,6 +533,127 @@ static void test_encode_incomplete_static_label(void)
     cmt_destroy(context);
 }
 
+
+static void check_sample_label_count(int type, size_t key_count,
+                                     size_t value_count, int expected_result)
+{
+    mpack_writer_t writer;
+    char *data;
+    size_t size;
+    size_t offset;
+    size_t index;
+    struct cmt *context;
+    int result;
+
+    data = NULL;
+    size = 0;
+    offset = 0;
+    context = NULL;
+
+    mpack_writer_init_growable(&writer, &data, &size);
+    mpack_start_map(&writer, 1);
+    mpack_write_cstr(&writer, "metrics");
+    mpack_start_array(&writer, 1);
+    mpack_start_map(&writer, 2);
+
+    /* meta */
+    mpack_write_cstr(&writer, "meta");
+    mpack_start_map(&writer, 5);
+    mpack_write_cstr(&writer, "ver");
+    mpack_write_uint(&writer, 2);
+    mpack_write_cstr(&writer, "type");
+    mpack_write_uint(&writer, type);
+    mpack_write_cstr(&writer, "labels");
+    mpack_start_array(&writer, key_count);
+    for (index = 0; index < key_count; index++) {
+        mpack_write_cstr(&writer, index == 0 ? "k0" : "k1");
+    }
+    mpack_finish_array(&writer);
+    mpack_write_cstr(&writer, "opts");
+    mpack_start_map(&writer, 4);
+    mpack_write_cstr(&writer, "ns");
+    mpack_write_cstr(&writer, "ns");
+    mpack_write_cstr(&writer, "ss");
+    mpack_write_cstr(&writer, "ss");
+    mpack_write_cstr(&writer, "name");
+    mpack_write_cstr(&writer, "m");
+    mpack_write_cstr(&writer, "desc");
+    mpack_write_cstr(&writer, "d");
+    mpack_finish_map(&writer);
+    mpack_write_cstr(&writer, type == CMT_SUMMARY ? "quantiles" : "buckets");
+    mpack_start_array(&writer, 1);
+    mpack_write_double(&writer, 0.5);
+    mpack_finish_array(&writer);
+    mpack_finish_map(&writer);
+
+    /* values */
+    mpack_write_cstr(&writer, "values");
+    mpack_start_array(&writer, 1);
+    mpack_start_map(&writer, 4);
+    mpack_write_cstr(&writer, "ts");
+    mpack_write_uint(&writer, 1);
+    mpack_write_cstr(&writer, "hash");
+    mpack_write_uint(&writer, 1);
+    mpack_write_cstr(&writer, "labels");
+    mpack_start_array(&writer, value_count);
+    for (index = 0; index < value_count; index++) {
+        mpack_write_cstr(&writer, index == 0 ? "v0" : "v1");
+    }
+    mpack_finish_array(&writer);
+    if (type == CMT_HISTOGRAM) {
+        mpack_write_cstr(&writer, "histogram");
+        mpack_start_map(&writer, 3);
+        mpack_write_cstr(&writer, "buckets");
+        mpack_start_array(&writer, 2);
+        mpack_write_uint(&writer, 1);
+        mpack_write_uint(&writer, 2);
+        mpack_finish_array(&writer);
+        mpack_write_cstr(&writer, "sum");
+        mpack_write_double(&writer, 1.0);
+        mpack_write_cstr(&writer, "count");
+        mpack_write_uint(&writer, 2);
+        mpack_finish_map(&writer);
+    }
+    else {
+        mpack_write_cstr(&writer, "summary");
+        mpack_start_map(&writer, 4);
+        mpack_write_cstr(&writer, "quantiles_set");
+        mpack_write_uint(&writer, 1);
+        mpack_write_cstr(&writer, "quantiles");
+        mpack_start_array(&writer, 1);
+        mpack_write_uint(&writer, 1);
+        mpack_finish_array(&writer);
+        mpack_write_cstr(&writer, "count");
+        mpack_write_uint(&writer, 1);
+        mpack_write_cstr(&writer, "sum");
+        mpack_write_uint(&writer, 1);
+        mpack_finish_map(&writer);
+    }
+    mpack_finish_map(&writer);
+    mpack_finish_array(&writer);
+
+    mpack_finish_map(&writer);
+    mpack_finish_array(&writer);
+    mpack_finish_map(&writer);
+    TEST_ASSERT(mpack_writer_destroy(&writer) == mpack_ok);
+
+    result = cmt_decode_msgpack_create(&context, data, size, &offset);
+    TEST_CHECK(result == expected_result);
+    if (context != NULL) {
+        cmt_decode_msgpack_destroy(context);
+    }
+    free(data);
+}
+
+static void test_sample_label_count(void)
+{
+    check_sample_label_count(CMT_HISTOGRAM, 0, 1, CMT_DECODE_MSGPACK_CORRUPT_INPUT_DATA_ERROR);
+    check_sample_label_count(CMT_SUMMARY,   0, 1, CMT_DECODE_MSGPACK_CORRUPT_INPUT_DATA_ERROR);
+    check_sample_label_count(CMT_HISTOGRAM, 1, 2, CMT_DECODE_MSGPACK_CORRUPT_INPUT_DATA_ERROR);
+    check_sample_label_count(CMT_HISTOGRAM, 1, 1, CMT_DECODE_MSGPACK_SUCCESS);
+    check_sample_label_count(CMT_SUMMARY,   1, 1, CMT_DECODE_MSGPACK_SUCCESS);
+}
+
 TEST_LIST = {
     {"controls", test_controls},
     {"duplicate_meta", test_duplicate_meta},
@@ -546,5 +667,6 @@ TEST_LIST = {
     {"cat_histogram_without_buckets", test_cat_histogram_without_buckets},
     {"static_label_components", test_static_label_components},
     {"encode_incomplete_static_label", test_encode_incomplete_static_label},
+    {"sample_label_count", test_sample_label_count},
     {NULL, NULL}
 };

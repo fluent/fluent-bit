@@ -972,6 +972,13 @@ static int finish_metric(struct cmt_decode_prometheus_context *context,
 end:
     reset_context(context, reset_summary);
 
+    if (rv) {
+        if (current_metric_name) {
+            cfl_sds_destroy(current_metric_name);
+        }
+        return rv;
+    }
+
     if (current_metric_name) {
         context->metric.name_orig = current_metric_name;
         rv = split_metric_name(context,
@@ -1131,11 +1138,7 @@ static int parse_metric_name(
 
     if (context->metric.name_orig) {
         if (context->metric.type == HISTOGRAM || context->metric.type == SUMMARY) {
-            ret = parse_histogram_summary_name(context, metric_name);
-            if (!ret) {
-                /* bucket/sum/count parsed */
-                return ret;
-            }
+            return parse_histogram_summary_name(context, metric_name);
         }
         else if (strcmp(context->metric.name_orig, metric_name)) {
             /* new metric name means the current metric is finished */

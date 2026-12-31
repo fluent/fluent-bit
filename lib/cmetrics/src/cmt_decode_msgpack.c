@@ -1326,6 +1326,14 @@ static int unpack_metric(mpack_reader_t *reader,
         result = CMT_DECODE_MSGPACK_CORRUPT_INPUT_DATA_ERROR;
     }
 
+    /* encoders pair sample label values with map->label_keys by position, so a
+     * sample cannot carry more label values than the metric has label keys
+     */
+    if (CMT_DECODE_MSGPACK_SUCCESS == result &&
+        cfl_list_size(&metric->labels) > decode_context->map->label_count) {
+        result = CMT_DECODE_MSGPACK_CORRUPT_INPUT_DATA_ERROR;
+    }
+
     if (CMT_DECODE_MSGPACK_SUCCESS != result) {
         destroy_label_list(&metric->labels);
 

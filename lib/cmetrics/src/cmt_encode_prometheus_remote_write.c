@@ -867,6 +867,18 @@ int pack_complex_metric_sample(struct cmt_prometheus_remote_write_context *conte
         return CMT_ENCODE_PROMETHEUS_REMOTE_WRITE_CUTOFF_ERROR;
     }
 
+    /* pack_complex_type() appends the temporary quantile/le key to
+     * map->label_keys, so a valid sample must have strictly fewer label values
+     * than map->label_count. Reject mismatched samples before emitting _count
+     * or _sum or reusing a metric-owned label slot.
+     */
+    if ((map->type == CMT_SUMMARY ||
+         map->type == CMT_HISTOGRAM ||
+         map->type == CMT_EXP_HISTOGRAM) &&
+        cfl_list_size(&metric->labels) >= map->label_count) {
+        return CMT_ENCODE_PROMETHEUS_REMOTE_WRITE_INVALID_ARGUMENT_ERROR;
+    }
+
     additional_label_caption = cfl_sds_create_len(NULL, 128);
 
     if (additional_label_caption == NULL) {
@@ -955,6 +967,10 @@ int pack_complex_metric_sample(struct cmt_prometheus_remote_write_context *conte
             label_key_count = map->label_count;
             original_label_value_count = cfl_list_size(&metric->labels);
 
+            if (original_label_value_count >= label_key_count) {
+                result = CMT_ENCODE_PROMETHEUS_REMOTE_WRITE_INVALID_ARGUMENT_ERROR;
+            }
+
             for (label_value_count = original_label_value_count ;
                  result == CMT_ENCODE_PROMETHEUS_REMOTE_WRITE_SUCCESS &&
                  label_value_count < label_key_count;
@@ -963,6 +979,7 @@ int pack_complex_metric_sample(struct cmt_prometheus_remote_write_context *conte
 
                 if (dummy_label == NULL) {
                     result = CMT_ENCODE_PROMETHEUS_REMOTE_WRITE_ALLOCATION_ERROR;
+                    break;
                 }
 
                 cfl_list_add(&dummy_label->_head, &metric->labels);
@@ -1105,6 +1122,10 @@ int pack_complex_metric_sample(struct cmt_prometheus_remote_write_context *conte
             label_key_count = map->label_count;
             original_label_value_count = cfl_list_size(&metric->labels);
 
+            if (original_label_value_count >= label_key_count) {
+                result = CMT_ENCODE_PROMETHEUS_REMOTE_WRITE_INVALID_ARGUMENT_ERROR;
+            }
+
             for (label_value_count = original_label_value_count ;
                  result == CMT_ENCODE_PROMETHEUS_REMOTE_WRITE_SUCCESS &&
                  label_value_count < label_key_count;
@@ -1113,6 +1134,7 @@ int pack_complex_metric_sample(struct cmt_prometheus_remote_write_context *conte
 
                 if (dummy_label == NULL) {
                     result = CMT_ENCODE_PROMETHEUS_REMOTE_WRITE_ALLOCATION_ERROR;
+                    break;
                 }
 
                 cfl_list_add(&dummy_label->_head, &metric->labels);

@@ -525,9 +525,12 @@ int cmt_encode_cloudwatch_emf_create(struct cmt *cmt,
     mpack_writer_t writer;
     int result;
 
-    if (cmt == NULL) {
+    if (cmt == NULL || out_buf == NULL || out_size == NULL) {
         return CMT_ENCODE_CLOUDWATCH_EMF_INVALID_ARGUMENT_ERROR;
     }
+
+    data = NULL;
+    size = 0;
 
     mpack_writer_init_growable(&writer, &data, &size);
 
@@ -540,6 +543,8 @@ int cmt_encode_cloudwatch_emf_create(struct cmt *cmt,
     }
 
     if (result != 0) {
+        MPACK_FREE(data);
+
         return result;
     }
 
