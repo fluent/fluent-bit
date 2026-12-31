@@ -673,9 +673,12 @@ int cmt_encode_msgpack_create(struct cmt *cmt, char **out_buf, size_t *out_size)
      *      values[n]->sum
      */
 
-    if (cmt == NULL) {
+    if (cmt == NULL || out_buf == NULL || out_size == NULL) {
         return -1;
     }
+
+    data = NULL;
+    size = 0;
 
     mpack_writer_init_growable(&writer, &data, &size);
 
@@ -688,6 +691,8 @@ int cmt_encode_msgpack_create(struct cmt *cmt, char **out_buf, size_t *out_size)
     }
 
     if (result != 0) {
+        MPACK_FREE(data);
+
         return result;
     }
 

@@ -25,6 +25,7 @@
 #include <cmetrics/cmt_counter.h>
 #include <cmetrics/cmt_summary.h>
 #include <cmetrics/cmt_histogram.h>
+#include <cmetrics/cmt_exp_histogram.h>
 #include <cmetrics/cmt_metric.h>
 #include <cmetrics/cmt_map.h>
 #include <cmetrics/cmt_encode_msgpack.h>
@@ -1956,6 +1957,115 @@ void test_splunk_hec_summary()
     cmt_destroy(cmt);
 }
 
+
+static struct cmt_map_label *make_test_label(const char *value)
+{
+    struct cmt_map_label *label;
+
+    label = calloc(1, sizeof(struct cmt_map_label));
+    TEST_ASSERT(label != NULL);
+    label->name = cfl_sds_create(value);
+    TEST_ASSERT(label->name != NULL);
+    return label;
+}
+
+void test_prometheus_remote_write_extra_label_value()
+{
+    struct cmt *cmt;
+    struct cmt_histogram *h;
+    struct cmt_histogram_buckets *buckets;
+    struct cmt_summary *s;
+    struct cmt_exp_histogram *eh;
+    struct cmt_metric *metric;
+    struct cmt_map_label *extra;
+    cfl_sds_t payload;
+    double quantiles[1] = {0.5};
+    double qvalues[1] = {1.0};
+    uint64_t pos_buckets[1] = {1};
+    uint64_t ts;
+
+    cmt_initialize();
+    ts = cfl_time_now();
+
+    /* Histogram: 1 declared label key, 2 label values on sample */
+    cmt = cmt_create();
+    TEST_ASSERT(cmt != NULL);
+    buckets = cmt_histogram_buckets_create(1, 1.0);
+    TEST_ASSERT(buckets != NULL);
+    h = cmt_histogram_create(cmt, "ns", "ss", "h", "desc", buckets,
+                             1, (char *[]) {"k"});
+    TEST_ASSERT(h != NULL);
+    TEST_ASSERT(cmt_histogram_observe(h, ts, 0.5, 1, (char *[]) {"v0"}) == 0);
+    metric = cfl_list_entry_first(&h->map->metrics, struct cmt_metric, _head);
+    extra = make_test_label("v1");
+    cfl_list_add(&extra->_head, &metric->labels);
+
+    payload = cmt_encode_prometheus_remote_write_create(cmt);
+    TEST_CHECK(payload == NULL);
+    if (payload != NULL) {
+        cmt_encode_prometheus_remote_write_destroy(payload);
+    }
+    cmt_destroy(cmt);
+
+    /* Summary: 1 declared label key, 2 label values on sample */
+    cmt = cmt_create();
+    TEST_ASSERT(cmt != NULL);
+    s = cmt_summary_create(cmt, "ns", "ss", "s", "desc", 1, quantiles,
+                           1, (char *[]) {"k"});
+    TEST_ASSERT(s != NULL);
+    TEST_ASSERT(cmt_summary_set_default(s, ts, qvalues, 1.0, 1,
+                                        1, (char *[]) {"v0"}) == 0);
+    metric = cfl_list_entry_first(&s->map->metrics, struct cmt_metric, _head);
+    extra = make_test_label("v1");
+    cfl_list_add(&extra->_head, &metric->labels);
+
+    payload = cmt_encode_prometheus_remote_write_create(cmt);
+    TEST_CHECK(payload == NULL);
+    if (payload != NULL) {
+        cmt_encode_prometheus_remote_write_destroy(payload);
+    }
+    cmt_destroy(cmt);
+
+    /* Exponential histogram: 1 declared label key, 2 label values on sample */
+    cmt = cmt_create();
+    TEST_ASSERT(cmt != NULL);
+    eh = cmt_exp_histogram_create(cmt, "ns", "ss", "eh", "desc",
+                                  1, (char *[]) {"k"});
+    TEST_ASSERT(eh != NULL);
+    TEST_ASSERT(cmt_exp_histogram_set_default(eh, ts, 0, 0, 0.0,
+                                              0, 1, pos_buckets,
+                                              0, 0, NULL,
+                                              CMT_TRUE, 1.0, 1,
+                                              1, (char *[]) {"v0"}) == 0);
+    metric = cfl_list_entry_first(&eh->map->metrics, struct cmt_metric, _head);
+    extra = make_test_label("v1");
+    cfl_list_add(&extra->_head, &metric->labels);
+
+    payload = cmt_encode_prometheus_remote_write_create(cmt);
+    TEST_CHECK(payload == NULL);
+    if (payload != NULL) {
+        cmt_encode_prometheus_remote_write_destroy(payload);
+    }
+    cmt_destroy(cmt);
+}
+
+void test_encode_null_output_args(void)
+{
+    struct cmt *cmt;
+    char *buf = NULL;
+    size_t sz = 0;
+
+    cmt = cmt_create();
+    TEST_ASSERT(cmt != NULL);
+
+    TEST_CHECK(cmt_encode_msgpack_create(cmt, NULL, &sz) != 0);
+    TEST_CHECK(cmt_encode_msgpack_create(cmt, &buf, NULL) != 0);
+    TEST_CHECK(cmt_encode_cloudwatch_emf_create(cmt, NULL, &sz, 0) != 0);
+    TEST_CHECK(cmt_encode_cloudwatch_emf_create(cmt, &buf, NULL, 0) != 0);
+
+    cmt_destroy(cmt);
+}
+
 TEST_LIST = {
     {"cmt_msgpack_cleanup_on_error",   test_cmt_to_msgpack_cleanup_on_error},
     {"cmt_msgpack_rejects_malformed_fields", test_cmt_msgpack_rejects_malformed_fields},
@@ -1968,6 +2078,7 @@ TEST_LIST = {
     {"prometheus_remote_write_continues_after_stale_family", test_prometheus_remote_write_continues_after_stale_family},
     {"prometheus_remote_write_preserves_future_samples", test_prometheus_remote_write_preserves_future_samples},
     {"prometheus_remote_write_skips_only_stale_histograms", test_prometheus_remote_write_skips_only_stale_histograms},
+    {"prometheus_remote_write_extra_label_value", test_prometheus_remote_write_extra_label_value},
     {"cmt_msgpack_stability",          test_cmt_to_msgpack_stability},
     {"cmt_msgpack_integrity",          test_cmt_to_msgpack_integrity},
     {"cmt_msgpack_labels",             test_cmt_to_msgpack_labels},
@@ -1982,6 +2093,7 @@ TEST_LIST = {
     {"text",                           test_text},
     {"influx",                         test_influx},
     {"influx_without_namespaces",      test_influx_without_namespaces},
+    {"encode_null_output_args",        test_encode_null_output_args},
     {"splunk_hec",                     test_splunk_hec},
     {"splunk_hec_floating_point",      test_splunk_hec_floating_point},
     {"splunk_hec_histogram",           test_splunk_hec_histogram},
