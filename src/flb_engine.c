@@ -1083,7 +1083,6 @@ static inline int flb_engine_manager(flb_pipefd_t fd, struct flb_config *config)
     }
 #endif
 
-    /* Flush all remaining data */
     if (type == 1) {                  /* Engine type */
         if (key == FLB_ENGINE_STOP) {
             /*
@@ -1096,8 +1095,6 @@ static inline int flb_engine_manager(flb_pipefd_t fd, struct flb_config *config)
                 flb_debug("[engine] duplicate STOP ignored");
                 return 0;
             }
-            flb_trace("[engine] flush enqueued data");
-            flb_engine_flush(config, NULL);
             return FLB_ENGINE_STOP;
         }
     }
@@ -1243,6 +1240,19 @@ static void flb_engine_drain_ring_buffer_signal_channel(flb_pipefd_t fd)
     flb_pipe_r(fd, signal_buffer, sizeof(signal_buffer));
 }
 
+/*
+ * The scheduler timer has higher priority than flush and output events.
+ * If filtering a batch takes longer than the interval, the timer is ready
+ * again on every poll. Coalesce it with input wakeups and collect once
+ * after processing ready events, even when the ring is below its window.
+ */
+static void request_ring_buffer_flush(struct flb_config *config, void *data)
+{
+    int *rb_flush_flag = data;
+
+    (void) config;
+    *rb_flush_flag = FLB_TRUE;
+}
 
 #ifdef FLB_HAVE_IN_STORAGE_BACKLOG
 extern int sb_segregate_chunks(struct flb_config *config);
@@ -1554,8 +1564,8 @@ int flb_engine_start(struct flb_config *config)
     /* Input instance / Ring buffer collector */
     ret = flb_sched_timer_cb_create(config->sched,
                                     FLB_SCHED_TIMER_CB_PERM,
-                                    rb_ms, flb_input_chunk_ring_buffer_collector,
-                                    config, NULL);
+                                    rb_ms, request_ring_buffer_flush,
+                                    &rb_flush_flag, NULL);
     if (ret == -1) {
         flb_error("[engine] could not schedule permanent callback");
         return -1;
@@ -1597,6 +1607,12 @@ int flb_engine_start(struct flb_config *config)
                  * Also timer with shutdown event will be created.
                  */
                 if (ret == FLB_ENGINE_STOP) {
+                    /* A short grace period may leave no further flush opportunity. */
+                    flb_input_chunk_ring_buffer_collector(config, NULL);
+                    rb_flush_flag = FLB_FALSE;
+                    flb_trace("[engine] flush enqueued data");
+                    flb_engine_flush(config, NULL);
+
                     if (config->grace_count == 0) {
                         if (config->grace >= 0) {
                             flb_warn("[engine] service will shutdown in max %u seconds",
