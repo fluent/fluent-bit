@@ -127,20 +127,26 @@ static int decode_labels(struct cmt *cmt,
 
     if (incremental) {
         label_k = cfl_sds_create("incremental");
-        if (label_k != NULL) {
+        if (label_k == NULL) {
+            result = CMT_DECODE_STATSD_ALLOCATION_ERROR;
+        }
+        else {
             result = append_new_map_label_key(map, label_k);
             cfl_sds_destroy(label_k);
 
             if (result == CMT_DECODE_STATSD_SUCCESS) {
                 tmp = (void *) cfl_sds_create("true");
-                if (tmp != NULL) {
+                if (tmp == NULL) {
+                    result = CMT_DECODE_STATSD_ALLOCATION_ERROR;
+                }
+                else {
                     value_index_list[label_index] = tmp;
                 }
             }
         }
     }
 
-    if (labels != NULL) {
+    if (result == CMT_DECODE_STATSD_SUCCESS && labels != NULL) {
         kvs = cfl_utils_split(labels, ',', -1 );
         if (kvs == NULL) {
             goto split_error;
@@ -237,10 +243,17 @@ static int decode_labels(struct cmt *cmt,
 
                 value_index_list[label_index] = (void *) cfl_sds_create_len(label_v,
                                                                             cfl_sds_len(label_v));
+                if (value_index_list[label_index] == NULL) {
+                    result = CMT_DECODE_STATSD_ALLOCATION_ERROR;
+                }
             }
 
             cfl_sds_destroy(label_k);
             cfl_sds_destroy(label_v);
+
+            if (result != CMT_DECODE_STATSD_SUCCESS) {
+                break;
+            }
         }
     }
 
@@ -576,11 +589,22 @@ static int decode_metrics_lines(struct cmt *cmt,
                                 int flags)
 {
     int ret = CMT_DECODE_STATSD_SUCCESS;
+    cfl_sds_t copy = NULL;
     struct cfl_list *head = NULL;
     struct cfl_list *kvs = NULL;
     struct cfl_split_entry *cur = NULL;
 
-    kvs = cfl_utils_split(in_buf, '\n', -1 );
+    if (in_size == 0) {
+        return CMT_DECODE_STATSD_SUCCESS;
+    }
+
+    copy = cfl_sds_create_len(in_buf, in_size);
+    if (copy == NULL) {
+        return CMT_DECODE_STATSD_ALLOCATION_ERROR;
+    }
+
+    kvs = cfl_utils_split(copy, '\n', -1 );
+    cfl_sds_destroy(copy);
     if (kvs == NULL) {
         goto split_error;
     }
@@ -614,6 +638,12 @@ int cmt_decode_statsd_create(struct cmt **out_cmt, char *in_buf, size_t in_size,
 {
     int         result = CMT_DECODE_STATSD_INVALID_ARGUMENT_ERROR;
     struct cmt *cmt    = NULL;
+
+    if (out_cmt == NULL || (in_buf == NULL && in_size > 0)) {
+        return CMT_DECODE_STATSD_INVALID_ARGUMENT_ERROR;
+    }
+
+    *out_cmt = NULL;
 
     cmt = cmt_create();
 
