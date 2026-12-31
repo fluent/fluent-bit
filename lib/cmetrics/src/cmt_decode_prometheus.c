@@ -84,6 +84,29 @@ int cmt_decode_prometheus_create(
     struct cmt_decode_prometheus_context context;
     int result;
 
+    if (!in_size) {
+        in_size = strlen(in_buf);
+    }
+
+    /* a buffer length that covers the string terminator is accepted */
+    while (in_size > 0 && in_buf[in_size - 1] == '\0') {
+        in_size--;
+    }
+
+    /*
+     * NUL is not a valid character in the text exposition format and the
+     * scanner uses it internally as its end of buffer marker, so an input
+     * that carries one in the middle is not handed to the scanner.
+     */
+    if (in_size > 0 && memchr(in_buf, '\0', in_size) != NULL) {
+        if (opts != NULL && opts->errbuf != NULL && opts->errbuf_size > 0) {
+            snprintf(opts->errbuf, opts->errbuf_size,
+                     "syntax error, unexpected NUL character");
+        }
+
+        return CMT_DECODE_PROMETHEUS_SYNTAX_ERROR;
+    }
+
     cmt = cmt_create();
 
     if (cmt == NULL) {
@@ -97,9 +120,6 @@ int cmt_decode_prometheus_create(
     }
     cfl_list_init(&(context.metric.samples));
     cmt_decode_prometheus_lex_init(&scanner);
-    if (!in_size) {
-        in_size = strlen(in_buf);
-    }
     buf = cmt_decode_prometheus__scan_bytes((char *)in_buf, in_size, scanner);
     if (!buf) {
         cmt_destroy(cmt);
@@ -952,6 +972,13 @@ static int finish_metric(struct cmt_decode_prometheus_context *context,
 end:
     reset_context(context, reset_summary);
 
+    if (rv) {
+        if (current_metric_name) {
+            cfl_sds_destroy(current_metric_name);
+        }
+        return rv;
+    }
+
     if (current_metric_name) {
         context->metric.name_orig = current_metric_name;
         rv = split_metric_name(context,
@@ -1111,11 +1138,7 @@ static int parse_metric_name(
 
     if (context->metric.name_orig) {
         if (context->metric.type == HISTOGRAM || context->metric.type == SUMMARY) {
-            ret = parse_histogram_summary_name(context, metric_name);
-            if (!ret) {
-                /* bucket/sum/count parsed */
-                return ret;
-            }
+            return parse_histogram_summary_name(context, metric_name);
         }
         else if (strcmp(context->metric.name_orig, metric_name)) {
             /* new metric name means the current metric is finished */
