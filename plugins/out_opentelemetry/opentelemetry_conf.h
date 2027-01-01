@@ -29,5 +29,11 @@ struct opentelemetry_context *flb_opentelemetry_context_create(
     struct flb_output_instance *ins, struct flb_config *config);
 void flb_opentelemetry_context_destroy(
     struct opentelemetry_context *ctx);
+int flb_opentelemetry_mp_accessor_context_init(
+    struct opentelemetry_context *ctx);
+void flb_opentelemetry_mp_accessor_context_destroy(
+    struct opentelemetry_context *ctx);
+struct flb_mp_accessor *flb_opentelemetry_mp_accessor_get(
+    struct opentelemetry_context *ctx);
 
 #endif
