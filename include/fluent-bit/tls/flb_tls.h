@@ -101,6 +101,8 @@ struct flb_tls_backend {
     int (*set_minmax_proto) (struct flb_tls *tls, const char *, const char *);
     /* TLS Ciphers */
     int (*set_ciphers) (struct flb_tls *tls, const char *);
+    /* TLS key exchange groups (optional) */
+    int (*set_groups) (struct flb_tls *tls, const char *);
 
     /* Session management */
     void *(*session_create) (struct flb_tls *, int);
@@ -147,6 +149,7 @@ struct flb_tls {
     char *min_version;                /* Minimum TLS version       */
     char *max_version;                /* Maximum TLS version       */
     char *ciphers;                    /* TLS ciphers               */
+    char *groups;                     /* TLS key exchange groups   */
     struct flb_tls_file_status ca_path_status;
     struct flb_tls_file_status ca_file_status;
     struct flb_tls_file_status crt_file_status;
@@ -195,6 +198,7 @@ int flb_tls_load_system_certificates(struct flb_tls *tls);
 int flb_tls_set_minmax_proto(struct flb_tls *tls,
                              const char *min_version, const char *max_version);
 int flb_tls_set_ciphers(struct flb_tls *tls, const char *ciphers);
+int flb_tls_set_groups(struct flb_tls *tls, const char *groups);
 
 struct mk_list *flb_tls_get_config_map(struct flb_config *config);
 
