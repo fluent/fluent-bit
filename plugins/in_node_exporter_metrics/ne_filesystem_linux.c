@@ -287,10 +287,34 @@ static int filesystem_update(struct flb_ne *ctx,
     return NE_ERROR_MOUNT_POINT_LIST_FETCH_SUCCESS;
 }
 
+static void ne_filesystem_destroy_regexes(struct flb_ne *ctx)
+{
+    if (ctx->fs_regex_skip_mount != NULL) {
+        flb_regex_destroy(ctx->fs_regex_skip_mount);
+        ctx->fs_regex_skip_mount = NULL;
+    }
+
+    if (ctx->fs_regex_skip_fs_types != NULL) {
+        flb_regex_destroy(ctx->fs_regex_skip_fs_types);
+        ctx->fs_regex_skip_fs_types = NULL;
+    }
+}
+
 static int ne_filesystem_init(struct flb_ne *ctx)
 {
     ctx->fs_regex_skip_mount = flb_regex_create(ctx->fs_regex_ingore_mount_point_text);
+    if (ctx->fs_regex_skip_mount == NULL) {
+        flb_plg_error(ctx->ins, "Unable to create regex for mount point: %s",
+                      ctx->fs_regex_ingore_mount_point_text);
+        goto error;
+    }
+
     ctx->fs_regex_skip_fs_types = flb_regex_create(ctx->fs_regex_ingore_filesystem_type_text);
+    if (ctx->fs_regex_skip_fs_types == NULL) {
+        flb_plg_error(ctx->ins, "Unable to create regex for filesystem type: %s",
+                      ctx->fs_regex_ingore_filesystem_type_text);
+        goto error;
+    }
 
     ctx->fs_avail_bytes = cmt_gauge_create(ctx->cmt,
                                            "node",
@@ -303,7 +327,7 @@ static int ne_filesystem_init(struct flb_ne *ctx)
                                                           "mountpoint"});
 
     if (ctx->fs_avail_bytes == NULL) {
-        return -1;
+        goto error;
     }
 
     ctx->fs_device_error = cmt_gauge_create(ctx->cmt,
@@ -318,7 +342,7 @@ static int ne_filesystem_init(struct flb_ne *ctx)
                                                            "mountpoint"});
 
     if (ctx->fs_device_error == NULL) {
-        return -1;
+        goto error;
     }
 
     ctx->fs_files = cmt_gauge_create(ctx->cmt,
@@ -331,7 +355,7 @@ static int ne_filesystem_init(struct flb_ne *ctx)
                                                     "mountpoint"});
 
     if (ctx->fs_files == NULL) {
-        return -1;
+        goto error;
     }
 
     ctx->fs_files_free = cmt_gauge_create(ctx->cmt,
@@ -344,7 +368,7 @@ static int ne_filesystem_init(struct flb_ne *ctx)
                                                          "mountpoint"});
 
     if (ctx->fs_files_free == NULL) {
-        return -1;
+        goto error;
     }
 
     ctx->fs_free_bytes = cmt_gauge_create(ctx->cmt,
@@ -357,7 +381,7 @@ static int ne_filesystem_init(struct flb_ne *ctx)
                                                          "mountpoint"});
 
     if (ctx->fs_free_bytes == NULL) {
-        return -1;
+        goto error;
     }
 
     ctx->fs_readonly = cmt_gauge_create(ctx->cmt,
@@ -370,7 +394,7 @@ static int ne_filesystem_init(struct flb_ne *ctx)
                                                        "mountpoint"});
 
     if (ctx->fs_readonly == NULL) {
-        return -1;
+        goto error;
     }
 
     ctx->fs_size_bytes = cmt_gauge_create(ctx->cmt,
@@ -383,10 +407,15 @@ static int ne_filesystem_init(struct flb_ne *ctx)
                                                          "mountpoint"});
 
     if (ctx->fs_size_bytes == NULL) {
-        return -1;
+        goto error;
     }
 
     return 0;
+
+error:
+    ne_filesystem_destroy_regexes(ctx);
+
+    return -1;
 }
 
 static int ne_filesystem_update(struct flb_input_instance *ins, struct flb_config *config, void *in_context)
@@ -405,13 +434,7 @@ static int ne_filesystem_update(struct flb_input_instance *ins, struct flb_confi
 
 static int ne_filesystem_exit(struct flb_ne *ctx)
 {
-    if (ctx->fs_regex_skip_mount != NULL) {
-        flb_regex_destroy(ctx->fs_regex_skip_mount);
-    }
-
-    if (ctx->fs_regex_skip_fs_types != NULL) {
-        flb_regex_destroy(ctx->fs_regex_skip_fs_types);
-    }
+    ne_filesystem_destroy_regexes(ctx);
 
     return 0;
 }

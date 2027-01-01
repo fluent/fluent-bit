@@ -139,7 +139,7 @@ static void metric_cache_update(struct flb_ne *ctx, int id, flb_sds_t device,
 }
 
 /* Setup metrics contexts */
-static int ne_diskstats_configure(struct flb_ne *ctx)
+static int ne_diskstats_register_metrics(struct flb_ne *ctx)
 {
     int offset = 0;
     struct cmt_counter *c;
@@ -426,10 +426,25 @@ static int diskstats_update(struct flb_ne *ctx)
     return 0;
 }
 
+static int ne_diskstats_configure(struct flb_ne *ctx)
+{
+    int ret;
+
+    ret = ne_diskstats_register_metrics(ctx);
+    if (ret != 0) {
+        flb_free(ctx->dt_metrics);
+        ctx->dt_metrics = NULL;
+        if (ctx->dt_regex_skip_devices) {
+            flb_regex_destroy(ctx->dt_regex_skip_devices);
+            ctx->dt_regex_skip_devices = NULL;
+        }
+    }
+    return ret;
+}
+
 static int ne_diskstats_init(struct flb_ne *ctx)
 {
-    ne_diskstats_configure(ctx);
-    return 0;
+    return ne_diskstats_configure(ctx);
 }
 
 static int ne_diskstats_update(struct flb_input_instance *ins, struct flb_config *config, void *in_context)
@@ -442,8 +457,10 @@ static int ne_diskstats_update(struct flb_input_instance *ins, struct flb_config
 static int ne_diskstats_exit(struct flb_ne *ctx)
 {
     flb_free(ctx->dt_metrics);
+    ctx->dt_metrics = NULL;
     if (ctx->dt_regex_skip_devices) {
         flb_regex_destroy(ctx->dt_regex_skip_devices);
+        ctx->dt_regex_skip_devices = NULL;
     }
     return 0;
 }
