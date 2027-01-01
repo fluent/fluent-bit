@@ -324,9 +324,9 @@ struct flb_we {
     char *raw_denying_process;
     struct mk_list *raw_performance_counters;
     char *service_include_buffer;
-    int   service_include_buffer_size;
+    size_t service_include_buffer_size;
     char *service_exclude_buffer;
-    int   service_exclude_buffer_size;
+    size_t service_exclude_buffer_size;
 
     struct flb_regex *allowing_disk_regex;
     struct flb_regex *denying_disk_regex;

@@ -62,6 +62,7 @@ static int in_winlog_init(struct flb_input_instance *in,
     if (!ctx->buf) {
         flb_errno();
         flb_free(ctx);
+        return -1;
     }
 
     /* Open channels */
