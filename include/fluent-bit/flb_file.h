@@ -42,8 +42,17 @@ int flb_file_mkdir_safe(const char *path, int mode);
 int flb_file_rename_safe(const char *source, const char *destination);
 int flb_file_unlink_safe(const char *path);
 #ifdef FLB_SYSTEM_WINDOWS
+/* Resolve an ANSI path lexically, rejecting parent traversal before folding
+ * dot components. With absolute_only, require a drive-rooted or UNC path.
+ * Callers still need a safe open to reject reparse points. */
+int flb_file_resolve_path_safe(const char *path, char *out, size_t capacity, int absolute_only);
 /* Apply the same path checks and return a handle owned by the caller. */
 HANDLE flb_file_open_safe_for_read(const char *path, UINT code_page);
+/* Check each held ancestor before opening or creating its child. A nonzero
+ * result stops the walk. The caller checks the returned directory itself.
+ * The optional security descriptor applies only to newly created directories. */
+HANDLE flb_file_open_directory_safe(const char *path, int create, ACCESS_MASK access,
+                                    int (*check_parent)(HANDLE), PSECURITY_DESCRIPTOR create_sd);
 int flb_file_open_safe_utf8(const char *path, int flags);
 int flb_file_remove_tree_safe(const char *path);
 #endif

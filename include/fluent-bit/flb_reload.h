@@ -32,6 +32,20 @@
 #define FLB_RELOAD_NOT_ENABLED     -3
 #define FLB_RELOAD_INVALID_CONTEXT -4
 
+/* A proposed replacement leaves the active configuration untouched. The
+ * caller keeps the request and its open file alive until it can withdraw
+ * the request, or finish() runs after the old engine has stopped. */
+struct flb_reload_request {
+    const char *path;
+    FILE *file;
+    void (*finish)(struct flb_reload_request *, int);
+    int state;
+};
+
+int flb_reload_request_submit(struct flb_config *config, struct flb_reload_request *request);
+int flb_reload_request_withdraw(struct flb_config *config, struct flb_reload_request *request,
+                                int cancel);
+
 int flb_reload_property_check_all(struct flb_config *config);
 int flb_reload_reconstruct_cf(struct flb_cf *src_cf, struct flb_cf *dest_cf);
 int flb_reload(flb_ctx_t *ctx, struct flb_cf *cf_opts);

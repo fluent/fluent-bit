@@ -258,6 +258,95 @@ void test_reload_yaml()
     flb_destroy(ctx);
 }
 
+struct reload_request_test {
+    struct flb_reload_request request;
+    int completions;
+    int result;
+    flb_ctx_t *active;
+};
+
+static void finish_reload_request(struct flb_reload_request *request, int result)
+{
+    struct reload_request_test *test = (struct reload_request_test *) request;
+
+    test->completions++;
+    test->result = result;
+    test->active = flb_context_get();
+    fclose(request->file);
+    request->file = NULL;
+}
+
+static void test_reload_request(void)
+{
+    struct reload_request_test test = {0};
+    struct flb_reload_request *request = &test.request;
+    struct flb_reload_request other;
+    struct flb_config *config;
+    flb_ctx_t *ctx;
+    FILE *original;
+
+    ctx = flb_create();
+    TEST_ASSERT(ctx != NULL);
+    config = ctx->config;
+    original = fopen(FLB_CLASSIC, "rb");
+    TEST_ASSERT(original != NULL);
+    config->hot_reload_config_file = original;
+    config->conf_path_file = flb_sds_create(FLB_CLASSIC);
+    TEST_ASSERT(config->conf_path_file != NULL);
+    config->enable_hot_reload = FLB_FALSE;
+    config->hot_reload_succeeded = FLB_TRUE;
+    TEST_ASSERT(flb_input(ctx, "dummy", NULL) >= 0);
+    TEST_ASSERT(flb_output(ctx, "null", NULL) >= 0);
+    TEST_ASSERT(flb_start(ctx) == 0);
+
+    /* A valid pathname must not override the submitted file's missing include. */
+    request->path = FLB_YAML;
+    request->file = fopen(FLB_YAML_MISSING_INCLUDE, "rb");
+    TEST_ASSERT(request->file != NULL);
+    request->finish = finish_reload_request;
+    other = *request;
+    TEST_CHECK(!flb_reload_request_withdraw(NULL, request, FLB_TRUE));
+    TEST_CHECK(!flb_reload_request_withdraw(config, NULL, FLB_TRUE));
+    TEST_ASSERT(flb_reload_request_submit(config, request) == 0);
+    TEST_CHECK(flb_reload_request_submit(config, &other) == -1);
+    TEST_CHECK(flb_reload_request_withdraw(config, &other, FLB_TRUE) == FLB_FALSE);
+    TEST_CHECK(flb_reload_request_withdraw(config, request, FLB_FALSE) == FLB_FALSE);
+    TEST_CHECK(flb_reload_request_withdraw(config, request, FLB_TRUE) == FLB_TRUE);
+    TEST_CHECK(test.completions == 0);
+
+    TEST_ASSERT(flb_reload_request_submit(config, request) == 0);
+    TEST_ASSERT(flb_reload(ctx, NULL) == FLB_RELOAD_HALTED);
+    TEST_CHECK(flb_context_get() == ctx && ctx->status == FLB_LIB_OK);
+    TEST_CHECK(config->conf_path_file && strcmp(config->conf_path_file, FLB_CLASSIC) == 0);
+    TEST_CHECK(config->hot_reload_config_file == original && ftell(original) == 0);
+    TEST_CHECK(config->enable_hot_reload == FLB_FALSE && config->hot_reload_succeeded == FLB_TRUE);
+    TEST_CHECK(config->hot_reloading == FLB_FALSE && config->shutdown_by_hot_reloading == FLB_FALSE);
+    TEST_CHECK(test.completions == 0);
+    TEST_ASSERT(flb_reload_request_withdraw(config, request, FLB_FALSE) == FLB_TRUE);
+    TEST_CHECK(flb_reload_request_withdraw(config, request, FLB_TRUE) == FLB_FALSE);
+    TEST_CHECK(fclose(request->file) == 0);
+
+    /* Leave the replacement stream at EOF. Reload must rewind it and use
+     * these contents without enabling the HTTP server from FLB_YAML. */
+    request->file = tmpfile();
+    TEST_ASSERT(request->file != NULL);
+    TEST_ASSERT(fputs("pipeline:\n"
+                      "  inputs: [{name: dummy}]\n"
+                      "  outputs: [{name: 'null', match: '*'}]\n", request->file) >= 0);
+    TEST_ASSERT(flb_reload_request_submit(config, request) == 0);
+    TEST_ASSERT(flb_reload(ctx, NULL) == 0);
+    ctx = flb_context_get();
+    TEST_ASSERT(ctx != NULL);
+    TEST_CHECK(test.completions == 1 && test.result == 0 && test.active == ctx);
+    TEST_CHECK(ctx->config->conf_path_file && strcmp(ctx->config->conf_path_file, FLB_YAML) == 0);
+#ifdef FLB_HAVE_HTTP_SERVER
+    TEST_CHECK(ctx->config->http_server == FLB_FALSE);
+#endif
+    TEST_CHECK(ctx->config->reload_request == NULL && ctx->config->hot_reloaded_count == 1);
+    flb_stop(ctx);
+    flb_destroy(ctx);
+}
+
 /* data/reload/yaml/missing_include.yaml */
 void test_reload_yaml_missing_include()
 {
@@ -527,6 +616,7 @@ TEST_LIST = {
     { "reconstruct_cf" , test_reconstruct_cf},
     { "reload"         , test_reload},
     { "reload_yaml"    , test_reload_yaml},
+    { "reload_request", test_reload_request},
     { "reload_yaml_missing_include", test_reload_yaml_missing_include},
 #ifdef FLB_HAVE_TLS
     { "reload_oauth2_settings_need_validate", test_reload_oauth2_settings_need_validate},

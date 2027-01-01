@@ -104,6 +104,7 @@ void test_calyptia_register_retry()
 
     /* Set custom plugin properties */
     flb_custom_set_property(calyptia, "api_key", "test-key");
+    flb_custom_set_property(calyptia, "machine_id", "test-machine");
     flb_custom_set_property(calyptia, "log_level", "debug");
     flb_custom_set_property(calyptia, "add_label", "pipeline_id test-pipeline-id");
     flb_custom_set_property(calyptia, "calyptia_host", MOCK_SERVER_HOST);
@@ -188,6 +189,7 @@ static void test_calyptia_register_retry_empty_token()
 
     /* Set custom plugin properties */
     flb_custom_set_property(calyptia, "api_key", "test-key");
+    flb_custom_set_property(calyptia, "machine_id", "test-machine");
     flb_custom_set_property(calyptia, "log_level", "debug");
     flb_custom_set_property(calyptia, "add_label", "pipeline_id test-pipeline-id");
     flb_custom_set_property(calyptia, "calyptia_host", MOCK_SERVER_HOST);
@@ -275,6 +277,7 @@ static void test_calyptia_register_retry_empty_token_retry_true()
 
     /* Set custom plugin properties */
     flb_custom_set_property(calyptia, "api_key", "test-key");
+    flb_custom_set_property(calyptia, "machine_id", "test-machine");
     flb_custom_set_property(calyptia, "log_level", "debug");
     flb_custom_set_property(calyptia, "add_label", "pipeline_id test-pipeline-id");
     flb_custom_set_property(calyptia, "calyptia_host", MOCK_SERVER_HOST);

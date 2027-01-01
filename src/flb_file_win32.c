@@ -25,6 +25,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <io.h>
+#include <limits.h>
 #include <winternl.h>
 
 #define FILE_SAFE_SHARE (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
@@ -217,10 +218,55 @@ done:
     return absolute;
 }
 
+int flb_file_resolve_path_safe(const char *path, char *out, size_t capacity, int absolute_only)
+{
+    wchar_t *absolute;
+    size_t length;
+    BOOL substituted = FALSE;
+    DWORD flags;
+    int count;
+
+    if (!path || !*path || !out || !capacity || capacity > INT_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (absolute_only &&
+        !((path[0] == '\\' || path[0] == '/') && (path[1] == '\\' || path[1] == '/')) &&
+        !(((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
+          path[1] == ':' && (path[2] == '\\' || path[2] == '/'))) {
+        errno = EACCES;
+        return -1;
+    }
+
+    /* Resolve relative paths and trim separators as characters. A trailing
+     * 0x5c byte alone need not be a backslash in a multibyte code page. */
+    absolute = file_absolute_path(NULL, path, CP_ACP);
+    if (!absolute) {
+        return -1;
+    }
+    length = wcslen(absolute);
+    if (length > 3 && absolute[length - 1] == L'\\') {
+        absolute[length - 1] = L'\0';
+    }
+
+    /* Do not silently substitute a different name for an unrepresentable
+     * working directory. UTF-8 does not support a default character. */
+    flags = GetACP() == CP_UTF8 ? WC_ERR_INVALID_CHARS : WC_NO_BEST_FIT_CHARS;
+    count = WideCharToMultiByte(CP_ACP, flags, absolute, -1, out, (int) capacity,
+                                NULL, flags == WC_ERR_INVALID_CHARS ? NULL : &substituted);
+    if (!count || substituted) {
+        errno = !count && GetLastError() == ERROR_INSUFFICIENT_BUFFER ? ENAMETOOLONG : EINVAL;
+        flb_free(absolute);
+        return -1;
+    }
+    flb_free(absolute);
+    return 0;
+}
+
 /* Open a single component against a held parent, with reparse processing
  * disabled. The caller can inspect or remove a reparse entry by handle. */
 static HANDLE file_open_at(HANDLE parent, const wchar_t *name, ACCESS_MASK access,
-                           ULONG disposition, ULONG options)
+                           ULONG disposition, ULONG options, PSECURITY_DESCRIPTOR create_sd)
 {
     HANDLE handle;
     UNICODE_STRING object_name;
@@ -234,7 +280,7 @@ static HANDLE file_open_at(HANDLE parent, const wchar_t *name, ACCESS_MASK acces
     object_name.Buffer = (wchar_t *) name;
     object_name.Length = (USHORT) bytes;
     object_name.MaximumLength = object_name.Length;
-    InitializeObjectAttributes(&attributes, &object_name, OBJ_CASE_INSENSITIVE, parent, NULL);
+    InitializeObjectAttributes(&attributes, &object_name, OBJ_CASE_INSENSITIVE, parent, create_sd);
     share = FILE_SAFE_SHARE;
     if (access & DELETE) {
         /* Keep the entry from being moved while a deletion or rename is in progress. */
@@ -253,18 +299,19 @@ static HANDLE file_open_at(HANDLE parent, const wchar_t *name, ACCESS_MASK acces
 
 /* Opening an existing entry should not require permission to create it. */
 static HANDLE file_open_or_create_at(HANDLE parent, const wchar_t *name, ACCESS_MASK access,
-                                     ULONG disposition, ULONG options)
+                                     ULONG disposition, ULONG options,
+                                     PSECURITY_DESCRIPTOR create_sd)
 {
     HANDLE handle;
 
     if (disposition != FILE_OPEN_IF) {
-        return file_open_at(parent, name, access, disposition, options);
+        return file_open_at(parent, name, access, disposition, options, NULL);
     }
-    handle = file_open_at(parent, name, access, FILE_OPEN, options);
+    handle = file_open_at(parent, name, access, FILE_OPEN, options, NULL);
     if (handle == INVALID_HANDLE_VALUE && errno == ENOENT) {
-        handle = file_open_at(parent, name, access, FILE_CREATE, options);
+        handle = file_open_at(parent, name, access, FILE_CREATE, options, create_sd);
         if (handle == INVALID_HANDLE_VALUE && errno == EEXIST) {
-            handle = file_open_at(parent, name, access, FILE_OPEN, options);
+            handle = file_open_at(parent, name, access, FILE_OPEN, options, NULL);
         }
     }
     return handle;
@@ -303,7 +350,9 @@ static HANDLE file_check_type(HANDLE handle, int directory)
     return INVALID_HANDLE_VALUE;
 }
 
-static HANDLE file_walk(wchar_t *path, wchar_t **leaf, int create_parents)
+static HANDLE file_walk(wchar_t *path, wchar_t **leaf, int create_parents,
+                        ACCESS_MASK access, int (*check_parent)(HANDLE),
+                        PSECURITY_DESCRIPTOR create_sd)
 {
     wchar_t *component;
     wchar_t *next;
@@ -347,7 +396,8 @@ static HANDLE file_walk(wchar_t *path, wchar_t **leaf, int create_parents)
     *component = L'\0';
     /* Request attributes for the reparse check. Windows enforces traversal
      * during child lookup, including the caller's bypass-traverse privilege. */
-    parent = CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SAFE_SHARE, NULL, OPEN_EXISTING,
+    access |= FILE_READ_ATTRIBUTES;
+    parent = CreateFileW(path, access, FILE_SAFE_SHARE, NULL, OPEN_EXISTING,
                          FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (parent == INVALID_HANDLE_VALUE) {
         file_set_errno(GetLastError());
@@ -358,12 +408,21 @@ static HANDLE file_walk(wchar_t *path, wchar_t **leaf, int create_parents)
         return parent;
     }
 
-    while ((next = wcschr(component, L'\\')) != NULL) {
+    while (*component != L'\0') {
+        if (check_parent && check_parent(parent) != 0) {
+            CloseHandle(parent);
+            errno = EACCES;
+            return INVALID_HANDLE_VALUE;
+        }
+        next = wcschr(component, L'\\');
+        if (!next) {
+            break;
+        }
         *next++ = L'\0';
         if (*component != L'\0') {
-            child = file_open_or_create_at(parent, component, FILE_READ_ATTRIBUTES,
+            child = file_open_or_create_at(parent, component, access,
                                            create_parents ? FILE_OPEN_IF : FILE_OPEN,
-                                           FILE_DIRECTORY_FILE);
+                                           FILE_DIRECTORY_FILE, create_sd);
             child = file_check_type(child, 1);
             CloseHandle(parent);
             if (child == INVALID_HANDLE_VALUE) {
@@ -390,10 +449,10 @@ static HANDLE file_open_path(const char *root, const char *path, UINT code_page,
     if (absolute == NULL) {
         return INVALID_HANDLE_VALUE;
     }
-    parent = file_walk(absolute, &leaf, create_parents);
+    parent = file_walk(absolute, &leaf, create_parents, 0, NULL, NULL);
     if (parent != INVALID_HANDLE_VALUE) {
         if (*leaf != L'\0') {
-            handle = file_open_or_create_at(parent, leaf, access, disposition, options);
+            handle = file_open_or_create_at(parent, leaf, access, disposition, options, NULL);
         }
         else {
             errno = EISDIR;
@@ -474,7 +533,8 @@ int flb_file_open_safe_utf8(const char *path, int flags)
     return file_open_safe(NULL, path, flags, 0, CP_UTF8);
 }
 
-int flb_file_mkdir_safe(const char *path, int mode)
+HANDLE flb_file_open_directory_safe(const char *path, int create, ACCESS_MASK access,
+                                    int (*check_parent)(HANDLE), PSECURITY_DESCRIPTOR create_sd)
 {
     wchar_t *absolute;
     wchar_t *leaf;
@@ -483,24 +543,33 @@ int flb_file_mkdir_safe(const char *path, int mode)
 
     absolute = file_absolute_path(NULL, path, CP_ACP);
     if (absolute == NULL) {
-        return -1;
+        return INVALID_HANDLE_VALUE;
     }
-    parent = file_walk(absolute, &leaf, mode != 0);
+    parent = file_walk(absolute, &leaf, create, access, check_parent, create_sd);
     if (parent == INVALID_HANDLE_VALUE) {
         flb_free(absolute);
-        return -1;
+        return INVALID_HANDLE_VALUE;
     }
     if (*leaf != L'\0') {
-        child = file_open_or_create_at(parent, leaf, FILE_READ_ATTRIBUTES,
-                                       mode ? FILE_OPEN_IF : FILE_OPEN, FILE_DIRECTORY_FILE);
+        child = file_open_or_create_at(parent, leaf, FILE_READ_ATTRIBUTES | access,
+                                       create ? FILE_OPEN_IF : FILE_OPEN,
+                                       FILE_DIRECTORY_FILE, create_sd);
         CloseHandle(parent);
         parent = file_check_type(child, 1);
     }
     flb_free(absolute);
-    if (parent == INVALID_HANDLE_VALUE) {
+    return parent;
+}
+
+int flb_file_mkdir_safe(const char *path, int mode)
+{
+    HANDLE directory;
+
+    directory = flb_file_open_directory_safe(path, mode != 0, 0, NULL, NULL);
+    if (directory == INVALID_HANDLE_VALUE) {
         return -1;
     }
-    CloseHandle(parent);
+    CloseHandle(directory);
     return 0;
 }
 
@@ -542,7 +611,7 @@ int flb_file_rename_safe(const char *source, const char *destination)
     same_parent = (size_t) (source_leaf - source_path) == parent_length &&
                   wcsncmp(source_path, absolute, parent_length) == 0;
 
-    parent = file_walk(absolute, &leaf, 0);
+    parent = file_walk(absolute, &leaf, 0, 0, NULL, NULL);
     if (parent == INVALID_HANDLE_VALUE) {
         goto release_path;
     }
@@ -552,7 +621,7 @@ int flb_file_rename_safe(const char *source, const char *destination)
     }
     source_parent = parent;
     if (!same_parent) {
-        source_parent = file_walk(source_path, &source_leaf, 0);
+        source_parent = file_walk(source_path, &source_leaf, 0, 0, NULL, NULL);
         if (source_parent == INVALID_HANDLE_VALUE) {
             goto release_parent;
         }
@@ -563,7 +632,7 @@ int flb_file_rename_safe(const char *source, const char *destination)
         }
     }
     source_handle = file_open_at(source_parent, source_leaf, DELETE, FILE_OPEN,
-                                 FILE_NON_DIRECTORY_FILE);
+                                 FILE_NON_DIRECTORY_FILE, NULL);
     if (!same_parent) {
         CloseHandle(source_parent);
     }
@@ -685,7 +754,7 @@ static int file_remove_entry(HANDLE parent, const wchar_t *name, unsigned int de
         errno = ELOOP;
         return -1;
     }
-    handle = file_open_at(parent, name, DELETE | FILE_READ_ATTRIBUTES, FILE_OPEN, 0);
+    handle = file_open_at(parent, name, DELETE | FILE_READ_ATTRIBUTES, FILE_OPEN, 0, NULL);
     if (handle == INVALID_HANDLE_VALUE) {
         return -1;
     }
@@ -694,7 +763,7 @@ static int file_remove_entry(HANDLE parent, const wchar_t *name, unsigned int de
         !(attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
         /* An empty relative name reopens the directory represented by handle. */
         directory = file_open_at(handle, L"", FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY,
-                                 FILE_OPEN, FILE_DIRECTORY_FILE);
+                                 FILE_OPEN, FILE_DIRECTORY_FILE, NULL);
         directory = file_check_type(directory, 1);
         if (directory == INVALID_HANDLE_VALUE) {
             ret = -1;
@@ -722,7 +791,7 @@ int flb_file_remove_tree_safe(const char *path)
     if (absolute == NULL) {
         return -1;
     }
-    parent = file_walk(absolute, &leaf, 0);
+    parent = file_walk(absolute, &leaf, 0, 0, NULL, NULL);
     if (parent != INVALID_HANDLE_VALUE) {
         if (*leaf != L'\0') {
             ret = file_remove_entry(parent, leaf, 0);

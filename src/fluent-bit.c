@@ -1882,7 +1882,11 @@ static int flb_main_run(int argc, char **argv)
 #ifdef FLB_SYSTEM_WINDOWS
         if (handler_signal == 1) {
             handler_signal = 0;
-            flb_reload(ctx, cf_opts);
+            ret = flb_reload(ctx, cf_opts);
+            if (ret == FLB_RELOAD_ABORTED) {
+                flb_bin_restarting = ret;
+                break;
+            }
         }
         else if (handler_signal == 2){
             handler_signal = 0;
@@ -1923,6 +1927,10 @@ static int flb_main_run(int argc, char **argv)
             }
             else {
                 flb_bin_restarting = ret;
+                if (ret == FLB_RELOAD_ABORTED) {
+                    /* Both instances have already been destroyed. */
+                    break;
+                }
                 if (ret != FLB_RELOAD_IN_PROGRESS) {
                     supervisor_reload_notified = FLB_FALSE;
                 }
@@ -1950,7 +1958,9 @@ static int flb_main_run(int argc, char **argv)
 
 #ifdef FLB_HAVE_CHUNK_TRACE
      if (trace_input != NULL) {
-        disable_trace_input(ctx, trace_input);
+        if (flb_bin_restarting != FLB_RELOAD_ABORTED) {
+            disable_trace_input(ctx, trace_input);
+        }
         flb_free(trace_input);
      }
      if (trace_output) {

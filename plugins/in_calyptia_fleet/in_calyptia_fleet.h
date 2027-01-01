@@ -52,7 +52,9 @@ struct flb_in_calyptia_fleet_config {
 
     flb_sds_t fleet_name;
     flb_sds_t machine_id;
+    flb_sds_t external_config_dir;
     flb_sds_t config_dir;
+    flb_sds_t base_dir;
     flb_sds_t cloud_host;
     flb_sds_t cloud_port;
 
@@ -68,26 +70,19 @@ struct flb_in_calyptia_fleet_config {
     struct flb_upstream *u;
 
     int collect_fd;
+    int reload_fd;
+    int collecting;
+    struct fleet_pending_reload *pending;
 
     /* track the initial configuration update */
+    int cache_load_deferred;
     int initial_fd;
     int initial_retries;
-};
-
-struct reload_ctx {
-    flb_ctx_t *flb;
-    flb_sds_t cfg_path;
-    FILE *config_file;
 };
 
 flb_sds_t fleet_config_filename(struct flb_in_calyptia_fleet_config *ctx, char *fname);
 flb_sds_t time_fleet_config_filename(struct flb_in_calyptia_fleet_config *ctx, time_t t);
 
-#define legacy_new_fleet_config_filename(a) fleet_config_filename((a), "new")
-#define legacy_cur_fleet_config_filename(a) fleet_config_filename((a), "cur")
-#define legacy_old_fleet_config_filename(a) fleet_config_filename((a), "old")
 #define hdr_fleet_config_filename(a) fleet_config_filename((a), "header")
-
-int get_calyptia_fleet_config(struct flb_in_calyptia_fleet_config *ctx);
 
 #endif /* FLB_IN_CALYPTIA_FLEET_H */
