@@ -76,6 +76,28 @@ struct flb_upstream_node *flb_upstream_node_create(flb_sds_t name, flb_sds_t hos
                                                    const char *tls_key_passwd,
                                                    struct flb_hash_table *ht,
                                                    struct flb_config *config);
+
+/*
+ * Same as flb_upstream_node_create() plus the SPIFFE options: a credential
+ * folder to take the TLS material from and the SPIFFE IDs (exact and prefixes)
+ * allowed for the peer.
+ */
+struct flb_upstream_node *flb_upstream_node_create_ext(flb_sds_t name, flb_sds_t host,
+                                                       flb_sds_t port,
+                                                       int tls, int tls_verify,
+                                                       int tls_verify_hostname,
+                                                       int tls_debug,
+                                                       const char *tls_vhost,
+                                                       const char *tls_ca_path,
+                                                       const char *tls_ca_file,
+                                                       const char *tls_crt_file,
+                                                       const char *tls_key_file,
+                                                       const char *tls_key_passwd,
+                                                       const char *tls_spiffe_fd_path,
+                                                       const char *tls_spiffe_allowed_ids,
+                                                       const char *tls_spiffe_allowed_id_prefixes,
+                                                       struct flb_hash_table *ht,
+                                                       struct flb_config *config);
 const char *flb_upstream_node_get_property(const char *prop,
                                            struct flb_upstream_node *node);
 

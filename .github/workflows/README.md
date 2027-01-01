@@ -15,6 +15,7 @@
 | [pr-package-tests](./pr-package-tests.yaml)     | Runs the package build for all targets on a PR branch | pr opened / label created 'ok-package-test' / on new commit/push on PR(s) |
 | [cron-stale](./cron-stale.yaml)                  | Marks issues and PR(s) stale after 90 days with no activity and closes stale issues 5 days later; PR(s) are not closed | scheduled daily 01:30 AM UTC|
 | [unit-tests](./unit-tests.yaml)     | Runs the unit tests suite on master push or new PR | PR opened, merge in master branch |
+| [spiffe-tls-tests](./spiffe-tls-tests.yaml) | Sends records between Fluent Bit instances with SPIFFE identities issued by SPIRE and delivered by spiffefs | PR or merge in master branch touching the TLS layer / manual |
 
 ## Available labels
 

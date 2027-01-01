@@ -1,0 +1,74 @@
+name: SPIFFE TLS end-to-end tests
+
+on:
+  pull_request:
+    branches:
+      - master
+    paths:
+      - '.github/workflows/spiffe-tls-tests.yaml'
+      - 'include/fluent-bit/tls/**'
+      - 'include/fluent-bit/flb_upstream_node.h'
+      - 'plugins/in_forward/**'
+      - 'plugins/out_forward/**'
+      - 'src/flb_input.c'
+      - 'src/flb_output.c'
+      - 'src/flb_upstream_ha.c'
+      - 'src/flb_upstream_node.c'
+      - 'src/tls/**'
+      - 'tests/spiffe/**'
+  push:
+    branches:
+      - master
+    paths:
+      - 'include/fluent-bit/tls/**'
+      - 'include/fluent-bit/flb_upstream_node.h'
+      - 'plugins/in_forward/**'
+      - 'plugins/out_forward/**'
+      - 'src/flb_input.c'
+      - 'src/flb_output.c'
+      - 'src/flb_upstream_ha.c'
+      - 'src/flb_upstream_node.c'
+      - 'src/tls/**'
+      - 'tests/spiffe/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  spiffefs:
+    name: Fluent Bit to Fluent Bit over SPIRE and spiffefs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bison \
+            build-essential \
+            cmake \
+            flex \
+            libbpf-dev \
+            libssl-dev \
+            libsystemd-dev \
+            libyaml-dev
+
+      - name: Configure and build
+        run: |
+          cmake -S . -B build
+          cmake --build build -j8 --target fluent-bit-bin
+
+      - name: Show kernel and architecture
+        run: uname -srm
+
+      # Installs SPIRE and spiffefs from their deb packages, then runs one
+      # Fluent Bit receiver and several senders as systemd units which get
+      # their identities through the spiffefs mount.
+      - name: Run the SPIFFE end-to-end test
+        run: tests/spiffe/run.sh
