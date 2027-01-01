@@ -420,6 +420,22 @@ int flb_sp_snapshot_create(struct flb_sp_task *task)
     return 0;
 }
 
+static time_t sp_timer_now(void)
+{
+#ifdef FLB_SYSTEM_WINDOWS
+    return (time_t) (GetTickCount64() / 1000);
+#else
+    struct timespec now;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        flb_errno();
+        return -1;
+    }
+
+    return now.tv_sec;
+#endif
+}
+
 struct flb_sp_task *flb_sp_task_create(struct flb_sp *sp, const char *name,
                                        const char *query)
 {
@@ -469,6 +485,8 @@ struct flb_sp_task *flb_sp_task_create(struct flb_sp *sp, const char *name,
         return NULL;
     }
 
+    task->window.fd = -1;
+    task->window.fd_hop = -1;
     task->sp = sp;
     task->cmd = cmd;
     mk_list_add(&task->_head, &sp->tasks);
@@ -504,13 +522,21 @@ struct flb_sp_task *flb_sp_task_create(struct flb_sp *sp, const char *name,
             event = &task->window.event;
             MK_EVENT_ZERO(event);
 
+            if (task->window.type == FLB_SP_WINDOW_HOPPING) {
+                task->window.timer_start = sp_timer_now();
+                if (task->window.timer_start == -1) {
+                    flb_sp_task_destroy(task);
+                    return NULL;
+                }
+            }
+
             /* Run every 'window size' seconds */
             fd = mk_event_timeout_create(sp->config->evl,
                                          cmd->window.size, (long) 0,
                                          event);
             if (fd == -1) {
                 flb_error("[sp] registration for task %s failed", task->name);
-                flb_free(task);
+                flb_sp_task_destroy(task);
                 return NULL;
             }
             task->window.fd = fd;
@@ -526,7 +552,7 @@ struct flb_sp_task *flb_sp_task_create(struct flb_sp *sp, const char *name,
                                              event);
                 if (fd == -1) {
                     flb_error("[sp] registration for task %s failed", task->name);
-                    flb_free(task);
+                    flb_sp_task_destroy(task);
                     return NULL;
                 }
                 task->window.advance_by = cmd->window.advance_by;
@@ -656,9 +682,11 @@ void flb_sp_window_destroy(struct flb_sp_task *task)
         flb_free(hs);
     }
 
-    if (task->window.fd > 0) {
+    if (task->window.fd >= 0) {
         mk_event_timeout_destroy(task->sp->config->evl, &task->window.event);
-        mk_event_closesocket(task->window.fd);
+    }
+    if (task->window.fd_hop >= 0) {
+        mk_event_timeout_destroy(task->sp->config->evl, &task->window.event_hop);
     }
 
     rb_tree_destroy(&task->window.aggregate_tree);
@@ -2169,13 +2197,56 @@ int flb_sp_do(struct flb_sp *sp, struct flb_input_instance *in,
     return -1;
 }
 
+static int sp_start_hopping_window_timer(struct flb_sp_task *task, bool recovering)
+{
+    time_t now;
+    time_t elapsed;
+    time_t interval;
+    time_t retained_slots;
+    struct flb_sp_task_window *window = &task->window;
+
+    now = sp_timer_now();
+    if (now == -1 || window->advance_by <= 0) {
+        return -1;
+    }
+
+    /*
+     * Target the first deadline strictly after dispatch. A 5s window with
+     * a 2s hop emits at 5, 7, 9, ... even if the 6s hop runs at 7s.
+     */
+    elapsed = now - window->timer_start;
+    interval = window->advance_by;
+    if (elapsed >= task->cmd->window.size) {
+        interval -= (elapsed - task->cmd->window.size) % window->advance_by;
+    }
+
+    if (recovering) {
+        /* The main callback normally prunes the oldest slot after emission. */
+        retained_slots = (task->cmd->window.size - interval) / window->advance_by;
+        if (mk_list_size(&window->hopping_slot) > retained_slots) {
+            flb_sp_window_prune(task);
+        }
+    }
+
+    MK_EVENT_ZERO(&window->event);
+    window->fd = mk_event_timeout_create(task->sp->config->evl, interval, 0, &window->event);
+    if (window->fd == -1) {
+        flb_error("[sp] could not start window timer for task %s, retrying on next hop",
+                  task->name);
+        return -1;
+    }
+
+    /* A short recovery timer switches back to the regular interval after firing. */
+    window->first_hop = interval != window->advance_by;
+    return 0;
+}
+
 int flb_sp_fd_event(int fd, struct flb_sp *sp)
 {
     bool update_timer_event;
     char *out_buf;
     char *tag = NULL;
     int tag_len = 0;
-    int fd_timeout = 0;
     size_t out_size;
     struct mk_list *tmp;
     struct mk_list *head;
@@ -2224,17 +2295,9 @@ int flb_sp_fd_event(int fd, struct flb_sp *sp)
 
             if (update_timer_event && in) {
                 task->window.first_hop = false;
-                mk_event_timeout_destroy(in->config->evl, &task->window.event);
-                mk_event_closesocket(fd);
-
-                fd_timeout = mk_event_timeout_create(in->config->evl,
-                                                     task->window.advance_by, (long) 0,
-                                                     &task->window.event);
-                if (fd_timeout == -1) {
-                    flb_error("[sp] registration for task (updating timer event) %s failed", task->name);
-                    return -1;
-                }
-                task->window.fd = fd_timeout;
+                mk_event_timeout_destroy(sp->config->evl, &task->window.event);
+                task->window.fd = -1;
+                return sp_start_hopping_window_timer(task, false);
             }
 
             break;
@@ -2253,6 +2316,11 @@ int flb_sp_fd_event(int fd, struct flb_sp *sp)
             }
             sp_process_hopping_slot(tag, tag_len, task);
             flb_utils_timer_consume(fd);
+
+            /* The hop timer survives a failed main timer replacement. */
+            if (task->window.fd == -1) {
+                return sp_start_hopping_window_timer(task, true);
+            }
         }
     }
     return 0;

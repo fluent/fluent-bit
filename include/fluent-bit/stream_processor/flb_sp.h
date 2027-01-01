@@ -117,6 +117,7 @@ struct flb_sp_task_window {
     bool first_hop;
     int fd_hop;
     time_t advance_by;
+    time_t timer_start;          /* Monotonic seconds at initial registration */
     struct mk_list hopping_slot;
 
     int records;
