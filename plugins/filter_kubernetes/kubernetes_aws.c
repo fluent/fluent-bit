@@ -279,6 +279,11 @@ int fetch_pod_service_map(struct flb_kube *ctx, char *api_server_url,
 #endif
             flb_upstream_conn_recycle(u_conn, FLB_FALSE);
             flb_upstream_conn_release(u_conn);
+
+            /* The background thread's event loop never drains the
+             * destroy_queue: flush the released connection explicitly.
+             */
+            flb_upstream_conn_pending_destroy(ctx->aws_pod_association_upstream);
             return -1;
         }
 
@@ -298,10 +303,19 @@ int fetch_pod_service_map(struct flb_kube *ctx, char *api_server_url,
 #endif
         flb_upstream_conn_recycle(u_conn, FLB_FALSE);
         flb_upstream_conn_release(u_conn);
-        flb_upstream_destroy(ctx->aws_pod_association_upstream);
-        flb_tls_destroy(ctx->aws_pod_association_tls);
-        ctx->aws_pod_association_upstream = NULL;
-        ctx->aws_pod_association_tls = NULL;
+
+        /*
+         * On success keep the upstream and its TLS context for the next
+         * refresh: destroying them here would rebuild the TLS config and
+         * reconnect on every interval, and removing the upstream from
+         * config->upstreams in this background thread races with the
+         * engine thread iterating that list. The released connection sits
+         * in the destroy_queue, which this thread's event loop never
+         * drains, so flush it explicitly. The upstream is rebuilt only
+         * after a failed refresh (see the error paths above) to pick up
+         * renewed TLS certificates.
+         */
+        flb_upstream_conn_pending_destroy(ctx->aws_pod_association_upstream);
     }
     return 0;
 }
