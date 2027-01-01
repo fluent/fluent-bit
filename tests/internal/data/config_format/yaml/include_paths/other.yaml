@@ -1,0 +1,3 @@
+pipeline:
+  inputs:
+    - {name: dummy, tag: other}
