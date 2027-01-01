@@ -824,8 +824,7 @@ static void cb_azure_kusto_ingest(struct flb_config *config, void *data)
  * - out_context: A pointer to the output context, which is expected to be of type `struct flb_azure_kusto`.
  * - new_data: The new data to be ingested, represented as a flexible string descriptor (flb_sds_t).
  * - upload_file: A pointer to an `azure_kusto_file` structure that contains information about the file to be uploaded.
- * - tag: A constant character pointer representing the tag associated with the data.
- * - tag_len: An integer representing the length of the tag.
+ * - tag: The caller-owned tag associated with the data.
  *
  * Returns:
  * - 0 on successful ingestion.
@@ -836,11 +835,10 @@ static void cb_azure_kusto_ingest(struct flb_config *config, void *data)
  * 2. Creates a payload from the buffer and frees the buffer memory.
  * 3. Optionally compresses the payload using gzip if compression is enabled in the context.
  * 4. Calls the `azure_kusto_queued_ingestion` function to send the payload to Azure Kusto.
- * 5. Cleans up allocated resources, including destroying the payload and tag strings, and freeing the compressed payload if applicable.
+ * 5. Frees the payload and any compressed copy.
  */
 static int ingest_to_kusto(void *out_context, flb_sds_t new_data,
-                               struct azure_kusto_file *upload_file,
-                               const char *tag, int tag_len)
+                           struct azure_kusto_file *upload_file, flb_sds_t tag)
 {
     int ret;
     char *buffer = NULL;
@@ -850,7 +848,6 @@ static int ingest_to_kusto(void *out_context, flb_sds_t new_data,
     void *final_payload = NULL;
     size_t final_payload_size = 0;
     int is_compressed = FLB_FALSE;
-    flb_sds_t tag_sds = flb_sds_create_len(tag, tag_len);
 
     /* Create buffer */
     ret = construct_request_buffer(ctx, new_data, upload_file, &buffer, &buffer_size);
@@ -875,7 +872,6 @@ static int ingest_to_kusto(void *out_context, flb_sds_t new_data,
             flb_plg_error(ctx->ins,
                           "cannot gzip payload");
             flb_sds_destroy(payload);
-            flb_sds_destroy(tag_sds);
             return -1;
         }
         else {
@@ -890,24 +886,19 @@ static int ingest_to_kusto(void *out_context, flb_sds_t new_data,
     }
 
     /* Call azure_kusto_queued_ingestion to ingest the payload */
-    ret = azure_kusto_queued_ingestion(ctx, tag_sds, tag_len, final_payload, final_payload_size, upload_file);
+    ret = azure_kusto_queued_ingestion(ctx, tag, flb_sds_len(tag), final_payload,
+                                       final_payload_size, upload_file);
     if (ret != 0) {
         flb_plg_error(ctx->ins, "Failed to ingest data to Azure Kusto");
-        flb_sds_destroy(tag_sds);
-        flb_sds_destroy(payload);
-        if (is_compressed) {
-            flb_free(final_payload);
-        }
-        return -1;
+        ret = -1;
     }
 
-    flb_sds_destroy(tag_sds);
     flb_sds_destroy(payload);
     if (is_compressed) {
         flb_free(final_payload);
     }
 
-    return 0;
+    return ret;
 }
 
 /**
@@ -1466,9 +1457,7 @@ static void cb_azure_kusto_flush(struct flb_event_chunk *event_chunk,
             }
 
             /* Ingest data to kusto */
-            ret = ingest_to_kusto(ctx, json, upload_file,
-                                      tag_name,
-                                      tag_name_len);
+            ret = ingest_to_kusto(ctx, json, upload_file, tag_name);
 
             if (ret == 0){
                 if (ctx->buffering_enabled == FLB_TRUE && ctx->buffer_file_delete_early == FLB_TRUE){

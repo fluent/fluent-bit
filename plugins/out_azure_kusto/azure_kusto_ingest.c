@@ -539,23 +539,22 @@ static flb_sds_t azure_kusto_create_blob_id(struct flb_azure_kusto *ctx, flb_sds
     flb_sds_t blob_id = NULL;
     struct flb_time tm;
     uint64_t ms;
-    char *b64tag = NULL;
+    char *blob_tag = NULL;
     size_t b64_len = 0;
     char *uuid = NULL;
     char timestamp[20]; /* Buffer for timestamp */
-    char *generated_random_string = NULL;
+    time_t now;
+    struct tm *tm_info;
 
-    /* Allocate memory for the random string */
-    generated_random_string = flb_malloc(ctx->blob_uri_length + 1);
     flb_time_get(&tm);
     ms = ((tm.tm.tv_sec * 1000) + (tm.tm.tv_nsec / 1000000));
 
     if (!ctx->unify_tag) {
-        b64tag = base64_encode(tag, tag_len, &b64_len);
-        if (b64tag) {
+        blob_tag = base64_encode(tag, tag_len, &b64_len);
+        if (blob_tag) {
             /* remove trailing '=' */
-            while (b64_len && b64tag[b64_len - 1] == '=') {
-                b64tag[b64_len - 1] = '\0';
+            while (b64_len && blob_tag[b64_len - 1] == '=') {
+                blob_tag[b64_len - 1] = '\0';
                 b64_len--;
             }
         }
@@ -565,40 +564,38 @@ static flb_sds_t azure_kusto_create_blob_id(struct flb_azure_kusto *ctx, flb_sds
         }
     }
     else {
-        generate_random_string(generated_random_string, ctx->blob_uri_length); /* Generate the random string */
-        b64tag = generated_random_string;
-        b64_len = strlen(generated_random_string);
+        blob_tag = flb_malloc((size_t) ctx->blob_uri_length + 1);
+        if (!blob_tag) {
+            flb_errno();
+            return NULL;
+        }
+        generate_random_string(blob_tag, ctx->blob_uri_length);
     }
 
     /* Get the current timestamp */
-    time_t now = time(NULL);
-    struct tm *tm_info = gmtime(&now);
+    now = time(NULL);
+    tm_info = gmtime(&now);
     strftime(timestamp, sizeof(timestamp), "%Y%m%d%H%M%S", tm_info);
 
     /* Generate a UUID */
     uuid = generate_uuid();
     if (!uuid) {
         flb_plg_error(ctx->ins, "error generating UUID");
-        if (!ctx->unify_tag && b64tag) {
-            flb_free(b64tag);
-        }
-        return NULL;
+        goto cleanup;
     }
 
     blob_id = flb_sds_create_size(1024); /* Ensure the size is restricted to 1024 characters */
     if (blob_id) {
         flb_sds_snprintf(&blob_id, 1024, "flb__%s__%s__%s__%" PRIu64 "__%s__%s",
-                         ctx->database_name, ctx->table_name, b64tag, ms, timestamp, uuid);
+                         ctx->database_name, ctx->table_name, blob_tag, ms, timestamp, uuid);
     }
     else {
         flb_plg_error(ctx->ins, "cannot create blob id buffer");
     }
 
-    if (!ctx->unify_tag && b64tag) {
-        flb_free(b64tag);
-    }
+cleanup:
+    flb_free(blob_tag);
     flb_free(uuid);
-    flb_free(generated_random_string);
 
     return blob_id;
 }

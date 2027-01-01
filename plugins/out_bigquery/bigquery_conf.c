@@ -177,6 +177,7 @@ struct flb_bigquery *flb_bigquery_conf_create(struct flb_output_instance *ins,
     int ret;
     const char *tmp;
     char *tmp_aws_region;
+    char *credentials_file;
     struct flb_bigquery *ctx;
     struct flb_bigquery_oauth_credentials *creds;
 
@@ -205,65 +206,66 @@ struct flb_bigquery *flb_bigquery_conf_create(struct flb_output_instance *ins,
     }
     ctx->oauth_credentials = creds;
 
-    if (ctx->credentials_file == NULL) {
-        tmp = getenv("GOOGLE_SERVICE_CREDENTIALS");
-        if (tmp) {
-            ctx->credentials_file = flb_sds_create(tmp);
-        }
+    credentials_file = ctx->credentials_file;
+    if (!credentials_file) {
+        credentials_file = getenv("GOOGLE_SERVICE_CREDENTIALS");
     }
 
-    if (ctx->credentials_file && ctx->has_identity_federation) {
+    if (credentials_file && ctx->has_identity_federation) {
         flb_plg_error(ctx->ins, "Either `google_service_credentials` or `enable_identity_federation` should be set");
-        return NULL;
+        goto error;
     }
 
     if (ctx->aws_region) {
         tmp_aws_region = flb_aws_endpoint("sts", ctx->aws_region);
         if (!tmp_aws_region) {
             flb_plg_error(ctx->ins, "Could not create AWS STS regional endpoint");
-            return NULL;
+            goto error;
         }
         ctx->aws_sts_endpoint = flb_sds_create(tmp_aws_region);
         flb_free(tmp_aws_region);
+        if (!ctx->aws_sts_endpoint) {
+            flb_errno();
+            goto error;
+        }
     }
 
     if (ctx->has_identity_federation) {
         if (!ctx->aws_region) {
             flb_plg_error(ctx->ins, "`aws_region` is required when `enable_identity_federation` is true");
-            return NULL;
+            goto error;
         }
 
         if (!ctx->project_number) {
             flb_plg_error(ctx->ins, "`project_number` is required when `enable_identity_federation` is true");
-            return NULL;
+            goto error;
         }
 
         if (!ctx->pool_id) {
             flb_plg_error(ctx->ins, "`pool_id` is required when `enable_identity_federation` is true");
-            return NULL;
+            goto error;
         }
 
         if (!ctx->provider_id) {
             flb_plg_error(ctx->ins, "`provider_id` is required when `enable_identity_federation` is true");
-            return NULL;
+            goto error;
         }
 
         if (!ctx->google_service_account) {
             flb_plg_error(ctx->ins, "`google_service_account` is required when `enable_identity_federation` is true");
-            return NULL;
+            goto error;
         }
     }
 
-    if (ctx->credentials_file) {
+    if (credentials_file) {
         ret = flb_bigquery_read_credentials_file(ctx,
-                                                 ctx->credentials_file,
+                                                 credentials_file,
                                                  ctx->oauth_credentials);
         if (ret != 0) {
-            flb_bigquery_conf_destroy(ctx);
-            return NULL;
+            goto error;
         }
     }
-    else if (!ctx->credentials_file && !ctx->has_identity_federation) {
+    else if (!ctx->has_identity_federation) {
         /*
          * If no credentials file has been defined, do manual lookup of the
          * client email and the private key.
@@ -295,14 +297,12 @@ struct flb_bigquery *flb_bigquery_conf_create(struct flb_output_instance *ins,
 
         if (!creds->client_email) {
             flb_plg_error(ctx->ins, "service_account_email/client_email is not defined");
-            flb_bigquery_conf_destroy(ctx);
-            return NULL;
+            goto error;
         }
 
         if (!creds->private_key) {
             flb_plg_error(ctx->ins, "service_account_secret/private_key is not defined");
-            flb_bigquery_conf_destroy(ctx);
-            return NULL;
+            goto error;
         }
     }
 
@@ -317,30 +317,26 @@ struct flb_bigquery *flb_bigquery_conf_create(struct flb_output_instance *ins,
             if (!ctx->project_id) {
                 flb_plg_error(ctx->ins,
                               "failed extracting 'project_id' from credentials.");
-                flb_bigquery_conf_destroy(ctx);
-                return NULL;
+                goto error;
             }
         }
         else {
             flb_plg_error(ctx->ins,
                           "no 'project_id' configured or present in credentials.");
-            flb_bigquery_conf_destroy(ctx);
-            return NULL;
+            goto error;
         }
     }
 
     /* config: 'dataset_id' */
     if (ctx->dataset_id == NULL) {
         flb_plg_error(ctx->ins, "property 'dataset_id' is not defined");
-        flb_bigquery_conf_destroy(ctx);
-        return NULL;
+        goto error;
     }
 
     /* config: 'table_id' */
     if (ctx->table_id == NULL) {
         flb_plg_error(ctx->ins, "property 'table_id' is not defined");
-        flb_bigquery_conf_destroy(ctx);
-        return NULL;
+        goto error;
     }
 
     /* Create the target URI */
@@ -350,8 +346,7 @@ struct flb_bigquery *flb_bigquery_conf_create(struct flb_output_instance *ins,
                                    flb_sds_len(ctx->table_id));
     if (!ctx->uri) {
         flb_errno();
-        flb_bigquery_conf_destroy(ctx);
-        return NULL;
+        goto error;
     }
     ctx->uri = flb_sds_printf(&ctx->uri, FLB_BIGQUERY_RESOURCE_TEMPLATE,
                               ctx->project_id, ctx->dataset_id, ctx->table_id);
@@ -360,6 +355,10 @@ struct flb_bigquery *flb_bigquery_conf_create(struct flb_output_instance *ins,
                  ctx->project_id, ctx->dataset_id, ctx->table_id);
 
     return ctx;
+
+error:
+    flb_bigquery_conf_destroy(ctx);
+    return NULL;
 }
 
 

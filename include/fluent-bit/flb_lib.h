@@ -39,7 +39,11 @@ struct flb_lib_ctx {
     struct flb_config *config;
 };
 
-/* Used on out_lib to define a callback and further opaque data */
+/*
+ * In single_record mode the callback owns record and must release it with
+ * flb_lib_free() when done. In chunk mode record is borrowed for the
+ * duration of the callback and must not be freed.
+ */
 struct flb_lib_out_cb {
     int (*cb) (void *record, size_t size, void *data);
     void *data;

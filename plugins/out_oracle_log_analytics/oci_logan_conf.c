@@ -104,9 +104,12 @@ static int load_oci_credentials(struct flb_oci_logan *ctx)
     char* val;
 
     content = flb_file_read(ctx->config_file_location);
-    if (content == NULL || flb_sds_len(content) == 0)
-    {
+    if (content == NULL) {
         return -1;
+    }
+    if (flb_sds_len(content) == 0) {
+        res = -1;
+        goto cleanup;
     }
     flb_plg_debug(ctx->ins, "content = %s", content);
     line = strtok(content, "\n");
@@ -171,6 +174,7 @@ static int load_oci_credentials(struct flb_oci_logan *ctx)
         res = -1;
     }
 
+cleanup:
     flb_sds_destroy(content);
     if (profile) {
         mk_mem_free(profile);

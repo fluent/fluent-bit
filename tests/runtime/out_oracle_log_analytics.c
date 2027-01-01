@@ -113,7 +113,7 @@ static int test_files_create(struct test_files *files)
     return 0;
 }
 
-static void run_start_stop(char *proxy)
+static void run_start_stop(char *proxy, int empty_config)
 {
     int ret;
     int in_ffd;
@@ -123,6 +123,11 @@ static void run_start_stop(char *proxy)
 
     ret = test_files_create(&files);
     if (!TEST_CHECK(ret == 0)) {
+        return;
+    }
+
+    if (empty_config && !TEST_CHECK(file_write(files.config, "") == 0)) {
+        test_files_remove(&files);
         return;
     }
 
@@ -152,7 +157,7 @@ static void run_start_stop(char *proxy)
     }
 
     ret = flb_start(ctx);
-    TEST_CHECK(ret == 0);
+    TEST_CHECK(ret == (empty_config ? -1 : 0));
 
     if (ret == 0) {
         flb_stop(ctx);
@@ -165,16 +170,22 @@ static void run_start_stop(char *proxy)
 /* The upstream is created with the host and port taken from 'proxy' */
 void flb_test_proxy(void)
 {
-    run_start_stop("http://127.0.0.1:3128");
+    run_start_stop("http://127.0.0.1:3128", FLB_FALSE);
 }
 
 void flb_test_no_proxy(void)
 {
-    run_start_stop(NULL);
+    run_start_stop(NULL, FLB_FALSE);
+}
+
+static void test_empty_config(void)
+{
+    run_start_stop(NULL, FLB_TRUE);
 }
 
 TEST_LIST = {
     {"proxy",    flb_test_proxy},
     {"no_proxy", flb_test_no_proxy},
+    {"empty_config", test_empty_config},
     {NULL, NULL}
 };

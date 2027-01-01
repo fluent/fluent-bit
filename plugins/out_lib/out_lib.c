@@ -63,16 +63,7 @@ static int configure(struct flb_out_lib_config *ctx,
 }
 
 
-/**
- * User callback is passed from flb_output(ctx, output, callback)
- *
- *  The prototype of callback should be
- *   int (*callback)(void* data, size_t size );
- *    @param   data  The data which comes from input plugin.
- *    @param   size  The size of data.
- *    @return  success ? 0 : negative value
- *
- */
+/* The callback and its opaque data are supplied through struct flb_lib_out_cb. */
 static int out_lib_init(struct flb_output_instance *ins,
                         struct flb_config *config,
                         void *data)
@@ -194,6 +185,7 @@ static void out_lib_flush(struct flb_event_chunk *event_chunk,
             out_buf = flb_malloc(out_size);
             if (!out_buf) {
                 flb_errno();
+                flb_free(buf);
                 msgpack_unpacked_destroy(&result);
                 FLB_OUTPUT_RETURN(FLB_ERROR);
             }
@@ -211,7 +203,7 @@ static void out_lib_flush(struct flb_event_chunk *event_chunk,
             break;
         }
 
-        /* Invoke user callback */
+        /* Transfer the single record to the callback, which releases it with flb_lib_free(). */
         ctx->cb_func(data_for_user, data_size, ctx->cb_data);
         last_off = off;
         count++;

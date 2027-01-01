@@ -2071,7 +2071,45 @@ void flb_test_dtls_mode_enables_tls()
 }
 #endif
 
+static void test_formatter_invalid_record(void)
+{
+    struct test_ctx *ctx;
+    struct flb_output_instance *ins;
+    const char invalid[] = "\xc1";
+    void *out_data = NULL;
+    size_t out_size = 0;
+    size_t bytes;
+    int ret;
+
+    ctx = test_ctx_create();
+    if (!TEST_CHECK(ctx != NULL)) {
+        return;
+    }
+
+    ret = flb_start(ctx->flb);
+    if (!TEST_CHECK(ret == 0)) {
+        flb_destroy(ctx->flb);
+        flb_free(ctx);
+        return;
+    }
+
+    ins = flb_output_get_instance(ctx->flb->config, ctx->o_ffd);
+    if (TEST_CHECK(ins != NULL)) {
+        /* Neither an empty buffer nor an invalid MessagePack byte yields a record. */
+        for (bytes = 0; bytes < sizeof(invalid); bytes++) {
+            ret = ins->p->test_formatter.callback(ctx->flb->config, NULL, ins->context,
+                                                   NULL, FLB_EVENT_TYPE_LOGS, "test", 4,
+                                                   invalid, bytes, &out_data, &out_size);
+            TEST_CHECK(ret == -1);
+            TEST_CHECK(out_data == NULL);
+            TEST_CHECK(out_size == 0);
+        }
+    }
+    test_ctx_destroy(ctx);
+}
+
 TEST_LIST = {
+    {"formatter_invalid_record", test_formatter_invalid_record},
     /* rfc3164 */
     /* procid_key, msgid_key, sd_key are not supported */
     {"format_severity_key_rfc3164", flb_test_severity_key_rfc3164},

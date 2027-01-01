@@ -831,8 +831,7 @@ struct flb_elasticsearch *flb_es_conf_create(struct flb_output_instance *ins,
                 ctx->base_aws_provider = ctx->aws_provider;
                 ctx->aws_provider = flb_sts_provider_create(config,
                                                             ctx->aws_sts_tls,
-                                                            ctx->
-                                                            base_aws_provider,
+                                                            ctx->base_aws_provider,
                                                             aws_external_id,
                                                             aws_role_arn,
                                                             aws_session_name,
