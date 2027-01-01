@@ -68,12 +68,12 @@ static int stop_engine(flb_ctx_t *ctx)
 
     for (trys = 0;
          trys < TEST_STOP_TIMEOUT_MS / TEST_STOP_WAIT_STEP_MS &&
-         ctx->status == FLB_LIB_OK;
+         flb_lib_status(ctx) == FLB_LIB_OK;
          trys++) {
         flb_time_msleep(TEST_STOP_WAIT_STEP_MS);
     }
 
-    TEST_CHECK_(ctx->status != FLB_LIB_OK, "engine did not stop within %d ms",
+    TEST_CHECK_(flb_lib_status(ctx) != FLB_LIB_OK, "engine did not stop within %d ms",
                 TEST_STOP_TIMEOUT_MS);
 
     return flb_stop(ctx);

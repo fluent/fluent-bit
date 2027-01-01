@@ -34,6 +34,31 @@
 /* Test data*/
 
 /* Test functions*/
+static void test_threaded_startup_failure(void)
+{
+    int in_fd;
+    int out_fd;
+    flb_ctx_t *ctx;
+
+    ctx = flb_create();
+    TEST_ASSERT(ctx != NULL);
+    TEST_CHECK(flb_lib_status(ctx) == FLB_LIB_NONE);
+    TEST_CHECK(flb_stop(ctx) == 0);
+    in_fd = flb_input(ctx, "lib", NULL);
+    TEST_ASSERT(in_fd >= 0);
+    TEST_CHECK(flb_input_set(ctx, in_fd, "threaded", "on", NULL) == 0);
+    out_fd = flb_output(ctx, "null", NULL);
+    TEST_ASSERT(out_fd >= 0);
+
+    /* Fail after input initialization, before the engine starts collectors. */
+    TEST_CHECK(flb_output_set(ctx, out_fd, "invalid_property", "on", NULL) == 0);
+    TEST_CHECK(flb_start(ctx) == -1);
+    TEST_CHECK(flb_lib_status(ctx) == FLB_LIB_ERROR);
+    TEST_CHECK(flb_stop(ctx) == 0);
+    TEST_CHECK(flb_lib_status(ctx) == FLB_LIB_ERROR);
+    flb_destroy(ctx);
+}
+
 void flb_test_engine_wildcard(void);
 void flb_test_engine_input_threaded_after_start(void);
 #ifdef __linux__
@@ -42,6 +67,7 @@ void flb_test_engine_descriptors_released(void);
 
 /* Test list */
 TEST_LIST = {
+    {"threaded_startup_failure", test_threaded_startup_failure},
     {"wildcard",    flb_test_engine_wildcard },
     {"input_threaded_after_start", flb_test_engine_input_threaded_after_start },
 #ifdef __linux__
@@ -213,6 +239,8 @@ void flb_test_engine_input_threaded_after_start(void)
     ret = flb_start(ctx);
     TEST_CHECK(ret == 0);
 
+    TEST_CHECK(flb_lib_status(ctx) == FLB_LIB_OK);
+
     /* a different threading model is rejected */
     ret = flb_input_set(ctx, in_ffd, "threaded", "on", NULL);
     TEST_CHECK(ret == -1);
@@ -230,7 +258,9 @@ void flb_test_engine_input_threaded_after_start(void)
     }
     TEST_CHECK(get_result() > 0);
 
-    flb_stop(ctx);
+    TEST_CHECK(flb_stop(ctx) == 0);
+    TEST_CHECK(flb_lib_status(ctx) == FLB_LIB_NONE);
+    TEST_CHECK(flb_stop(ctx) == 0);
     flb_destroy(ctx);
 }
 

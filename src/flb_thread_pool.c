@@ -102,6 +102,10 @@ struct flb_tp_thread *flb_tp_thread_get_rr(struct flb_tp *tp)
 {
     struct flb_tp_thread *th;
 
+    if (!tp || mk_list_is_empty(&tp->list_threads) == 0) {
+        return NULL;
+    }
+
     if (!tp->thread_cur) {
         th = mk_list_entry_first(&tp->list_threads,
                                  struct flb_tp_thread, _head);
@@ -167,7 +171,9 @@ int flb_tp_thread_start_all(struct flb_tp *tp)
 
     mk_list_foreach(head, &tp->list_threads) {
         th = mk_list_entry(head, struct flb_tp_thread, _head);
-        flb_tp_thread_start(tp, th);
+        if (flb_tp_thread_start(tp, th) != 0) {
+            return -1;
+        }
     }
 
     return 0;

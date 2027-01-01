@@ -208,6 +208,14 @@ flb_ctx_t *flb_create()
 
     MK_EVENT_ZERO(ctx->event_channel);
 
+    if (pthread_mutex_init(&ctx->status_lock, NULL) != 0) {
+        flb_free(ctx->event_channel);
+        mk_event_loop_destroy(ctx->event_loop);
+        flb_config_exit(config);
+        flb_free(ctx);
+        return NULL;
+    }
+
     ret = flb_pipe_event_channel_create(config->ch_evl,
                                         &config->ch_notif[0],
                                         &config->ch_notif[1],
@@ -235,6 +243,11 @@ void flb_destroy(flb_ctx_t *ctx)
         return;
     }
 
+    /* Keep the context and its status lock alive until the worker is joined. */
+    if (ctx->worker_joinable && flb_stop(ctx) != 0) {
+        return;
+    }
+
     if (ctx->event_channel) {
         mk_event_del(ctx->event_loop, ctx->event_channel);
         flb_free(ctx->event_channel);
@@ -257,6 +270,7 @@ void flb_destroy(flb_ctx_t *ctx)
     }
     #endif
 
+    pthread_mutex_destroy(&ctx->status_lock);
     flb_free(ctx);
     ctx = NULL;
 
@@ -859,7 +873,7 @@ int flb_lib_push(flb_ctx_t *ctx, int ffd, const void *data, size_t len)
     int ret;
     struct flb_input_instance *i_ins;
 
-    if (ctx->status == FLB_LIB_NONE || ctx->status == FLB_LIB_ERROR) {
+    if (flb_lib_status(ctx) != FLB_LIB_OK) {
         flb_error("[lib] cannot push data, engine is not running");
         return -1;
     }
@@ -889,7 +903,7 @@ int flb_lib_response(flb_ctx_t *ctx, int ffd, int status, const void *data, size
     int ret = -1;
     struct flb_output_instance *o_ins;
 
-    if (ctx->status == FLB_LIB_NONE || ctx->status == FLB_LIB_ERROR) {
+    if (flb_lib_status(ctx) != FLB_LIB_OK) {
         flb_error("[lib] cannot push data, engine is not running");
         return -1;
     }
@@ -903,6 +917,39 @@ int flb_lib_response(flb_ctx_t *ctx, int ffd, int status, const void *data, size
     if (o_ins->test_response.callback != NULL) {
         ret = flb_output_run_response(ctx, o_ins, status, data, len);
     }
+    return ret;
+}
+
+int flb_lib_status(flb_ctx_t *ctx)
+{
+    int status;
+
+    pthread_mutex_lock(&ctx->status_lock);
+    status = ctx->status;
+    pthread_mutex_unlock(&ctx->status_lock);
+    return status;
+}
+
+static void lib_set_status(flb_ctx_t *ctx, int status)
+{
+    pthread_mutex_lock(&ctx->status_lock);
+    ctx->status = status;
+    pthread_mutex_unlock(&ctx->status_lock);
+}
+
+static int lib_join_worker(flb_ctx_t *ctx)
+{
+    int ret;
+
+    ret = pthread_join(ctx->config->worker, NULL);
+    if (ret == 0) {
+        ctx->worker_joinable = FLB_FALSE;
+    }
+    else {
+        errno = ret;
+        flb_errno();
+    }
+
     return ret;
 }
 
@@ -921,7 +968,7 @@ static void flb_lib_worker(void *data)
         flb_engine_shutdown(config);
     }
     config->exit_status_code = ret != 0 ? ret : config->prior_reload_exit_status;
-    ctx->status = FLB_LIB_NONE;
+    lib_set_status(ctx, FLB_LIB_NONE);
 }
 
 /* Return the current time to be used by lib callers */
@@ -933,7 +980,7 @@ double flb_time_now()
     return flb_time_to_double(&t);
 }
 
-int static do_start(flb_ctx_t *ctx)
+static int do_start(flb_ctx_t *ctx)
 {
     int fd;
     int bytes;
@@ -957,12 +1004,15 @@ int static do_start(flb_ctx_t *ctx)
         return -1;
     }
 
-    /* spawn worker thread */
+    /* Only promote a pending start. The worker may finish before STARTED is read. */
+    lib_set_status(ctx, FLB_LIB_STARTING);
     ret = mk_utils_worker_spawn(flb_lib_worker, ctx, &tid);
-    if (ret == -1) {
+    if (ret != 0) {
+        lib_set_status(ctx, FLB_LIB_ERROR);
         return -1;
     }
     config->worker = tid;
+    ctx->worker_joinable = FLB_TRUE;
 
     /* Wait for the started signal so we can return to the caller */
     mk_event_wait(config->ch_evl);
@@ -973,21 +1023,21 @@ int static do_start(flb_ctx_t *ctx)
 #if defined(FLB_SYSTEM_MACOS)
             pthread_cancel(tid);
 #endif
-            pthread_join(tid, NULL);
-            ctx->status = FLB_LIB_ERROR;
-            return -1;
+            goto startup_error;
         }
 
         if (val == FLB_ENGINE_STARTED) {
             flb_debug("[lib] backend started");
-            ctx->status = FLB_LIB_OK;
+            pthread_mutex_lock(&ctx->status_lock);
+            if (ctx->status == FLB_LIB_STARTING) {
+                ctx->status = FLB_LIB_OK;
+            }
+            pthread_mutex_unlock(&ctx->status_lock);
             break;
         }
         else if (val == FLB_ENGINE_FAILED) {
             flb_debug("[lib] backend failed");
-            pthread_join(tid, NULL);
-            ctx->status = FLB_LIB_ERROR;
-            return -1;
+            goto startup_error;
         }
         else {
             flb_error("[lib] other error");
@@ -995,6 +1045,11 @@ int static do_start(flb_ctx_t *ctx)
     }
 
     return 0;
+
+startup_error:
+    lib_join_worker(ctx);
+    lib_set_status(ctx, FLB_LIB_ERROR);
+    return -1;
 }
 
 /* Start the engine */
@@ -1019,7 +1074,7 @@ int flb_start_trace(flb_ctx_t *ctx)
 
 int flb_loop(flb_ctx_t *ctx)
 {
-    while (ctx->status == FLB_LIB_OK) {
+    while (flb_lib_status(ctx) == FLB_LIB_OK) {
         sleep(1);
     }
     return 0;
@@ -1029,24 +1084,13 @@ int flb_loop(flb_ctx_t *ctx)
 int flb_stop(flb_ctx_t *ctx)
 {
     int ret;
-    pthread_t tid;
 
-    flb_debug("[lib] ctx stop address: %p, config context=%p\n", ctx, ctx->config);
-
-    tid = ctx->config->worker;
-
-    if (ctx->status == FLB_LIB_NONE || ctx->status == FLB_LIB_ERROR) {
-        /*
-         * There is a chance the worker thread is still active while
-         * the service exited for some reason (plugin action). Always
-         * wait and double check that the child thread is not running.
-         */
-        pthread_join(tid, NULL);
+    if (!ctx->worker_joinable) {
         return 0;
     }
 
-    if (!ctx->config) {
-        return 0;
+    if (flb_lib_status(ctx) != FLB_LIB_OK) {
+        return lib_join_worker(ctx);
     }
 
     if (ctx->config->cf_main) {
@@ -1058,10 +1102,7 @@ int flb_stop(flb_ctx_t *ctx)
 
     flb_engine_exit(ctx->config);
     /* Let engine cleanup join output workers before releasing their state. */
-    ret = pthread_join(tid, NULL);
-    if (ret != 0) {
-        flb_errno();
-    }
+    ret = lib_join_worker(ctx);
     flb_debug("[lib] Fluent Bit engine stopped");
 
     return ret;

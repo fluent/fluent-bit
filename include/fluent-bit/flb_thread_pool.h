@@ -57,6 +57,7 @@ struct flb_tp {
 struct flb_tp *flb_tp_create(struct flb_config *config);
 void flb_tp_destroy(struct flb_tp *tp);
 
+/* Registration only. Finish initializing arg before calling a start function. */
 struct flb_tp_thread *flb_tp_thread_create(struct flb_tp *tp,
                                            void (*func)(void *), void *arg,
                                            struct flb_config *config);
