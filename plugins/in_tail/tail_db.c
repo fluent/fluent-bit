@@ -576,6 +576,7 @@ int flb_tail_db_file_set(struct flb_tail_file *file,
                          struct flb_tail_config *ctx)
 {
     int ret;
+    int claimed;
     uint64_t id = 0;
     off_t offset = 0;
     uint64_t inode = 0;
@@ -601,11 +602,20 @@ int flb_tail_db_file_set(struct flb_tail_file *file,
         return -1;
     }
 
-    if (ret == FLB_TRUE && rotated_pending_claim(ctx, id, file) == FLB_FALSE) {
-        /* Kept entry of a rotated file, but found under another name */
-        flb_tail_db_file_delete_by_id(ctx, id);
-        ret = FLB_FALSE;
-        id = 0;
+    if (id > 0) {
+        /*
+         * Consume the entry kept for the purge scan whenever the lookup
+         * returns its row, also when the row is not reused (compare_filename
+         * mismatch): the row is then deleted and the insert below may reuse
+         * its ID, which the flush after the scan must not delete.
+         */
+        claimed = rotated_pending_claim(ctx, id, file);
+        if (ret == FLB_TRUE && claimed == FLB_FALSE) {
+            /* Kept entry of a rotated file, but found under another name */
+            flb_tail_db_file_delete_by_id(ctx, id);
+            ret = FLB_FALSE;
+            id = 0;
+        }
     }
 
     if (ret == FLB_FALSE) {
