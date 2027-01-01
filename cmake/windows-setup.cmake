@@ -115,6 +115,7 @@ if(FLB_WINDOWS_DEFAULTS)
   set(FLB_OUT_KAFKA_REST         No)
   set(FLB_OUT_CLOUDWATCH_LOGS   Yes)
   set(FLB_OUT_S3                Yes)
+  set(FLB_OUT_S3TABLES          Yes)
   set(FLB_OUT_KINESIS_FIREHOSE   Yes)
   set(FLB_OUT_KINESIS_STREAMS   Yes)
 
