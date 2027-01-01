@@ -597,6 +597,28 @@ static int compose_payload(struct flb_out_http *ctx,
     return FLB_OK;
 }
 
+/* These fields must come from the HTTP client or output configuration. */
+static const char *reserved_record_header(struct flb_out_http *ctx, const char *name, size_t len)
+{
+    static const char *const reserved[] = {
+        "Host", "Content-Length", "Transfer-Encoding"
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(reserved) / sizeof(reserved[0]); i++) {
+        if (len == strlen(reserved[i]) && strncasecmp(name, reserved[i], len) == 0) {
+            return reserved[i];
+        }
+    }
+
+    if (ctx->has_output_authorization && len == sizeof("Authorization") - 1 &&
+        strncasecmp(name, "Authorization", len) == 0) {
+        return "Authorization";
+    }
+
+    return NULL;
+}
+
 static char **extract_headers(struct flb_out_http *ctx, msgpack_object *obj)
 {
     size_t i;
@@ -606,6 +628,7 @@ static char **extract_headers(struct flb_out_http *ctx, msgpack_object *obj)
     msgpack_object_map map;
     msgpack_object_str k;
     msgpack_object_str v;
+    const char *reserved;
 
     if (obj->type != MSGPACK_OBJECT_MAP) {
         goto err;
@@ -627,6 +650,12 @@ static char **extract_headers(struct flb_out_http *ctx, msgpack_object *obj)
 
         k = map.ptr[i].key.via.str;
         v = map.ptr[i].val.via.str;
+
+        reserved = reserved_record_header(ctx, k.ptr, k.size);
+        if (reserved) {
+            flb_plg_warn(ctx->ins, "skipping reserved record header '%s'", reserved);
+            continue;
+        }
 
         if (header_is_valid(k.ptr, k.size) == FLB_FALSE ||
             header_is_valid(v.ptr, v.size) == FLB_FALSE) {
@@ -1027,7 +1056,8 @@ static struct flb_config_map config_map[] = {
     {
      FLB_CONFIG_MAP_STR, "headers_key", NULL,
      0, FLB_TRUE, offsetof(struct flb_out_http, headers_key),
-     "Specify the key which contains the headers"
+     "Specify the key which contains the headers. Record Authorization is used only "
+     "when the output does not supply Authorization."
     },
 
     /* EOF */

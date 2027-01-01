@@ -188,6 +188,62 @@ def test_out_http_sends_json_payload():
     assert payload[0]["source"] == "dummy"
 
 
+@pytest.mark.parametrize("duplicates", ["on", "off"])
+@pytest.mark.parametrize(("auth_options", "expected_auth"), [
+    pytest.param({"header": "X-Source output"}, "record-test-value", id="record"),
+    pytest.param({"header": "aUtHoRiZaTiOn Bearer static"}, "Bearer static", id="static"),
+    pytest.param({"http_user": "user", "http_passwd": "pass"}, "Basic dXNlcjpwYXNz", id="basic"),
+    pytest.param({"header_tag": "authorization"}, "out_http", id="tag"),
+    pytest.param({
+        "oauth2.enable": True,
+        "oauth2.token_url": "http://127.0.0.1:${TEST_SUITE_HTTP_PORT}/oauth/token",
+        "oauth2.client_id": "client1",
+        "oauth2.client_secret": "secret1",
+    }, "Bearer oauth-access-token", id="oauth2"),
+])
+def test_out_http_skips_reserved_record_headers(tmp_path, duplicates, auth_options, expected_auth):
+    scenario = Path(__file__).resolve().parents[1]
+    config = yaml.safe_load((scenario / "config/out_http_basic.yaml").read_text())
+    body = "hello"
+    record_headers = {
+        "hOsT": "unused.invalid",
+        "content-LENGTH": str(len(body)),
+        "Transfer-Encoding": "identity",
+        "AUTHORIZATION": "record-test-value",
+        "Host-Label": "accepted",
+    }
+    config["pipeline"]["inputs"][0]["dummy"] = json.dumps({"body": body, "headers": record_headers})
+    config["pipeline"]["outputs"][0].update({
+        "body_key": "$body",
+        "headers_key": "$headers",
+        "allow_duplicated_headers": duplicates,
+        **auth_options,
+    })
+    config_file = tmp_path / "out_http.yaml"
+    config_file.write_text(yaml.safe_dump(config), encoding="utf-8")
+    service = Service(config_file)
+    service.start()
+    try:
+        requests_seen = service.wait_for_requests(2 if "oauth2.enable" in auth_options else 1)
+        request = next(req for req in requests_seen if req["path"] == "/data")
+        log = service.wait_for_log_message("skipping reserved record header 'Transfer-Encoding'")
+        for name in ("Host", "Content-Length", "Transfer-Encoding"):
+            assert f"skipping reserved record header '{name}'" in log
+        assert ("skipping reserved record header 'Authorization'" in log) == (
+            expected_auth != record_headers["AUTHORIZATION"]
+        )
+        assert "record-test-value" not in log
+        headers = {key.lower(): value for key, value in request["headers"].items()}
+        assert headers["host"] == f"127.0.0.1:{service.test_suite_http_port}"
+        assert headers["content-length"] == str(len(body))
+        assert "transfer-encoding" not in headers
+        assert headers["authorization"] == expected_auth
+        assert headers["host-label"] == "accepted"
+        assert request["raw_data"] == body
+    finally:
+        service.stop()
+
+
 def test_out_http_receiver_error_is_observable():
     service = Service("out_http_retry.yaml")
     service.start()
