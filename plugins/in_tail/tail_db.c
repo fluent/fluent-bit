@@ -489,18 +489,35 @@ int flb_tail_db_rotated_pending_add(struct flb_tail_file *file,
                                     struct flb_tail_config *ctx)
 {
     char *name;
+    char *current;
     struct tail_db_rotated_pending *entry;
 
     name = file->real_name ? file->real_name : file->name;
 
+    /*
+     * A rename of a file that is already rotated (e.g. app.log.1 to
+     * app.log.2 before rotate_wait expires) is not recorded. Use the name
+     * the file has now, and store it in the database entry too, so that the
+     * purge scan and db.compare_filename match the file under that name.
+     */
+    current = flb_tail_file_name(file);
+    if (current) {
+        if (strcmp(current, name) != 0) {
+            flb_tail_db_file_rotate(current, file, ctx);
+        }
+        name = current;
+    }
+
     entry = flb_calloc(1, sizeof(struct tail_db_rotated_pending));
     if (!entry) {
         flb_errno();
+        flb_free(current);
         return -1;
     }
 
     entry->db_id = file->db_id;
     entry->name = flb_sds_create(name);
+    flb_free(current);
     if (!entry->name) {
         flb_free(entry);
         return -1;
