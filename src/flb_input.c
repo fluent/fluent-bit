@@ -581,6 +581,7 @@ struct flb_input_instance *flb_input_new(struct flb_config *config,
         instance->ingress_queue_channels[0] = -1;
         instance->ingress_queue_channels[1] = -1;
         instance->ingress_queue_enabled = FLB_FALSE;
+        instance->ingress_queue_draining = FLB_FALSE;
         instance->ingress_queue_collector_id = -1;
         instance->ingress_queue_signal_pending = FLB_FALSE;
         instance->ingress_queue_pending_events = 0;
@@ -3219,7 +3220,15 @@ int flb_input_test_pause_resume(struct flb_input_instance *ins, int sleep_second
 static void flb_input_ingestion_paused(struct flb_input_instance *ins)
 {
     if (ins->ingress_queue_enabled == FLB_TRUE && ins->ingress_queue_collector_id >= 0) {
-        flb_input_collector_pause(ins->ingress_queue_collector_id, ins);
+        if (ins->config->is_shutting_down && (ins->flags & FLB_INPUT_SHUTDOWN_FLUSH)) {
+            /* Stop the listener but keep draining accepted events, even if
+             * backpressure previously stopped this collector.
+             */
+            flb_input_collector_start(ins->ingress_queue_collector_id, ins);
+        }
+        else {
+            flb_input_collector_pause(ins->ingress_queue_collector_id, ins);
+        }
     }
     if (ins->cmt_ingestion_paused != NULL) {
         /* cmetrics */
@@ -3340,10 +3349,14 @@ int flb_input_pause_all(struct flb_config *config)
 
     mk_list_foreach(head, &config->inputs) {
         ins = mk_list_entry(head, struct flb_input_instance, _head);
-        /*
-         * Inform the plugin that is being paused, the source type is set to 'FLB_INPUT_PAUSE_MEM_BUF', no real reason, we
-         * just need to get it paused.
-         */
+        if (config->is_shutting_down && (ins->flags & FLB_INPUT_SHUTDOWN_FLUSH) &&
+            ins->ingress_queue_enabled) {
+            /* Close admission before sending a possibly asynchronous pause. */
+            pthread_mutex_lock(&ins->ingress_queue_lock);
+            ins->ingress_queue_draining = FLB_TRUE;
+            pthread_cond_broadcast(&ins->ingress_queue_space_available);
+            pthread_mutex_unlock(&ins->ingress_queue_lock);
+        }
         ret = flb_input_pause(ins);
         if (ret == 0) {
             paused++;

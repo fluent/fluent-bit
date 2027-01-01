@@ -547,6 +547,7 @@ struct flb_input_instance {
     pthread_cond_t ingress_queue_space_available;
     flb_pipefd_t ingress_queue_channels[2];
     int ingress_queue_enabled;
+    int ingress_queue_draining;
     int ingress_queue_collector_id;
     int ingress_queue_signal_pending;
     size_t ingress_queue_pending_events;

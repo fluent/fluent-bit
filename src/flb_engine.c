@@ -96,6 +96,32 @@ extern struct flb_aws_error_reporter *error_reporter;
 static pthread_once_t local_thread_engine_evl_init = PTHREAD_ONCE_INIT;
 FLB_TLS_DEFINE(struct mk_event_loop, flb_engine_evl);
 
+static int engine_has_pending_ingress(struct flb_config *config)
+{
+    struct mk_list *head;
+    struct flb_input_instance *ins;
+    size_t pending;
+
+    mk_list_foreach(head, &config->inputs) {
+        ins = mk_list_entry(head, struct flb_input_instance, _head);
+        if (!(ins->flags & FLB_INPUT_SHUTDOWN_FLUSH) || !ins->ingress_queue_enabled) {
+            continue;
+        }
+
+        /* An in-flight event stays charged until append has handed it to
+         * a chunk or, for threaded inputs, to the engine's ring buffer.
+         */
+        pthread_mutex_lock(&ins->ingress_queue_lock);
+        pending = ins->ingress_queue_pending_events;
+        pthread_mutex_unlock(&ins->ingress_queue_lock);
+        if (pending > 0 || (ins->rb && flb_ring_buffer_pending_bytes(ins->rb) > 0)) {
+            return FLB_TRUE;
+        }
+    }
+
+    return FLB_FALSE;
+}
+
 static int engine_has_fluentbit_logs_input(struct flb_config *config)
 {
     struct mk_list *head;
@@ -1259,6 +1285,7 @@ int flb_engine_start(struct flb_config *config)
     int tasks = 0;
     int fs_chunks = 0;
     int mem_chunks = 0;
+    int draining_ingress = FLB_FALSE;
     uint64_t ts;
     char tmp[16];
     int rb_flush_flag;
@@ -1611,6 +1638,7 @@ int flb_engine_start(struct flb_config *config)
 
                     /* mark the runtime as the ingestion is not active and that we are in shutting down mode */
                     flb_engine_stop_ingestion(config);
+                    draining_ingress = engine_has_pending_ingress(config);
 
                     /*
                      * We are preparing to shutdown, we give a graceful time
@@ -1677,7 +1705,7 @@ int flb_engine_start(struct flb_config *config)
                         flb_task_running_print(config);
                     }
 
-                    ret = tasks + mem_chunks + fs_chunks;
+                    ret = tasks + mem_chunks + fs_chunks + engine_has_pending_ingress(config);
                     if (ret > 0 && (config->grace_count < config->grace || config->grace == -1)) {
                         if (config->grace_count == 1) {
                             /*
@@ -1857,6 +1885,14 @@ int flb_engine_start(struct flb_config *config)
 
         if (rb_flush_flag) {
             flb_input_chunk_ring_buffer_collector(config, NULL);
+        }
+
+        /* The initial stop flush precedes input pause. Dispatch the last
+         * admitted batches without waiting for the next one-second tick.
+         */
+        if (draining_ingress && !engine_has_pending_ingress(config)) {
+            draining_ingress = FLB_FALSE;
+            flb_engine_flush(config, NULL);
         }
 
         handle_dispatch_result_fallbacks(config);

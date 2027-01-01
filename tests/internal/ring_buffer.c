@@ -243,6 +243,16 @@ static void test_collector_bounded_pass(void)
     flb_input_chunk_ring_buffer_collector(&config, NULL);
     TEST_CHECK(flb_ring_buffer_read(first.rb, &entry, sizeof(entry)) == -1);
 
+    /* Only inputs opting into shutdown flush can drain while paused. */
+    config.is_shutting_down = FLB_TRUE;
+    first.mem_buf_status = second.mem_buf_status = FLB_INPUT_PAUSED;
+    first.flags |= FLB_INPUT_SHUTDOWN_FLUSH;
+    TEST_CHECK(flb_ring_buffer_write(first.rb, &entry, sizeof(entry)) == 0);
+    TEST_CHECK(flb_ring_buffer_write(second.rb, &entry, sizeof(entry)) == 0);
+    flb_input_chunk_ring_buffer_collector(&config, NULL);
+    TEST_CHECK(flb_ring_buffer_pending_bytes(first.rb) == 0);
+    TEST_CHECK(flb_ring_buffer_pending_bytes(second.rb) == sizeof(entry));
+
     flb_ring_buffer_destroy(first.rb);
     flb_ring_buffer_destroy(second.rb);
 }

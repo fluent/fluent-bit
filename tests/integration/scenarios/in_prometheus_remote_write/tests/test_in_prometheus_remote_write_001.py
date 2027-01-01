@@ -1,8 +1,13 @@
+import gzip
 import http.client
 import os
+import struct
 import time
+from pathlib import Path
 
 import pytest
+import requests
+import yaml
 
 from utils.fluent_bit_manager import FluentBitManager
 from utils.http_matrix import run_curl_request
@@ -174,6 +179,231 @@ def test_in_prometheus_remote_write_checks_headers_before_decoding_any_encoding(
             assert result["body"] == message
     finally:
         service.stop()
+
+
+def snappy_literal(payload):
+    # A raw Snappy block containing the fixture as one literal.
+    length = len(payload)
+    prefix = bytearray()
+    while length >= 128:
+        prefix.append(128 | (length & 127))
+        length >>= 7
+    prefix.append(length)
+    literal_length = len(payload) - 1
+    width = (literal_length.bit_length() + 7) // 8
+    return bytes(prefix) + bytes([(59 + width) << 2]) + literal_length.to_bytes(width, "little") + payload
+
+
+@pytest.mark.parametrize("budget,body_limit,limit_key,decode_status", [
+    ("1K", None, None, 413),
+    ("12K", None, None, 201),
+    ("1M", None, None, 201),
+    ("1M", "1K", None, 201),
+    ("1M", None, "http_server.ingress_queue_byte_limit", 503),
+    ("1M", None, "mem_buf_limit", 503),
+])
+def test_remote_write_decode_budget(tmp_path, budget, body_limit, limit_key, decode_status):
+    service = Service("receiver_http1_cleartext.yaml", "sender_cleartext.yaml")
+    config = yaml.safe_load(Path(service.receiver_config).read_text())
+    receiver = config["pipeline"]["inputs"][0]
+    receiver["max_decode_allocation_size"] = budget
+    if body_limit:
+        receiver["http_server.max_decoded_body_size"] = body_limit
+    if limit_key:
+        receiver[limit_key] = "1K"
+    receiver_config = tmp_path / "receiver.yaml"
+    receiver_config.write_text(yaml.safe_dump(config))
+    service.receiver_config = str(receiver_config)
+    repo_root = Path(__file__).resolve().parents[5]
+    payload = repo_root / "lib/cmetrics/tests/prometheus_remote_write_payload.bin"
+    try:
+        service.start(start_sender=False)
+        url = f"http://127.0.0.1:{service.receiver_port}/write"
+        raw = payload.read_bytes()
+        for encoding, body in [(None, raw), ("gzip", gzip.compress(raw)), ("snappy", snappy_literal(raw))]:
+            headers = {"Content-Type": "application/x-protobuf"}
+            if encoding:
+                headers["Content-Encoding"] = encoding
+            response = requests.post(url, data=body, headers=headers, timeout=10)
+            body_rejected = body_limit == "1K"
+            assert response.status_code == (413 if body_rejected else decode_status)
+            if decode_status == 413 and not body_rejected:
+                assert "decode allocation budget exceeded" in response.text
+        assert requests.post(url, data=b"invalid", timeout=10).status_code == 400
+    finally:
+        service.stop()
+
+
+def protobuf_bytes(number, data):
+    size = len(data)
+    length = bytearray()
+    while size >= 128:
+        length.append((size & 127) | 128)
+        size >>= 7
+    length.append(size)
+    return bytes([number * 8 + 2]) + length + data
+
+
+def series(index, label_value):
+    def label(key, value):
+        return protobuf_bytes(1, protobuf_bytes(1, key) + protobuf_bytes(2, value))
+
+    labels = label(b"__name__", b"split_counter") + label(b"slot", label_value)
+    sample = b"\x09" + struct.pack("<d", index + 1) + b"\x10\x01"
+    return protobuf_bytes(1, labels + protobuf_bytes(2, sample))
+
+
+@pytest.mark.parametrize("queue_limit,request_limit,with_processor", [
+    (None, None, False), (None, None, True), ("1K", None, False), (None, "8K", False),
+])
+def test_split_request_admission(tmp_path, queue_limit, request_limit, with_processor):
+    service = Service("receiver_http1_cleartext.yaml", "sender_cleartext.yaml")
+    config = yaml.safe_load(Path(service.receiver_config).read_text())
+    receiver = config["pipeline"]["inputs"][0]
+    receiver["max_decode_allocation_size"] = "4K"
+    if request_limit:
+        receiver["max_request_decode_allocation_size"] = request_limit
+    if with_processor:
+        # Even the first request must see the fallback status and the configured labels.
+        receiver["successful_response_code"] = 500
+        receiver["processors"] = {"metrics": [{"name": "labels", "upsert": "host split-test"}]}
+    if queue_limit:
+        receiver["http_server.ingress_queue_byte_limit"] = queue_limit
+    receiver_config = tmp_path / "split.yaml"
+    receiver_config.write_text(yaml.safe_dump(config))
+    service.receiver_config = str(receiver_config)
+    metadata = protobuf_bytes(3, b"\x08\x01" + protobuf_bytes(2, b"split_counter") +
+                              protobuf_bytes(4, b"Split counter"))
+    body = b"".join(series(i, str(i).encode()) for i in range(24))
+    try:
+        service.start(start_sender=False)
+        url = f"http://127.0.0.1:{service.receiver_port}/write"
+        if queue_limit or request_limit:
+            expected_status = 503 if queue_limit else 413
+            assert requests.post(url, data=body + metadata, timeout=10).status_code == expected_status
+        else:
+            assert requests.post(url, data=body + protobuf_bytes(1, b"\xff"), timeout=10).status_code == 400
+            assert requests.post(url, data=body + series(24, b"a" * 8192), timeout=10).status_code == 413
+            payload = body + metadata
+            for encoding, data in [(None, payload), ("gzip", gzip.compress(payload)),
+                                   ("snappy", snappy_literal(payload))]:
+                headers = {"Content-Encoding": encoding} if encoding else {}
+                assert requests.post(url, data=data, headers=headers, timeout=10).status_code == 201
+
+        # A later successful sample also marks the point at which earlier
+        # accepted queue entries have been processed.
+        assert requests.post(url, data=series(0, b"end"), timeout=10).status_code == 201
+        service.wait_for_log(service.receiver.log_file, 'slot="end"')
+    finally:
+        service.stop()
+    output = _read_file(service.receiver.log_file)
+    if with_processor:
+        assert output.count('host="split-test"') == 73
+    for i in range(24):
+        assert output.count(f'slot="{i}"') == (0 if queue_limit or request_limit else 3)
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+@pytest.mark.parametrize("signal", ["logs", "metrics"])
+def test_split_request_reader_limit(tmp_path, signal, workers):
+    service = Service("receiver_http1_cleartext.yaml", "sender_cleartext.yaml")
+    config = yaml.safe_load(Path(service.receiver_config).read_text())
+    receiver = config["pipeline"]["inputs"][0]
+    receiver["max_decode_allocation_size"] = "3M"
+    receiver["http_server.workers"] = workers
+    if signal == "logs":
+        processor = {"name": "content_modifier", "context": "message", "action": "upsert",
+                     "key": "host", "value": "test"}
+    else:
+        processor = {"name": "labels", "upsert": "host test"}
+    receiver["processors"] = {signal: [processor]}
+    receiver_config = tmp_path / "readback.yaml"
+    receiver_config.write_text(yaml.safe_dump(config))
+    service.receiver_config = str(receiver_config)
+
+    # One native histogram fits the decode budget, two force staging.
+    # A span of 65,536 buckets exceeds the CMetrics MessagePack reader limit.
+    name = protobuf_bytes(1, b"__name__") + protobuf_bytes(2, b"large_histogram")
+    span = b"\x10\x80\x80\x04"
+    histogram = b"\x08\x01" + protobuf_bytes(11, span) + protobuf_bytes(13, bytes(65536 * 8))
+    item = protobuf_bytes(1, protobuf_bytes(1, name) + protobuf_bytes(4, histogram))
+    try:
+        service.start(start_sender=False)
+        url = f"http://127.0.0.1:{service.receiver_port}/write"
+        response = requests.post(url, data=item * 2, timeout=30)
+        if signal == "metrics":
+            assert response.status_code == 413
+            assert "staged batch" in response.text
+        else:
+            assert response.status_code == 201
+        assert requests.post(url, data=series(0, b"end"), timeout=10).status_code == 201
+        service.wait_for_log(service.receiver.log_file, 'slot="end"')
+    finally:
+        service.stop()
+    output = _read_file(service.receiver.log_file)
+    assert "could not ingest deferred worker payload" not in output
+    if signal == "metrics":
+        assert "large_histogram" not in output
+
+
+@pytest.mark.parametrize("budget", ["4K", "1M"], ids=["split", "single"])
+def test_single_listener_reports_append_failure(tmp_path, budget):
+    service = Service("receiver_http1_cleartext.yaml", "sender_cleartext.yaml")
+    config = yaml.safe_load(Path(service.receiver_config).read_text())
+    storage = tmp_path / "storage"
+    config["service"]["storage.path"] = str(storage)
+    receiver = config["pipeline"]["inputs"][0]
+    receiver["storage.type"] = "filesystem"
+    receiver["max_decode_allocation_size"] = budget
+    receiver_config = tmp_path / "append.yaml"
+    receiver_config.write_text(yaml.safe_dump(config))
+    service.receiver_config = str(receiver_config)
+    body = b"".join(series(i, str(i).encode()) for i in range(24))
+    try:
+        service.start(start_sender=False)
+        url = f"http://127.0.0.1:{service.receiver_port}/write"
+        # Make the local chunk path unavailable without changing permissions.
+        saved = storage.rename(tmp_path / "saved")
+        try:
+            storage.touch()
+            assert requests.post(url, data=body, timeout=10).status_code == 500
+        finally:
+            storage.unlink(missing_ok=True)
+            saved.rename(storage)
+        assert requests.post(url, data=body, timeout=10).status_code == 201
+        service.wait_for_log(service.receiver.log_file, 'slot="23"')
+    finally:
+        service.stop()
+    output = _read_file(service.receiver.log_file)
+    assert "no available chunk" in output
+    for i in range(24):
+        assert output.count(f'slot="{i}"') == 1
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+@pytest.mark.parametrize("threaded", [False, True])
+def test_shutdown_drains_split_request(tmp_path, threaded, workers):
+    service = Service("receiver_http1_cleartext.yaml", "sender_cleartext.yaml")
+    config = yaml.safe_load(Path(service.receiver_config).read_text())
+    config["service"].update(flush=60, grace=8)
+    receiver = config["pipeline"]["inputs"][0]
+    receiver["max_decode_allocation_size"] = "4K"
+    receiver["threaded"] = threaded
+    receiver["http_server.workers"] = workers
+    receiver_config = tmp_path / "shutdown.yaml"
+    receiver_config.write_text(yaml.safe_dump(config))
+    service.receiver_config = str(receiver_config)
+    body = b"".join(series(i, str(i).encode()) for i in range(512))
+    try:
+        service.start(start_sender=False)
+        url = f"http://127.0.0.1:{service.receiver_port}/write"
+        assert requests.post(url, data=body, timeout=30).status_code == 201
+    finally:
+        # Stop immediately after the response, before the regular flush interval.
+        service.stop()
+    output = _read_file(service.receiver.log_file)
+    for i in range(512):
+        assert output.count(f'slot="{i}"') == 1
 
 
 @pytest.mark.parametrize("workers_enabled", [False, True], ids=["single_listener", "workers_4"])
