@@ -40,6 +40,10 @@ struct cio_file {
     size_t realloc_size;      /* chunk size to increase alloc */
     char *path;               /* root path + stream   */
     char *map;                /* map of data          */
+    int pool_slot;            /* file-slot pool index (-1 = not pooled) */
+    int file_deleted;         /* delete-by-name already removed the file */
+    int pool_new;             /* slot was newly acquired (deferred up guard) */
+    int quarantine_counted;   /* pool_quarantined metric already incremented */
     struct cio_ctx *ctx;      /* owning context */
 #ifdef _WIN32
     HANDLE backing_file;
@@ -63,6 +67,13 @@ struct cio_file *cio_file_open(struct cio_ctx *ctx,
                                size_t size,
                                int *err);
 void cio_file_close(struct cio_chunk *ch, int delete);
+int cio_file_detach(struct cio_chunk *ch);
+/* Internal flags: not for application use. */
+#define CIO_OPEN_SCAN            0x40000000
+#define CIO_OPEN_NO_POOL         0x20000000
+
+int cio_file_note_quarantine(struct cio_file *cf, struct cio_stream *st);
+int cio_file_pool_slot_reusable(struct cio_file *cf);
 int cio_file_delete(struct cio_ctx *ctx, struct cio_stream *st, const char *name);
 int cio_file_write(struct cio_chunk *ch, const void *buf, size_t count);
 int cio_file_write_metadata(struct cio_chunk *ch, char *buf, size_t size);

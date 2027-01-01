@@ -458,6 +458,9 @@ int cio_file_native_delete_by_path(const char *path)
     result = unlink(path);
 
     if (result == -1) {
+        if (errno == ENOENT) {
+            return CIO_OK;
+        }
         cio_file_native_report_os_error();
 
         return CIO_ERROR;
@@ -478,6 +481,9 @@ int cio_file_native_delete(struct cio_file *cf)
     result = unlink(cf->path);
 
     if (result == -1) {
+        if (errno == ENOENT) {
+            return CIO_OK;
+        }
         cio_file_native_report_os_error();
 
         return CIO_ERROR;
@@ -580,4 +586,58 @@ int cio_file_native_resize(struct cio_file *cf, size_t new_size)
     }
 
     return result;
+}
+
+/*
+ * Pool support: truncate a file to zero bytes (used by the file-slot pool to
+ * recycle a slot without unlinking it, keeping the kernel dentry/inode objects
+ * in place).
+ */
+int cio_file_native_truncate_by_path(const char *path)
+{
+    int fd;
+
+    if (!path) {
+        return CIO_ERROR;
+    }
+
+    /*
+     * O_TRUNC is enough: the content was already delivered, so at worst a
+     * lost truncate after a crash means the chunk is re-read and re-sent
+     * (at-least-once), which is cheaper than an fsync per recycled chunk.
+     */
+    {
+        int flags = O_WRONLY | O_TRUNC;
+
+#ifdef O_CLOEXEC
+        flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+        flags |= O_NOFOLLOW;
+#endif
+
+        fd = open(path, flags);
+    }
+    if (fd == -1) {
+        if (errno == ENOENT) {
+            /* file never created (e.g. a 'down' chunk): nothing to do */
+            return CIO_OK;
+        }
+        cio_file_native_report_os_error();
+
+        return CIO_ERROR;
+    }
+
+    close(fd);
+
+    return CIO_OK;
+}
+
+int cio_file_native_path_writable(const char *path)
+{
+    if (path == NULL) {
+        return -1;
+    }
+
+    return (access(path, R_OK | W_OK) == 0) ? 1 : 0;
 }

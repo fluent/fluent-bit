@@ -21,6 +21,7 @@
 #include <chunkio/chunkio.h>
 #include <chunkio/cio_version.h>
 #include <chunkio/cio_file.h>
+#include <chunkio/cio_file_native.h>
 #include <chunkio/cio_memfs.h>
 #include <chunkio/cio_log.h>
 #include <chunkio/cio_error.h>
@@ -79,7 +80,41 @@ struct cio_chunk *cio_chunk_open(struct cio_ctx *ctx, struct cio_stream *st,
 
     /* create backend context */
     if (st->type == CIO_STORE_FS) {
-        backend = cio_file_open(ctx, st, ch, flags, size, err);
+        int attempt;
+
+        /*
+         * A failed new slot is quarantined by the file backend. Retry a
+         * writable ordinary open against the next slot so one bad slot file
+         * cannot make every new chunk fail.
+         */
+        for (attempt = 0; attempt < 3; attempt++) {
+            backend = cio_file_open(ctx, st, ch, flags, size, err);
+            if (backend != NULL) {
+                break;
+            }
+            ch->backend = NULL;
+            if (st->pool_size <= 0 || (flags & CIO_OPEN_RW) == 0 ||
+                (flags & CIO_OPEN_SCAN) != 0 ||
+                cio_stream_pool_slot_from_name(name) >= 0) {
+                break;
+            }
+        }
+
+        /*
+         * Bounded slot attempts are followed by one ordinary unique-name
+         * attempt, otherwise a chunk can be dropped while the fallback path
+         * would have succeeded.
+         */
+        if (backend == NULL && st->pool_size > 0 &&
+            (flags & CIO_OPEN_RW) != 0 && (flags & CIO_OPEN_SCAN) == 0 &&
+            (flags & CIO_OPEN_NO_POOL) == 0 &&
+            cio_stream_pool_slot_from_name(name) < 0) {
+            backend = cio_file_open(ctx, st, ch,
+                                    flags | CIO_OPEN_NO_POOL, size, err);
+            if (backend == NULL) {
+                ch->backend = NULL;
+            }
+        }
     }
     else if (st->type == CIO_STORE_MEM) {
         *err = CIO_OK;
@@ -94,6 +129,20 @@ struct cio_chunk *cio_chunk_open(struct cio_ctx *ctx, struct cio_stream *st,
     }
 
     ch->backend = backend;
+
+    /*
+     * Count a unique-name fallback once per successfully created chunk: pool
+     * exhaustion or unusable slots make the file backend open a non-slot path.
+     */
+    if (st->type == CIO_STORE_FS && st->pool_size > 0 &&
+        (flags & CIO_OPEN_RW) != 0 && (flags & CIO_OPEN_SCAN) == 0 &&
+        cio_stream_pool_slot_from_name(name) < 0) {
+        struct cio_file *cf = (struct cio_file *) backend;
+
+        if (cf->pool_slot < 0) {
+            cio_stream_pool_note_fallback(st);
+        }
+    }
 
     /* Adjust counter */
     cio_chunk_counter_total_add(ctx);
@@ -169,6 +218,197 @@ int cio_chunk_delete(struct cio_ctx *ctx, struct cio_stream *st, const char *nam
 #endif
 
     if (st->type == CIO_STORE_FS) {
+        int slot;
+        struct mk_list *head;
+        struct cio_chunk *ch;
+        struct cio_chunk *loaded;
+
+        /*
+         * A pooled chunk's logical name is not its on-disk name, so a delete
+         * by logical name must go through the close path to resolve the real
+         * slot file and release the slot. Only pooled chunks are closed: for
+         * every other loaded chunk the historical behaviour is kept (the file
+         * is removed, the chunk object is left for its owner), so callers
+         * holding a chunk pointer are unaffected when the pool is disabled.
+         *
+         * The per-stream chunk lists are not locked: chunkio does not support
+         * concurrent operations on one stream (Fluent Bit gives each input
+         * thread its own stream). The scan path calls this single-threaded.
+         */
+        loaded = NULL;
+        {
+            int deleted_match = 0;
+
+            mk_list_foreach(head, &st->chunks) {
+                ch = mk_list_entry(head, struct cio_chunk, _head);
+                if (strcmp(ch->name, name) != 0) {
+                    continue;
+                }
+                if (ch->backend != NULL &&
+                    ((struct cio_file *) ch->backend)->file_deleted == CIO_TRUE) {
+                    deleted_match = 1;
+                    continue;
+                }
+                loaded = ch;
+                break;
+            }
+            if (loaded == NULL && deleted_match == 1) {
+                return CIO_OK;
+            }
+        }
+
+        if (loaded != NULL) {
+            struct cio_file *cf = (struct cio_file *) loaded->backend;
+
+            if (cf != NULL && cf->file_deleted == CIO_TRUE) {
+                return CIO_OK;
+            }
+
+            if (cf != NULL && cf->pool_slot >= 0) {
+                int slot = cf->pool_slot;
+                int in_pool;
+                char *slot_path;
+
+                if (cf->pool_new == CIO_TRUE &&
+                    cio_file_pool_slot_reusable(cf) != 1) {
+                    cio_file_note_quarantine(cf, st);
+                    cio_log_error(ctx, "[cio chunk] deferred slot for %s is "
+                                  "not empty, refusing to delete", loaded->name);
+                    return CIO_ERROR;
+                }
+
+                /*
+                 * Duplicate the path before closing: cio_chunk_close() frees
+                 * the chunk (including ch->name), and callers commonly pass
+                 * ch->name as this argument. Logging/using the caller's
+                 * pointer afterwards would be a use-after-free.
+                 */
+                slot_path = strdup(cf->path);
+                if (slot_path == NULL) {
+                    cio_errno();
+
+                    return CIO_ERROR;
+                }
+
+                in_pool = cio_stream_pool_slot_valid(st, slot);
+
+                /*
+                 * Unmap/close before touching the file (truncating or
+                 * unlinking a mapped file raises SIGBUS / fails on some
+                 * platforms), but keep the chunk object: cio_chunk_delete()
+                 * historically leaves loaded chunks for their owner.
+                 */
+                result = cio_file_detach(loaded);
+                if (result != CIO_OK) {
+                    free(slot_path);
+
+                    return result;
+                }
+
+                /* the file is gone: keep the object but move it to 'down' */
+                mk_list_del(&loaded->_state_head);
+                mk_list_add(&loaded->_state_head, &st->chunks_down);
+
+                if (in_pool == CIO_TRUE) {
+                    result = cio_file_native_truncate_by_path(slot_path);
+                }
+                else {
+                    result = cio_file_native_delete_by_path(slot_path);
+                }
+
+                if (result != CIO_OK) {
+                    cio_log_error(ctx, "[cio chunk] cannot remove pooled "
+                                  "chunk %s, deletion failed", slot_path);
+                    free(slot_path);
+
+                    return result;
+                }
+
+                free(slot_path);
+                cf->file_deleted = CIO_TRUE;
+                cf->pool_slot = -1;
+                if (in_pool == CIO_TRUE) {
+                    cio_stream_pool_release(st, slot);
+                }
+
+                return CIO_OK;
+            }
+        }
+
+        /*
+         * Recovered non-pooled chunks (pool disabled at restart) keep a
+         * synthetic logical name while their file is still slot-NNNNNN.flb.
+         * Resolve the physical path and unlink it after closing, instead of
+         * composing a path from the synthetic name.
+         */
+        if (loaded != NULL) {
+            struct cio_file *cf = (struct cio_file *) loaded->backend;
+
+            if (cf != NULL && cf->path != NULL) {
+                const char *base = strrchr(cf->path, '/');
+#ifdef _WIN32
+                const char *bs = strrchr(cf->path, '\\');
+
+                if (bs != NULL && (base == NULL || bs > base)) {
+                    base = bs;
+                }
+#endif
+                base = (base != NULL) ? base + 1 : cf->path;
+
+                if (strcmp(base, loaded->name) != 0) {
+                    char *phys = strdup(cf->path);
+
+                    if (phys == NULL) {
+                        cio_errno();
+
+                        return CIO_ERROR;
+                    }
+
+                    result = cio_file_detach(loaded);
+                    if (result != CIO_OK) {
+                        free(phys);
+
+                        return result;
+                    }
+
+                    mk_list_del(&loaded->_state_head);
+                    mk_list_add(&loaded->_state_head, &st->chunks_down);
+
+                    result = cio_file_native_delete_by_path(phys);
+                    if (result != CIO_OK) {
+                        cio_log_error(ctx, "[cio chunk] cannot unlink recovered "
+                                      "chunk %s, deletion failed", phys);
+                    }
+                    else {
+                        /* keep the chunk object; close() will skip disk ops */
+                        cf->file_deleted = CIO_TRUE;
+                    }
+                    free(phys);
+
+                    return result;
+                }
+            }
+        }
+
+        /*
+         * Canonical slot names are physical names: if a live chunk owns the
+         * slot, truncating it here would corrupt that chunk's mapped data.
+         * Refuse instead of acting on a file another chunk still owns.
+         */
+        slot = cio_stream_pool_slot_from_name(name);
+        if (slot >= 0) {
+            mk_list_foreach(head, &st->chunks) {
+                ch = mk_list_entry(head, struct cio_chunk, _head);
+                if (ch->backend != NULL &&
+                    ((struct cio_file *) ch->backend)->pool_slot == slot) {
+                    cio_log_error(ctx, "[cio chunk] refusing to delete %s: "
+                                  "slot is owned by a loaded chunk", name);
+
+                    return CIO_ERROR;
+                }
+            }
+        }
+
         result = cio_file_delete(ctx, st, name);
     }
     else {
@@ -720,30 +960,148 @@ char *cio_version()
  * Counters API
  */
 
+/*
+ * Chunk counters are shared by every stream of a context, and Fluent Bit can
+ * update chunks from multiple input threads when inputs run in threaded mode;
+ * use atomic operations so concurrent updates cannot be lost. A lost
+ * decrement underflows 'total_chunks_up' (0 - 1) and then every new chunk is
+ * created 'down' (writes fail with "file is not mmap()ed").
+ */
+static inline size_t cio_counter_add(size_t *counter)
+{
+#if defined(_WIN32)
+#if defined(_WIN64)
+    return (size_t) _InterlockedIncrement64((volatile LONG64 *) counter);
+#else
+    return (size_t) _InterlockedIncrement((volatile LONG *) counter);
+#endif
+#else
+    return __atomic_add_fetch(counter, 1, __ATOMIC_SEQ_CST);
+#endif
+}
+
+static inline size_t cio_counter_sub(size_t *counter)
+{
+#if defined(_WIN32)
+#if defined(_WIN64)
+    return (size_t) _InterlockedDecrement64((volatile LONG64 *) counter);
+#else
+    return (size_t) _InterlockedDecrement((volatile LONG *) counter);
+#endif
+#else
+    return __atomic_sub_fetch(counter, 1, __ATOMIC_SEQ_CST);
+#endif
+}
+
+static inline size_t cio_counter_get(size_t *counter)
+{
+#if defined(_WIN32)
+#if defined(_WIN64)
+    return (size_t) _InterlockedCompareExchange64((volatile LONG64 *) counter,
+                                                 0, 0);
+#else
+    return (size_t) _InterlockedCompareExchange((volatile LONG *) counter,
+                                                0, 0);
+#endif
+#else
+    return __atomic_load_n(counter, __ATOMIC_RELAXED);
+#endif
+}
+
+static inline int cio_counter_cas(size_t *counter, size_t *expected,
+                                  size_t desired)
+{
+#if defined(_WIN32)
+#if defined(_WIN64)
+    LONG64 prev;
+
+    prev = _InterlockedCompareExchange64((volatile LONG64 *) counter,
+                                         (LONG64) desired,
+                                         (LONG64) *expected);
+    if ((size_t) prev == *expected) {
+        return 1;
+    }
+    *expected = (size_t) prev;
+    return 0;
+#else
+    LONG prev;
+
+    prev = _InterlockedCompareExchange((volatile LONG *) counter,
+                                       (LONG) desired, (LONG) *expected);
+    if ((size_t) prev == *expected) {
+        return 1;
+    }
+    *expected = (size_t) prev;
+    return 0;
+#endif
+#else
+    return __atomic_compare_exchange_n(counter, expected, desired, 0,
+                                       __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+#endif
+}
+
 /* Increase the number of total chunks registered (+1) */
 size_t cio_chunk_counter_total_add(struct cio_ctx *ctx)
 {
-    ctx->total_chunks++;
-    return ctx->total_chunks;
+    return cio_counter_add(&ctx->total_chunks);
 }
 
 /* Decrease the total number of chunks (-1) */
 size_t cio_chunk_counter_total_sub(struct cio_ctx *ctx)
 {
-    ctx->total_chunks--;
-    return ctx->total_chunks;
+    return cio_counter_sub(&ctx->total_chunks);
 }
 
 /* Increase the number of total chunks up in memory (+1) */
 size_t cio_chunk_counter_total_up_add(struct cio_ctx *ctx)
 {
-    ctx->total_chunks_up++;
-    return ctx->total_chunks_up;
+    return cio_counter_add(&ctx->total_chunks_up);
 }
 
 /* Decrease the total number of chunks up in memory (-1) */
 size_t cio_chunk_counter_total_up_sub(struct cio_ctx *ctx)
 {
-    ctx->total_chunks_up--;
-    return ctx->total_chunks_up;
+    return cio_counter_sub(&ctx->total_chunks_up);
+}
+
+/* Chunks that actually finished mapping (used for pause decisions) */
+size_t cio_chunk_counter_total_up_committed_add(struct cio_ctx *ctx)
+{
+    return cio_counter_add(&ctx->total_chunks_up_committed);
+}
+
+size_t cio_chunk_counter_total_up_committed_sub(struct cio_ctx *ctx)
+{
+    return cio_counter_sub(&ctx->total_chunks_up_committed);
+}
+
+size_t cio_chunk_counter_total_up_committed_get(struct cio_ctx *ctx)
+{
+    return cio_counter_get(&ctx->total_chunks_up_committed);
+}
+
+/* Get the number of chunks up in memory */
+size_t cio_chunk_counter_total_up_get(struct cio_ctx *ctx)
+{
+    return cio_counter_get(&ctx->total_chunks_up);
+}
+
+/*
+ * Try to reserve one 'up' chunk. Returns CIO_TRUE with the counter already
+ * incremented, or CIO_FALSE when max_chunks_up is reached. The check and the
+ * increment are a single atomic operation so concurrent threads cannot
+ * overshoot the configured limit.
+ */
+int cio_chunk_counter_total_up_try_inc(struct cio_ctx *ctx)
+{
+    size_t cur;
+
+    do {
+        cur = cio_counter_get(&ctx->total_chunks_up);
+        if (cur >= ctx->max_chunks_up) {
+            return CIO_FALSE;
+        }
+    } while (cio_counter_cas(&ctx->total_chunks_up, &cur, cur + 1) == 0);
+
+    return CIO_TRUE;
 }
