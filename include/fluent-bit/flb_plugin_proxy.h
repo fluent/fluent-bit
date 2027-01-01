@@ -40,7 +40,8 @@ struct flb_plugin_proxy_def {
     int flags;
     char *name;                         /* plugin short name                           */
     char *description;                  /* plugin description                          */
-    int event_type;                     /* event type (logs/metrics/traces)            */
+    int event_type;                     /* FLB_OUTPUT_* event type, 0 means logs; the  */
+                                        /* same values for input and output plugins    */
     struct flb_config_map *config_map;  /* plugin's configuration                      */
 };
 
