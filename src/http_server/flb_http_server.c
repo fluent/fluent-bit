@@ -557,6 +557,7 @@ static int flb_http_server_inflate_request(struct flb_http_request *request,
 static int flb_http_server_client_activity_event_handler(void *data)
 {
     int                             close_connection;
+    int                             request_handled;
     struct cfl_list                *backup_iterator;
     struct flb_connection          *connection;
     struct cfl_list                *iterator;
@@ -610,10 +611,14 @@ static int flb_http_server_client_activity_event_handler(void *data)
 
     close_connection = FLB_FALSE;
 
+dispatch_requests:
+    request_handled = FLB_FALSE;
+
     cfl_list_foreach_safe(iterator,
                             backup_iterator,
                             &session->request_queue) {
         request = cfl_list_entry(iterator, struct flb_http_request, _head);
+        request_handled = FLB_TRUE;
 
         stream = (struct flb_http_stream *) request->stream;
 
@@ -676,6 +681,33 @@ request_complete:
                 close_connection = FLB_TRUE;
             }
         }
+    }
+
+    /*
+     * An HTTP/1.x session parses one request at a time, and the bytes of a
+     * pipelined request that arrived in the same read stay in incoming_data.
+     * No read event will come for them, so parse them now instead of
+     * leaving the client waiting until it sends more data.
+     */
+    if (request_handled && !close_connection &&
+        session->version <= HTTP_PROTOCOL_VERSION_11 &&
+        cfl_sds_len(session->incoming_data) > 0) {
+        result = flb_http1_server_session_ingest(&session->http1, NULL, 0);
+
+        if (result != HTTP_SERVER_SUCCESS) {
+            /* Send the responses of the requests already handled */
+            flb_http_server_session_write(session);
+            flb_http_server_session_destroy(session);
+
+            return -1;
+        }
+
+        if (!cfl_list_is_empty(&session->request_queue)) {
+            goto dispatch_requests;
+        }
+
+        /* Leading empty lines may have been discarded. */
+        http1_buffer_release(session, cfl_sds_len(session->incoming_data));
     }
 
     result = flb_http_server_session_write(session);
