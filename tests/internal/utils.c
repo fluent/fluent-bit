@@ -406,6 +406,48 @@ void test_write_str_simd_boundary()
     }
 }
 
+void test_simd_vector8_is_highbit_set()
+{
+#if !defined(FLB_SIMD_NONE)
+    size_t len = FLB_SIMD_VEC8_INST_LEN;
+    size_t i;
+    uint8_t buf[64];
+    flb_vector8 v;
+
+    TEST_CHECK(len > 0 && len <= sizeof(buf));
+
+    /* All zeros */
+    memset(buf, 0x00, len);
+    flb_vector8_load(&v, buf);
+    TEST_CHECK(flb_vector8_is_highbit_set(v) == false);
+
+    /* Nonzero ASCII including 0x7F boundary */
+    for (i = 0; i < len; i++) {
+        buf[i] = (uint8_t) ('A' + (i % 26));
+    }
+    buf[0] = 0x01;
+    buf[len - 1] = 0x7F;
+    flb_vector8_load(&v, buf);
+    TEST_CHECK(flb_vector8_is_highbit_set(v) == false);
+
+    memset(buf, 0x7F, len);
+    flb_vector8_load(&v, buf);
+    TEST_CHECK(flb_vector8_is_highbit_set(v) == false);
+
+    /* High-bit byte (0x80 and 0xFF) in each lane among ASCII bytes */
+    for (i = 0; i < len; i++) {
+        memset(buf, 'a', len);
+        buf[i] = 0x80;
+        flb_vector8_load(&v, buf);
+        TEST_CHECK(flb_vector8_is_highbit_set(v) == true);
+
+        buf[i] = 0xFF;
+        flb_vector8_load(&v, buf);
+        TEST_CHECK(flb_vector8_is_highbit_set(v) == true);
+    }
+#endif
+}
+
 void test_write_str_invalid_trailing_bytes()
 {
     struct write_str_case cases[] = {
@@ -1192,6 +1234,7 @@ TEST_LIST = {
     { "url_split_sds", test_url_split_sds },
     { "write_str", test_write_str },
     { "write_str_simd_boundary", test_write_str_simd_boundary },
+    { "simd_vector8_is_highbit_set", test_simd_vector8_is_highbit_set },
     { "write_str_special_bytes", test_write_str_special_bytes },
     { "write_raw_str_special_bytes", test_write_raw_str_special_bytes },
     { "write_raw_str_invalid_bytes", test_write_raw_str_invalid_sequences},
