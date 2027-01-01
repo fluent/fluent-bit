@@ -164,9 +164,9 @@ int pe_utils_file_read_lines(const char *mount, const char *path, struct mk_list
     /* Read the content */
     while (fgets(line, sizeof(line) - 1, f)) {
         len = strlen(line);
-        if (line[len - 1] == '\n') {
+        if (len > 0 && line[len - 1] == '\n') {
             line[--len] = 0;
-            if (len && line[len - 1] == '\r') {
+            if (len > 0 && line[len - 1] == '\r') {
                 line[--len] = 0;
             }
         }

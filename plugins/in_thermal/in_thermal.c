@@ -38,16 +38,8 @@ struct flb_input_plugin in_thermal_plugin;
 #define DEFAULT_INTERVAL_SEC    "1"
 #define DEFAULT_INTERVAL_NSEC   "0"
 
-#define IN_THERMAL_N_MAX          32
-#define IN_THERMAL_FILENAME_LEN   1024
-#define IN_THERMAL_TYPE_LEN       256
-
-struct temp_info
-{
-    char   name[IN_THERMAL_FILENAME_LEN]; /*                     .../thermal_zoneX/...  */
-    char   type[IN_THERMAL_TYPE_LEN];     /* from /sys/class/thermal/thermal_zoneX/type */
-    double temp;                          /* from /sys/class/thermal/thermal_zoneX/temp */
-};
+#define IN_THERMAL_N_MAX 32
+#define HWMON_PATH "/sys/class/hwmon"
 
 /*
  * Retrieve temperature(s) from the system (via /sys/class/hwmon)
@@ -57,8 +49,8 @@ struct temp_info
  *  name: hwmon2_temp1_input (via /sys/class/hwmon/hwmon2/temp1_input)
  *  type: gpu_thermal (via /sys/class/hwmon/hwmon2/name)
  */
-static inline int proc_temperature_hwmon(struct flb_in_thermal_config *ctx,
-                                         struct temp_info *info, int n)
+int in_thermal_read_hwmon(struct flb_in_thermal_config *ctx, struct temp_info *info,
+                          int n, const char *root)
 {
     int temp_info_i = -1;
     int i;
@@ -73,7 +65,7 @@ static inline int proc_temperature_hwmon(struct flb_in_thermal_config *ctx,
     flb_sds_t name = NULL;
     flb_sds_t type = NULL;
 
-    sysfs_hwmon_d = opendir("/sys/class/hwmon");
+    sysfs_hwmon_d = opendir(root);
     if (sysfs_hwmon_d == NULL) {
         return -1;
     }
@@ -109,8 +101,8 @@ static inline int proc_temperature_hwmon(struct flb_in_thermal_config *ctx,
 
         if (!strncmp(hwmon_e->d_name, "hwmon", 5)) {
             /* e.g. hwmon_e->d_name is hwmon0 */
-            ret = flb_sds_snprintf(&filename, IN_THERMAL_FILENAME_LEN, "/sys/class/hwmon/%s/name",
-                                   hwmon_e->d_name);
+            ret = flb_sds_snprintf(&filename, IN_THERMAL_FILENAME_LEN, "%s/%s/name",
+                                   root, hwmon_e->d_name);
             if (ret < 0) {
                 flb_plg_error(ctx->ins, "flb_sds_snprintf error");
                 continue;
@@ -143,9 +135,9 @@ static inline int proc_temperature_hwmon(struct flb_in_thermal_config *ctx,
                 continue;
             }
 #endif
-            for (temp_i=0; temp_i<10; temp_i++) {
+            for (temp_i = 0; temp_i < 10 && temp_info_i < n; temp_i++) {
                 ret = flb_sds_snprintf(&filename, IN_THERMAL_FILENAME_LEN,
-                                       "/sys/class/hwmon/%s/temp%d_input", hwmon_e->d_name, temp_i);
+                                       "%s/%s/temp%d_input", root, hwmon_e->d_name, temp_i);
                 if (ret < 0) {
                     continue;
                 }
@@ -339,7 +331,7 @@ static int in_thermal_init(struct flb_input_instance *in,
 
     ctx->prev_device_num = proc_temperature_thermal_zone(ctx, info,  IN_THERMAL_N_MAX);
     if (!ctx->prev_device_num) {
-        ctx->prev_device_num = proc_temperature_hwmon(ctx, info, IN_THERMAL_N_MAX); 
+        ctx->prev_device_num = in_thermal_read_hwmon(ctx, info, IN_THERMAL_N_MAX, HWMON_PATH);
        if (!ctx->prev_device_num) {
             flb_plg_warn(ctx->ins, "thermal device file not found");
         }
@@ -383,7 +375,10 @@ int in_thermal_collect(struct flb_input_instance *i_ins,
     /* Get the current temperature(s) */
     n = proc_temperature_thermal_zone(ctx, info, IN_THERMAL_N_MAX);
     if (n == 0) {
-        n = proc_temperature_hwmon(ctx, info, IN_THERMAL_N_MAX);
+        n = in_thermal_read_hwmon(ctx, info, IN_THERMAL_N_MAX, HWMON_PATH);
+    }
+    if (n < 0) {
+        return -1;
     }
     if (n != ctx->prev_device_num) {
         flb_plg_info(ctx->ins, "the number of thermal devices changed %d -> %d",
@@ -398,7 +393,7 @@ int in_thermal_collect(struct flb_input_instance *i_ins,
      * Store the new data into the MessagePack buffer
      */
 
-    for (i = 0; i < n; ++i) {
+    for (i = 0; i < n && i < IN_THERMAL_N_MAX; ++i) {
         ret = flb_log_event_encoder_begin_record(ctx->log_encoder);
 
         if (ret == FLB_EVENT_ENCODER_SUCCESS) {

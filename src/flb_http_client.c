@@ -811,6 +811,7 @@ static int proxy_parse(const char *proxy, struct flb_http_client *c)
 static int add_host_and_content_length(struct flb_http_client *c)
 {
     int len;
+    size_t addr_len;
     flb_sds_t tmp;
     flb_sds_t host;
     char *out_host;
@@ -830,8 +831,7 @@ static int add_host_and_content_length(struct flb_http_client *c)
         out_host = (char *) c->host;
     }
 
-    len = strlen(out_host);
-    host = flb_sds_create_size(len + 32);
+    host = flb_sds_create_size(strlen(out_host) + 32);
     if (!host) {
         flb_error("[http_client] cannot create temporal buffer");
         return -1;
@@ -861,10 +861,10 @@ static int add_host_and_content_length(struct flb_http_client *c)
         /* Strip zone ID if present (e.g., fe80::1%eth0 -> fe80::1) */
         zone_id = strchr(out_host, '%');
         if (zone_id) {
-            len = zone_id - out_host;
-            if (len < INET6_ADDRSTRLEN) {
-                memcpy(addr_buf, out_host, len);
-                addr_buf[len] = '\0';
+            addr_len = zone_id - out_host;
+            if (addr_len < sizeof(addr_buf)) {
+                memcpy(addr_buf, out_host, addr_len);
+                addr_buf[addr_len] = '\0';
                 is_ipv6 = (inet_pton(AF_INET6, addr_buf, &addr) == 1);
             }
         }

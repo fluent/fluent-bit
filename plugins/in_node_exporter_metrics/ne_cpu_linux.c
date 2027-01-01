@@ -302,7 +302,7 @@ static int cpu_stat_set_metrics(struct flb_ne *ctx, char *cpu_id,
 
 static int cpu_stat_update(struct flb_ne *ctx, uint64_t ts)
 {
-    int len;
+    size_t len;
     int ret;
     char *p;
     char tmp[32];
@@ -325,8 +325,14 @@ static int cpu_stat_update(struct flb_ne *ctx, uint64_t ts)
         }
         else if (strncmp(line->str, "cpu", 3) == 0) {
             /* CPU ID (per core) */
-            p = strchr(line->str  + 3, ' ');
+            p = strchr(line->str + 3, ' ');
+            if (!p) {
+                continue;
+            }
             len = p - (line->str + 3);
+            if (len >= sizeof(tmp)) {
+                continue;
+            }
             memcpy(tmp, line->str + 3, len);
             tmp[len] = '\0';
 

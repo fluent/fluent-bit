@@ -84,7 +84,6 @@ static inline double proc_cpu_load(int cpus, struct cpu_stats *cstats)
     int i;
     int ret;
     char line[255];
-    size_t len = 0;
     char *fmt;
     FILE *f;
     struct cpu_snapshot *s;
@@ -106,14 +105,6 @@ static inline double proc_cpu_load(int cpus, struct cpu_stats *cstats)
     /* Always read (n_cpus + 1) lines */
     for (i = 0; i <= cpus; i++) {
         if (fgets(line, sizeof(line) - 1, f)) {
-            len = strlen(line);
-            if (line[len - 1] == '\n') {
-                line[--len] = 0;
-                if (len && line[len - 1] == '\r') {
-                    line[--len] = 0;
-                }
-            }
-
             s = &snap_arr[i];
             if (i == 0) {
                 fmt = " cpu  %lu %lu %lu %lu %lu";
