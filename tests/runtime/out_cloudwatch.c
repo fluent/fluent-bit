@@ -1,5 +1,10 @@
 /* -*- Mode: C; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
 #include <time.h>
+#ifndef FLB_SYSTEM_WINDOWS
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 #include <fluent-bit.h>
 #include <fluent-bit/flb_output.h>
 #include <fluent-bit/flb_thread_pool.h>
@@ -836,11 +841,123 @@ cleanup:
     flb_destroy(ctx);
 }
 
+
+/* A flush that owns an empty batch must not be blocked by a time span
+ * another flush set on the same log stream. */
+#ifndef FLB_SYSTEM_WINDOWS
+/* The test forks a child and waits on it with a timeout; it is skipped on
+ * Windows like the other runtime tests that need a POSIX watchdog. */
+extern struct cw_flush *new_buffer();
+extern int add_event(struct flb_cloudwatch *ctx, struct cw_flush *buf,
+                     struct log_stream *stream, const msgpack_object *obj,
+                     struct flb_time *tms, struct flb_config *config);
+
+static void flb_test_cloudwatch_empty_flush_time_span_isolation(void)
+{
+    flb_ctx_t *ctx;
+    struct flb_output_instance *ins;
+    struct flb_cloudwatch *cw;
+    struct cw_flush *buf_a;
+    struct cw_flush *buf_b;
+    struct log_stream *stream;
+    struct flb_time tm;
+    msgpack_object_kv kv;
+    msgpack_object map;
+    flb_sds_t tag;
+    int out_id;
+    int ret;
+    time_t now;
+    pid_t pid;
+    int status;
+    int waited;
+
+    ctx = create_stream_cache_test_context("0", &out_id);
+    if (!ctx) {
+        return;
+    }
+    ins = flb_output_get_instance(ctx->config, out_id);
+    cw = ins->context;
+    memset(&kv, 0, sizeof(kv));
+    memset(&map, 0, sizeof(map));
+    map.type = MSGPACK_OBJECT_MAP;
+    kv.key.type = MSGPACK_OBJECT_STR;
+    kv.key.via.str.ptr = "message";
+    kv.key.via.str.size = 7;
+    kv.val.type = MSGPACK_OBJECT_STR;
+    kv.val.via.str.ptr = "hello";
+    kv.val.via.str.size = 5;
+    map.via.map.size = 1;
+    map.via.map.ptr = &kv;
+
+    tag = flb_sds_create("span");
+    stream = get_log_stream(cw, tag, map);
+    TEST_CHECK(stream != NULL);
+    if (!stream) {
+        goto cleanup;
+    }
+
+    buf_a = new_buffer();
+    buf_b = new_buffer();
+    TEST_CHECK(buf_a != NULL && buf_b != NULL);
+    if (!buf_a || !buf_b) {
+        goto cleanup;
+    }
+
+    now = time(NULL);
+
+    /* Flush B adds a current record: the batch now spans "now". */
+    flb_time_set(&tm, now, 0);
+    ret = add_event(cw, buf_b, stream, &map, &tm, ins->config);
+    TEST_CHECK(ret == 0);
+
+    /* Flush A has an empty batch and gets a record 25 hours older.
+     * It must start its own batch instead of retrying forever. */
+    flb_time_set(&tm, now - (25 * 3600), 0);
+
+    /* Run the call in a child so a retry loop can be killed instead of
+     * jumping out of it. The child inherits buf_a, the stream and the
+     * span set above. */
+    pid = fork();
+    TEST_CHECK(pid >= 0);
+    if (pid == 0) {
+        ret = add_event(cw, buf_a, stream, &map, &tm, ins->config);
+        _exit(ret == 0 ? 0 : 3);
+    }
+
+    if (pid > 0) {
+        for (waited = 0; waited < 50; waited++) {
+            if (waitpid(pid, &status, WNOHANG) == pid) {
+                break;
+            }
+            usleep(100 * 1000);
+        }
+        if (waited == 50 && waitpid(pid, &status, WNOHANG) != pid) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+            TEST_CHECK_(0, "add_event stuck in the retry loop for an empty batch");
+        }
+        else {
+            TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        }
+    }
+
+    cw_flush_destroy(buf_a);
+    cw_flush_destroy(buf_b);
+cleanup:
+    flb_sds_destroy(tag);
+    flb_stop(ctx);
+    flb_destroy(ctx);
+}
+#endif
+
 /* Test list */
 TEST_LIST = {
     {"stream_cache_no_workers", flb_test_cloudwatch_stream_cache_no_workers},
     {"stream_cache_one_worker", flb_test_cloudwatch_stream_cache_one_worker},
     {"stream_cache_worker_expiry", flb_test_cloudwatch_stream_cache_worker_expiry},
+#ifndef FLB_SYSTEM_WINDOWS
+    {"empty_flush_time_span_isolation", flb_test_cloudwatch_empty_flush_time_span_isolation},
+#endif
     {"success", flb_test_cloudwatch_success },
     {"success_with_metrics", flb_test_cloudwatch_success_with_metrics},
     {"group_already_exists", flb_test_cloudwatch_already_exists_create_group },
