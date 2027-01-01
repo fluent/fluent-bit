@@ -1,5 +1,7 @@
 import os
 
+import requests
+
 from utils.http_matrix import run_curl_request
 from utils.test_service import FluentBitTestService
 
@@ -85,5 +87,51 @@ def test_log_to_metrics_counter_timer_emits_repeated_metric_chunks():
             interval=1,
             description="complete log_to_metrics counter scrape",
         )
+    finally:
+        service.stop()
+
+
+def test_invalid_values_do_not_create_gauge_or_histogram_samples():
+    service = Service("value_field_prometheus.yaml")
+    records = [
+        {"source": "a", "value": 3},
+        {"source": "bad", "value": "-"},
+        {"source": "a", "value": "12ms"},
+        {"source": "a", "value": 0.5},
+        {"source": "a", "value": ""},
+        {"source": "bad", "value": False},
+        {"source": "bad"},
+        {"source": "bad", "value": "NaN"},
+        {"source": "bad", "value": "1e999"},
+        {"source": "bad", "value": "4\x00suffix"},
+        {"source": "b", "value": "0"},
+        {"source": "b", "value": " -2.5e1 "},
+    ]
+
+    def samples():
+        body = service.scrape_metrics()["body"]
+        values = {}
+        for line in body.splitlines():
+            if line.startswith("log_metric_") and "_bucket{" not in line:
+                name, value, *_ = line.split()
+                values[name] = float(value)
+        if (values.get('log_metric_gauge_reading{source="b"}') == -25 and
+                'log_metric_histogram_reading_count{source="b"}' in values):
+            return values
+
+    try:
+        service.start()
+        port = service.service.flb_listener_port
+        response = requests.post(f"http://127.0.0.1:{port}/", json=records, timeout=10)
+        assert response.status_code == 201
+        values = service.service.wait_for_condition(samples, description="last reading")
+        assert values == {
+            'log_metric_gauge_reading{source="a"}': 0.5,
+            'log_metric_gauge_reading{source="b"}': -25,
+            'log_metric_histogram_reading_count{source="a"}': 2,
+            'log_metric_histogram_reading_sum{source="a"}': 3.5,
+            'log_metric_histogram_reading_count{source="b"}': 2,
+            'log_metric_histogram_reading_sum{source="b"}': -25,
+        }
     finally:
         service.stop()
