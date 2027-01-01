@@ -134,6 +134,7 @@ static int test_output_init(struct flb_output_instance *output, const char *name
 {
     memset(output, 0, sizeof(struct flb_output_instance));
     strncpy(output->name, name, sizeof(output->name) - 1);
+    mk_list_init(&output->throttle_deferred_routes);
 
     if (flb_output_throttle_init(&output->throttle,
                                  FLB_FALSE, 1000, 60000) != 0) {
@@ -319,8 +320,10 @@ static struct flb_task_retry *create_retry_dispatch_task(
     mk_list_add(&retry->_head, &task->retries);
 
     /* Force flb_input_chunk_flush() to return NULL without altering production code. */
-    *chunk_buffer = memfs->buf_data;
-    memfs->buf_data = NULL;
+    if (chunk_buffer != NULL) {
+        *chunk_buffer = memfs->buf_data;
+        memfs->buf_data = NULL;
+    }
     *task_id = task->id;
 
     return retry;
@@ -671,6 +674,227 @@ static void test_delayed_singleplex_failure_releases_task(void)
     test_ctx_destroy(ctx);
 }
 
+/* Drive the engine scan with timer creation unavailable and advance only its deadline. */
+static void check_handoff_backoff_scan(struct test_ctx *ctx, struct flb_output_instance *output)
+{
+    const unsigned int expected_ms[] = {200, 400, 800, 1000, 1000};
+    size_t i;
+    uint64_t start_ms;
+    struct flb_sched *sched;
+
+    flb_output_throttle_wakeup_cancel(output);
+    mk_list_add(&output->_head, &ctx->config->outputs);
+    sched = ctx->config->sched;
+    ctx->config->sched = NULL;
+    TEST_ASSERT(flb_output_throttle_wakeup_schedule(output) == -1);
+
+    for (i = 0; i < sizeof(expected_ms) / sizeof(expected_ms[0]); i++) {
+        output->handoff_retry_at_ms = UINT64_MAX;
+        flb_output_throttle_wakeup_scan(ctx->config);
+        TEST_CHECK(output->handoff_retry_at_ms == UINT64_MAX);
+        TEST_CHECK(output->throttle_wakeup_pending == FLB_TRUE);
+
+        output->handoff_retry_at_ms = 0;
+        start_ms = flb_output_throttle_now_ms();
+        flb_output_throttle_wakeup_scan(ctx->config);
+        TEST_CHECK(output->handoff_backoff_ms == expected_ms[i]);
+        TEST_CHECK(output->handoff_retry_at_ms >= start_ms + expected_ms[i]);
+        TEST_CHECK(output->throttle_deferred_count == 1);
+        TEST_CHECK(output->dispatches_inflight == 0);
+    }
+
+    ctx->config->sched = sched;
+    mk_list_del(&output->_head);
+    output->handoff_retry_at_ms = 0;
+    TEST_ASSERT(flb_output_throttle_wakeup_schedule(output) == 0);
+}
+
+static void check_first_dispatch_failure(int fanout)
+{
+    uint64_t start_ms;
+    uint64_t deadline;
+    int ticks = 0;
+    struct mk_event *event;
+    int task_id;
+    int older_id;
+    struct test_ctx *ctx;
+    struct flb_output_dispatch *dispatch;
+    struct flb_task_route sibling_route = {0};
+    struct flb_output_instance sibling;
+    struct flb_task_enqueued blocker;
+    struct flb_task_queue queue;
+    struct flb_task *task;
+    struct flb_task *older_task = NULL;
+    struct flb_task_route *route;
+    struct flb_task_retry *retry;
+    struct flb_output_instance output;
+
+    ctx = test_ctx_create();
+    TEST_ASSERT(ctx != NULL);
+    TEST_ASSERT(test_output_init(&output, "output_a") == 0);
+    output.config = ctx->config;
+    retry = create_retry_dispatch_task(ctx, &output, &task_id, NULL);
+    TEST_ASSERT(retry != NULL);
+    task = retry->parent;
+    flb_task_retry_destroy(retry);
+    route = flb_task_route_get(task, &output);
+
+    if (fanout) {
+        /* The sibling already has a queued task awaiting a wakeup. */
+        TEST_ASSERT(test_output_init(&sibling, "output_b") == 0);
+        sibling.config = ctx->config;
+        sibling.flags = FLB_OUTPUT_SYNCHRONOUS;
+        sibling.singleplex_queue = flb_task_queue_create();
+        TEST_ASSERT(sibling.singleplex_queue != NULL);
+        mk_list_add(&blocker._head, &sibling.singleplex_queue->in_progress);
+        retry = create_retry_dispatch_task(ctx, &sibling, &older_id, NULL);
+        TEST_ASSERT(retry != NULL);
+        older_task = retry->parent;
+        flb_task_retry_destroy(retry);
+        older_task->status = FLB_TASK_RUNNING;
+        TEST_ASSERT(flb_output_task_singleplex_enqueue(sibling.singleplex_queue, NULL,
+                                                      older_task, &sibling, ctx->config) == 0);
+        mk_list_del(&blocker._head);
+        TEST_ASSERT(flb_output_throttle_wakeup_schedule(&sibling) == 0);
+        sibling_route.task = task;
+        sibling_route.out = &sibling;
+        mk_list_add(&sibling_route._head, &task->routes);
+
+        /* Exercise the synchronous first-dispatch failure as well. */
+        output.flags = FLB_OUTPUT_SYNCHRONOUS;
+        mk_list_init(&queue.pending);
+        mk_list_init(&queue.in_progress);
+        output.singleplex_queue = &queue;
+    }
+
+    /* No dispatch can be submitted on this channel. */
+    ctx->config->ch_self_events[1] = -1;
+    TEST_CHECK(flb_engine_dispatch(0, ctx->input, ctx->config) == 0);
+    TEST_CHECK(task->users == fanout);
+    TEST_CHECK(output.dispatches_inflight == 0);
+    TEST_CHECK(route->dispatch_state == FLB_TASK_ROUTE_DISPATCH_DEFERRED);
+    TEST_CHECK(task->deferred_routes == 1);
+    TEST_CHECK(mk_list_size(&output.throttle_deferred_routes) == 1);
+    TEST_CHECK(output.throttle_wakeup != NULL);
+    TEST_CHECK(ctx->config->flush_in_flight == 0);
+
+    if (fanout) {
+        TEST_CHECK(sibling_route.dispatch_state == FLB_TASK_ROUTE_DISPATCH_QUEUED);
+        TEST_CHECK(mk_list_size(&sibling.singleplex_queue->pending) == 2);
+    }
+
+    /* The wakeup also fails to submit. The same route must survive for another wakeup. */
+    TEST_ASSERT(output.throttle_wakeup != NULL);
+    start_ms = flb_output_throttle_now_ms();
+    TEST_CHECK(flb_sched_event_handler(ctx->config, &output.throttle_wakeup->event) == 0);
+    TEST_CHECK(output.handoff_backoff_ms == 100);
+    TEST_CHECK(output.handoff_retry_at_ms >= start_ms + 100);
+    TEST_ASSERT(ctx->config->task_map[task_id].task == task);
+    TEST_CHECK(route->dispatch_state == FLB_TASK_ROUTE_DISPATCH_DEFERRED);
+    TEST_CHECK(task->deferred_routes == 1);
+    TEST_CHECK(output.throttle_deferred_count == 1);
+    TEST_CHECK(task->users == fanout);
+    TEST_CHECK(output.dispatches_inflight == 0);
+    TEST_CHECK(ctx->config->flush_in_flight == 0);
+    TEST_CHECK(mk_list_size(&task->retries) == 0);
+
+    if (fanout) {
+        check_handoff_backoff_scan(ctx, &output);
+        TEST_CHECK(sibling.handoff_backoff_ms == 0);
+    }
+
+    /* Restore dispatch and let the scheduled wakeup drive the recovery. */
+    TEST_ASSERT(flb_pipe_create(ctx->config->ch_self_events) == 0);
+    TEST_ASSERT(output.throttle_wakeup != NULL);
+    deadline = output.handoff_retry_at_ms;
+    do {
+        TEST_ASSERT(mk_event_wait_2(ctx->config->evl, 5000) >= 0);
+        mk_event_foreach(event, ctx->config->evl) {
+            if (event == &output.throttle_wakeup->event) {
+                TEST_ASSERT(++ticks <= 3);
+                TEST_CHECK(flb_sched_event_handler(ctx->config, event) == 0);
+                break;
+            }
+        }
+    } while (output.throttle_wakeup != NULL && flb_output_throttle_now_ms() < start_ms + 5000);
+    TEST_CHECK(flb_output_throttle_now_ms() >= deadline);
+    TEST_CHECK(output.throttle_wakeup == NULL);
+    TEST_CHECK(output.handoff_backoff_ms == 0);
+    TEST_CHECK(output.handoff_retry_at_ms == 0);
+    TEST_CHECK(task->deferred_routes == 0);
+    TEST_CHECK(task->users == 1 + fanout);
+    TEST_CHECK(output.dispatches_inflight == 1);
+    TEST_ASSERT(ctx->config->flush_in_flight == 1);
+    TEST_ASSERT(flb_pipe_r(ctx->config->ch_self_events[0], &dispatch, sizeof(dispatch)) ==
+                sizeof(dispatch));
+    TEST_CHECK(dispatch->task == task);
+    TEST_CHECK(dispatch->out == &output);
+    flb_output_dispatch_destroy(dispatch);
+    flb_pipe_close(ctx->config->ch_self_events[0]);
+    flb_pipe_close(ctx->config->ch_self_events[1]);
+
+    if (fanout) {
+        TEST_CHECK(mk_list_size(&sibling.singleplex_queue->pending) == 2);
+        flb_output_throttle_wakeup_cancel(&sibling);
+        flb_task_queue_destroy(sibling.singleplex_queue);
+        flb_task_users_release(older_task);
+        TEST_CHECK(ctx->config->task_map[older_id].task == NULL);
+        mk_list_del(&sibling_route._head);
+        flb_output_task_singleplex_complete(&queue);
+        test_output_destroy(&sibling);
+    }
+    TEST_CHECK(flb_task_route_unqueue(task, &output) == 0);
+    flb_task_users_dec(task, FLB_TRUE);
+    TEST_CHECK(ctx->config->task_map[task_id].task == NULL);
+    test_output_destroy(&output);
+    test_ctx_destroy(ctx);
+}
+
+static void test_first_dispatch_failure_keeps_route(void)
+{
+    check_first_dispatch_failure(FLB_FALSE);
+}
+
+static void test_first_dispatch_failure_preserves_sibling(void)
+{
+    check_first_dispatch_failure(FLB_TRUE);
+}
+
+static void test_resumed_retry_at_inflight_limit(void)
+{
+    int task_id;
+    struct test_ctx *ctx;
+    struct flb_task *task;
+    struct flb_task_route *route;
+    struct flb_task_retry *retry;
+    struct flb_output_instance output;
+
+    ctx = test_ctx_create();
+    TEST_ASSERT(ctx != NULL);
+    TEST_ASSERT(test_output_init(&output, "output_a") == 0);
+    retry = create_retry_dispatch_task(ctx, &output, &task_id, NULL);
+    TEST_ASSERT(retry != NULL);
+    task = retry->parent;
+    route = flb_task_route_get(task, &output);
+    TEST_ASSERT(flb_task_route_defer(task, &output, FLB_FALSE) == 0);
+    TEST_ASSERT(flb_task_route_resume(task, &output) == 0);
+    ctx->config->flush_in_flight = ctx->config->flush_in_flight_limit;
+
+    TEST_CHECK(flb_engine_dispatch_retry(retry, ctx->config) == 0);
+    TEST_CHECK(route->dispatch_state == FLB_TASK_ROUTE_DISPATCH_UNQUEUED);
+    TEST_CHECK(task->users == 0);
+    TEST_CHECK(output.dispatches_inflight == 0);
+    TEST_CHECK(task->deferred_routes == 0);
+    TEST_CHECK(retry->attempts == 1);
+    TEST_CHECK(flb_sched_request_invalidate(ctx->config, retry) == 0);
+    flb_task_retry_destroy(retry);
+    flb_task_users_release(task);
+    TEST_CHECK(ctx->config->task_map[task_id].task == NULL);
+
+    test_output_destroy(&output);
+    test_ctx_destroy(ctx);
+}
+
 static void test_task_destroy_after_output_destroy(void)
 {
     int ret;
@@ -761,6 +985,9 @@ static void test_task_destroy_after_output_destroy(void)
 }
 
 TEST_LIST = {
+    { "first_dispatch_failure_keeps_route", test_first_dispatch_failure_keeps_route },
+    { "first_dispatch_failure_preserves_sibling", test_first_dispatch_failure_preserves_sibling },
+    { "resumed_retry_at_inflight_limit", test_resumed_retry_at_inflight_limit },
     { "retry_flush_failure_releases_last_task_owner",
       test_retry_flush_failure_releases_last_task_owner },
     { "retry_flush_failure_reschedules_within_retry_limit",
