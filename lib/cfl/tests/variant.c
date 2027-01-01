@@ -740,7 +740,82 @@ static void test_variant_print_unknown()
     fclose(fp);
 }
 
+/* A heap variant does not wrap a container that lives in an arena. */
+static void heap_wrapper_of_arena_container(void)
+{
+    struct cfl_arena *arena;
+    struct cfl_array *array;
+    struct cfl_kvlist *kvlist;
+    struct cfl_variant *variant;
+
+    arena = cfl_arena_create(1024);
+    TEST_CHECK(arena != NULL);
+    array = cfl_array_create_in(arena, 1);
+    kvlist = cfl_kvlist_create_in(arena);
+    TEST_CHECK(array != NULL && kvlist != NULL);
+
+    TEST_CHECK(cfl_variant_create_from_array(array) == NULL);
+    TEST_CHECK(cfl_variant_create_from_kvlist(kvlist) == NULL);
+
+    /* the containers are still free to get a wrapper of their own arena */
+    variant = cfl_variant_create_from_array_in(arena, array);
+    TEST_CHECK(variant != NULL);
+    cfl_variant_destroy(variant);
+    variant = cfl_variant_create_from_kvlist_in(arena, kvlist);
+    TEST_CHECK(variant != NULL);
+    cfl_variant_destroy(variant);
+
+    cfl_arena_destroy(arena);
+}
+
+static void check_printed(struct cfl_variant *value, const char *expected)
+{
+    char buffer[64];
+    size_t size;
+    FILE *fp;
+
+    fp = tmpfile();
+    if (!TEST_CHECK(fp != NULL)) {
+        return;
+    }
+    TEST_CHECK(cfl_variant_print(fp, value) >= 0);
+    rewind(fp);
+    size = fread(buffer, 1, sizeof(buffer) - 1, fp);
+    buffer[size] = '\0';
+    fclose(fp);
+
+    TEST_CHECK(strcmp(buffer, expected) == 0);
+    TEST_MSG("got '%s', expected '%s'", buffer, expected);
+}
+
+/* Values without content still print as a value. */
+static void print_empty_values(void)
+{
+    struct cfl_kvlist *kvlist;
+    struct cfl_variant *value;
+
+    kvlist = cfl_kvlist_create();
+    TEST_CHECK(kvlist != NULL);
+    TEST_CHECK(cfl_kvlist_insert_bytes(kvlist, "e", "", 0, CFL_FALSE) == 0);
+    value = cfl_variant_create_from_kvlist(kvlist);
+    TEST_CHECK(value != NULL);
+    check_printed(value, "{\"e\":\"\"}");
+    cfl_variant_destroy(value);
+
+    value = cfl_variant_create_from_array(NULL);
+    TEST_CHECK(value != NULL);
+    check_printed(value, "null");
+    cfl_variant_destroy(value);
+
+    value = cfl_variant_create_from_kvlist(NULL);
+    TEST_CHECK(value != NULL);
+    check_printed(value, "null");
+    cfl_variant_destroy(value);
+}
+
 TEST_LIST = {
+    {"heap_wrapper_of_arena_container", heap_wrapper_of_arena_container},
+    {"print_empty_values", print_empty_values},
     {"variant_print_bool", test_variant_print_bool},
     {"variant_print_null", test_variant_print_null},
     {"variant_print_int64", test_variant_print_int64},

@@ -92,14 +92,16 @@ int cfl_object_set(struct cfl_object *o, int type, void *ptr)
     variant_created = CFL_FALSE;
 
     if (type == CFL_OBJECT_KVLIST) {
-        variant = cfl_variant_create_from_kvlist(ptr);
+        variant = cfl_variant_create_from_kvlist_in(
+                      ptr != NULL ? ((struct cfl_kvlist *) ptr)->arena : NULL, ptr);
         variant_created = CFL_TRUE;
     }
     else if (type == CFL_OBJECT_VARIANT) {
         variant = ptr;
     }
     else if (type == CFL_OBJECT_ARRAY) {
-        variant = cfl_variant_create_from_array(ptr);
+        variant = cfl_variant_create_from_array_in(
+                      ptr != NULL ? ((struct cfl_array *) ptr)->arena : NULL, ptr);
         variant_created = CFL_TRUE;
     }
     else {

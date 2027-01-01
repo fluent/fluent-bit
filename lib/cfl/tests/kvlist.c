@@ -1621,7 +1621,32 @@ static void insert_rejects_owned_value()
     cfl_kvlist_destroy(destination);
 }
 
+/* A rename changes the pair a fetch returns: the first with that key. */
+static void rename_first_duplicate(void)
+{
+    struct cfl_kvlist *list;
+    struct cfl_kvpair *pair;
+    struct cfl_variant *value;
+
+    list = cfl_kvlist_create();
+    TEST_CHECK(list != NULL);
+    TEST_CHECK(cfl_kvlist_insert_int64(list, "dup", 1) == 0);
+    TEST_CHECK(cfl_kvlist_insert_int64(list, "dup", 2) == 0);
+
+    TEST_CHECK(cfl_kvlist_rename_s(list, "dup", 3, "new", 3) == 0);
+    value = cfl_kvlist_fetch(list, "new");
+    TEST_CHECK(value != NULL && value->data.as_int64 == 1);
+    value = cfl_kvlist_fetch(list, "dup");
+    TEST_CHECK(value != NULL && value->data.as_int64 == 2);
+
+    pair = cfl_list_entry_first(&list->list, struct cfl_kvpair, _head);
+    TEST_CHECK(strcmp(pair->key, "new") == 0);
+
+    cfl_kvlist_destroy(list);
+}
+
 TEST_LIST = {
+    {"rename_first_duplicate", rename_first_duplicate},
     {"create_destroy",  create_destroy},
     {"count", count},
     {"fetch", fetch},

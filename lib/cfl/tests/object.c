@@ -331,7 +331,39 @@ static void test_reject_shared_kvlist_between_objects()
     cfl_object_destroy(object_a);
 }
 
+/* An object wraps a container with a variant of the container's allocator. */
+static void test_arena_root(void)
+{
+    struct cfl_arena *arena;
+    struct cfl_kvlist *kvlist;
+    struct cfl_array *array;
+    struct cfl_object *object;
+
+    arena = cfl_arena_create(1024);
+    TEST_CHECK(arena != NULL);
+
+    kvlist = cfl_kvlist_create_in(arena);
+    TEST_CHECK(kvlist != NULL);
+    TEST_CHECK(cfl_kvlist_insert_string(kvlist, "key", "value") == 0);
+    object = cfl_object_create();
+    TEST_CHECK(object != NULL);
+    TEST_CHECK(cfl_object_set(object, CFL_OBJECT_KVLIST, kvlist) == 0);
+    TEST_CHECK(object->variant != NULL && object->variant->arena == arena);
+    cfl_object_destroy(object);
+
+    array = cfl_array_create_in(arena, 1);
+    TEST_CHECK(array != NULL);
+    object = cfl_object_create();
+    TEST_CHECK(object != NULL);
+    TEST_CHECK(cfl_object_set(object, CFL_OBJECT_ARRAY, array) == 0);
+    TEST_CHECK(object->variant != NULL && object->variant->arena == arena);
+    cfl_object_destroy(object);
+
+    cfl_arena_destroy(arena);
+}
+
 TEST_LIST = {
+    {"test_arena_root", test_arena_root},
     { "test_basics", test_basics },
     { "test_replace_and_print", test_replace_and_print },
     { "test_reuse_owned_kvlist", test_reuse_owned_kvlist },

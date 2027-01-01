@@ -168,11 +168,21 @@ cfl_sds_t cfl_sds_increase(cfl_sds_t s, size_t len)
         return NULL;
     }
     if ((head->alloc & CFL_SDS_ARENA_FLAG) != 0) {
+        /*
+         * The block that is left behind is not always given back to the
+         * arena, so growth is geometric: a string that is appended to many
+         * times leaves a bounded amount behind instead of one copy per call.
+         */
+        if (cfl_sds_alloc(s) <= (SIZE_MAX - CFL_SDS_HEADER_SIZE - 1) / 2 &&
+            new_size < cfl_sds_alloc(s) * 2) {
+            new_size = cfl_sds_alloc(s) * 2;
+        }
         arena_out = sds_alloc(sds_arena_header(head)->arena, new_size);
         if (arena_out == NULL) {
             return NULL;
         }
-        memcpy(arena_out, s, head->len + 1);
+        /* the whole buffer: a self-append may read past the length */
+        memcpy(arena_out, s, cfl_sds_alloc(s) + 1);
         new_head = CFL_SDS_HEADER(arena_out);
         new_head->len = head->len;
         cfl_sds_destroy(s);

@@ -224,7 +224,15 @@ Arena lifetime is part of object ownership:
   before resetting the source arena.
 
 CFL validates allocator ownership for supported container attachments. A
-rejected cross-arena insertion leaves ownership with the caller.
+rejected cross-arena insertion leaves ownership with the caller. The heap
+constructors `cfl_variant_create_from_array()` and
+`cfl_variant_create_from_kvlist()` return `NULL` for a container that lives in
+an arena: wrap it with the `_in` constructor of that arena.
+`cfl_object_set()` does that on its own.
+
+An arena string grows by doubling. The block a grown string leaves behind is
+reused for small strings and large blocks, and stays in its chunk until the
+next reset for sizes in between.
 
 Destroy functions can be used on arena-backed values while the arena is alive.
 They release owned external storage and make reusable internal slots available
@@ -277,7 +285,11 @@ alignment guarantee.
 
 The statistics API separates live capacity from retained storage:
 
-- `cfl_arena_bytes_used()` reports live arena payload capacity.
+- `cfl_arena_bytes_used()` reports the payload handed out since the last
+  reset, minus what was given back for reuse. Variants, pairs, small strings
+  and large blocks are given back when they are destroyed; arrays, lists and
+  strings between 1 KiB and the large object threshold stay counted until the
+  arena is reset.
 - `cfl_arena_bytes_reserved()` reports memory reserved by chunks and external
   allocations, including CFL allocation headers but excluding allocator
   metadata.

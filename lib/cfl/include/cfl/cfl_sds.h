@@ -76,6 +76,12 @@ cfl_sds_t cfl_sds_cat(cfl_sds_t s, const char *str, int len);
 cfl_sds_t cfl_sds_create_size(size_t size);
 void cfl_sds_set_len(cfl_sds_t s, size_t len);
 void cfl_sds_cat_safe(cfl_sds_t *buf, const char *str, int len);
+
+/*
+ * Append formatted text. The string can move when it grows, so no argument
+ * may point into '*sds' itself; cfl_sds_cat() is the call that accepts a
+ * source inside the string it appends to.
+ */
 cfl_sds_t cfl_sds_printf(cfl_sds_t *sds, const char *fmt, ...);
 
 #endif

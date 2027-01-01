@@ -33,9 +33,31 @@ static int variant_contains_variant(struct cfl_variant *variant,
                                     struct cfl_variant *target,
                                     size_t depth);
 
+/*
+ * The longest chain of nested containers a graph can have: the limit the
+ * parent chain check has always applied to a container that receives a value,
+ * plus that container and the value itself.
+ */
+#define CFL_CONTAINER_MAX_NESTING (CFL_CONTAINER_MAX_DEPTH + 2)
+
 static int depth_exceeded(size_t depth)
 {
     if (depth > CFL_CONTAINER_MAX_DEPTH) {
+        return CFL_TRUE;
+    }
+
+    return CFL_FALSE;
+}
+
+/*
+ * A walk down a graph counts one level per container. No graph built through
+ * this interface is deeper than the nesting limit, so a walk that gets past
+ * it is not looking at one: it stops and reports a match, which makes every
+ * caller refuse the value.
+ */
+static int walk_exceeded(size_t depth)
+{
+    if (depth > CFL_CONTAINER_MAX_NESTING) {
         return CFL_TRUE;
     }
 
@@ -52,7 +74,7 @@ static int array_contains_array(struct cfl_array *array,
         return CFL_FALSE;
     }
 
-    if (depth_exceeded(depth)) {
+    if (walk_exceeded(depth)) {
         return CFL_TRUE;
     }
 
@@ -61,7 +83,7 @@ static int array_contains_array(struct cfl_array *array,
     }
 
     for (i = 0; i < array->entry_count; i++) {
-        if (variant_contains_array(array->entries[i], target, depth + 1)) {
+        if (variant_contains_array(array->entries[i], target, depth)) {
             return CFL_TRUE;
         }
     }
@@ -79,12 +101,12 @@ static int array_contains_kvlist(struct cfl_array *array,
         return CFL_FALSE;
     }
 
-    if (depth_exceeded(depth)) {
+    if (walk_exceeded(depth)) {
         return CFL_TRUE;
     }
 
     for (i = 0; i < array->entry_count; i++) {
-        if (variant_contains_kvlist(array->entries[i], target, depth + 1)) {
+        if (variant_contains_kvlist(array->entries[i], target, depth)) {
             return CFL_TRUE;
         }
     }
@@ -102,12 +124,12 @@ static int array_contains_variant(struct cfl_array *array,
         return CFL_FALSE;
     }
 
-    if (depth_exceeded(depth)) {
+    if (walk_exceeded(depth)) {
         return CFL_TRUE;
     }
 
     for (i = 0; i < array->entry_count; i++) {
-        if (variant_contains_variant(array->entries[i], target, depth + 1)) {
+        if (variant_contains_variant(array->entries[i], target, depth)) {
             return CFL_TRUE;
         }
     }
@@ -126,14 +148,14 @@ static int kvlist_contains_array(struct cfl_kvlist *kvlist,
         return CFL_FALSE;
     }
 
-    if (depth_exceeded(depth)) {
+    if (walk_exceeded(depth)) {
         return CFL_TRUE;
     }
 
     cfl_list_foreach(head, &kvlist->list) {
         pair = cfl_list_entry(head, struct cfl_kvpair, _head);
 
-        if (pair != NULL && variant_contains_array(pair->val, target, depth + 1)) {
+        if (pair != NULL && variant_contains_array(pair->val, target, depth)) {
             return CFL_TRUE;
         }
     }
@@ -152,7 +174,7 @@ static int kvlist_contains_kvlist(struct cfl_kvlist *kvlist,
         return CFL_FALSE;
     }
 
-    if (depth_exceeded(depth)) {
+    if (walk_exceeded(depth)) {
         return CFL_TRUE;
     }
 
@@ -163,7 +185,7 @@ static int kvlist_contains_kvlist(struct cfl_kvlist *kvlist,
     cfl_list_foreach(head, &kvlist->list) {
         pair = cfl_list_entry(head, struct cfl_kvpair, _head);
 
-        if (pair != NULL && variant_contains_kvlist(pair->val, target, depth + 1)) {
+        if (pair != NULL && variant_contains_kvlist(pair->val, target, depth)) {
             return CFL_TRUE;
         }
     }
@@ -182,14 +204,14 @@ static int kvlist_contains_variant(struct cfl_kvlist *kvlist,
         return CFL_FALSE;
     }
 
-    if (depth_exceeded(depth)) {
+    if (walk_exceeded(depth)) {
         return CFL_TRUE;
     }
 
     cfl_list_foreach(head, &kvlist->list) {
         pair = cfl_list_entry(head, struct cfl_kvpair, _head);
 
-        if (pair != NULL && variant_contains_variant(pair->val, target, depth + 1)) {
+        if (pair != NULL && variant_contains_variant(pair->val, target, depth)) {
             return CFL_TRUE;
         }
     }
@@ -205,7 +227,7 @@ static int variant_contains_array(struct cfl_variant *variant,
         return CFL_FALSE;
     }
 
-    if (depth_exceeded(depth)) {
+    if (walk_exceeded(depth)) {
         return CFL_TRUE;
     }
 
@@ -228,7 +250,7 @@ static int variant_contains_kvlist(struct cfl_variant *variant,
         return CFL_FALSE;
     }
 
-    if (depth_exceeded(depth)) {
+    if (walk_exceeded(depth)) {
         return CFL_TRUE;
     }
 
@@ -251,7 +273,7 @@ static int variant_contains_variant(struct cfl_variant *variant,
         return CFL_FALSE;
     }
 
-    if (depth_exceeded(depth)) {
+    if (walk_exceeded(depth)) {
         return CFL_TRUE;
     }
 
@@ -402,6 +424,96 @@ static int parent_chain_contains_kvlist(struct cfl_array *array,
     return CFL_FALSE;
 }
 
+/* Containers from this one up to the root of its graph, itself included. */
+static size_t chain_length(struct cfl_array *array, struct cfl_kvlist *kvlist)
+{
+    struct cfl_array *next_array;
+    struct cfl_kvlist *next_kvlist;
+    size_t length;
+
+    length = 0;
+    while ((array != NULL || kvlist != NULL) && length <= CFL_CONTAINER_MAX_NESTING) {
+        if (array != NULL) {
+            next_array = array->parent_array;
+            next_kvlist = array->parent_kvlist;
+        }
+        else {
+            next_array = kvlist->parent_array;
+            next_kvlist = kvlist->parent_kvlist;
+        }
+
+        array = next_array;
+        kvlist = next_kvlist;
+        length++;
+    }
+
+    return length;
+}
+
+/* Deepest chain of containers a value brings with it; 0 for a scalar. */
+static size_t variant_nesting(struct cfl_variant *variant)
+{
+    if (variant->type == CFL_VARIANT_ARRAY && variant->data.as_array != NULL) {
+        return variant->data.as_array->nesting;
+    }
+    if (variant->type == CFL_VARIANT_KVLIST && variant->data.as_kvlist != NULL) {
+        return variant->data.as_kvlist->nesting;
+    }
+
+    return 0;
+}
+
+/*
+ * Whether a container can receive a value without the graph getting deeper
+ * than the nesting limit. The check that walks the parent chain only sees
+ * what is above the container; a value that was built before it is attached
+ * brings its own depth, and destroying or printing a graph recurses once
+ * per level.
+ */
+static int nesting_fits(struct cfl_array *array, struct cfl_kvlist *kvlist,
+                        struct cfl_variant *variant)
+{
+    size_t nesting;
+
+    nesting = variant_nesting(variant);
+    if (nesting == 0) {
+        return CFL_TRUE;
+    }
+
+    return chain_length(array, kvlist) + nesting <= CFL_CONTAINER_MAX_NESTING;
+}
+
+/* Record in a container, and in the ones above it, the depth it now holds. */
+static void nesting_raise(struct cfl_array *array, struct cfl_kvlist *kvlist,
+                          size_t nesting)
+{
+    struct cfl_array *next_array;
+    struct cfl_kvlist *next_kvlist;
+
+    while (nesting > 0 && (array != NULL || kvlist != NULL)) {
+        nesting++;
+        if (array != NULL) {
+            if (array->nesting >= nesting) {
+                return;
+            }
+            array->nesting = nesting;
+            next_array = array->parent_array;
+            next_kvlist = array->parent_kvlist;
+        }
+        else {
+            if (kvlist->nesting >= nesting) {
+                return;
+            }
+            kvlist->nesting = nesting;
+            next_array = kvlist->parent_array;
+            next_kvlist = kvlist->parent_kvlist;
+        }
+
+        array = next_array;
+        kvlist = next_kvlist;
+    }
+}
+
 static int claim_variant_container(struct cfl_variant *variant)
 {
     if (variant->type == CFL_VARIANT_ARRAY) {
@@ -503,9 +615,15 @@ int cfl_container_move_variant_to_array(struct cfl_array *array,
         }
     }
 
+    if (!nesting_fits(array, NULL, variant)) {
+        return -1;
+    }
+
     if (claim_variant_container(variant) != 0) {
         return -1;
     }
+
+    nesting_raise(array, NULL, variant_nesting(variant));
 
     if (variant->type == CFL_VARIANT_ARRAY &&
         variant->data.as_array != NULL) {
@@ -554,9 +672,15 @@ int cfl_container_move_variant_to_kvlist(struct cfl_kvlist *kvlist,
         }
     }
 
+    if (!nesting_fits(NULL, kvlist, variant)) {
+        return -1;
+    }
+
     if (claim_variant_container(variant) != 0) {
         return -1;
     }
+
+    nesting_raise(NULL, kvlist, variant_nesting(variant));
 
     if (variant->type == CFL_VARIANT_ARRAY &&
         variant->data.as_array != NULL) {

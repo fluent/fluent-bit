@@ -33,6 +33,11 @@ struct cfl_kv {
 };
 
 void cfl_kv_init(struct cfl_list *list);
+
+/*
+ * A value of length 0 is stored as NULL, like a missing value, and
+ * cfl_kv_get_key_value() returns NULL for both.
+ */
 struct cfl_kv *cfl_kv_item_create_len(struct cfl_list *list,
                                       char *k_buf, size_t k_len,
                                       char *v_buf, size_t v_len);
