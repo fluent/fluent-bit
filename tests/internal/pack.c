@@ -15,6 +15,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <float.h>
 #include <math.h> /* for NAN */
 #include <stdlib.h> /* for strtod */
 
@@ -1011,6 +1012,10 @@ void test_json_pack_float()
         /* values that "%.16g" silently changed */
         { 0.30000000000000004, "0.30000000000000004" },
         { 123456789.12345679,  "123456789.12345679"  },
+        /* Fractional timestamps from issue #12835. */
+        { 1728517471.3315752,  "1728517471.3315752"  },
+        { 1728488902.8078704,  "1728488902.8078704"  },
+        { -1728517471.3315752, "-1728517471.3315752" },
     };
 
     for (i = 0; i < (int) (sizeof(cases) / sizeof(cases[0])); i++) {
@@ -1058,7 +1063,8 @@ void test_pack_double_to_str()
         0.30000000000000004, 123456789.12345679, 9007199254740993.0,
         1e15, 1234567890123456.0, 1e16, 99999999999999984.0, 1e17,
         1e-7, 1e20, 1e-300, 1e300,
-        2.2250738585072014e-308, /* DBL_MIN */
+        -9223372036854775808.0, 9223372036854775808.0,
+        -DBL_MAX, DBL_MAX, DBL_MIN, nextafter(DBL_MIN, 0.0),
         4.9e-324                 /* smallest subnormal */
     };
 
