@@ -394,12 +394,14 @@ struct flb_storage_metrics *flb_storage_metrics_create(struct flb_config *ctx)
 static int parse_stamp(const char *p, time_t *sec, long *nsec)
 {
     uint64_t s = 0, ns = 0;
+    int off = 0;
 
     if (!p || !sec || !nsec) {
         return -1;
     }
-    /* expected: "1234567890.123456789.flb" format */
-    if (sscanf(p, "%" SCNu64 ".%" SCNu64 ".flb", &s, &ns) != 2) {
+    /* expected: exactly "1234567890.123456789.flb" */
+    if (sscanf(p, "%" SCNu64 ".%" SCNu64 ".flb%n", &s, &ns, &off) != 2 ||
+        p[off] != '\0') {
         return -1;
     }
     if (ns >= 1000000000ULL) {
@@ -411,60 +413,57 @@ static int parse_stamp(const char *p, time_t *sec, long *nsec)
     return 0;
 }
 
-static int sort_chunk_cmp(const void *a_arg, const void *b_arg)
+int flb_storage_chunk_cmp(const void *a_arg, const void *b_arg)
 {
     struct cio_chunk *chunk_a = *(struct cio_chunk **) a_arg;
     struct cio_chunk *chunk_b = *(struct cio_chunk **) b_arg;
     const char *pa, *pb;
-    int ra = 0;
-    int rb = 0;
+    int valid_a = 0;
+    int valid_b = 0;
     struct timespec tm_a = {0}, tm_b = {0};
 
     /* Scan Chunk A */
     pa = strrchr(chunk_a->name, '-');
     if (pa && parse_stamp(pa + 1, &tm_a.tv_sec, &tm_a.tv_nsec) == 0) {
-        ra = -1;
+        valid_a = 1;
     }
 
     /* Scan Chunk B */
     pb = strrchr(chunk_b->name, '-');
     if (pb && parse_stamp(pb + 1, &tm_b.tv_sec, &tm_b.tv_nsec) == 0) {
-        rb = -1;
+        valid_b = 1;
     }
 
     /* Ensure strict ordering in presence of invalid names */
-    if (ra != 0 || rb != 0) {
+    if (!valid_a || !valid_b) {
         /* valid < invalid */
-        if (ra == 0 && rb != 0) {
+        if (valid_a && !valid_b) {
             return -1;
         }
         /* invalid > valid */
-        if (ra != 0 && rb == 0) {
+        if (!valid_a && valid_b) {
             return 1;
         }
         /* both invalid: deterministic fallback */
         return strcmp(chunk_a->name, chunk_b->name);
     }
 
-    /* Compare */
-    if (tm_a.tv_sec != tm_b.tv_sec) {
-        if (tm_a.tv_sec > tm_b.tv_sec) {
-            return 1;
-        }
-        else {
-            return -1;
-        }
+    if (tm_a.tv_sec < tm_b.tv_sec) {
+        return -1;
     }
-    else {
-        if (tm_a.tv_nsec > tm_b.tv_nsec) {
-            return 1;
-        }
-        else if (tm_a.tv_nsec < tm_b.tv_nsec) {
-            return -1;
-        }
+    else if (tm_a.tv_sec > tm_b.tv_sec) {
+        return 1;
     }
 
-    return 0;
+    if (tm_a.tv_nsec < tm_b.tv_nsec) {
+        return -1;
+    }
+    else if (tm_a.tv_nsec > tm_b.tv_nsec) {
+        return 1;
+    }
+
+    /* equal timestamps: deterministic lexical fallback */
+    return strcmp(chunk_a->name, chunk_b->name);
 }
 
 static void print_storage_info(struct flb_config *ctx, struct cio_ctx *cio)
@@ -733,7 +732,7 @@ int flb_storage_create(struct flb_config *ctx)
     }
 
     /* Sort chunks */
-    cio_qsort(ctx->cio, sort_chunk_cmp);
+    cio_qsort(ctx->cio, flb_storage_chunk_cmp);
 
     /*
      * If we have a filesystem storage path, create an instance of the
