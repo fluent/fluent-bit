@@ -66,6 +66,7 @@ struct sampling_condition *cond_boolean_attr_create(struct sampling *ctx,
     if (var) {
         if (var->type != CFL_VARIANT_STRING) {
             flb_plg_error(ctx->ins, "match_type must be a string");
+            cfl_sds_destroy(cond->key);
             flb_free(cond);
             return NULL;
         }
@@ -78,6 +79,7 @@ struct sampling_condition *cond_boolean_attr_create(struct sampling *ctx,
         }
         else {
             flb_plg_error(ctx->ins, "invalid match_type '%s'", var->data.as_string);
+            cfl_sds_destroy(cond->key);
             flb_free(cond);
             return NULL;
         }
@@ -88,13 +90,15 @@ struct sampling_condition *cond_boolean_attr_create(struct sampling *ctx,
     if (var) {
         if (var->type != CFL_VARIANT_BOOL) {
             flb_plg_error(ctx->ins, "values must be an array");
+            cfl_sds_destroy(cond->key);
             flb_free(cond);
             return NULL;
         }
         cond->boolean_value = var->data.as_bool;
     }
-    else {
+    else if (cond->match_type != MATCH_TYPE_EXISTS) {
         flb_plg_error(ctx->ins, "missing boolean 'value' in condition");
+        cfl_sds_destroy(cond->key);
         flb_free(cond);
         return NULL;
     }
@@ -102,6 +106,7 @@ struct sampling_condition *cond_boolean_attr_create(struct sampling *ctx,
     sampling_condition = flb_calloc(1, sizeof(struct sampling_condition));
     if (!sampling_condition) {
         flb_errno();
+        cfl_sds_destroy(cond->key);
         flb_free(cond);
         return NULL;
     }

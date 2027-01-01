@@ -33,6 +33,7 @@ struct sampling_condition *cond_string_attr_create(struct sampling *ctx,
     struct attribute_value *str_val;
     struct cond_attribute *cond;
     struct sampling_condition *sampling_condition;
+    struct sampling_condition failed_condition;
 
     cond = flb_calloc(1, sizeof(struct cond_attribute));
     if (!cond) {
@@ -48,20 +49,17 @@ struct sampling_condition *cond_string_attr_create(struct sampling *ctx,
     if (var) {
         if (var->type != CFL_VARIANT_STRING) {
             flb_plg_error(ctx->ins, "key must be a string");
-            flb_free(cond);
-            return NULL;
+            goto error;
         }
         cond->key = cfl_sds_create_len(var->data.as_string,
                                        cfl_sds_len(var->data.as_string));
         if (!cond->key) {
-            flb_free(cond);
-            return NULL;
+            goto error;
         }
     }
     else {
         flb_plg_error(ctx->ins, "missing 'key' in condition");
-        flb_free(cond);
-        return NULL;
+        goto error;
     }
 
     /* match_type */
@@ -69,8 +67,7 @@ struct sampling_condition *cond_string_attr_create(struct sampling *ctx,
     if (var) {
         if (var->type != CFL_VARIANT_STRING) {
             flb_plg_error(ctx->ins, "match_type must be a string");
-            flb_free(cond);
-            return NULL;
+            goto error;
         }
 
         if (strcasecmp(var->data.as_string, "strict") == 0) {
@@ -84,8 +81,7 @@ struct sampling_condition *cond_string_attr_create(struct sampling *ctx,
         }
         else {
             flb_plg_error(ctx->ins, "invalid match_type '%s'", var->data.as_string);
-            flb_free(cond);
-            return NULL;
+            goto error;
         }
     }
 
@@ -94,8 +90,7 @@ struct sampling_condition *cond_string_attr_create(struct sampling *ctx,
     if (var) {
         if (var->type != CFL_VARIANT_ARRAY) {
             flb_plg_error(ctx->ins, "values must be an array");
-            flb_free(cond);
-            return NULL;
+            goto error;
         }
 
         /* iterate values */
@@ -103,23 +98,20 @@ struct sampling_condition *cond_string_attr_create(struct sampling *ctx,
             var_value = var->data.as_array->entries[i];
             if (var_value->type != CFL_VARIANT_STRING) {
                 flb_plg_error(ctx->ins, "value must be an string");
-                flb_free(cond);
-                return NULL;
+                goto error;
             }
 
             str_val = flb_calloc(1, sizeof(struct attribute_value));
             if (!str_val) {
                 flb_errno();
-                flb_free(cond);
-                return NULL;
+                goto error;
             }
 
             if (cond->match_type == MATCH_TYPE_REGEX) {
                 str_val->regex_value = flb_regex_create(var_value->data.as_string);
                 if (!str_val->regex_value) {
                     flb_free(str_val);
-                    flb_free(cond);
-                    return NULL;
+                    goto error;
                 }
             }
             else {
@@ -127,8 +119,7 @@ struct sampling_condition *cond_string_attr_create(struct sampling *ctx,
                                                     cfl_sds_len(var_value->data.as_string));
                 if (!str_val->value) {
                     flb_free(str_val);
-                    flb_free(cond);
-                    return NULL;
+                    goto error;
                 }
             }
 
@@ -138,16 +129,14 @@ struct sampling_condition *cond_string_attr_create(struct sampling *ctx,
     else {
         if (cond->match_type != MATCH_TYPE_EXISTS) {
             flb_plg_error(ctx->ins, "missing 'values' in condition");
-            flb_free(cond);
-            return NULL;
+            goto error;
         }
     }
 
     sampling_condition = flb_calloc(1, sizeof(struct sampling_condition));
     if (!sampling_condition) {
         flb_errno();
-        flb_free(cond);
-        return NULL;
+        goto error;
     }
     sampling_condition->type = SAMPLING_COND_STRING_ATTRIBUTE;
     sampling_condition->type_context = cond;
@@ -155,6 +144,11 @@ struct sampling_condition *cond_string_attr_create(struct sampling *ctx,
 
     return sampling_condition;
 
+error:
+    /* free the key and the values parsed so far, then the condition */
+    failed_condition.type_context = cond;
+    cond_attr_destroy(&failed_condition);
+    return NULL;
 }
 
 void cond_string_attr_destroy(struct sampling_condition *sampling_condition)
