@@ -1253,6 +1253,24 @@ int sb_segregate_chunks(struct flb_config *config)
 }
 #endif
 
+/* Interval used to check for shutdown in the last second of the grace period */
+#define FLB_ENGINE_GRACE_POLL_NSEC  100000000L
+
+static uint64_t engine_monotonic_ms(void)
+{
+#ifdef FLB_SYSTEM_WINDOWS
+    return (uint64_t) GetTickCount64();
+#else
+    struct timespec now;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        return (uint64_t) time(NULL) * 1000;
+    }
+
+    return (uint64_t) now.tv_sec * 1000 + (uint64_t) now.tv_nsec / 1000000;
+#endif
+}
+
 int flb_engine_start(struct flb_config *config)
 {
     int ret;
@@ -1262,6 +1280,11 @@ int flb_engine_start(struct flb_config *config)
     uint64_t ts;
     char tmp[16];
     int rb_flush_flag;
+    int grace_polling = FLB_FALSE;
+    int grace_expired;
+    uint64_t grace_start = 0;
+    uint64_t grace_elapsed;
+    uint64_t grace_total;
     struct mk_event *event;
     struct mk_event_loop *evl;
     struct flb_bucket_queue *evl_bktq;
@@ -1632,6 +1655,7 @@ int flb_engine_start(struct flb_config *config)
                      * grace period.
                      */
                     if (config->shutdown_fd <= 0) {
+                        grace_start = engine_monotonic_ms();
                         config->shutdown_fd = mk_event_timeout_create(evl,
 #ifdef __EMSCRIPTEN__
                                                                       config->grace == 0 ? 0 : 1,
@@ -1654,6 +1678,18 @@ int flb_engine_start(struct flb_config *config)
                     config->grace_count++;
 
                     /*
+                     * Measure the elapsed time instead of counting ticks: the
+                     * first tick can arrive up to one second early.
+                     */
+                    grace_expired = FLB_FALSE;
+                    grace_elapsed = engine_monotonic_ms() - grace_start;
+                    grace_total = 0;
+                    if (config->grace >= 0) {
+                        grace_total = (uint64_t) config->grace * 1000;
+                        grace_expired = grace_elapsed >= grace_total;
+                    }
+
+                    /*
                      * Grace timeout has finished, but we need to check if there is
                      * any pending running task. A running task is associated to an
                      * output co-routine, since we don't know what's the state or
@@ -1668,18 +1704,20 @@ int flb_engine_start(struct flb_config *config)
                     tasks = flb_task_running_count(config);
                     flb_storage_chunk_count(config, &mem_chunks, &fs_chunks);
 
-                    if ((mem_chunks + fs_chunks) > 0) {
+                    /* Do not repeat the pending work messages while polling */
+                    if ((mem_chunks + fs_chunks) > 0 && (!grace_polling || grace_expired)) {
                         flb_info("[engine] pending chunk count: memory=%d, filesystem=%d; grace_timer=%d",
                                  mem_chunks, fs_chunks, config->grace_count);
                     }
 
-                    if (tasks > 0) {
+                    if (tasks > 0 && (!grace_polling || grace_expired)) {
                         flb_task_running_print(config);
                     }
 
                     ret = tasks + mem_chunks + fs_chunks;
-                    if (ret > 0 && (config->grace_count < config->grace || config->grace == -1)) {
-                        if (config->grace_count == 1) {
+                    if (ret > 0 && !grace_expired) {
+                        /* A grace of 1 is too short to load and flush the backlog */
+                        if (config->grace_count == 1 && config->grace != 1) {
                             /*
                             * If storage.backlog.shutdown_flush is enabled, attempt to flush pending
                             * filesystem chunks during shutdown. This is particularly useful in scenarios
@@ -1695,6 +1733,27 @@ int flb_engine_start(struct flb_config *config)
                         }
                         /* Create new tasks for pending chunks */
                         flb_engine_flush(config, NULL);
+
+                        /*
+                         * The next one second tick would land after the end of
+                         * the grace period, use a shorter interval from here.
+                         */
+                        if (config->grace >= 0 && !grace_polling &&
+                            grace_total - grace_elapsed < 1000) {
+                            event = &config->event_shutdown_poll;
+                            ret = mk_event_timeout_create(evl, 0,
+                                                          FLB_ENGINE_GRACE_POLL_NSEC,
+                                                          event);
+                            if (ret == -1) {
+                                /* The one second timer still ends the shutdown */
+                                flb_warn("[engine] could not create grace period timer");
+                            }
+                            else {
+                                mk_event_timeout_destroy(evl, &config->event_shutdown);
+                                config->shutdown_fd = ret;
+                                grace_polling = FLB_TRUE;
+                            }
+                        }
                     }
                     else {
                         flb_info("[engine] service has stopped (%i pending tasks)",
@@ -1704,8 +1763,9 @@ int flb_engine_start(struct flb_config *config)
                         flb_engine_shutdown(config);
 
                         if (config->shutdown_fd > 0) {
-                            mk_event_timeout_destroy(config->evl,
-                                                     &config->event_shutdown);
+                            event = grace_polling ? &config->event_shutdown_poll :
+                                                    &config->event_shutdown;
+                            mk_event_timeout_destroy(config->evl, event);
                         }
 
                         return config->exit_status_code;

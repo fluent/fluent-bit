@@ -167,6 +167,7 @@ struct flb_config {
     /* Event */
     struct mk_event event_flush;
     struct mk_event event_shutdown;
+    struct mk_event event_shutdown_poll;  /* last second of the grace period */
     struct mk_event event_thread_init;  /* event to initiate thread in engine */
 
     /* Collectors */
