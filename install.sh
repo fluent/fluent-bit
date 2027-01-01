@@ -1,4 +1,10 @@
 #!/usr/bin/env bash
+{
+# The rest of this script is one group in braces. A shell reads a group up to
+# its closing brace before it runs any of it. Piped in from curl, a download
+# that stops early is then a syntax error and nothing runs. Read command by
+# command, the shell would run the part that arrived and could exit 0 without
+# having installed anything.
 set -e
 
 # Provided primarily to simplify testing for staging, etc.
@@ -154,3 +160,4 @@ esac
 echo ""
 echo "Installation completed. Happy Logging!"
 echo ""
+}
