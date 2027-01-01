@@ -53,6 +53,7 @@
 #include <fluent-bit/flb_parser.h>
 #include <fluent-bit/flb_sosreport.h>
 #include <fluent-bit/flb_storage.h>
+#include <fluent-bit/flb_mem_monitor.h>
 #include <fluent-bit/flb_http_server.h>
 #include <fluent-bit/flb_pack.h>
 #include <fluent-bit/flb_metrics.h>
@@ -1083,7 +1084,7 @@ static inline int flb_engine_manager(flb_pipefd_t fd, struct flb_config *config)
     }
 #endif
 
-    /* Flush all remaining data */
+    /* The stop handler flushes after the inputs publish their final records. */
     if (type == 1) {                  /* Engine type */
         if (key == FLB_ENGINE_STOP) {
             /*
@@ -1096,8 +1097,6 @@ static inline int flb_engine_manager(flb_pipefd_t fd, struct flb_config *config)
                 flb_debug("[engine] duplicate STOP ignored");
                 return 0;
             }
-            flb_trace("[engine] flush enqueued data");
-            flb_engine_flush(config, NULL);
             return FLB_ENGINE_STOP;
         }
     }
@@ -1432,6 +1431,13 @@ int flb_engine_start(struct flb_config *config)
     flb_sched_ctx_init();
     flb_sched_ctx_set(sched);
 
+    /* Validate the budget before starting input threads or binding listeners. */
+    config->mem_monitor = flb_mem_monitor_create(config);
+    if (config->mem_monitor == NULL) {
+        flb_error("[engine] could not initialize the memory monitor");
+        return -1;
+    }
+
     /* Initialize input plugins */
     ret = flb_input_init_all(config);
     if (ret == -1) {
@@ -1524,6 +1530,11 @@ int flb_engine_start(struct flb_config *config)
     }
 #endif
 
+    /* Close admission before any threaded collector can start reading. */
+    if (flb_mem_monitor_start(config->mem_monitor) != 0) {
+        return -1;
+    }
+
     /* Initialize collectors */
     flb_input_collectors_start(config);
 
@@ -1611,6 +1622,12 @@ int flb_engine_start(struct flb_config *config)
 
                     /* mark the runtime as the ingestion is not active and that we are in shutting down mode */
                     flb_engine_stop_ingestion(config);
+
+                    /* Pause callbacks can publish final batches, including
+                     * records passed between chained emitters. Dispatch them
+                     * before the grace timer can expire. */
+                    flb_trace("[engine] flush enqueued data");
+                    flb_engine_flush(config, NULL);
 
                     /*
                      * We are preparing to shutdown, we give a graceful time
@@ -1979,6 +1996,12 @@ int flb_engine_shutdown(struct flb_config *config)
     flb_output_exit(config);
     flb_custom_exit(config);
     flb_input_exit_all(config);
+
+    /* memory monitor */
+    if (config->mem_monitor) {
+        flb_mem_monitor_destroy(config->mem_monitor);
+        config->mem_monitor = NULL;
+    }
 
     /* scheduler */
     sched_params = (struct flb_sched_timer_coro_cb_params *) FLB_TLS_GET(sched_timer_coro_cb_params);

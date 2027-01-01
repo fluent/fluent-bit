@@ -347,8 +347,17 @@ def test_internal_http_server_headers_and_concurrency():
         assert server_index < content_type_index
         assert engine_index < content_type_index
 
+        # The HTTP server can accept requests before the first periodic metrics export.
+        metrics_path = "/api/v1/metrics/prometheus"
+        service.service.wait_for_condition(
+            lambda: service.request(metrics_path)["status_code"] == 200,
+            timeout=10,
+            interval=0.1,
+            description="first Prometheus metrics export",
+        )
+
         def fetch_metrics():
-            response = service.request("/api/v1/metrics/prometheus")
+            response = service.request(metrics_path)
             assert response["status_code"] == 200
             assert "fluentbit_uptime" in response["body"]
 

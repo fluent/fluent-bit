@@ -41,6 +41,15 @@
 #define FLB_INPUT_THREAD_OK                (uint32_t) 5
 #define FLB_INPUT_THREAD_ERROR             (uint32_t) 6
 #define FLB_INPUT_THREAD_NOT_READY         (uint32_t) 7
+#define FLB_INPUT_THREAD_MEMORY_PAUSE      (uint32_t) 8
+#define FLB_INPUT_THREAD_MEMORY_RESUME     (uint32_t) 9
+
+/* Acknowledged plugin state. Zero-initialized inputs start with an open gate. */
+#define FLB_INPUT_MEMORY_RUNNING 0
+#define FLB_INPUT_MEMORY_PAUSED  1
+#define FLB_INPUT_MEMORY_FAILED  2
+/* Preserve the last acknowledgement while a command is in flight. */
+#define FLB_INPUT_MEMORY_PENDING 4ULL
 
 typedef void (*flb_input_thread_cb) (int write_fd, void *data);
 
@@ -97,6 +106,8 @@ int flb_input_thread_instance_pre_run(struct flb_config *config, struct flb_inpu
 
 int flb_input_thread_instance_pause(struct flb_input_instance *ins);
 int flb_input_thread_instance_resume(struct flb_input_instance *ins);
+int flb_input_thread_memory_transition(struct flb_input_instance *ins, int paused);
+int flb_input_apply_memory_pause(struct flb_input_instance *ins, int paused);
 int flb_input_thread_instance_exit(struct flb_input_instance *ins);
 
 int flb_input_thread_collectors_signal_start(struct flb_input_instance *ins);

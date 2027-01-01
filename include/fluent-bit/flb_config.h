@@ -312,6 +312,12 @@ struct flb_config {
     char *storage_type;             /* global storage type */
     int   storage_inherit;          /* apply storage type to inputs */
 
+    /* Memory monitor */
+    char *mem_limit;                /* process memory limit (size or %) */
+    char *mem_spike_reserve;        /* headroom kept below the limit */
+    char *mem_check_interval;       /* seconds between memory checks */
+    struct flb_mem_monitor *mem_monitor; /* memory monitor context */
+
     /* DLQ for non-retriable output failures */
     int   storage_keep_rejected;     /* 0/1 */
     char *storage_rejected_path;     /* relative to storage_path, default "rejected" */
@@ -507,6 +513,11 @@ enum conf_type {
 #define FLB_CONF_STORAGE_KEEP_REJECTED "storage.keep.rejected"
 #define FLB_CONF_STORAGE_REJECTED_PATH "storage.rejected.path"
 #define FLB_CONF_STORAGE_REJECTED_LIMIT "storage.rejected.limit"
+
+/* Memory monitor */
+#define FLB_CONF_MEMORY_LIMIT          "memory.limit"
+#define FLB_CONF_MEMORY_SPIKE_RESERVE  "memory.spike_reserve"
+#define FLB_CONF_MEMORY_CHECK_INTERVAL "memory.check_interval"
 
 /* Coroutines */
 #define FLB_CONF_STR_CORO_STACK_SIZE "Coro_Stack_Size"

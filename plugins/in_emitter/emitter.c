@@ -46,6 +46,7 @@ struct em_chunk {
 
 struct input_ref {
     struct flb_input_instance *i_ins;
+    int paused;
     struct mk_list _head;
 };
 
@@ -64,6 +65,49 @@ struct flb_emitter {
     int shutdown_flush_done;            /* owner shutdown hook already invoked */
     int shutdown_flush_active;          /* owner shutdown hook is emitting */
 };
+
+/*
+ * Multiple emitters can depend on one source. Keep one hold per sender
+ * reference, even when the memory monitor or a buffer limit got there first.
+ * Private relays retain their recursive propagation and shutdown semantics.
+ */
+static void pause_sender(struct input_ref *ref)
+{
+    uint64_t holds;
+    struct flb_input_instance *ins = ref->i_ins;
+
+    if (ins->flags & FLB_INPUT_PRIVATE) {
+        flb_input_pause(ins);
+    }
+    else if (!ref->paused) {
+        if (!flb_input_paused(ins)) {
+            flb_input_pause(ins);
+        }
+        ref->paused = FLB_TRUE;
+        do {
+            holds = cfl_atomic_load(&ins->emitter_pauses);
+        } while (!cfl_atomic_compare_exchange(&ins->emitter_pauses, holds, holds + 1));
+    }
+}
+
+static void resume_sender(struct input_ref *ref)
+{
+    uint64_t holds;
+    struct flb_input_instance *ins = ref->i_ins;
+
+    if (ins->flags & FLB_INPUT_PRIVATE) {
+        flb_input_resume(ins);
+    }
+    else if (ref->paused) {
+        ref->paused = FLB_FALSE;
+        do {
+            holds = cfl_atomic_load(&ins->emitter_pauses);
+        } while (!cfl_atomic_compare_exchange(&ins->emitter_pauses, holds, holds - 1));
+        if (!flb_input_queue_drain_paused(ins)) {
+            flb_input_resume(ins);
+        }
+    }
+}
 
 static inline int shutdown_flush_enabled(struct flb_emitter *ctx)
 {
@@ -238,11 +282,10 @@ int in_emitter_add_record(const char *tag, int tag_len,
             return -1;
         }
         i_ref->i_ins = i_ins;
+        i_ref->paused = FLB_FALSE;
         mk_list_add(&i_ref->_head, &ctx->i_ins_list);
-        /* If in_emitter is paused, but new input plugin is not paused, pause it */
-        if (flb_input_buf_paused(ctx->ins) == FLB_TRUE &&
-                flb_input_buf_paused(i_ins) == FLB_FALSE) {
-            flb_input_pause(i_ins);
+        if (flb_input_buf_paused(ctx->ins)) {
+            pause_sender(i_ref);
         }
     }
 
@@ -535,7 +578,7 @@ static void cb_emitter_pause(void *data, struct flb_config *config)
     flb_input_collector_pause(ctx->coll_fd, ctx->ins);
     mk_list_foreach_safe(head, tmp, &ctx->i_ins_list) {
         i_ref = mk_list_entry(head, struct input_ref, _head);
-        flb_input_pause(i_ref->i_ins);
+        pause_sender(i_ref);
     }
 
     ctx->propagating = FLB_FALSE;
@@ -557,7 +600,7 @@ static void cb_emitter_resume(void *data, struct flb_config *config)
     flb_input_collector_resume(ctx->coll_fd, ctx->ins);
     mk_list_foreach_safe(head, tmp, &ctx->i_ins_list) {
         i_ref = mk_list_entry(head, struct input_ref, _head);
-        flb_input_resume(i_ref->i_ins);
+        resume_sender(i_ref);
     }
 
     ctx->propagating = FLB_FALSE;

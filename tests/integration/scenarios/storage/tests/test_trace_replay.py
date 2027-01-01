@@ -183,14 +183,16 @@ def test_trace_filesystem_restart(tmp_path, routes, shutdown):
 
         wait_until(drained, "all persisted traces to reach every output")
         wait_until(lambda: not list(storage.glob("*/*.flb")), "trace chunk deletion after export")
-        log = Path(manager.log_file).read_text()
-        assert "flush backlog chunk" in log
-        assert "chunk validation failed" not in log
     finally:
         manager.stop()
         sink.shutdown()
         sink.server_close()
         thread.join(timeout=5)
+
+    # The logger can still have the success message queued after chunk deletion.
+    log = Path(manager.log_file).read_text()
+    assert "flush backlog chunk" in log
+    assert "chunk validation failed" not in log
 
 
 @pytest.mark.skipif(not hasattr(signal, "SIGSTOP"), reason="requires POSIX process suspension")

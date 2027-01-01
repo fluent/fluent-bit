@@ -54,6 +54,8 @@ static void cb_thread_sched_timer(struct flb_config *ctx, void *data)
 static inline int handle_input_event(flb_pipefd_t fd, struct flb_input_instance *ins)
 {
     int bytes;
+    int ret;
+    int paused;
     int ins_id;
     uint32_t type;
     uint32_t operation;
@@ -75,22 +77,26 @@ static inline int handle_input_event(flb_pipefd_t fd, struct flb_input_instance 
         flb_input_coro_finished(config, ins_id);
     }
     else if (type == FLB_INPUT_THREAD_TO_THREAD) {
-        if (operation == FLB_INPUT_THREAD_PAUSE) {
-            if ((ins->p->cb_pause || ins->p->cb_pause_checked) && ins->context) {
-                if (flb_input_plugin_pause(ins) != 0) {
-                    flb_plg_error(ins, "could not pause input instance");
-                }
-            }
+        paused = operation == FLB_INPUT_THREAD_PAUSE || operation == FLB_INPUT_THREAD_MEMORY_PAUSE;
+        if (operation == FLB_INPUT_THREAD_MEMORY_PAUSE ||
+            operation == FLB_INPUT_THREAD_MEMORY_RESUME) {
+            ret = flb_input_apply_memory_pause(ins, paused);
+        }
+        else if (operation == FLB_INPUT_THREAD_PAUSE) {
+            ret = flb_input_plugin_pause(ins);
         }
         else if (operation == FLB_INPUT_THREAD_RESUME) {
-            if ((ins->p->cb_resume || ins->p->cb_resume_checked) && ins->context) {
-                if (flb_input_plugin_resume(ins) != 0) {
-                    flb_plg_error(ins, "could not resume input instance");
-                }
-            }
+            ret = flb_input_plugin_resume(ins);
         }
         else if (operation == FLB_INPUT_THREAD_EXIT) {
             return FLB_INPUT_THREAD_EXIT;
+        }
+        else {
+            return -1;
+        }
+
+        if (ret != 0) {
+            flb_plg_error(ins, "could not %s input instance", paused ? "pause" : "resume");
         }
     }
     else {
@@ -133,6 +139,8 @@ static inline int handle_input_thread_event(flb_pipefd_t fd, struct flb_config *
 
 static int input_collector_fd(flb_pipefd_t fd, struct flb_input_instance *ins)
 {
+    int admitted;
+    struct flb_input_instance *previous;
     struct mk_list *head;
     struct flb_input_collector *collector = NULL;
     struct flb_input_coro *input_coro;
@@ -159,6 +167,18 @@ static int input_collector_fd(flb_pipefd_t fd, struct flb_input_instance *ins)
         return -1;
     }
 
+    /*
+     * A synchronous collector can advance a source offset while the engine
+     * closes admission. Let the current read reach the ring, then stop before
+     * the next read. A worker queue drains its own previously accepted events.
+     */
+    admitted = !flb_input_memory_paused(ins);
+    if (!admitted &&
+        (!ins->ingress_queue_enabled || collector->id != ins->ingress_queue_collector_id) &&
+        cfl_atomic_load(&ins->mem_monitor_transition) != FLB_INPUT_MEMORY_PAUSED) {
+        return 0;
+    }
+
     /* Trigger the collector callback */
     if (collector->instance->runs_in_coroutine) {
         input_coro = flb_input_coro_collect(collector, config);
@@ -168,8 +188,10 @@ static int input_collector_fd(flb_pipefd_t fd, struct flb_input_instance *ins)
         flb_input_coro_resume(input_coro);
     }
     else {
+        previous = flb_input_batch_set(admitted ? ins : NULL);
         collector->cb_collect(collector->instance, config,
                               collector->instance->context);
+        flb_input_batch_set(previous);
     }
 
     return 0;
@@ -595,6 +617,26 @@ int flb_input_thread_instance_resume(struct flb_input_instance *ins)
         return -1;
     }
 
+    return 0;
+}
+
+int flb_input_thread_memory_transition(struct flb_input_instance *ins, int paused)
+{
+    int ret;
+    uint32_t operation;
+    uint64_t val;
+
+    if (ins->thi == NULL) {
+        return -1;
+    }
+
+    operation = paused ? FLB_INPUT_THREAD_MEMORY_PAUSE : FLB_INPUT_THREAD_MEMORY_RESUME;
+    val = FLB_BITS_U64_SET(FLB_INPUT_THREAD_TO_THREAD, operation);
+    ret = flb_pipe_w(ins->thi->ch_parent_events[1], &val, sizeof(val));
+    if (ret != sizeof(val)) {
+        flb_pipe_error();
+        return -1;
+    }
     return 0;
 }
 

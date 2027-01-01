@@ -129,6 +129,8 @@ int flb_input_chunk_append_raw_local(struct flb_input_instance *in,
                                      size_t records,
                                      const char *tag, size_t tag_len,
                                      const void *buf, size_t buf_size);
+/* Set the current thread's admitted batch. Restore the returned value on exit. */
+struct flb_input_instance *flb_input_batch_set(struct flb_input_instance *ins);
 int flb_input_chunk_ring_buffer_enqueue(struct flb_input_instance *in,
                                         int event_type,
                                         size_t records,
