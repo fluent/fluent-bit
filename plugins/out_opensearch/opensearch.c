@@ -595,8 +595,9 @@ static int opensearch_format(struct flb_config *config,
         flb_time_get(&tms);
     }
 
+    /* An empty value in the configuration leaves the property unset. */
     logstash_prefix_len = 0;
-    if (ctx->logstash_format == FLB_TRUE) {
+    if (ctx->logstash_format == FLB_TRUE && ctx->logstash_prefix != NULL) {
         logstash_prefix_len = flb_sds_len(ctx->logstash_prefix);
     }
 
@@ -612,7 +613,8 @@ static int opensearch_format(struct flb_config *config,
         map_size = map.via.map.size;
 
         prefix_len = logstash_prefix_len;
-        if (ctx->logstash_format == FLB_TRUE && prefix_len < sizeof(logstash_index)) {
+        if (ctx->logstash_format == FLB_TRUE && prefix_len > 0 &&
+            prefix_len < sizeof(logstash_index)) {
             memcpy(logstash_index, ctx->logstash_prefix, prefix_len);
         }
 
