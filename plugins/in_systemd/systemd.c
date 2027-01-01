@@ -468,7 +468,10 @@ static int in_systemd_collect(struct flb_input_instance *ins,
     if (ctx->db) {
         sd_journal_get_cursor(ctx->j, &cursor);
         if (cursor) {
-            flb_systemd_db_set_cursor(ctx, cursor);
+            /* shortcut: logs every collect cycle while the DB keeps failing, rate-limit if seen */
+            if (flb_systemd_db_set_cursor(ctx, cursor) != 0) {
+                flb_plg_error(ctx->ins, "could not save the journal cursor to the database");
+            }
             flb_free(cursor);
         }
     }
