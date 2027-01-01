@@ -1390,7 +1390,6 @@ static int flb_main_run(int argc, char **argv)
     struct flb_cf_section *section;
     struct flb_cf *cf_opts;
     struct flb_cf_group *group = NULL;
-    int supervisor_reload_notified = FLB_FALSE;
 
     prog_name = argv[0];
 
@@ -1882,7 +1881,7 @@ static int flb_main_run(int argc, char **argv)
 #ifdef FLB_SYSTEM_WINDOWS
         if (handler_signal == 1) {
             handler_signal = 0;
-            flb_reload(ctx, cf_opts);
+            flb_bin_restarting = FLB_RELOAD_IN_PROGRESS;
         }
         else if (handler_signal == 2){
             handler_signal = 0;
@@ -1902,34 +1901,34 @@ static int flb_main_run(int argc, char **argv)
             flb_dump(ctx->config);
         }
 
-        if (flb_bin_restarting == FLB_RELOAD_IN_PROGRESS) {
-            if (supervisor_reload_notified == FLB_FALSE &&
-                ctx != NULL && ctx->config != NULL) {
-                flb_supervisor_child_signal_shutdown(ctx->config->grace,
-                                                     ctx->config->grace_input);
-                supervisor_reload_notified = FLB_TRUE;
-            }
+        if (!exit_signal && ctx && ctx->config && flb_reload_pending(ctx->config)) {
+            flb_bin_restarting = FLB_RELOAD_IN_PROGRESS;
+        }
 
+        if (flb_bin_restarting == FLB_RELOAD_IN_PROGRESS) {
             /* reload by using same config files/path */
             ret = flb_reload(ctx, cf_opts);
             if (ret == 0) {
                 ctx = flb_context_get();
                 flb_bin_restarting = FLB_RELOAD_IDLE;
-                supervisor_reload_notified = FLB_FALSE;
                 if (ctx != NULL && ctx->config != NULL) {
                     flb_supervisor_child_update_grace(ctx->config->grace,
                                                       ctx->config->grace_input);
                 }
             }
+            else if (ret == FLB_RELOAD_ABORTED) {
+                /* Replacement failed after the old context was destroyed. */
+                flb_bin_restarting = ret;
+                ctx = NULL;
+                flb_context_set(NULL);
+#ifdef FLB_SYSTEM_WINDOWS
+                flb_console_handler_set_ctx(NULL, NULL);
+#endif
+                break;
+            }
             else {
                 flb_bin_restarting = ret;
-                if (ret != FLB_RELOAD_IN_PROGRESS) {
-                    supervisor_reload_notified = FLB_FALSE;
-                }
             }
-        }
-        else {
-            supervisor_reload_notified = FLB_FALSE;
         }
 
         if (flb_bin_restarting == FLB_RELOAD_HALTED) {
@@ -1950,7 +1949,9 @@ static int flb_main_run(int argc, char **argv)
 
 #ifdef FLB_HAVE_CHUNK_TRACE
      if (trace_input != NULL) {
-        disable_trace_input(ctx, trace_input);
+        if (ctx) {
+            disable_trace_input(ctx, trace_input);
+        }
         flb_free(trace_input);
      }
      if (trace_output) {

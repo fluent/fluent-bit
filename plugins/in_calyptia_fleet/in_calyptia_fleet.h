@@ -42,6 +42,7 @@ struct flb_in_calyptia_fleet_config {
      * has been updated.
      */
     long config_timestamp;
+    char *previous_dir; /* Restored if this instance survives a scheduled reload. */
 
     flb_sds_t api_key;
 
@@ -53,6 +54,7 @@ struct flb_in_calyptia_fleet_config {
     flb_sds_t fleet_name;
     flb_sds_t machine_id;
     flb_sds_t config_dir;
+    flb_sds_t configured_dir; /* Borrowed from the config map. */
     flb_sds_t cloud_host;
     flb_sds_t cloud_port;
 
@@ -72,12 +74,7 @@ struct flb_in_calyptia_fleet_config {
     /* track the initial configuration update */
     int initial_fd;
     int initial_retries;
-};
-
-struct reload_ctx {
-    flb_ctx_t *flb;
-    flb_sds_t cfg_path;
-    FILE *config_file;
+    int cache_load_pending;
 };
 
 flb_sds_t fleet_config_filename(struct flb_in_calyptia_fleet_config *ctx, char *fname);

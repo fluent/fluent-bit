@@ -353,7 +353,12 @@ struct flb_config {
     int fips_mode_active;
 
     int enable_hot_reload;
+    pthread_mutex_t reload_mutex;
+    int reload_mutex_initialized;
+    flb_sds_t pending_reload_path;
     FILE *hot_reload_config_file;
+    double pending_reload_at;
+    int reload_cleanup_pending;
     int ensure_thread_safety_on_hot_reloading;
     unsigned int hot_reloaded_count;
     int shutdown_by_hot_reloading;

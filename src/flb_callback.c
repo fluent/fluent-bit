@@ -78,25 +78,11 @@ int flb_callback_set(struct flb_callback *ctx, char *name,
 
 int flb_callback_exists(struct flb_callback *ctx, char *name)
 {
-    int ret;
-    int len;
-    size_t out_size;
-    void *cb_addr;
-
-    len = strlen(name);
-    ret = flb_hash_table_get(ctx->ht, name, len, &cb_addr, &out_size);
-    if (ret == -1) {
-        return FLB_FALSE;
-    }
-
-    return FLB_TRUE;
+    return flb_hash_table_peek(ctx->ht, name, strlen(name)) ? FLB_TRUE : FLB_FALSE;
 }
 
 int flb_callback_do(struct flb_callback *ctx, char *name, void *p1, void *p2)
 {
-    int ret;
-    int len;
-    size_t out_size;
     void *cb_addr;
     struct flb_callback_entry *entry;
 
@@ -104,9 +90,9 @@ int flb_callback_do(struct flb_callback *ctx, char *name, void *p1, void *p2)
         return -1;
     }
 
-    len = strlen(name);
-    ret = flb_hash_table_get(ctx->ht, name, len, &cb_addr, &out_size);
-    if (ret == -1) {
+    /* Workers share this registry after plugin initialization. */
+    cb_addr = flb_hash_table_peek(ctx->ht, name, strlen(name));
+    if (!cb_addr) {
         return -1;
     }
 

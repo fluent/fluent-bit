@@ -523,7 +523,90 @@ void test_reload_watchdog_timeout()
 }
 #endif
 
+static void *queue_delayed_reload(void *data)
+{
+    struct flb_config *config = data;
+    FILE *stream;
+
+    stream = fopen(FLB_YAML, "rb");
+    if (!stream) {
+        return NULL;
+    }
+    if (flb_reload_schedule(config, FLB_YAML, stream, 3600) != 0) {
+        fclose(stream);
+        return NULL;
+    }
+    return config;
+}
+
+static void test_pending_reload(void)
+{
+    flb_ctx_t *ctx;
+    struct flb_config *config;
+    FILE *stream;
+    char path[] = "pending.yaml";
+    pthread_t worker;
+    void *result = NULL;
+    void *other;
+
+    ctx = flb_create();
+    if (!TEST_CHECK(ctx != NULL)) {
+        return;
+    }
+    config = ctx->config;
+    config->enable_hot_reload = FLB_FALSE;
+    config->conf_path_file = flb_sds_create(FLB_YAML);
+    stream = fopen(FLB_YAML_MISSING_INCLUDE, "rb");
+    if (!TEST_CHECK(stream != NULL)) {
+        flb_destroy(ctx);
+        return;
+    }
+
+    config->hot_reloading = FLB_TRUE;
+    TEST_CHECK(flb_reload_schedule(config, path, stream, 0) == -1);
+    TEST_CHECK(config->hot_reload_config_file == NULL);
+    config->hot_reloading = FLB_FALSE;
+    TEST_CHECK(flb_reload_schedule(config, path, stream, 0) == 0);
+    path[0] = 'X';
+    TEST_CHECK(flb_reload_pending(config));
+    TEST_CHECK(flb_reload_schedule(config, FLB_YAML, NULL, 0) == -1);
+    TEST_CHECK(strcmp(config->pending_reload_path, "pending.yaml") == 0);
+    TEST_CHECK(config->hot_reload_config_file == stream);
+    TEST_CHECK(config->enable_hot_reload == FLB_FALSE);
+    TEST_CHECK(flb_reload(ctx, NULL) == FLB_RELOAD_HALTED);
+    TEST_CHECK(!flb_reload_pending(config));
+    TEST_CHECK(!flb_reload_in_progress(config));
+    TEST_CHECK(config->hot_reload_config_file == NULL);
+    TEST_CHECK(strcmp(config->conf_path_file, FLB_YAML) == 0);
+    TEST_CHECK(flb_reload(ctx, NULL) == FLB_RELOAD_IN_PROGRESS);
+    TEST_CHECK(flb_reload_schedule(config, FLB_YAML, NULL, 0) == -1);
+    flb_reload_cleanup_complete(config);
+    TEST_CHECK(flb_reload(ctx, NULL) == FLB_RELOAD_NOT_ENABLED);
+
+    /* Only one producer can transfer its stream. Shutdown must release it
+     * even if the deadline has not elapsed. */
+    if (TEST_CHECK(pthread_create(&worker, NULL, queue_delayed_reload, config) == 0)) {
+        other = queue_delayed_reload(config);
+        TEST_CHECK(pthread_join(worker, &result) == 0);
+        TEST_CHECK((other == config) != (result == config));
+        TEST_CHECK(config->hot_reload_config_file != NULL);
+        TEST_CHECK(!flb_reload_pending(config));
+
+        /* An early manual reload must leave the delayed request intact. */
+        config->enable_hot_reload = FLB_TRUE;
+        flb_sds_destroy(config->conf_path_file);
+        config->conf_path_file = flb_sds_create(FLB_YAML_MISSING_INCLUDE);
+        stream = config->hot_reload_config_file;
+        TEST_CHECK(flb_reload(ctx, NULL) == FLB_RELOAD_IN_PROGRESS);
+        TEST_CHECK(config->hot_reload_config_file == stream);
+        TEST_CHECK(strcmp(config->pending_reload_path, FLB_YAML) == 0);
+        TEST_CHECK(!flb_reload_in_progress(config));
+    }
+    flb_destroy(ctx);
+}
+
 TEST_LIST = {
+    { "pending_reload", test_pending_reload },
     { "reconstruct_cf" , test_reconstruct_cf},
     { "reload"         , test_reload},
     { "reload_yaml"    , test_reload_yaml},

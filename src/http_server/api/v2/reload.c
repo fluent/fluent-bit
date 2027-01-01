@@ -60,7 +60,7 @@ static int handle_reload_request(struct flb_http_response *response,
         msgpack_pack_str_body(&mp_pck, "status", 6);
         msgpack_pack_int64(&mp_pck, -1);
     }
-    else if (config->hot_reloading == FLB_TRUE) {
+    else if (flb_reload_in_progress(config)) {
         msgpack_pack_str(&mp_pck, 11);
         msgpack_pack_str_body(&mp_pck, "in progress", 11);
         msgpack_pack_str(&mp_pck, 6);
@@ -90,7 +90,7 @@ static int handle_reload_request(struct flb_http_response *response,
         msgpack_pack_str_body(&mp_pck, "status", 6);
         msgpack_pack_int64(&mp_pck, -1);
     }
-    else if (config->hot_reloading == FLB_TRUE) {
+    else if (flb_reload_in_progress(config)) {
         msgpack_pack_str(&mp_pck, 11);
         msgpack_pack_str_body(&mp_pck, "in progress", 11);
         msgpack_pack_str(&mp_pck, 6);

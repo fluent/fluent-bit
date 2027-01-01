@@ -21,7 +21,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
-#include <signal.h>
 #include <sys/stat.h>
 #include <errno.h>
 #include <limits.h>
@@ -56,6 +55,7 @@
 
 #ifdef _WIN32
 #include <Windows.h>
+#include <direct.h>
 #include <strsafe.h>
 #define PATH_MAX MAX_PATH
 #define S_ISDIR(m) (((m) & S_IFMT) == S_IFDIR)
@@ -66,7 +66,9 @@
 
 #define DEFAULT_MAX_HTTP_BUFFER_SIZE "10485760"
 
-static int fleet_cur_chdir(struct flb_in_calyptia_fleet_config *ctx);
+static int load_fleet_config(struct flb_in_calyptia_fleet_config *ctx);
+static int fleet_cur_chdir(struct flb_in_calyptia_fleet_config *ctx,
+                           const char *cfg_path, time_t timestamp);
 static flb_sds_t fleet_gendir(struct flb_in_calyptia_fleet_config *ctx, time_t timestamp);
 static int fleet_mkdir(struct flb_in_calyptia_fleet_config *ctx, time_t timestamp);
 static time_t fleet_config_path_timestamp(struct flb_in_calyptia_fleet_config *ctx,
@@ -177,12 +179,7 @@ static flb_sds_t generate_base_fleet_directory(struct flb_in_calyptia_fleet_conf
         return NULL;
     }
 
-    /* Ensure we have a valid value */
-    if (ctx->config_dir == NULL) {
-        ctx->config_dir = FLEET_DEFAULT_CONFIG_DIR;
-    }
-
-    if (ctx->machine_id == NULL) {
+    if (ctx->config_dir == NULL || ctx->machine_id == NULL) {
         flb_sds_destroy(tmp);
         return NULL;
     }
@@ -972,38 +969,6 @@ static int exists_header_fleet_config(struct flb_in_calyptia_fleet_config *ctx)
     return ret;
 }
 
-static void *do_reload(void *data)
-{
-    struct reload_ctx *reload = (struct reload_ctx *)data;
-
-    if (reload == NULL) {
-        return NULL;
-    }
-
-    /* avoid reloading the current configuration... just use our new one! */
-    flb_context_set(reload->flb);
-    reload->flb->config->enable_hot_reload = FLB_TRUE;
-    reload->flb->config->hot_reload_succeeded = FLB_FALSE;
-    if (reload->flb->config->conf_path_file) {
-        flb_sds_destroy(reload->flb->config->conf_path_file);
-    }
-    reload->flb->config->conf_path_file = reload->cfg_path;
-    if (reload->flb->config->hot_reload_config_file != NULL) {
-        fclose(reload->flb->config->hot_reload_config_file);
-    }
-    reload->flb->config->hot_reload_config_file = reload->config_file;
-
-    sleep(5);
-    flb_info("reloading configuration from path: %s", reload->cfg_path);
-    flb_free(reload);
-#ifndef FLB_SYSTEM_WINDOWS
-    kill(getpid(), SIGHUP);
-#else
-    GenerateConsoleCtrlEvent(1 /* CTRL_BREAK_EVENT_1 */, 0);
-#endif
-    return NULL;
-}
-
 static int parse_config_name_timestamp(struct flb_in_calyptia_fleet_config *ctx,
                                       const char *cfgpath,
                                       long *config_timestamp)
@@ -1061,15 +1026,42 @@ static int parse_config_timestamp(struct flb_in_calyptia_fleet_config *ctx,
     return parse_config_name_timestamp(ctx, flb_ctx->config->conf_path_file, config_timestamp);
 }
 
+/* Resolve paths before chdir without following symlinks. The cache directory
+ * may not exist yet when we generate the first configuration. */
+static flb_sds_t fleet_absolute_path(const char *path)
+{
+    char buffer[PATH_MAX];
+
+#ifdef _WIN32
+    if (!_fullpath(buffer, path, sizeof(buffer))) {
+        return NULL;
+    }
+    return flb_sds_create(buffer);
+#else
+    flb_sds_t result;
+
+    if (path[0] == '/') {
+        return flb_sds_create(path);
+    }
+    if (!getcwd(buffer, sizeof(buffer))) {
+        return NULL;
+    }
+    result = flb_sds_create(buffer);
+    if (!result || !flb_sds_printf(&result, "%s%s", strcmp(buffer, "/") == 0 ? "" : "/", path)) {
+        flb_sds_destroy(result);
+        return NULL;
+    }
+    return result;
+#endif
+}
+
 /* Takes ownership of config_file when the migration already opened it. */
 static int execute_reload(struct flb_in_calyptia_fleet_config *ctx,
-                          flb_sds_t cfg_path, FILE *config_file)
+                          flb_sds_t cfg_path, FILE *config_file, const char *ref_name)
 {
-    struct reload_ctx *reload;
-    pthread_t pth;
-    pthread_attr_t ptha;
-    flb_ctx_t *flb = flb_context_get();
-    int ret;
+    long timestamp;
+    char *previous_dir;
+    flb_sds_t reload_path = NULL;
 
     if (!ctx->follow_symlinks && config_file == NULL) {
         config_file = flb_file_fopen_safe(NULL, cfg_path, "rb", 0);
@@ -1078,78 +1070,58 @@ static int execute_reload(struct flb_in_calyptia_fleet_config *ctx,
             return FLB_FALSE;
         }
     }
-    if (parse_config_name_timestamp(ctx, cfg_path, &ctx->config_timestamp) != FLB_TRUE) {
+    if (parse_config_name_timestamp(ctx, cfg_path, &timestamp) != FLB_TRUE) {
         goto file_error;
     }
 
-    reload = flb_calloc(1, sizeof(struct reload_ctx));
-    if (reload == NULL) {
+    previous_dir = flb_malloc(PATH_MAX);
+    if (!previous_dir || !getcwd(previous_dir, PATH_MAX)) {
         flb_errno();
-        goto file_error;
-    }
-    reload->flb = flb;
-    reload->config_file = config_file;
-    reload->cfg_path = flb_sds_create(cfg_path);
-    if (reload->cfg_path == NULL) {
-        flb_free(reload);
+        flb_free(previous_dir);
         goto file_error;
     }
 
-    if (ctx->collect_fd > 0) {
-        flb_input_collector_pause(ctx->collect_fd, ctx->ins);
-    }
-
-    if (flb == NULL) {
-        flb_plg_error(ctx->ins, "unable to get fluent-bit context.");
-
-        if (ctx->collect_fd > 0) {
-            flb_input_collector_resume(ctx->collect_fd, ctx->ins);
-        }
-
-        flb_sds_destroy(reload->cfg_path);
-        flb_free(reload);
+    reload_path = fleet_absolute_path(cfg_path);
+    if (!reload_path) {
+        flb_free(previous_dir);
         goto file_error;
     }
 
-    /* fix execution in valgrind...
-     * otherwise flb_reload errors out with:
-     *    [error] [reload] given flb context is NULL
-     */
-    flb_plg_info(ctx->ins, "loading configuration from %s.", reload->cfg_path);
+    /* The replacement matches its absolute configuration path against the
+     * cached reference. Preserve that identity across the directory change. */
+    if (ref_name && strcmp(cfg_path, reload_path) != 0 &&
+        !fleet_config_set_ref(ctx, ref_name, reload_path)) {
+        flb_plg_error(ctx->ins, "unable to update %s configuration reference", ref_name);
+        flb_free(previous_dir);
+        goto file_error;
+    }
 
-    if (fleet_cur_chdir(ctx) == -1) {
+    if (fleet_cur_chdir(ctx, reload_path, timestamp) == -1) {
         flb_errno();
         flb_plg_error(ctx->ins, "unable to change to configuration directory");
+        flb_free(previous_dir);
+        goto file_error;
     }
 
-    if (pthread_attr_init(&ptha) != 0) {
-        flb_plg_error(ctx->ins, "unable to initialize pthread attributes");
-        goto thread_error;
+    /* The main loop owns reload and can discard a pending request on shutdown. */
+    if (flb_reload_schedule(ctx->ins->config, reload_path, config_file, 5) != 0) {
+        flb_plg_error(ctx->ins, "unable to schedule reload of %s", cfg_path);
+        if (chdir(previous_dir) != 0) {
+            flb_errno();
+        }
+        flb_free(previous_dir);
+        goto file_error;
     }
 
-    if (pthread_attr_setdetachstate(&ptha, PTHREAD_CREATE_DETACHED) != 0) {
-        flb_plg_error(ctx->ins, "unable to set pthread detach state");
-        pthread_attr_destroy(&ptha);
-        goto thread_error;
-    }
-
-    ret = pthread_create(&pth, &ptha, do_reload, reload);
-    pthread_attr_destroy(&ptha);  /* Always destroy attributes after use */
-    if (ret != 0) {
-        flb_plg_error(ctx->ins, "pthread_create error creating reload thread: %d", ret);
-        goto thread_error;
-    }
-
+    /* Keep polling with the active revision. Only the replacement instance
+     * adopts the candidate timestamp after a successful reload. */
+    ctx->previous_dir = previous_dir;
+    flb_plg_info(ctx->ins, "loading configuration from %s.", reload_path);
+    flb_sds_destroy(reload_path);
     return FLB_TRUE;
 
-thread_error:
-    if (ctx->collect_fd > 0) {
-        flb_input_collector_resume(ctx->collect_fd, ctx->ins);
-    }
-
-    flb_sds_destroy(reload->cfg_path);
-    flb_free(reload);
 file_error:
+    flb_sds_destroy(reload_path);
     if (config_file != NULL) {
         fclose(config_file);
     }
@@ -2210,6 +2182,11 @@ static int calyptia_config_rollback(struct flb_in_calyptia_fleet_config *ctx)
         }
     }
 
+    /* The first download has no previous revision to restore. */
+    if (!exists_fleet_config(ctx, "old")) {
+        return FLB_TRUE;
+    }
+
     /* Get the old config path */
     old_config_path = fleet_config_deref(ctx, "old");
     if (old_config_path == NULL) {
@@ -2239,70 +2216,97 @@ static int calyptia_config_rollback(struct flb_in_calyptia_fleet_config *ctx)
     return FLB_TRUE;
 }
 
-/**
- * Checks if the last config was successfully reloaded and if so, commits it.
- * This considers a newly received config to be successfully reloaded if
- * the current context indicates it was loaded from the new config file.
- *
- * This returns FLB_TRUE (even if the config was not committed) and
- * FLB_FALSE if there was an error.
- */
-static int commit_config_if_reloaded(struct flb_in_calyptia_fleet_config *ctx)
+/* Keep the collector registered while the main loop owns the request.
+ * A successful reload destroys this instance. If it survives until the
+ * request is idle, validation halted and the candidate must be discarded. */
+static int prepare_fleet_poll(struct flb_in_calyptia_fleet_config *ctx)
 {
-   struct flb_config *config;
+    struct flb_config *config = ctx->ins->config;
+    int succeeded;
 
-   /* Get the current configuration */
-   config = ctx->ins->config;
-   if (config == NULL) {
-       return FLB_TRUE;
-   }
+    pthread_mutex_lock(&config->reload_mutex);
+    if (config->hot_reloading || config->pending_reload_path ||
+        (config->reload_cleanup_pending && !ctx->previous_dir)) {
+        pthread_mutex_unlock(&config->reload_mutex);
+        return FLB_FALSE;
+    }
+    succeeded = config->hot_reload_succeeded;
+    pthread_mutex_unlock(&config->reload_mutex);
 
-   if (config->hot_reloading == FLB_TRUE) {
-       return FLB_TRUE;
-   }
+    if (ctx->previous_dir) {
+        if (chdir(ctx->previous_dir) != 0) {
+            flb_errno();
+            return FLB_FALSE;
+        }
+        if (!calyptia_config_rollback(ctx)) {
+            flb_plg_error(ctx->ins, "failed to roll back rejected configuration");
+            return FLB_FALSE;
+        }
+        flb_free(ctx->previous_dir);
+        ctx->previous_dir = NULL;
+        flb_reload_cleanup_complete(config);
+    }
+    else if (succeeded && is_new_fleet_config(ctx, config)) {
+        if (!calyptia_config_commit(ctx)) {
+            flb_plg_error(ctx->ins, "failed to commit reloaded configuration");
+            return FLB_FALSE;
+        }
+        flb_plg_info(ctx->ins, "committed reloaded configuration");
+    }
 
-   if (config->hot_reload_succeeded != FLB_TRUE) {
-       /* The config either hasn't been reloaded yet or the reload failed */
-       return FLB_TRUE;
-   }
-
-   /* Check if the current config is from a new fleet config file */
-   if (exists_fleet_config(ctx, "new") == FLB_FALSE) {
-       return FLB_TRUE;
-   }
-
-   if (is_new_fleet_config(ctx, config)) {
-       /* The config was successfully reloaded from the new file, commit it */
-       if (calyptia_config_commit(ctx) == FLB_TRUE) {
-           flb_plg_info(ctx->ins, "committed reloaded configuration");
-       } else {
-           flb_plg_error(ctx->ins, "failed to commit reloaded configuration");
-           return FLB_FALSE;
-       }
-   }
-
-   return FLB_TRUE;
+    return FLB_TRUE;
 }
 
-static void fleet_config_get_properties(flb_sds_t *buf, struct mk_list *props, int fleet_config_legacy_format)
+/* JSON double-quoted strings are valid YAML scalars, including paths with
+ * backslashes, quotes, comment markers and mapping separators. */
+static int append_yaml_path(flb_sds_t *buf, const char *path)
+{
+    char *escaped;
+    size_t len;
+    flb_sds_t result;
+
+    if (flb_utils_write_str_buf(path, strlen(path), &escaped, &len, FLB_FALSE) != 0) {
+        return -1;
+    }
+    result = flb_sds_printf(buf, "\"%.*s\"\n", (int) len, escaped);
+    flb_free(escaped);
+
+    return result ? 0 : -1;
+}
+
+static int fleet_config_get_properties(struct flb_in_calyptia_fleet_config *ctx,
+                                        flb_sds_t *buf, struct mk_list *props)
 {
     struct mk_list *head;
     struct flb_kv *kv;
+    const char *value;
 
     mk_list_foreach(head, props) {
         kv = mk_list_entry(head, struct flb_kv, _head);
 
         if (kv->key != NULL && kv->val != NULL) {
-            if (fleet_config_legacy_format) {
+            if (ctx->fleet_config_legacy_format) {
                 flb_sds_printf(buf, "    %s ", kv->key);
             }
             else {
                 flb_sds_printf(buf, "      %s: ", kv->key);
             }
-            flb_sds_cat_safe(buf, kv->val, strlen(kv->val));
+            value = kv->val;
+            if (strcasecmp(kv->key, "fleet.config_dir") == 0) {
+                value = ctx->config_dir;
+                if (!ctx->fleet_config_legacy_format) {
+                    if (append_yaml_path(buf, value) != 0) {
+                        return -1;
+                    }
+                    continue;
+                }
+            }
+            flb_sds_cat_safe(buf, value, strlen(value));
             flb_sds_cat_safe(buf, "\n", 1);
         }
     }
+
+    return 0;
 }
 
 static flb_sds_t get_fleet_id_from_header(struct flb_in_calyptia_fleet_config *ctx)
@@ -2399,8 +2403,11 @@ flb_sds_t fleet_config_get(struct flb_in_calyptia_fleet_config *ctx)
             flb_sds_printf(&buf, "    - name: %s\n", c_ins->p->name);
         }
 
-        fleet_config_get_properties(&buf, &c_ins->properties, ctx->fleet_config_legacy_format);
-        fleet_config_get_properties(&buf, &c_ins->net_properties, ctx->fleet_config_legacy_format);
+        if (fleet_config_get_properties(ctx, &buf, &c_ins->properties) != 0 ||
+            fleet_config_get_properties(ctx, &buf, &c_ins->net_properties) != 0) {
+            flb_sds_destroy(buf);
+            return NULL;
+        }
 
         if (flb_config_prop_get("fleet_id", &c_ins->properties) == NULL) {
             if (ctx->fleet_id != NULL) {
@@ -2515,14 +2522,27 @@ int get_calyptia_fleet_config(struct flb_in_calyptia_fleet_config *ctx)
     }
 
     hdrname = fleet_config_filename(ctx, "header");
-    header = flb_sds_create_size(CALYPTIA_MAX_DIR_SIZE);
+    if (!hdrname) {
+        return FLB_FALSE;
+    }
     if (ctx->fleet_config_legacy_format) {
-        flb_sds_printf(&header, "@include %s\n\n", hdrname);
+        header = flb_sds_create("@include ");
+        if (header && !flb_sds_printf(&header, "%s\n\n", hdrname)) {
+            flb_sds_destroy(header);
+            header = NULL;
+        }
     }
     else {
-        flb_sds_printf(&header, "includes: \n    - %s\n", hdrname);
+        header = flb_sds_create("includes:\n    - ");
+        if (header && append_yaml_path(&header, hdrname) != 0) {
+            flb_sds_destroy(header);
+            header = NULL;
+        }
     }
     flb_sds_destroy(hdrname);
+    if (!header) {
+        return FLB_FALSE;
+    }
 
     /* create the base file. */
     ret = get_calyptia_file(ctx, ctx->fleet_url, header, NULL, &time_last_modified);
@@ -2576,7 +2596,7 @@ int get_calyptia_fleet_config(struct flb_in_calyptia_fleet_config *ctx)
             return FLB_FALSE;
         }
 
-        if (execute_reload(ctx, cfgname, NULL) == FLB_FALSE) {
+        if (execute_reload(ctx, cfgname, NULL, NULL) == FLB_FALSE) {
             calyptia_config_rollback(ctx);
             flb_sds_destroy(cfgname);
             return FLB_FALSE;
@@ -2593,33 +2613,36 @@ static int in_calyptia_fleet_collect(struct flb_input_instance *ins,
                                      struct flb_config *config,
                                      void *in_context)
 {
-    int ret = -1;
     struct flb_in_calyptia_fleet_config *ctx = in_context;
 
-    if (ctx->fleet_id == NULL) {
-        if (get_calyptia_fleet_id_by_name(ctx, config) == -1) {
-            flb_plg_error(ctx->ins, "unable to find fleet: %s", ctx->fleet_name);
-            goto fleet_id_error;
-         }
+    if (!prepare_fleet_poll(ctx)) {
+        /* Keep the initial retry timer alive during replacement startup. */
+        return ctx->cache_load_pending ? -1 : 0;
     }
 
-    /* Update symlinks if a recent reload was successful */
-    if (commit_config_if_reloaded(ctx) == FLB_FALSE) {
-        FLB_INPUT_RETURN(-1);
+    if (ctx->cache_load_pending) {
+        ctx->cache_load_pending = FLB_FALSE;
+        if (load_fleet_config(ctx)) {
+            return 0;
+        }
     }
 
-    ret = get_calyptia_fleet_config(ctx);
+    if (ctx->fleet_id == NULL && get_calyptia_fleet_id_by_name(ctx, config) == -1) {
+        flb_plg_error(ctx->ins, "unable to find fleet: %s", ctx->fleet_name);
+        return -1;
+    }
 
-fleet_id_error:
-    FLB_INPUT_RETURN(ret);
+    return get_calyptia_fleet_config(ctx) == FLB_TRUE ? 0 : -1;
 }
 
-/* cb_collect callback */
 static int in_calyptia_fleet_collect_cb(struct flb_input_instance *ins,
-                                     struct flb_config *config,
-                                     void *in_context)
+                                        struct flb_config *config,
+                                        void *in_context)
 {
-    FLB_INPUT_RETURN(in_calyptia_fleet_collect(ins, config, in_context));
+    int ret;
+
+    ret = in_calyptia_fleet_collect(ins, config, in_context);
+    FLB_INPUT_RETURN(ret);
 }
 
 static int in_calyptia_fleet_collect_once(struct flb_input_instance *ins,
@@ -2730,12 +2753,28 @@ static int fleet_mkdir(struct flb_in_calyptia_fleet_config *ctx, time_t timestam
     return ret;
 }
 
-static int fleet_cur_chdir(struct flb_in_calyptia_fleet_config *ctx)
+static int fleet_cur_chdir(struct flb_in_calyptia_fleet_config *ctx,
+                           const char *cfg_path, time_t timestamp)
 {
     flb_sds_t fleetcurdir;
+    const char *sep;
     int ret;
 
-    fleetcurdir = fleet_gendir(ctx, ctx->config_timestamp);
+    if (ctx->fleet_config_legacy_format) {
+        /* Legacy .conf files have a separate timestamped attachment directory. */
+        fleetcurdir = fleet_gendir(ctx, timestamp);
+    }
+    else {
+        /* YAML attachments live beside the candidate, including flat and
+         * external cache references that have no timestamp directory. */
+        sep = strrchr(cfg_path, PATH_SEPARATOR[0]);
+        if (sep) {
+            fleetcurdir = flb_sds_create_len(cfg_path, sep - cfg_path + 1);
+        }
+        else {
+            fleetcurdir = flb_sds_create(".");
+        }
+    }
     if (fleetcurdir == NULL) {
         return -1;
     }
@@ -2752,31 +2791,26 @@ static int load_fleet_config(struct flb_in_calyptia_fleet_config *ctx)
     flb_ctx_t *flb_ctx = flb_context_get();
     flb_sds_t config_path;
     FILE *config_file = NULL;
+    const char *ref_name = "cur";
+    int ret;
 
     /* check if we are already using the fleet configuration file. */
     if (is_fleet_config(ctx, flb_ctx->config) == FLB_FALSE) {
         flb_plg_debug(ctx->ins, "loading configuration file");
 
         /* Find the current config file, or as backup, the old one */
-        config_path = fleet_config_deref(ctx, "cur");
-        if (config_path == NULL) {
-            config_path = fleet_config_deref(ctx, "old");
-            if (migrate_flat_yaml_fleet_config_ref(ctx, "old", &config_path,
-                                                  &config_file) == FLB_FALSE) {
-                flb_sds_destroy(config_path);
-                return FLB_FALSE;
-            }
-        }
-        else {
-            if (migrate_flat_yaml_fleet_config_ref(ctx, "cur", &config_path,
-                                                  &config_file) == FLB_FALSE) {
-                flb_sds_destroy(config_path);
-                return FLB_FALSE;
-            }
+        config_path = fleet_config_deref(ctx, ref_name);
+        if (!config_path) {
+            ref_name = "old";
+            config_path = fleet_config_deref(ctx, ref_name);
         }
 
-        if (config_path != NULL) {
-            int ret = execute_reload(ctx, config_path, config_file);
+        if (config_path) {
+            if (!migrate_flat_yaml_fleet_config_ref(ctx, ref_name, &config_path, &config_file)) {
+                flb_sds_destroy(config_path);
+                return FLB_FALSE;
+            }
+            ret = execute_reload(ctx, config_path, config_file, ref_name);
             flb_sds_destroy(config_path);
             return ret;
         }
@@ -3087,26 +3121,33 @@ static int in_calyptia_fleet_init(struct flb_input_instance *in,
         return -1;
     }
 
+    /* The generated header and refs must still point to this cache after
+     * the replacement starts in the revision directory. */
 #ifdef _WIN32
-    if (ctx->config_dir == NULL) {
+    if (!ctx->configured_dir) {
         tmpdir = getenv("TEMP");
-
-        if (tmpdir == NULL) {
+        if (!tmpdir) {
             flb_plg_error(in, "unable to find temporary directory (%%TEMP%%).");
             in_calyptia_fleet_destroy(ctx);
             return -1;
         }
-
-        ctx->config_dir = flb_sds_create_size(CALYPTIA_MAX_DIR_SIZE);
-
-        if (ctx->config_dir == NULL) {
-            flb_plg_error(in, "unable to allocate config-dir.");
+        ctx->config_dir = fleet_absolute_path(tmpdir);
+        if (ctx->config_dir &&
+            !flb_sds_printf(&ctx->config_dir, PATH_SEPARATOR "calyptia-fleet")) {
             in_calyptia_fleet_destroy(ctx);
             return -1;
         }
-        flb_sds_printf(&ctx->config_dir, "%s" PATH_SEPARATOR "%s", tmpdir, "calyptia-fleet");
     }
+    else
 #endif
+    {
+        ctx->config_dir = fleet_absolute_path(ctx->configured_dir);
+    }
+    if (!ctx->config_dir) {
+        flb_plg_error(in, "unable to resolve fleet configuration directory");
+        in_calyptia_fleet_destroy(ctx);
+        return -1;
+    }
 
     upstream_flags = FLB_IO_TCP;
 
@@ -3177,11 +3218,6 @@ static int in_calyptia_fleet_init(struct flb_input_instance *in,
         flb_sds_destroy(new_config_path);
     }
 
-    /* if we load a new configuration then we will be reloaded anyways */
-    if (load_fleet_config(ctx) == FLB_TRUE) {
-        return 0;
-    }
-
     /* Set our collector based on time */
     ret = flb_input_set_collector_time(in,
                                        in_calyptia_fleet_collect_cb,
@@ -3198,6 +3234,15 @@ static int in_calyptia_fleet_init(struct flb_input_instance *in,
     ctx->collect_fd = ret;
     flb_plg_info(ctx->ins, "fleet collector initialized with interval: %d sec %d nsec",
                  ctx->interval_sec, ctx->interval_nsec);
+
+    /* A replacement cannot schedule another reload until flb_start returns.
+     * Try the cache before contacting the server on the first ready poll. */
+    if (flb_reload_in_progress(config) && !is_fleet_config(ctx, config)) {
+        ctx->cache_load_pending = FLB_TRUE;
+    }
+    else if (load_fleet_config(ctx) == FLB_TRUE) {
+        return 0;
+    }
 
     if (is_fleet_config(ctx, config)) {
         calyptia_config_commit(ctx);
@@ -3262,6 +3307,8 @@ static void in_calyptia_fleet_destroy(struct flb_in_calyptia_fleet_config *ctx)
         flb_upstream_destroy(ctx->u);
     }
 
+    flb_sds_destroy(ctx->config_dir);
+    flb_free(ctx->previous_dir);
     flb_free(ctx);
 }
 
@@ -3286,7 +3333,7 @@ static struct flb_config_map config_map[] = {
     },
     {
      FLB_CONFIG_MAP_STR, "config_dir", FLEET_DEFAULT_CONFIG_DIR,
-     0, FLB_TRUE, offsetof(struct flb_in_calyptia_fleet_config, config_dir),
+     0, FLB_TRUE, offsetof(struct flb_in_calyptia_fleet_config, configured_dir),
      "Base path for the configuration directory."
     },
     {

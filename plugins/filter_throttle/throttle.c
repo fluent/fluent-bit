@@ -34,10 +34,10 @@
 #include "throttle.h"
 #include "window.h"
 
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <sys/types.h>
-
-pthread_mutex_t throttle_mut;
 
 
 static bool apply_suffix (double *x, char suffix_char)
@@ -69,16 +69,45 @@ static bool apply_suffix (double *x, char suffix_char)
 }
 
 
-void *time_ticker(void *args)
+/* Match the clock used for timed waits to the condition variable. */
+#if defined(CLOCK_MONOTONIC) && !defined(FLB_SYSTEM_WINDOWS) && !defined(FLB_SYSTEM_MACOS)
+#define THROTTLE_MONOTONIC_WAIT
+#endif
+
+static int ticker_wakeup_init(pthread_cond_t *wakeup)
+{
+#ifdef THROTTLE_MONOTONIC_WAIT
+    int ret;
+    pthread_condattr_t attr;
+
+    ret = pthread_condattr_init(&attr);
+    if (ret != 0) {
+        return ret;
+    }
+
+    ret = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    if (ret == 0) {
+        ret = pthread_cond_init(wakeup, &attr);
+    }
+    pthread_condattr_destroy(&attr);
+    return ret;
+#else
+    return pthread_cond_init(wakeup, NULL);
+#endif
+}
+
+static void *time_ticker(void *args)
 {
     struct flb_time ftm;
+    struct timespec deadline;
     long timestamp;
     struct flb_filter_throttle_ctx *ctx = args;
+    int ret;
 
-    while (1) {
+    pthread_mutex_lock(&ctx->hash->result_mutex);
+    while (!ctx->ticker_data.stop) {
         flb_time_get(&ftm);
         timestamp = flb_time_to_double(&ftm);
-        pthread_mutex_lock(&throttle_mut);
         window_add(ctx->hash, timestamp, 0);
 
         ctx->hash->current_timestamp = timestamp;
@@ -91,11 +120,26 @@ void *time_ticker(void *args)
                          ctx->window_size,
                          ctx->hash->total / ctx->hash->size);
         }
-        pthread_mutex_unlock(&throttle_mut);
-        /* Windows sleep is not a pthread cancellation point. */
-        sleep(ctx->ticker_data.seconds);
-        pthread_testcancel();
+#ifdef THROTTLE_MONOTONIC_WAIT
+        if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) {
+            flb_errno();
+            break;
+        }
+#else
+        deadline = ftm.tm;
+#endif
+        deadline.tv_sec += ctx->ticker_data.seconds;
+        do {
+            ret = pthread_cond_timedwait(&ctx->ticker_data.wakeup, &ctx->hash->result_mutex,
+                                         &deadline);
+        } while (ret == 0 && !ctx->ticker_data.stop);
+        if (ret != 0 && ret != ETIMEDOUT) {
+            flb_plg_error(ctx->ins, "ticker wait failed: %d", ret);
+            break;
+        }
     }
+    pthread_mutex_unlock(&ctx->hash->result_mutex);
+    return NULL;
 }
 
 /* Given a msgpack record, do some filter action based on the defined rules */
@@ -132,25 +176,19 @@ static int configure(struct flb_filter_throttle_ctx *ctx, struct flb_filter_inst
 static int parse_duration(struct flb_filter_throttle_ctx *ctx,
                           const char *interval)
 {
-    double seconds = 0.0;
-    double s;
+    double seconds;
     char *p;
 
-    s = strtod(interval, &p);
-    if  ( 0 >= s
-          /* No extra chars after the number and an optional s,m,h,d char.  */
-          || (*p && *(p+1))
-          /* Check any suffix char and update S based on the suffix.  */
-          || ! apply_suffix (&s, *p))
-        {
-            flb_plg_warn(ctx->ins,
-                         "invalid time interval %s falling back to default: 1 "
-                         "second",
-                         interval);
-        }
+    /* A non-positive wait would keep the ticker spinning on an expired deadline. */
+    seconds = strtod(interval, &p);
+    if ((*p && p[1]) || !apply_suffix(&seconds, *p) ||
+        !(seconds >= 1 && seconds <= INT_MAX)) {
+        flb_plg_warn(ctx->ins, "invalid time interval %s falling back to default: 1 second",
+                     interval);
+        return 1;
+    }
 
-      seconds += s;
-      return seconds;
+    return (int) seconds;
 }
 
 static int cb_throttle_init(struct flb_filter_instance *f_ins,
@@ -159,8 +197,6 @@ static int cb_throttle_init(struct flb_filter_instance *f_ins,
 {
     int ret;
     struct flb_filter_throttle_ctx *ctx;
-
-    pthread_mutex_init(&throttle_mut, NULL);
 
     /* Create context */
     ctx = flb_calloc(1, sizeof(struct flb_filter_throttle_ctx));
@@ -177,14 +213,38 @@ static int cb_throttle_init(struct flb_filter_instance *f_ins,
         return -1;
     }
 
-    /* Set our context */
-    flb_filter_set_context(f_ins, ctx);
-
     ctx->hash = window_create(ctx->window_size);
+    if (!ctx->hash) {
+        flb_free(ctx);
+        return -1;
+    }
 
     ctx->ticker_data.seconds = parse_duration(ctx, ctx->slide_interval);
-    pthread_create(&ctx->ticker_data.thr, NULL, &time_ticker, ctx);
+    ret = pthread_mutex_init(&ctx->hash->result_mutex, NULL);
+    if (ret != 0) {
+        goto error;
+    }
+    ret = ticker_wakeup_init(&ctx->ticker_data.wakeup);
+    if (ret != 0) {
+        pthread_mutex_destroy(&ctx->hash->result_mutex);
+        goto error;
+    }
+    ret = pthread_create(&ctx->ticker_data.thr, NULL, time_ticker, ctx);
+    if (ret != 0) {
+        pthread_cond_destroy(&ctx->ticker_data.wakeup);
+        pthread_mutex_destroy(&ctx->hash->result_mutex);
+        goto error;
+    }
+
+    flb_filter_set_context(f_ins, ctx);
     return 0;
+
+error:
+    flb_plg_error(f_ins, "unable to initialize ticker: %d", ret);
+    flb_free(ctx->hash->table);
+    flb_free(ctx->hash);
+    flb_free(ctx);
+    return -1;
 }
 
 static int cb_throttle_filter(const void *data, size_t bytes,
@@ -196,6 +256,7 @@ static int cb_throttle_filter(const void *data, size_t bytes,
                               struct flb_config *config)
 {
     int ret;
+    struct flb_filter_throttle_ctx *ctx = context;
     int old_size = 0;
     int new_size = 0;
     struct flb_log_event_encoder log_encoder;
@@ -232,9 +293,9 @@ static int cb_throttle_filter(const void *data, size_t bytes,
                     &log_decoder,
                     &log_event)) == FLB_EVENT_DECODER_SUCCESS) {
         old_size++;
-        pthread_mutex_lock(&throttle_mut);
-        ret = throttle_data(context);
-        pthread_mutex_unlock(&throttle_mut);
+        pthread_mutex_lock(&ctx->hash->result_mutex);
+        ret = throttle_data(ctx);
+        pthread_mutex_unlock(&ctx->hash->result_mutex);
 
         if (ret == THROTTLE_RET_KEEP) {
             ret = flb_log_event_encoder_emit_raw_record(
@@ -273,25 +334,20 @@ static int cb_throttle_filter(const void *data, size_t bytes,
 
 static int cb_throttle_exit(void *data, struct flb_config *config)
 {
-    void *thr_res;
     struct flb_filter_throttle_ctx *ctx = data;
 
-    int s = pthread_cancel(ctx->ticker_data.thr);
-    if (s != 0) {
-        flb_plg_error(ctx->ins, "Unable to cancel ticker. Leaking context to avoid memory corruption.");
-        return 1;
-    }
+    pthread_mutex_lock(&ctx->hash->result_mutex);
+    ctx->ticker_data.stop = FLB_TRUE;
+    pthread_cond_signal(&ctx->ticker_data.wakeup);
+    pthread_mutex_unlock(&ctx->hash->result_mutex);
 
-    s = pthread_join(ctx->ticker_data.thr, &thr_res);
-    if (s != 0) {
+    if (pthread_join(ctx->ticker_data.thr, NULL) != 0) {
         flb_plg_error(ctx->ins, "Unable to join ticker. Leaking context to avoid memory corruption.");
         return 1;
     }
 
-    if (thr_res != PTHREAD_CANCELED) {
-        flb_plg_error(ctx->ins, "Thread joined but was not canceled which is impossible.");
-    }
-
+    pthread_cond_destroy(&ctx->ticker_data.wakeup);
+    pthread_mutex_destroy(&ctx->hash->result_mutex);
     flb_free(ctx->hash->table);
     flb_free(ctx->hash);
     flb_free(ctx);

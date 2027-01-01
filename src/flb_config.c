@@ -553,6 +553,12 @@ struct flb_config *flb_config_init()
      * on we use flb_config_exit to cleanup the config, which requires
      * the config->multiline_parsers list to be initialized. */
     mk_list_init(&config->multiline_parsers);
+    if (pthread_mutex_init(&config->reload_mutex, NULL) != 0) {
+        flb_config_exit(config);
+        return NULL;
+    }
+    config->reload_mutex_initialized = FLB_TRUE;
+
     config->multiline_buffer_limit = flb_strdup(FLB_ML_BUFFER_LIMIT_DEFAULT_STR);
     if (config->multiline_buffer_limit == NULL) {
         flb_errno();
@@ -700,6 +706,10 @@ void flb_config_exit(struct flb_config *config)
     if (config->conf_path_file) {
         flb_sds_destroy(config->conf_path_file);
     }
+    if (config->reload_mutex_initialized) {
+        pthread_mutex_destroy(&config->reload_mutex);
+    }
+    flb_sds_destroy(config->pending_reload_path);
     if (config->hot_reload_config_file) {
         fclose(config->hot_reload_config_file);
     }
