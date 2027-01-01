@@ -2047,6 +2047,24 @@ err_close_fd:
     return -1;
 }
 
+#ifdef FLB_HAVE_SQLDB
+/* Check whether the file still has a name on disk (it was not unlinked). */
+static int file_still_exists(struct flb_tail_file *file)
+{
+    struct stat st;
+
+    if (file->fd == FLB_TAIL_FILE_INVALID_HANDLE) {
+        return FLB_FALSE;
+    }
+
+    if (tail_file_fstat(file->fd, &st) == -1) {
+        return FLB_FALSE;
+    }
+
+    return st.st_nlink > 0 ? FLB_TRUE : FLB_FALSE;
+}
+#endif
+
 void flb_tail_file_remove(struct flb_tail_file *file)
 {
     uint64_t ts;
@@ -2082,11 +2100,21 @@ void flb_tail_file_remove(struct flb_tail_file *file)
     if (file->rotated > 0) {
 #ifdef FLB_HAVE_SQLDB
         /*
-         * Make sure to remove a the file entry from the database if the file
-         * was rotated and it's not longer being monitored.
+         * A rotated file is no longer monitored. If it was deleted, remove its
+         * database entry. If it still exists on disk, keep the entry with the
+         * final offset: when 'path' also matches the rotated name (e.g.
+         * app.log*), the next scan picks the file up again and resumes from
+         * that offset instead of reading it again from the start. An entry
+         * kept for a file that is deleted later is removed as stale on the
+         * next start, and the offset marker guards against inode reuse.
          */
         if (ctx->db) {
-            flb_tail_db_file_delete(file, file->config);
+            if (file_still_exists(file) == FLB_TRUE) {
+                flb_tail_db_file_offset(file, file->config);
+            }
+            else {
+                flb_tail_db_file_delete(file, file->config);
+            }
         }
 #endif
         mk_list_del(&file->_rotate_head);
