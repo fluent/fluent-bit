@@ -411,6 +411,9 @@ struct flb_aws_client *test_http_client_create()
     return client;
 }
 
+/* Requests use the mock client and never open a TLS session. */
+static struct flb_tls mock_tls;
+
 /* Generator that returns clients with the test vtable */
 static struct flb_aws_client_generator test_generator = {
     .create = test_http_client_create,
@@ -527,9 +530,14 @@ static void test_eks_provider() {
         return;
     }
 
-    provider = flb_eks_provider_create(config, NULL, "us-west-2",
+    provider = flb_eks_provider_create(config, &mock_tls, "us-west-2",
                                 "https://sts.us-west-2.amazonaws.com",
                                 NULL, generator_in_test());
+    if (!TEST_CHECK(provider != NULL)) {
+        unsetenv_eks();
+        flb_config_exit(config);
+        return;
+    }
 
     /* repeated calls to get credentials should return the same set */
     creds = provider->provider_vtable->get_credentials(provider);
@@ -602,9 +610,14 @@ static void test_eks_provider_random_session_name() {
         return;
     }
 
-    provider = flb_eks_provider_create(config, NULL, "us-west-2",
+    provider = flb_eks_provider_create(config, &mock_tls, "us-west-2",
                                 "https://sts.us-west-2.amazonaws.com",
                                 NULL, generator_in_test());
+    if (!TEST_CHECK(provider != NULL)) {
+        unsetenv_eks();
+        flb_config_exit(config);
+        return;
+    }
 
     /* repeated calls to get credentials should return the same set */
     creds = provider->provider_vtable->get_credentials(provider);
@@ -677,9 +690,14 @@ static void test_eks_provider_unexpected_api_response() {
         return;
     }
 
-    provider = flb_eks_provider_create(config, NULL, "us-west-2",
+    provider = flb_eks_provider_create(config, &mock_tls, "us-west-2",
                                 "https://sts.us-west-2.amazonaws.com",
                                 NULL, generator_in_test());
+    if (!TEST_CHECK(provider != NULL)) {
+        unsetenv_eks();
+        flb_config_exit(config);
+        return;
+    }
 
     /* API will return an error - creds will be NULL */
     creds = provider->provider_vtable->get_credentials(provider);
@@ -733,9 +751,14 @@ static void test_eks_provider_api_error() {
         return;
     }
 
-    provider = flb_eks_provider_create(config, NULL, "us-west-2",
+    provider = flb_eks_provider_create(config, &mock_tls, "us-west-2",
                                 "https://sts.us-west-2.amazonaws.com",
                                 NULL, generator_in_test());
+    if (!TEST_CHECK(provider != NULL)) {
+        unsetenv_eks();
+        flb_config_exit(config);
+        return;
+    }
 
     /* API will return an error - creds will be NULL */
     creds = provider->provider_vtable->get_credentials(provider);
@@ -803,13 +826,13 @@ static void test_sts_provider() {
         return;
     }
 
-    provider = flb_sts_provider_create(config, NULL, base_provider, "external_id",
+    provider = flb_sts_provider_create(config, &mock_tls, base_provider, "external_id",
                                        "arn:aws:iam::123456789012:role/test1",
                                        "session_name", "cn-north-1",
                                         "https://sts.us-west-2.amazonaws.com",
                                         NULL, generator_in_test());
-    if (!provider) {
-        flb_errno();
+    if (!TEST_CHECK(provider != NULL)) {
+        flb_aws_provider_destroy(base_provider);
         flb_config_exit(config);
         return;
     }
@@ -898,14 +921,14 @@ static void test_sts_provider_api_error() {
         return;
     }
 
-    provider = flb_sts_provider_create(config, NULL, base_provider, "external_id",
+    provider = flb_sts_provider_create(config, &mock_tls, base_provider, "external_id",
                                 "arn:aws:iam::123456789012:role/apierror",
                                 "session_name", "cn-north-1",
                                  "https://sts.us-west-2.amazonaws.com",
                                  NULL,
                                 generator_in_test());
-    if (!provider) {
-        flb_errno();
+    if (!TEST_CHECK(provider != NULL)) {
+        flb_aws_provider_destroy(base_provider);
         flb_config_exit(config);
         return;
     }
@@ -977,15 +1000,15 @@ static void test_sts_provider_unexpected_api_response() {
         return;
     }
 
-    provider = flb_sts_provider_create(config, NULL, base_provider, "external_id",
+    provider = flb_sts_provider_create(config, &mock_tls, base_provider, "external_id",
                                        "arn:aws:iam::123456789012:role/"
                                        "unexpected_api_response",
                                        "session_name", "cn-north-1",
                                        "https://sts.us-west-2.amazonaws.com",
                                        NULL,
                                        generator_in_test());
-    if (!provider) {
-        flb_errno();
+    if (!TEST_CHECK(provider != NULL)) {
+        flb_aws_provider_destroy(base_provider);
         flb_config_exit(config);
         return;
     }
