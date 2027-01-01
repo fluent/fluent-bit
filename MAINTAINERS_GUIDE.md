@@ -59,6 +59,10 @@ upstream source.
   fork, and keeps the update in its own commit, separate from Fluent Bit changes.
 - A fix inside a bundled library goes to the upstream project first. A local patch is the
   exception, is done by a maintainer and is sent upstream as well.
+- Once the fix is merged upstream, import it with the
+  [Bundled library upgrade](.github/workflows/README.md#upgrading-bundled-libraries)
+  workflow: it replaces `lib/<name>` with the upstream tag or commit and opens one pull
+  request per branch.
 - [CODEOWNERS](CODEOWNERS) decides who reviews each path. A change under `lib/` hidden in a
   larger pull request is a reason to stop and look, not to approve.
 
