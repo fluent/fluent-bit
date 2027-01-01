@@ -708,23 +708,22 @@ int64_t flb_utils_size_to_binary_bytes(const char *size)
     }
 
     if (tmp[0] == 'K') {
-        /* set upper bound (2**64/KiB)/2 to avoid overflows */
-        if (val >= 9223372036854775.0 || val <= -9223372036854774.0)
-        {
+        /* set bounds to 2**63/KiB to avoid overflows */
+        if (val >= 9007199254740992.0 || val < -9007199254740992.0) {
             return -1;
         }
         return (int64_t)(val * KiB);
     }
     else if (tmp[0] == 'M') {
-        /* set upper bound (2**64/MiB)/2 to avoid overflows */
-        if (val >= 9223372036854.0 || val <= -9223372036853.0) {
+        /* set bounds to 2**63/MiB to avoid overflows */
+        if (val >= 8796093022208.0 || val < -8796093022208.0) {
             return -1;
         }
         return (int64_t)(val * MiB);
     }
     else if (tmp[0] == 'G') {
-        /* set upper bound (2**64/GiB)/2 to avoid overflows */
-        if (val >= 9223372036.0 || val <= -9223372035.0) {
+        /* set bounds to 2**63/GiB to avoid overflows */
+        if (val >= 8589934592.0 || val < -8589934592.0) {
             return -1;
         }
         return (int64_t)(val * GiB);
