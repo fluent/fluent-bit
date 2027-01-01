@@ -123,6 +123,82 @@ static void test_diskstats(void)
     flb_destroy(ctx);
 }
 
+/*
+ * Two instances must not share collector state: stopping the engine pauses
+ * both inputs, which used to walk collectors owned by the other instance.
+ */
+static void test_multiple_instances(void)
+{
+    int ret;
+    int input_fd;
+    int output_fd;
+    int count;
+    uint64_t elapsed_ms;
+    flb_ctx_t *ctx;
+    struct flb_time start;
+    struct flb_time end;
+    struct flb_time diff;
+    struct flb_lib_out_cb callback;
+
+    output_count = 0;
+    elapsed_ms = 0;
+    callback.cb = cb_count_output;
+    callback.data = NULL;
+
+    ctx = flb_create();
+    TEST_CHECK(ctx != NULL);
+
+    ret = flb_service_set(ctx,
+                          "Flush", "0.2",
+                          "Grace", "1",
+                          "Log_Level", "error",
+                          NULL);
+    TEST_CHECK(ret == 0);
+
+    input_fd = flb_input(ctx, (char *) "node_exporter_metrics", NULL);
+    TEST_CHECK(input_fd >= 0);
+    ret = flb_input_set(ctx, input_fd,
+                        "metrics", "cpu",
+                        "scrape_interval", "1",
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    input_fd = flb_input(ctx, (char *) "node_exporter_metrics", NULL);
+    TEST_CHECK(input_fd >= 0);
+    ret = flb_input_set(ctx, input_fd,
+                        "metrics", "meminfo",
+                        "scrape_interval", "1",
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    output_fd = flb_output(ctx, (char *) "lib", &callback);
+    TEST_CHECK(output_fd >= 0);
+
+    ret = flb_output_set(ctx, output_fd,
+                         "match", "*",
+                         "format", "json",
+                         NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(ctx);
+    TEST_CHECK(ret == 0);
+
+    flb_time_get(&start);
+    count = get_output_count();
+    while (count < 2 && elapsed_ms < 5000) {
+        flb_time_msleep(100);
+        count = get_output_count();
+        flb_time_get(&end);
+        flb_time_diff(&end, &start, &diff);
+        elapsed_ms = flb_time_to_nanosec(&diff) / 1000000;
+    }
+
+    TEST_CHECK(count >= 2);
+
+    flb_stop(ctx);
+    flb_destroy(ctx);
+}
+
 #ifdef FLB_SYSTEM_LINUX
 
 /*
@@ -382,6 +458,7 @@ cleanup:
 
 TEST_LIST = {
     {"diskstats", test_diskstats},
+    {"multiple_instances", test_multiple_instances},
 #ifdef FLB_SYSTEM_LINUX
     {"netdev_removes_stale_devices", test_netdev_removes_stale_devices},
     {"scrape_on_start", test_scrape_on_start},
