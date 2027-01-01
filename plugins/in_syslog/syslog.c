@@ -48,6 +48,11 @@ static int in_syslog_conn_accept(struct flb_connection *connection,
 
     ctx = data;
 
+    /* A TLS handshake can complete after the input was paused */
+    if (ctx->paused) {
+        return -1;
+    }
+
     flb_plg_trace(ctx->ins, "new Unix connection arrived FD=%i", connection->fd);
 
     conn = syslog_conn_add(connection, ctx);
@@ -222,6 +227,35 @@ static int in_syslog_exit(void *data, struct flb_config *config)
     return 0;
 }
 
+/*
+ * Stop reading while ingestion is paused, so a hot reload can drain. Stream
+ * connections are closed as in_forward does; their release is deferred
+ * while a callback is still using them.
+ */
+static void in_syslog_pause(void *data, struct flb_config *config)
+{
+    struct flb_syslog *ctx = data;
+
+    (void) config;
+
+    flb_input_collector_pause(ctx->collector_id, ctx->ins);
+    ctx->paused = FLB_TRUE;
+
+    if (!ctx->dgram_mode_flag) {
+        syslog_conn_exit(ctx);
+    }
+}
+
+static void in_syslog_resume(void *data, struct flb_config *config)
+{
+    struct flb_syslog *ctx = data;
+
+    (void) config;
+
+    ctx->paused = FLB_FALSE;
+    flb_input_collector_resume(ctx->collector_id, ctx->ins);
+}
+
 static struct flb_config_map config_map[] = {
     {
      FLB_CONFIG_MAP_STR, "mode", (char *)NULL,
@@ -286,6 +320,8 @@ struct flb_input_plugin in_syslog_plugin = {
     .cb_collect   = NULL,
     .cb_flush_buf = NULL,
     .cb_exit      = in_syslog_exit,
+    .cb_pause     = in_syslog_pause,
+    .cb_resume    = in_syslog_resume,
     .config_map   = config_map,
     .flags        = FLB_INPUT_NET_SERVER | FLB_IO_OPT_TLS
 };
