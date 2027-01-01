@@ -261,6 +261,12 @@ static void *downstream_worker_thread(void *data)
     flb_net_dns_ctx_set(&dns_ctx);
 
     ret = runtime->cb_init(worker, runtime->parent, &worker->context);
+    if (ret == 0 && worker->context == NULL) {
+        /* the control path skips workers without a context: reject it */
+        flb_error("[downstream worker %i] initialization returned no context",
+                  worker->worker_id);
+        ret = -1;
+    }
 
 signal_and_exit:
     pthread_mutex_lock(&worker->mutex);

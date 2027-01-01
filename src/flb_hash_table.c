@@ -356,7 +356,28 @@ static struct flb_hash_table_entry *hash_get_entry(struct flb_hash_table *ht,
 
 static int entry_set_value(struct flb_hash_table_entry *entry, void *val, size_t val_size)
 {
-    char *ptr;
+    char *ptr = NULL;
+
+    /*
+     * If val_size > 0, copy the value into a new memory area, otherwise the
+     * caller just wants to store a pointer address and no allocation is
+     * required. Allocate before releasing the previous value, so a failure
+     * leaves the entry unchanged.
+     */
+    if (val_size > 0) {
+        ptr = flb_malloc(val_size + 1);
+        if (!ptr) {
+            flb_errno();
+            return -1;
+        }
+
+        /*
+         * Copy the buffer and append a NULL byte in case the caller set and
+         * expects a string.
+         */
+        memcpy(ptr, val, val_size);
+        ptr[val_size] = '\0';
+    }
 
     /*
      * If the entry already contains a previous value in the heap, just remove
@@ -366,25 +387,8 @@ static int entry_set_value(struct flb_hash_table_entry *entry, void *val, size_t
         flb_free(entry->val);
     }
 
-    /*
-     * Now set the new value. If val_size > 0, we create a new memory area, otherwise
-     * it means the caller just wants to store a pointer address, no allocation
-     * is required.
-     */
     if (val_size > 0) {
-        entry->val = flb_malloc(val_size + 1);
-        if (!entry->val) {
-            flb_errno();
-            return -1;
-        }
-
-        /*
-         * Copy the buffer and append a NULL byte in case the caller set and
-         * expects a string.
-         */
-        memcpy(entry->val, val, val_size);
-        ptr = (char *) entry->val;
-        ptr[val_size] = '\0';
+        entry->val = ptr;
         entry->val_size = val_size;
     }
     else {

@@ -22,6 +22,7 @@ struct downstream_worker_test_context {
     int nested_foreach_failures;
     int nested_stop_failures;
     int fail_worker_id;
+    int null_context_worker_id;
 };
 
 struct downstream_worker_foreach_call {
@@ -67,6 +68,7 @@ static void downstream_worker_test_context_init(
     memset(context, 0, sizeof(struct downstream_worker_test_context));
     pthread_mutex_init(&context->mutex, NULL);
     context->fail_worker_id = -1;
+    context->null_context_worker_id = -1;
 }
 
 static void downstream_worker_test_context_destroy(
@@ -92,6 +94,10 @@ static int downstream_worker_test_init(struct flb_downstream_worker *worker,
 
     if (worker_id == context->fail_worker_id) {
         return -1;
+    }
+
+    if (worker_id == context->null_context_worker_id) {
+        *worker_context = NULL;
     }
 
     return 0;
@@ -329,6 +335,42 @@ void test_downstream_worker_startup_rollback()
     downstream_worker_test_network_cleanup();
 }
 
+void test_downstream_worker_startup_null_context()
+{
+    int ret;
+    struct downstream_worker_test_context context;
+    struct flb_downstream_worker_options options;
+    struct flb_downstream_worker_runtime *runtime;
+
+    ret = downstream_worker_test_network_init();
+    if (ret != 0) {
+        return;
+    }
+
+    downstream_worker_test_context_init(&context);
+    context.null_context_worker_id = 1;
+
+    memset(&options, 0, sizeof(struct flb_downstream_worker_options));
+    options.workers = 3;
+    options.parent = &context;
+    options.cb_init = downstream_worker_test_init;
+    options.cb_exit = downstream_worker_test_exit;
+
+    /* a worker that reports success without a context must fail startup */
+    runtime = (struct flb_downstream_worker_runtime *) 0x1;
+    ret = flb_downstream_worker_runtime_start(&runtime, &options);
+    TEST_CHECK(ret == -1);
+    TEST_CHECK(runtime == NULL);
+    if (ret == 0 && runtime != NULL) {
+        flb_downstream_worker_runtime_stop(runtime);
+    }
+    TEST_CHECK(context.init_calls == 2);
+    TEST_CHECK(context.exit_calls == 1);
+
+    downstream_worker_test_context_destroy(&context);
+    downstream_worker_test_network_cleanup();
+}
+
 void test_downstream_worker_concurrent_foreach()
 {
     int i;
@@ -504,6 +546,8 @@ TEST_LIST = {
     { "downstream_worker_validation", test_downstream_worker_validation },
     { "downstream_worker_lifecycle", test_downstream_worker_lifecycle },
     { "downstream_worker_startup_rollback", test_downstream_worker_startup_rollback },
+    { "downstream_worker_startup_null_context",
+      test_downstream_worker_startup_null_context },
     { "downstream_worker_concurrent_foreach", test_downstream_worker_concurrent_foreach },
     { "downstream_worker_stop_waits_for_foreach", test_downstream_worker_stop_waits_for_foreach },
     { 0 }

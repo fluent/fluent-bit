@@ -30,6 +30,25 @@
 
 #include "health.h"
 
+/* count since the start of the period; counters only grow */
+static uint64_t health_counter_delta(uint64_t current, uint64_t start)
+{
+    if (current < start) {
+        return 0;
+    }
+
+    return current - start;
+}
+
+static int health_limit_exceeded(uint64_t value, int limit)
+{
+    if (limit < 0) {
+        return FLB_TRUE;
+    }
+
+    return value > (uint64_t) limit;
+}
+
 /*
 * tell what's the current status for health check
 * One default background is that the metrics received and saved into
@@ -74,13 +93,16 @@ int flb_hs_health_state_get(struct flb_hs *hs, struct flb_hs_health_state *state
     * the error count in current period = (current error count in total) -
     * (begin error count in the period)
     */
-    state->errors = hs->health_counter.error_counter -  buf->error_count;
-    state->retries_failed = hs->health_counter.retry_failure_counter -
-                            buf->retry_failure_count;
+    state->errors = health_counter_delta(hs->health_counter.error_counter,
+                                         buf->error_count);
+    state->retries_failed =
+        health_counter_delta(hs->health_counter.retry_failure_counter,
+                             buf->retry_failure_count);
     buf->users--;
 
-    if (state->errors > hs->health_counter.error_limit ||
-        state->retries_failed > hs->health_counter.retry_failure_limit) {
+    if (health_limit_exceeded(state->errors, hs->health_counter.error_limit) ||
+        health_limit_exceeded(state->retries_failed,
+                              hs->health_counter.retry_failure_limit)) {
         state->healthy = FLB_FALSE;
         pthread_mutex_unlock(&hs->health_metrics_lock);
         return 0;
@@ -93,8 +115,8 @@ int flb_hs_health_state_get(struct flb_hs *hs, struct flb_hs_health_state *state
 }
 
 /* read the metrics from message queue and update the counter*/
-void read_metrics(void *data, size_t size, int* error_count,
-                  int* retry_failure_count)
+void read_metrics(void *data, size_t size, uint64_t *error_count,
+                  uint64_t *retry_failure_count)
 {
     int i;
     int j;
@@ -102,8 +124,8 @@ void read_metrics(void *data, size_t size, int* error_count,
     msgpack_unpacked result;
     msgpack_object map;
     size_t off = 0;
-    int errors = 0;
-    int retry_failure = 0;
+    uint64_t errors = 0;
+    uint64_t retry_failure = 0;
 
     msgpack_unpacked_init(&result);
     msgpack_unpack_next(&result, data, size, &off);

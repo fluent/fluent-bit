@@ -26,6 +26,7 @@
 #include <fluent-bit/flb_pthread.h>
 #include <fluent-bit/flb_sds.h>
 #include <fluent-bit/http_server/flb_http_server.h>
+#include <stdint.h>
 #include <monkey/mk_core.h>
 
 /*
@@ -44,17 +45,17 @@ struct flb_hs_buf {
 
 struct flb_health_check_metrics_counter {
     int error_limit;
-    int error_counter;
+    uint64_t error_counter;
     int retry_failure_limit;
-    int retry_failure_counter;
+    uint64_t retry_failure_counter;
     int period_limit;
     int period_counter;
 };
 
 struct flb_hs_hc_buf {
     int users;
-    int error_count;
-    int retry_failure_count;
+    uint64_t error_count;
+    uint64_t retry_failure_count;
     struct mk_list _head;
 };
 

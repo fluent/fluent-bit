@@ -41,6 +41,7 @@ static void flb_ring_buffer_remove_event_loop(struct flb_ring_buffer *rb);
 
 struct flb_ring_buffer *flb_ring_buffer_create(uint64_t size)
 {
+    int ret;
     lwrb_t *lwrb;
     void *  data_buf;
     size_t  data_size;
@@ -52,7 +53,13 @@ struct flb_ring_buffer *flb_ring_buffer_create(uint64_t size)
         return NULL;
     }
     rb->data_size = size;
-    pthread_mutex_init(&rb->lock, NULL);
+
+    ret = pthread_mutex_init(&rb->lock, NULL);
+    if (ret != 0) {
+        flb_error("[ring buffer] could not initialize the lock (error %d)", ret);
+        flb_free(rb);
+        return NULL;
+    }
 
     /* lwrb context */
     lwrb = flb_malloc(sizeof(lwrb_t));
