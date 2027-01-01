@@ -32,10 +32,10 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
-#include <openssl/ssl.h>
 #include <openssl/bio.h>
 #define FLB_TEST_HAVE_PROXY_STUB
 #endif
+#include <openssl/ssl.h>
 
 struct test_backend_ctx {
     int invalidate_calls;
@@ -2186,6 +2186,44 @@ void test_tls_sync_write_subrecord_progress_succeeds(void)
 #endif
 #endif
 
+static void test_tls_set_minmax_proto_validation(void)
+{
+    struct flb_tls *tls;
+
+    tls = flb_tls_create(FLB_TLS_CLIENT_MODE, FLB_FALSE, 0, NULL,
+                         NULL, NULL, NULL, NULL, NULL);
+    TEST_CHECK(tls != NULL);
+    if (tls == NULL) {
+        return;
+    }
+
+    /* Valid exact (case-insensitive) values and NULL defaults */
+    TEST_CHECK(flb_tls_set_minmax_proto(tls, NULL, NULL) == 0);
+    TEST_CHECK(flb_tls_set_minmax_proto(tls, "TLSv1.2", NULL) == 0);
+    TEST_CHECK(flb_tls_set_minmax_proto(tls, NULL, "TLSv1.2") == 0);
+    TEST_CHECK(flb_tls_set_minmax_proto(tls, "tlsv1.1", "tlsv1.2") == 0);
+#if defined(TLS1_3_VERSION)
+    TEST_CHECK(flb_tls_set_minmax_proto(tls, "TLSv1.2", "TLSv1.3") == 0);
+#else
+    TEST_CHECK(flb_tls_set_minmax_proto(tls, "TLSv1.2", "TLSv1.3") != 0);
+#endif
+
+    /* Unrecognized values must fail */
+    TEST_CHECK(flb_tls_set_minmax_proto(tls, "TLSv1.4", NULL) != 0);
+    TEST_CHECK(flb_tls_set_minmax_proto(tls, NULL, "TLSv1.4") != 0);
+    TEST_CHECK(flb_tls_set_minmax_proto(tls, "TLS1.2", NULL) != 0);
+    TEST_CHECK(flb_tls_set_minmax_proto(tls, "TLSv1.2 ", NULL) != 0);
+    TEST_CHECK(flb_tls_set_minmax_proto(tls, "", NULL) != 0);
+
+    /* Prefix strings must not match */
+    TEST_CHECK(flb_tls_set_minmax_proto(tls, "TLS", NULL) != 0);
+    TEST_CHECK(flb_tls_set_minmax_proto(tls, "tls", NULL) != 0);
+    TEST_CHECK(flb_tls_set_minmax_proto(tls, "TLSv1.", NULL) != 0);
+    TEST_CHECK(flb_tls_set_minmax_proto(tls, NULL, "TLSv1.") != 0);
+
+    flb_tls_destroy(tls);
+}
+
 TEST_LIST = {
 #ifdef FLB_HAVE_TLS
     {"upstream_create_thread_safe_is_detached", test_upstream_create_thread_safe_is_detached},
@@ -2220,6 +2258,7 @@ TEST_LIST = {
     {"crl_dispatch_error", test_crl_dispatch_error},
     {"crl_dispatch_unsupported", test_crl_dispatch_unsupported},
     {"tls_sync_write_zero_len", test_tls_sync_write_zero_len},
+    {"tls_set_minmax_proto_validation", test_tls_set_minmax_proto_validation},
 #endif
     {0}
 };

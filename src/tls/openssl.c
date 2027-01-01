@@ -1341,7 +1341,7 @@ static int parse_proto_version(const char *proto_ver)
     }
 
     for (i = 0; defs[i].name != NULL; i++) {
-        if (strncasecmp(defs[i].name, proto_ver, strlen(proto_ver)) == 0) {
+        if (strcasecmp(defs[i].name, proto_ver) == 0) {
             return defs[i].ver;
         }
     }
@@ -1351,8 +1351,10 @@ static int parse_proto_version(const char *proto_ver)
 
 #if defined(TLS1_3_VERSION)
 #define DEFAULT_MAX_VERSION TLS1_3_VERSION
+#define FLB_TLS_SUPPORTED_PROTO_VERSIONS "SSLv2, SSLv3, TLSv1, TLSv1.1, TLSv1.2, TLSv1.3"
 #else
 #define DEFAULT_MAX_VERSION TLS1_2_VERSION
+#define FLB_TLS_SUPPORTED_PROTO_VERSIONS "SSLv2, SSLv3, TLSv1, TLSv1.1, TLSv1.2"
 #endif
 
 static int tls_set_minmax_proto(struct flb_tls *tls,
@@ -1382,14 +1384,20 @@ static int tls_set_minmax_proto(struct flb_tls *tls,
     }
 
     val = parse_proto_version(min_version);
-    if (val >= 0) {
-        min = val;
+    if (val < 0) {
+        flb_error("[tls] invalid tls.min_version '%s' (supported: %s)",
+                  min_version, FLB_TLS_SUPPORTED_PROTO_VERSIONS);
+        return -1;
     }
+    min = val;
 
     val = parse_proto_version(max_version);
-    if (val >= 0) {
-        max = val;
+    if (val < 0) {
+        flb_error("[tls] invalid tls.max_version '%s' (supported: %s)",
+                  max_version, FLB_TLS_SUPPORTED_PROTO_VERSIONS);
+        return -1;
     }
+    max = val;
 
     pthread_mutex_lock(&ctx->mutex);
 
