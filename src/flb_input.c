@@ -908,7 +908,7 @@ int flb_input_set_property(struct flb_input_instance *ins,
     else if (prop_key_check("mem_buf_limit", k, len) == 0 && tmp) {
         limit = flb_utils_size_to_bytes(tmp);
         flb_sds_destroy(tmp);
-        if (limit == -1) {
+        if (limit < 0) {
             return -1;
         }
         ins->mem_buf_limit = (size_t) limit;

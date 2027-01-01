@@ -42,9 +42,28 @@ void test_unit_sizes()
     TEST_CHECK(to_bytes("5g") == 5*GB);
     TEST_CHECK(to_bytes("32g") == 32*GB);
 
+    /* Fractional sizes */
+    TEST_CHECK(to_bytes("1.5MB") == 1500000);
+    TEST_CHECK(to_bytes("100") == 100);
+    TEST_CHECK(to_bytes("false") == 0);
+
     /* Invalid values */
     TEST_CHECK(to_bytes("aabb") == -1);
     TEST_CHECK(to_bytes("") == -1);
+
+    /* Malformed numeric prefixes must be rejected */
+    TEST_CHECK(to_bytes("1.2.3MB") == -1);
+    TEST_CHECK(to_bytes("12oops3") == -1);
+    TEST_CHECK(to_bytes("1.2.3") == -1);
+
+    /* Suffix-free values must fit in int64_t (strtod also admits hex). */
+    TEST_CHECK(to_bytes("0x10") == 16);
+    TEST_CHECK(to_bytes("9223372036854775808") == -1);
+
+    /* Negative sizes must not become huge size_t limits at callers. */
+    TEST_CHECK(to_bytes("-0xAB") == -1);
+    TEST_CHECK(to_bytes("-5M") == -1);
+    TEST_CHECK(to_bytes("-1") == -1);
 
     /* Invlid prefixes */
     TEST_CHECK(to_bytes("1kX") == -1);

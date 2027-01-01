@@ -113,6 +113,7 @@ static int translate_default_value(struct flb_config *config,
                                    char *val)
 {
     int ret;
+    int64_t size_bytes;
     struct flb_config_map_val *entry = NULL;
     struct mk_list *list = NULL;
 
@@ -184,7 +185,13 @@ static int translate_default_value(struct flb_config *config,
         entry->val.d_num = atof(val);
     }
     else if (map->type == FLB_CONFIG_MAP_SIZE) {
-        entry->val.s_num = flb_utils_size_to_bytes(val);
+        size_bytes = flb_utils_size_to_bytes(val);
+        if (size_bytes < 0) {
+            flb_error("[config map] invalid default value for size '%s=%s'",
+                      map->name, val);
+            goto error;
+        }
+        entry->val.s_num = (size_t) size_bytes;
     }
     else if (map->type == FLB_CONFIG_MAP_TIME) {
         entry->val.i_num = flb_utils_time_to_seconds(val);
@@ -611,6 +618,7 @@ int flb_config_map_expected_values(int type)
 int flb_config_map_set(struct flb_config *config, struct mk_list *properties, struct mk_list *map, void *context)
 {
     int ret;
+    int64_t size_bytes;
     int len;
     char *base;
     int *m_bool;
@@ -772,7 +780,14 @@ int flb_config_map_set(struct flb_config *config, struct mk_list *properties, st
                 entry->val.d_num = atof(kv->val);
             }
             else if (m->type == FLB_CONFIG_MAP_SIZE) {
-                entry->val.s_num = flb_utils_size_to_bytes(kv->val);
+                size_bytes = flb_utils_size_to_bytes(kv->val);
+                if (size_bytes < 0) {
+                    flb_free(entry);
+                    flb_error("[config map] invalid value for size property '%s=%s'",
+                              m->name, kv->val);
+                    return -1;
+                }
+                entry->val.s_num = (size_t) size_bytes;
             }
             else if (m->type == FLB_CONFIG_MAP_TIME) {
                 entry->val.i_num = flb_utils_time_to_seconds(kv->val);
@@ -896,7 +911,13 @@ int flb_config_map_set(struct flb_config *config, struct mk_list *properties, st
                 }
             }
             else if (m->type == FLB_CONFIG_MAP_SIZE) {
-                m->value.val.s_num = flb_utils_size_to_bytes(kv->val);
+                size_bytes = flb_utils_size_to_bytes(kv->val);
+                if (size_bytes < 0) {
+                    flb_error("[config map] invalid value for size property '%s=%s'",
+                              m->name, kv->val);
+                    return -1;
+                }
+                m->value.val.s_num = (size_t) size_bytes;
                 if (m->set_property == FLB_TRUE) {
                     m_s_num = (size_t *) (base + m->offset);
                     *m_s_num = m->value.val.s_num;

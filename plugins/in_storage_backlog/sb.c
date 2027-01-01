@@ -755,7 +755,19 @@ static int cb_sb_init(struct flb_input_instance *in,
 
     ctx->cio = data;
     ctx->ins = in;
-    ctx->mem_limit = flb_utils_size_to_bytes(config->storage_bl_mem_limit);
+    {
+        int64_t mem_limit;
+
+        mem_limit = flb_utils_size_to_bytes(config->storage_bl_mem_limit);
+        if (mem_limit < 0) {
+            flb_plg_error(ctx->ins, "invalid storage.backlog.mem_limit '%s'",
+                          config->storage_bl_mem_limit);
+            flb_free(ctx->dummy_routes_mask);
+            flb_free(ctx);
+            return -1;
+        }
+        ctx->mem_limit = (size_t) mem_limit;
+    }
 
     mk_list_init(&ctx->backlogs);
 

@@ -571,6 +571,7 @@ int64_t flb_utils_size_to_bytes(const char *size)
     double val;
     char c;
     char tmp[3] = {0};
+    char *end;
     int64_t KB = 1000;
     int64_t MB = 1000 * KB;
     int64_t GB = 1000 * MB;
@@ -584,22 +585,35 @@ int64_t flb_utils_size_to_bytes(const char *size)
     }
 
     len = strlen(size);
-    val = atof(size);
-
     if (len == 0) {
         return -1;
     }
 
-    for (i = len - 1; i > 0; i--) {
-        if (isdigit(size[i])) {
-            break;
-        }
-        else {
-            plen++;
-        }
+    /*
+     * Parse the numeric prefix with an end pointer so malformed values such as
+     * "1.2.3MB" or "12oops3" are rejected instead of silently truncated by atof().
+     */
+    errno = 0;
+    val = strtod(size, &end);
+    if (end == size || !isfinite(val)) {
+        return -1;
+    }
+
+    /* Sizes are non-negative; reject negatives before any int64/size_t cast. */
+    if (val < 0) {
+        return -1;
+    }
+
+    plen = (int) (size + len - end);
+    if (plen < 0) {
+        return -1;
     }
 
     if (plen == 0) {
+        /* INT64_MAX rounds to 2^63 as a double, so the upper bound is exclusive. */
+        if (val >= 9223372036854775808.0) {
+            return -1;
+        }
         return (int64_t)val;
     }
     else if (plen > 2) {
@@ -607,7 +621,10 @@ int64_t flb_utils_size_to_bytes(const char *size)
     }
 
     for (i = 0; i < plen; i++) {
-        c = size[(len - plen) + i];
+        c = end[i];
+        if (!isalpha((unsigned char) c)) {
+            return -1;
+        }
         tmp[i] = toupper(c);
     }
 
