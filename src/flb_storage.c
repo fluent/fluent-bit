@@ -133,7 +133,8 @@ static void metrics_append_input(msgpack_packer *mp_pck,
                                  struct flb_storage_metrics *sm)
 {
     int len;
-    int ret;
+    int overlimit;
+    struct cio_ctx *cio = ctx->cio;
     uint64_t ts;
     const char *tmp;
     char buf[32];
@@ -196,15 +197,16 @@ static void metrics_append_input(msgpack_packer *mp_pck,
         msgpack_pack_str(mp_pck, 9);
         msgpack_pack_str_body(mp_pck, "overlimit", 9);
 
-
-        /* CMetrics */
-        ret = FLB_FALSE;
-        if (i->mem_buf_limit > 0) {
-            if (i->mem_chunks_size >= i->mem_buf_limit) {
-                ret = FLB_TRUE;
-            }
+        if (i->storage_type == FLB_STORAGE_FS) {
+            /* Filesystem inputs share the global limit on chunks in memory. */
+            overlimit = cio->total_chunks_up >= cio->max_chunks_up;
         }
-        if (ret == FLB_TRUE) {
+        else {
+            overlimit = i->mem_buf_limit > 0 &&
+                        i->mem_chunks_size >= i->mem_buf_limit;
+        }
+
+        if (overlimit) {
             /* cmetrics */
             cmt_gauge_set(i->cmt_storage_overlimit, ts, 1,
                           1, (char *[]) {name});
