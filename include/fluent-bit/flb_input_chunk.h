@@ -83,6 +83,9 @@ struct flb_chunk_direct_route {
 /* Max length for Tag */
 #define FLB_INPUT_CHUNK_TAG_MAX        (65535 - FLB_INPUT_CHUNK_META_HEADER)
 
+/* flb_input_chunk_write_header_v2(): tag and routes exceed the metadata size */
+#define FLB_INPUT_CHUNK_HEADER_NO_SPACE  -2
+
 struct flb_input_chunk {
     int  event_type;                 /* chunk type: logs, metrics or traces */
     bool fs_counted;

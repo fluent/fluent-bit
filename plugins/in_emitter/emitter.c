@@ -142,7 +142,15 @@ static int is_owner_queue_overlimit(struct flb_emitter *ctx, size_t append_size)
         limit = FLB_INPUT_CHUNK_SIZE;
     }
 
-    if (ctx->pending_bytes + append_size > limit) {
+    /*
+     * An output processor cannot split a completed record. Let it occupy
+     * the direct queue alone so a retry after a drain can make progress.
+     */
+    if (ctx->pending_bytes == 0 && !cfl_list_is_empty(&ctx->ins->routes_direct)) {
+        return FLB_FALSE;
+    }
+
+    if (ctx->pending_bytes >= limit || append_size > limit - ctx->pending_bytes) {
         return FLB_TRUE;
     }
 
@@ -278,8 +286,8 @@ int in_emitter_add_record(const char *tag, int tag_len,
 
     /*
      * A callback-owning filter cannot retry its in-flight batch. Allow one
-     * input-chunk-sized pending batch while normal chunk accounting pauses
-     * the emitter, but retain a hard bound under sustained backpressure.
+     * input-chunk-sized pending batch or one larger direct record while normal
+     * chunk accounting pauses the emitter.
      */
     if (shutdown_flush_enabled(ctx) == FLB_FALSE &&
         is_queue_overlimit(ctx, buf_size) == FLB_TRUE &&
