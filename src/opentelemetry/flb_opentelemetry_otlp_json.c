@@ -330,8 +330,7 @@ static flb_sds_t wrap_rendered_root_array_output(const char *root_key,
     flb_sds_t output;
     const char *prefix;
     const char *suffix;
-    size_t prefix_length;
-    size_t suffix_length;
+    const char *separator;
 
     if (root_key == NULL || content == NULL) {
         return NULL;
@@ -339,10 +338,12 @@ static flb_sds_t wrap_rendered_root_array_output(const char *root_key,
 
     if (pretty == FLB_TRUE) {
         prefix = "{\n  \"";
+        separator = "\": [";
         suffix = "\n  ]\n}";
     }
     else {
         prefix = "{\"";
+        separator = "\":[";
         suffix = "]}";
     }
 
@@ -351,34 +352,14 @@ static flb_sds_t wrap_rendered_root_array_output(const char *root_key,
         return NULL;
     }
 
-    prefix_length = strlen(prefix);
-    output = flb_sds_cat(output, prefix, prefix_length);
-    if (output == NULL) {
+    if (flb_sds_cat_safe(&output, prefix, strlen(prefix)) != 0 ||
+        flb_sds_cat_safe(&output, root_key, strlen(root_key)) != 0 ||
+        flb_sds_cat_safe(&output, separator, strlen(separator)) != 0 ||
+        flb_sds_cat_safe(&output, content, flb_sds_len(content)) != 0 ||
+        flb_sds_cat_safe(&output, suffix, strlen(suffix)) != 0) {
+        flb_sds_destroy(output);
         return NULL;
     }
-
-    output = flb_sds_cat(output, root_key, strlen(root_key));
-    if (output == NULL) {
-        return NULL;
-    }
-
-    if (pretty == FLB_TRUE) {
-        output = flb_sds_cat(output, "\": [", 4);
-    }
-    else {
-        output = flb_sds_cat(output, "\":[", 3);
-    }
-    if (output == NULL) {
-        return NULL;
-    }
-
-    output = flb_sds_cat(output, content, flb_sds_len(content));
-    if (output == NULL) {
-        return NULL;
-    }
-
-    suffix_length = strlen(suffix);
-    output = flb_sds_cat(output, suffix, suffix_length);
 
     return output;
 }

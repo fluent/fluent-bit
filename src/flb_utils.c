@@ -2406,6 +2406,7 @@ fallback:
         return 0;
     }
 
+    flb_free(uuid);
     return -1;
 }
 

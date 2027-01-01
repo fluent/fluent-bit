@@ -49,8 +49,9 @@ struct flb_kernel *flb_kernel_info()
 
 
     len = snprintf(kernel->s_version.data, 16, "0.0.0");
-    if (len == -1) {
+    if (len < 0) {
         perror("snprintf");
+        flb_kernel_destroy(kernel);
         return NULL;
     }
     kernel->s_version.len = len;
