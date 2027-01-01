@@ -1,6 +1,8 @@
 #include <fluent-bit/flb_file.h>
+#include <fluent-bit/flb_blob_identity.h>
 #include <fluent-bit/flb_compat.h>
 #include <fluent-bit/flb_sds.h>
+#include <stdio.h>
 #include <string.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -10,6 +12,7 @@
 #ifdef FLB_SYSTEM_WINDOWS
 #include <io.h>
 #else
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 
@@ -58,6 +61,33 @@ static void test_file_read_missing()
 }
 
 #ifdef FLB_SYSTEM_WINDOWS
+static void test_blob_windows_file_id(void)
+{
+    char directory[MAX_PATH];
+    char path[MAX_PATH];
+    struct flb_blob_identity identity;
+    struct stat st;
+    char *buf;
+    size_t size;
+    int fd;
+
+    TEST_ASSERT(GetTempPathA(sizeof(directory), directory) > 0);
+    TEST_ASSERT(GetTempFileNameA(directory, "flb", 0, path) != 0);
+    fd = open(path, O_WRONLY | O_BINARY);
+    TEST_ASSERT(fd >= 0);
+    TEST_ASSERT(write(fd, "a", 1) == 1);
+    close(fd);
+    fd = flb_blob_file_open(path, FLB_TRUE, &st, &identity);
+    TEST_ASSERT(fd >= 0);
+    close(fd);
+    TEST_ASSERT(identity.file_id_size == 16);
+    identity.file_id[15] ^= 1;
+    TEST_CHECK(flb_blob_file_read(path, &identity, FLB_TRUE, 0, 1, &buf, &size) == FLB_BLOB_READ_REJECTED);
+    TEST_CHECK(flb_blob_file_cleanup(path, NULL, &identity) == -1);
+    identity.file_id[15] ^= 1;
+    TEST_CHECK(flb_blob_file_cleanup(path, NULL, &identity) == 0);
+}
+
 static void test_file_windows_mkdir(void)
 {
     char directory[MAX_PATH];
@@ -275,6 +305,330 @@ static void test_file_windows_remove_depth(void)
     TEST_CHECK(flb_file_remove_tree_safe(root) == 0);
 }
 #else
+/* Probe the actual fixture mount. A runtime profile may deny file handles
+ * even on a filesystem that otherwise supports them. */
+static int blob_test_open(const char *directory, const char *path, struct stat *st,
+                          struct flb_blob_identity *identity)
+{
+    int fd;
+
+    fd = flb_blob_file_open(path, FLB_FALSE, st, identity);
+    if (fd < 0 && (errno == ENOTSUP || errno == EPERM)) {
+        fprintf(stderr, "SKIP: stable blob file IDs unavailable in %s (%s)\n",
+                directory, strerror(errno));
+        TEST_CHECK(unlink(path) == 0);
+        TEST_CHECK(rmdir(directory) == 0);
+        return 0;
+    }
+    TEST_ASSERT(fd >= 0);
+    close(fd);
+    return 1;
+}
+
+static void test_blob_file_identity(void)
+{
+    char template[] = "/tmp/flb-blob-XXXXXX";
+    char directory[PATH_MAX];
+    char path[PATH_MAX + 32];
+    char alias[PATH_MAX + 32];
+    struct flb_blob_identity identity;
+    struct stat st;
+    struct rlimit saved;
+    struct rlimit limit;
+    enum flb_blob_read_result result;
+    int fd;
+    char *buf = NULL;
+    size_t size = 0;
+
+    TEST_ASSERT(mkdtemp(template) != NULL);
+    TEST_ASSERT(realpath(template, directory) != NULL);
+    snprintf(path, sizeof(path), "%s/file", directory);
+    fd = open(path, O_CREAT | O_WRONLY, 0600);
+    TEST_ASSERT(fd >= 0);
+    TEST_ASSERT(write(fd, "abcdef", 6) == 6);
+    close(fd);
+
+    if (!blob_test_open(directory, path, &st, &identity)) {
+        return;
+    }
+    /* Ordinary access denial is retryable even when links are disallowed. */
+    TEST_ASSERT(chmod(path, 0) == 0);
+    if (access(path, R_OK) != 0 && errno == EACCES) {
+        result = flb_blob_file_read(path, &identity, FLB_TRUE, 0, 6, &buf, &size);
+        TEST_CHECK(result == FLB_BLOB_READ_RETRY);
+        TEST_CHECK(buf == NULL && size == 0);
+    }
+    TEST_ASSERT(chmod(path, 0600) == 0);
+    snprintf(alias, sizeof(alias), "%s/../file", directory);
+    TEST_CHECK(flb_blob_file_read(alias, &identity, FLB_TRUE, 0, 6, &buf, &size) == FLB_BLOB_READ_REJECTED);
+    snprintf(alias, sizeof(alias), "%s/file.sent", directory);
+
+    /* Exhaust descriptors for one read, then retry the same registration. */
+    TEST_ASSERT(getrlimit(RLIMIT_NOFILE, &saved) == 0);
+    limit = saved;
+    limit.rlim_cur = 0;
+    TEST_ASSERT(setrlimit(RLIMIT_NOFILE, &limit) == 0);
+    result = flb_blob_file_read(path, &identity, FLB_TRUE, 2, 5, &buf, &size);
+    TEST_ASSERT(setrlimit(RLIMIT_NOFILE, &saved) == 0);
+    TEST_CHECK(result == FLB_BLOB_READ_RETRY);
+    TEST_CHECK(buf == NULL && size == 0);
+    result = flb_blob_file_read(path, &identity, FLB_TRUE, 2, 5, &buf, &size);
+    TEST_ASSERT(result == FLB_BLOB_READ_OK);
+    TEST_CHECK(size == 3 && memcmp(buf, "cde", 3) == 0);
+    flb_free(buf);
+    TEST_CHECK(flb_blob_file_read(path, &identity, FLB_TRUE, 0, 7, &buf, &size) == FLB_BLOB_READ_REJECTED);
+    TEST_CHECK(flb_blob_file_read(path, &identity, FLB_TRUE, 0, 0, &buf, &size) == FLB_BLOB_READ_REJECTED);
+
+    /* The input restriction survives even when the link targets the same file. */
+    TEST_ASSERT(symlink("file", alias) == 0);
+    TEST_CHECK(flb_blob_file_read(alias, &identity, FLB_TRUE, 0, 6, &buf, &size) == FLB_BLOB_READ_REJECTED);
+    identity.follow_symlinks = FLB_TRUE;
+    TEST_CHECK(flb_blob_file_read(alias, &identity, FLB_FALSE, 0, 6, &buf, &size) == FLB_BLOB_READ_REJECTED);
+    TEST_CHECK(flb_blob_file_cleanup(alias, NULL, &identity) == -1);
+    TEST_CHECK(flb_blob_file_cleanup(path, ".sent", &identity) == -1);
+    TEST_CHECK(unlink(alias) == 0);
+
+    /* Keep the original alive to guarantee a distinct inode on the same device. */
+    TEST_ASSERT(rename(path, alias) == 0);
+    fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    TEST_ASSERT(fd >= 0);
+    TEST_ASSERT(write(fd, "ghijkl", 6) == 6);
+    TEST_ASSERT(fstat(fd, &st) == 0);
+    close(fd);
+    TEST_CHECK(st.st_dev == identity.dev && st.st_ino != identity.ino);
+    TEST_CHECK(flb_blob_file_read(path, &identity, FLB_TRUE, 0, 6, &buf, &size) == FLB_BLOB_READ_REJECTED);
+    TEST_CHECK(flb_blob_file_cleanup(path, NULL, &identity) == -1);
+    TEST_CHECK(unlink(path) == 0);
+    TEST_ASSERT(rename(alias, path) == 0);
+
+    /* A stale generation must fail even when the device and inode match. */
+    TEST_ASSERT(identity.file_id_size > 0);
+    identity.file_id[identity.file_id_size - 1] ^= 1;
+    TEST_CHECK(flb_blob_file_read(path, &identity, FLB_TRUE, 0, 6, &buf, &size) == FLB_BLOB_READ_REJECTED);
+    TEST_CHECK(flb_blob_file_cleanup(path, NULL, &identity) == -1);
+    identity.file_id[identity.file_id_size - 1] ^= 1;
+
+    identity.dev++;
+    TEST_CHECK(flb_blob_file_read(path, &identity, FLB_TRUE, 0, 6, &buf, &size) == FLB_BLOB_READ_REJECTED);
+    TEST_CHECK(flb_blob_file_cleanup(path, NULL, &identity) == -1);
+    identity.dev--;
+    identity.valid = FLB_FALSE;
+    TEST_CHECK(flb_blob_file_read(path, &identity, FLB_TRUE, 0, 6, &buf, &size) == FLB_BLOB_READ_REJECTED);
+    TEST_CHECK(flb_blob_file_cleanup(path, NULL, &identity) == -1);
+    identity.valid = FLB_TRUE;
+    TEST_CHECK(flb_blob_file_cleanup(path, ".sent", &identity) == 0);
+    TEST_CHECK(flb_blob_file_cleanup(alias, NULL, &identity) == 0);
+    TEST_CHECK(rmdir(directory) == 0);
+}
+
+static void test_blob_suffix_collision(void)
+{
+    char template[] = "/tmp/flb-suffix-XXXXXX";
+    char directory[PATH_MAX];
+    char path[PATH_MAX + 32];
+    char destination[PATH_MAX + 32];
+    char staged_path[PATH_MAX + 96];
+    char stage[PATH_MAX + 48];
+    struct flb_blob_identity identity;
+    struct stat original;
+    struct stat existing;
+    struct stat st;
+    int fd;
+
+    TEST_ASSERT(mkdtemp(template) != NULL);
+    TEST_ASSERT(realpath(template, directory) != NULL);
+    snprintf(path, sizeof(path), "%s/file", directory);
+    snprintf(destination, sizeof(destination), "%s/file.sent", directory);
+    fd = open(path, O_CREAT | O_WRONLY, 0600);
+    TEST_ASSERT(fd >= 0);
+    close(fd);
+    if (!blob_test_open(directory, path, &original, &identity)) {
+        return;
+    }
+    fd = open(destination, O_CREAT | O_WRONLY, 0600);
+    TEST_ASSERT(fd >= 0);
+    TEST_ASSERT(fstat(fd, &existing) == 0);
+    close(fd);
+
+    /* An unusable staging directory must be removed while still empty. */
+    snprintf(stage, sizeof(stage), "%s/.flb-blob-000000000000002a", directory);
+    TEST_ASSERT(mkdir(stage, 0700) == 0);
+    TEST_ASSERT(chmod(stage, 0755) == 0);
+    TEST_CHECK(flb_blob_file_cleanup_stage(path, ".sent", &identity, 42, 1, NULL) == -1);
+    TEST_CHECK(lstat(stage, &st) == -1 && errno == ENOENT);
+    TEST_CHECK(flb_blob_file_cleanup(path, ".sent", &identity) == -1);
+    TEST_CHECK(lstat(path, &st) == 0 && st.st_ino == original.st_ino);
+    TEST_CHECK(lstat(destination, &st) == 0 && st.st_ino == existing.st_ino);
+
+    /* A portable restore linked the staged entry back to its original
+     * name, then stopped before removing the redundant staged alias. */
+    TEST_ASSERT(mkdir(stage, 0700) == 0);
+    snprintf(staged_path, sizeof(staged_path), "%s/file", stage);
+    TEST_ASSERT(link(path, staged_path) == 0);
+    TEST_CHECK(flb_blob_file_cleanup_stage(path, ".sent", &identity, 42, 1, NULL) == 0);
+    TEST_CHECK(lstat(stage, &st) == -1 && errno == ENOENT);
+    TEST_CHECK(lstat(path, &st) == 0 && st.st_ino == original.st_ino);
+    TEST_CHECK(lstat(destination, &st) == 0 && st.st_ino == existing.st_ino);
+    TEST_ASSERT(unlink(destination) == 0);
+
+    /* A probe is never a staged source, even after a crash. */
+    TEST_ASSERT(mkdir(stage, 0700) == 0);
+    snprintf(staged_path, sizeof(staged_path), "%s/.probe", stage);
+    TEST_ASSERT(link(path, staged_path) == 0);
+    TEST_CHECK(flb_blob_file_cleanup_stage(path, ".sent", &identity, 42, 1, NULL) == 0);
+    TEST_CHECK(lstat(path, &st) == 0 && st.st_ino == original.st_ino);
+    TEST_CHECK(lstat(destination, &st) == -1 && errno == ENOENT);
+    TEST_CHECK(lstat(stage, &st) == -1 && errno == ENOENT);
+
+    /* A matching destination could predate this cleanup. Preserve both names. */
+    TEST_ASSERT(link(path, destination) == 0);
+    TEST_ASSERT(mkdir(stage, 0700) == 0);
+    snprintf(staged_path, sizeof(staged_path), "%s/file", stage);
+    TEST_ASSERT(rename(path, staged_path) == 0);
+    TEST_CHECK(flb_blob_file_cleanup_stage(path, ".sent", &identity, 42, 1, NULL) == 0);
+    TEST_CHECK(lstat(path, &st) == 0 && st.st_ino == original.st_ino);
+    TEST_CHECK(unlink(path) == 0);
+    TEST_CHECK(lstat(stage, &st) == -1 && errno == ENOENT);
+    TEST_CHECK(lstat(destination, &st) == 0 && st.st_ino == original.st_ino);
+    TEST_CHECK(unlink(destination) == 0);
+    TEST_CHECK(rmdir(directory) == 0);
+}
+
+/* Simulate interruption between the move and the staged journal update. */
+static int stop_after_move(void *data, uint64_t nonce, int phase,
+                           const struct flb_blob_parent_id *stage_id)
+{
+    struct flb_blob_parent_id *saved = data;
+
+    TEST_CHECK(nonce == 42);
+    if (phase == FLB_BLOB_CLEANUP_PREPARED) {
+        *saved = *stage_id;
+        return 0;
+    }
+    TEST_CHECK(phase == FLB_BLOB_CLEANUP_STAGED);
+    return -1;
+}
+
+struct terminal_cleanup {
+    const char *directory;
+    struct flb_blob_parent_id token;
+    int attempts;
+};
+
+static int block_first_finish(void *data, uint64_t nonce, int phase,
+                              const struct flb_blob_parent_id *stage_id)
+{
+    struct terminal_cleanup *state = data;
+
+    TEST_CHECK(nonce == 42);
+    TEST_CHECK(access(state->directory, F_OK) == 0);
+    if (phase == FLB_BLOB_CLEANUP_PREPARED) {
+        state->token = *stage_id;
+        return 0;
+    }
+    TEST_CHECK(phase == FLB_BLOB_CLEANUP_FINISHED);
+    TEST_CHECK(state->token.size == stage_id->size);
+    TEST_CHECK(memcmp(state->token.data, stage_id->data, stage_id->size) == 0);
+    state->attempts++;
+    return state->attempts == 1 ? -1 : 0;
+}
+
+static void test_blob_cleanup_recovery(void)
+{
+    char template[] = "/tmp/flb-recovery-XXXXXX";
+    char directory[PATH_MAX];
+    char path[PATH_MAX + 32];
+    char destination[PATH_MAX + 32];
+    char staged[PATH_MAX + 96];
+    char stage_path[PATH_MAX + 48];
+    struct terminal_cleanup terminal = {0};
+    struct flb_blob_identity identity;
+    struct flb_blob_parent_id parent;
+    struct flb_blob_parent_id stage = {0};
+    struct stat original;
+    struct stat successor;
+    struct stat st;
+    int fd;
+
+    TEST_ASSERT(mkdtemp(template) != NULL);
+    TEST_ASSERT(realpath(template, directory) != NULL);
+    snprintf(path, sizeof(path), "%s/file", directory);
+    snprintf(destination, sizeof(destination), "%s/file.sent", directory);
+    snprintf(staged, sizeof(staged), "%s/.flb-blob-000000000000002a/file", directory);
+    fd = open(path, O_CREAT | O_WRONLY, 0600);
+    TEST_ASSERT(fd >= 0);
+    close(fd);
+    if (!blob_test_open(directory, path, &original, &identity)) {
+        return;
+    }
+    TEST_ASSERT(flb_blob_parent_identity(path, FLB_FALSE, &parent) == 0);
+
+    /* Reject a replacement. A blocked terminal write must preserve the
+     * verified stage until the next pass can retire it. */
+    snprintf(stage_path, sizeof(stage_path), "%s/.flb-blob-000000000000002a", directory);
+    terminal.directory = stage_path;
+    identity.ino++;
+    TEST_ASSERT(flb_blob_file_cleanup_journal(path, NULL, &identity, 42, FLB_BLOB_CLEANUP_NEW,
+                                              &parent, NULL, block_first_finish, &terminal) ==
+                FLB_BLOB_CLEANUP_PENDING);
+    TEST_ASSERT(terminal.attempts == 1);
+    TEST_CHECK(lstat(stage_path, &st) == 0 && S_ISDIR(st.st_mode));
+    TEST_CHECK(flb_blob_file_cleanup_journal(path, NULL, &identity, 42, FLB_BLOB_CLEANUP_PREPARED,
+                                             &parent, &terminal.token, block_first_finish, &terminal) == -1);
+    TEST_CHECK(terminal.attempts == 2);
+    TEST_CHECK(lstat(stage_path, &st) == -1 && errno == ENOENT);
+    identity.ino--;
+    TEST_CHECK(flb_blob_file_cleanup_journal(path, NULL, &identity, 42, FLB_BLOB_CLEANUP_FINISHED,
+                                             &parent, &terminal.token, NULL, NULL) == 0);
+    TEST_CHECK(lstat(path, &st) == 0 && st.st_ino == original.st_ino);
+
+    TEST_ASSERT(flb_blob_file_cleanup_journal(path, ".sent", &identity, 42, FLB_BLOB_CLEANUP_NEW,
+                                              &parent, NULL, stop_after_move, &stage) ==
+                FLB_BLOB_CLEANUP_PENDING);
+    TEST_ASSERT(stage.size > 0);
+
+    /* Model a rotation immediately before the move. Recovery must not publish
+     * the successor, overwrite an occupied name or trust a different stage. */
+    TEST_ASSERT(rename(staged, destination) == 0);
+    fd = open(staged, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    TEST_ASSERT(fd >= 0);
+    TEST_ASSERT(fstat(fd, &successor) == 0);
+    close(fd);
+    TEST_ASSERT(link(destination, path) == 0);
+    TEST_CHECK(flb_blob_file_cleanup_journal(path, NULL, &identity, 42, FLB_BLOB_CLEANUP_STAGED,
+                                             &parent, &stage, NULL, NULL) == FLB_BLOB_CLEANUP_PENDING);
+    TEST_CHECK(lstat(path, &st) == 0 && st.st_ino == original.st_ino);
+    TEST_ASSERT(unlink(path) == 0);
+    stage.data[0] ^= 1;
+    TEST_CHECK(flb_blob_file_cleanup_journal(path, NULL, &identity, 42, FLB_BLOB_CLEANUP_STAGED,
+                                             &parent, &stage, NULL, NULL) == FLB_BLOB_CLEANUP_PENDING);
+    TEST_CHECK(lstat(staged, &st) == 0 && st.st_ino == successor.st_ino);
+    stage.data[0] ^= 1;
+    TEST_CHECK(flb_blob_file_cleanup_journal(path, NULL, &identity, 42, FLB_BLOB_CLEANUP_STAGED,
+                                             &parent, &stage, NULL, NULL) == 0);
+    TEST_CHECK(lstat(path, &st) == 0 && st.st_ino == successor.st_ino);
+    TEST_CHECK(unlink(path) == 0);
+
+    /* A recorded single-link publication can finish without restoring the
+     * original name, even if the writer has already reused that name. */
+    TEST_ASSERT(rename(destination, path) == 0);
+    TEST_ASSERT(flb_blob_file_cleanup_journal(path, ".sent", &identity, 42, FLB_BLOB_CLEANUP_PREPARED,
+                                              &parent, NULL, stop_after_move, &stage) ==
+                FLB_BLOB_CLEANUP_PENDING);
+    TEST_ASSERT(link(staged, destination) == 0);
+    fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    TEST_ASSERT(fd >= 0);
+    TEST_ASSERT(fstat(fd, &successor) == 0);
+    close(fd);
+    TEST_CHECK(flb_blob_file_cleanup_journal(path, ".sent", &identity, 42, FLB_BLOB_CLEANUP_PUBLISHING,
+                                             &parent, &stage, NULL, NULL) == 0);
+    TEST_CHECK(lstat(path, &st) == 0 && st.st_ino == successor.st_ino);
+    TEST_CHECK(lstat(destination, &st) == 0 && st.st_ino == original.st_ino);
+    TEST_CHECK(unlink(path) == 0);
+    TEST_CHECK(unlink(destination) == 0);
+    TEST_CHECK(rmdir(directory) == 0);
+}
+
 static void test_file_containment(void)
 {
     char template[] = "/tmp/flb-file-safe-XXXXXX";
@@ -368,12 +722,16 @@ static void test_file_containment(void)
 
 TEST_LIST = {
 #ifdef FLB_SYSTEM_WINDOWS
+    { "blob_windows_file_id", test_blob_windows_file_id },
     { "file_windows_mkdir", test_file_windows_mkdir },
     { "file_windows_root_join", test_file_windows_root_join },
     { "file_windows_multibyte_root", test_file_windows_multibyte_root },
     { "file_windows_mutations", test_file_windows_mutations },
     { "file_windows_remove_depth", test_file_windows_remove_depth },
 #else
+    { "blob_file_identity", test_blob_file_identity },
+    { "blob_suffix_collision", test_blob_suffix_collision },
+    { "blob_cleanup_recovery", test_blob_cleanup_recovery },
     { "file_containment", test_file_containment },
 #endif
     { "file_read_text_file" , test_file_read_text_file},

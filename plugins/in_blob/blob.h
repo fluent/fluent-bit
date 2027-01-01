@@ -31,14 +31,16 @@
 #define POST_UPLOAD_ACTION_ADD_SUFFIX 3
 
 struct blob_file {
-    /* database reference (id) */
-    uint64_t db_id;
-
     /* file path  */
     flb_sds_t path;
 
     /* file size found when registered */
     size_t size;
+
+#ifdef FLB_HAVE_SQLDB
+    /* Original registration retained only while the history write is pending. */
+    struct flb_blob_identity *pending_history;
+#endif
 
     /* link to parent list blob_ctx->files */
     struct cfl_list _head;
@@ -67,9 +69,14 @@ struct blob_ctx {
     /* database */
 #ifdef FLB_HAVE_SQLDB
     struct flb_sqldb *db;
+    int retry_history;
     sqlite3_stmt *stmt_insert_file;
-    sqlite3_stmt *stmt_delete_file;
     sqlite3_stmt *stmt_get_file;
+    int pending_spool;
+#ifndef FLB_SYSTEM_WINDOWS
+    struct cfl_list pending_cleanup;
+    int recover_cleanup;
+#endif
 #endif
 
     /* config map options */

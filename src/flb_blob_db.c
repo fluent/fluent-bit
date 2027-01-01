@@ -22,6 +22,329 @@
 #ifdef FLB_HAVE_SQLDB
 #include <fluent-bit/flb_sqldb.h>
 
+#include <fluent-bit/flb_mem.h>
+#include <fluent-bit/flb_output.h>
+#include <sys/stat.h>
+#ifdef FLB_SYSTEM_WINDOWS
+#include <fluent-bit/flb_file_glob.h>
+#endif
+
+/* Catch duplicate outputs before the first one can reconcile a queue for
+ * the wrong destination, regardless of their order in the configuration. */
+static int queue_used_twice(struct flb_config *config, const char *path)
+{
+    struct mk_list *head;
+    struct flb_output_instance *ins;
+    const char *other;
+    int matches = 0;
+#ifndef FLB_SYSTEM_WINDOWS
+    struct stat db;
+    struct stat candidate;
+    int exists = stat(path, &db) == 0;
+#endif
+
+    mk_list_foreach(head, &config->outputs) {
+        ins = mk_list_entry(head, struct flb_output_instance, _head);
+        if (strcmp(ins->p->name, "s3") == 0) {
+            other = flb_output_get_property("blob_database_file", ins);
+        }
+        else if (strcmp(ins->p->name, "azure_blob") == 0) {
+            other = flb_output_get_property("database_file", ins);
+        }
+        else {
+            continue;
+        }
+        if (!other) {
+            continue;
+        }
+        if (strcmp(other, path) == 0) {
+            matches++;
+        }
+#ifndef FLB_SYSTEM_WINDOWS
+        else if (exists && stat(other, &candidate) == 0 &&
+                 db.st_dev == candidate.st_dev && db.st_ino == candidate.st_ino) {
+            matches++;
+        }
+#endif
+    }
+    return matches > 1;
+}
+
+/* A path-based lock cannot exclude an owner using a hard link to the
+ * same database. Check SQLite's resolved filename before reconciliation. */
+static int queue_has_single_link(const char *filename)
+{
+#ifdef FLB_SYSTEM_WINDOWS
+    BY_HANDLE_FILE_INFORMATION info;
+    HANDLE handle;
+    wchar_t *path;
+    int result;
+
+    path = flb_file_win32_utf8_to_wide(filename);
+    if (!path) {
+        return FLB_FALSE;
+    }
+    handle = CreateFileW(path, FILE_READ_ATTRIBUTES,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    flb_free(path);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return FLB_FALSE;
+    }
+    result = GetFileInformationByHandle(handle, &info) && info.nNumberOfLinks == 1;
+    CloseHandle(handle);
+    return result;
+#else
+    struct stat st;
+
+    return stat(filename, &st) == 0 && st.st_nlink == 1;
+#endif
+}
+
+/* Workers own their queue from before reconciliation until the last worker
+ * has stopped. Use SQLite's cross-process lock on a separate file so normal
+ * queue readers and transactions can still run. Never unlink a lock file:
+ * a waiting owner could already have the same file open. */
+struct flb_blob_db_owner {
+    sqlite3 *lock;
+};
+
+struct flb_sqldb *flb_blob_db_open_queue(const char *path, const char *desc,
+                                         struct flb_config *config,
+                                         struct flb_blob_db_owner **owner)
+{
+    struct flb_blob_db_owner *claim;
+    struct flb_sqldb *db;
+    const char *filename;
+    char *lock_path;
+    int flags;
+    int ret;
+
+    db = flb_sqldb_open(path, desc, config);
+    if (!db) {
+        return NULL;
+    }
+    filename = sqlite3_db_filename(db->handler, "main");
+    if (filename && *filename && !queue_has_single_link(filename)) {
+        flb_error("[blob] cannot verify a single link for queue '%s'. "
+                  "Use a database file without hard links", path);
+        flb_sqldb_close(db);
+        return NULL;
+    }
+    if (queue_used_twice(config, path)) {
+        flb_error("[blob] multiple outputs use '%s'. Use a separate database for each output", path);
+        flb_sqldb_close(db);
+        return NULL;
+    }
+    claim = flb_calloc(1, sizeof(*claim));
+    if (!claim) {
+        flb_sqldb_close(db);
+        return NULL;
+    }
+    if (!filename || !*filename) {
+        /* In-memory queues can share a connection within one config. */
+        ret = sqlite3_exec(db->handler, "CREATE TEMP TABLE flb_blob_owner(id)", NULL, NULL, NULL);
+    }
+    else {
+        flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_PRIVATECACHE;
+#ifdef SQLITE_OPEN_NOFOLLOW
+        flags |= SQLITE_OPEN_NOFOLLOW;
+#endif
+        lock_path = sqlite3_mprintf("%s.flb-blob.lock", filename);
+        ret = lock_path ? sqlite3_open_v2(lock_path, &claim->lock, flags, NULL) : SQLITE_NOMEM;
+        sqlite3_free(lock_path);
+        if (ret == SQLITE_OK) {
+            ret = sqlite3_exec(claim->lock, "BEGIN EXCLUSIVE", NULL, NULL, NULL);
+        }
+    }
+    if (ret != SQLITE_OK) {
+        flb_error("[blob] cannot acquire exclusive queue ownership for '%s' (%s). "
+                  "Use a separate database for each output", path, sqlite3_errstr(ret));
+        sqlite3_close(claim->lock);
+        flb_free(claim);
+        flb_sqldb_close(db);
+        return NULL;
+    }
+    *owner = claim;
+    return db;
+}
+
+int flb_blob_db_close_queue(struct flb_sqldb *db, struct flb_blob_db_owner **owner)
+{
+    struct flb_blob_db_owner *claim = *owner;
+    int ret;
+
+    if (!claim->lock) {
+        sqlite3_exec(db->handler, "DROP TABLE temp.flb_blob_owner", NULL, NULL, NULL);
+    }
+    ret = flb_sqldb_close(db);
+    sqlite3_close(claim->lock);
+    flb_free(claim);
+    *owner = NULL;
+    return ret;
+}
+
+/*
+ * Old rows deliberately keep NULL identity. A current pathname cannot tell
+ * us which file was registered before the upgrade.
+ */
+static int ensure_identity_columns(struct flb_sqldb *db, const char *table)
+{
+    const char *columns[] = {"dev", "ino", "follow_symlinks", "generation"};
+    char *sql;
+    size_t i;
+    int ret;
+
+    for (i = 0; i < sizeof(columns) / sizeof(columns[0]); i++) {
+        ret = sqlite3_table_column_metadata(db->handler, NULL, table, columns[i],
+                                            NULL, NULL, NULL, NULL, NULL);
+        if (ret == SQLITE_OK) {
+            continue;
+        }
+        sql = sqlite3_mprintf("ALTER TABLE \"%w\" ADD COLUMN \"%w\" %s", table, columns[i],
+                              strcmp(columns[i], "generation") == 0 ? "BLOB" : "INTEGER");
+        if (sql == NULL) {
+            return -1;
+        }
+        ret = flb_sqldb_query(db, sql, NULL, NULL);
+        sqlite3_free(sql);
+        if (ret != FLB_OK) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Before starting the workers, route legacy uploads through normal rejection.
+ * No worker owns a surviving claim at startup, including a pending read retry.
+ * Preserve uploaded parts and attempt counts for resumable files.
+ */
+static int reconcile_blob_uploads(struct flb_sqldb *db, const char *table,
+                                  const char *parts_table)
+{
+    char *sql;
+    int ret;
+
+    /* Clear uploaded on rejection: old ready queries ignored aborted. */
+    sql = sqlite3_mprintf(
+            "UPDATE \"%w\" SET aborted = %d "
+            "WHERE typeof(dev) != 'integer' OR typeof(ino) != 'integer' "
+            "OR typeof(follow_symlinks) != 'integer' OR follow_symlinks NOT IN (0, 1) "
+            "OR typeof(generation) != 'blob' OR length(generation) NOT BETWEEN 1 AND %d; "
+            "UPDATE \"%w\" SET in_progress = 0 WHERE in_progress = 1; "
+            "UPDATE \"%w\" SET uploaded = 0 "
+            "WHERE file_id IN (SELECT id FROM \"%w\" WHERE aborted = %d);",
+            table, FLB_BLOB_FILE_REJECTED, FLB_BLOB_FILE_ID_MAX,
+            parts_table, parts_table, table, FLB_BLOB_FILE_REJECTED);
+    if (sql == NULL) {
+        return -1;
+    }
+    ret = flb_sqldb_query(db, sql, NULL, NULL);
+    sqlite3_free(sql);
+    return ret == FLB_OK ? 0 : -1;
+}
+
+int flb_blob_db_ensure_identity(struct flb_sqldb *db, const char *table,
+                                const char *parts_table)
+{
+    if (flb_sqldb_query(db, "SAVEPOINT blob_identity", NULL, NULL) != FLB_OK) {
+        return -1;
+    }
+
+    if (ensure_identity_columns(db, table) != 0 ||
+        (parts_table && reconcile_blob_uploads(db, table, parts_table) != 0) ||
+        flb_sqldb_query(db, "RELEASE blob_identity", NULL, NULL) != FLB_OK) {
+        flb_sqldb_query(db, "ROLLBACK TO blob_identity", NULL, NULL);
+        flb_sqldb_query(db, "RELEASE blob_identity", NULL, NULL);
+        return -1;
+    }
+
+    return 0;
+}
+
+/* The SQLite connection may be shared with another instance. Keep its
+ * recursive mutex across the transaction, inside the normal database lock.
+ * Callers must not yield or perform network I/O until finish. */
+int flb_blob_db_begin(struct flb_sqldb *db)
+{
+    if (pthread_mutex_lock(&db->lock) != 0) {
+        return -1;
+    }
+    sqlite3_mutex_enter(sqlite3_db_mutex(db->handler));
+    if (flb_sqldb_query(db, "BEGIN IMMEDIATE", NULL, NULL) != FLB_OK) {
+        sqlite3_mutex_leave(sqlite3_db_mutex(db->handler));
+        pthread_mutex_unlock(&db->lock);
+        return -1;
+    }
+    return 0;
+}
+
+int flb_blob_db_finish(struct flb_sqldb *db, int result)
+{
+    if (result != 0 || flb_sqldb_query(db, "COMMIT", NULL, NULL) != FLB_OK) {
+        if (!sqlite3_get_autocommit(db->handler)) {
+            flb_sqldb_query(db, "ROLLBACK", NULL, NULL);
+        }
+        result = -1;
+    }
+    sqlite3_mutex_leave(sqlite3_db_mutex(db->handler));
+    pthread_mutex_unlock(&db->lock);
+    return result;
+}
+
+int flb_blob_db_bind_identity(sqlite3_stmt *stmt, int index,
+                              const struct flb_blob_identity *identity)
+{
+    int ret;
+
+    ret = sqlite3_bind_int64(stmt, index, (sqlite3_int64) identity->dev);
+    if (ret == SQLITE_OK) {
+        ret = sqlite3_bind_int64(stmt, index + 1, (sqlite3_int64) identity->ino);
+    }
+    if (ret == SQLITE_OK) {
+        ret = sqlite3_bind_int(stmt, index + 2, identity->follow_symlinks);
+    }
+    if (ret != SQLITE_OK) {
+        return ret;
+    }
+    if (!identity->valid) {
+        return sqlite3_bind_null(stmt, index + 3);
+    }
+    if (!identity->file_id_size || identity->file_id_size > sizeof(identity->file_id)) {
+        return SQLITE_MISMATCH;
+    }
+    return sqlite3_bind_blob(stmt, index + 3, identity->file_id, (int) identity->file_id_size,
+                             SQLITE_TRANSIENT);
+}
+
+void flb_blob_db_get_identity(sqlite3_stmt *stmt, int index,
+                              struct flb_blob_identity *identity)
+{
+    sqlite3_int64 follow;
+
+    memset(identity, 0, sizeof(*identity));
+    if (sqlite3_column_type(stmt, index) != SQLITE_INTEGER ||
+        sqlite3_column_type(stmt, index + 1) != SQLITE_INTEGER ||
+        sqlite3_column_type(stmt, index + 2) != SQLITE_INTEGER ||
+        sqlite3_column_type(stmt, index + 3) != SQLITE_BLOB) {
+        return;
+    }
+    follow = sqlite3_column_int64(stmt, index + 2);
+    if (follow != 0 && follow != 1) {
+        return;
+    }
+    identity->file_id_size = sqlite3_column_bytes(stmt, index + 3);
+    if (identity->file_id_size == 0 || identity->file_id_size > sizeof(identity->file_id)) {
+        return;
+    }
+    memcpy(identity->file_id, sqlite3_column_blob(stmt, index + 3), identity->file_id_size);
+    identity->dev = (uint64_t) sqlite3_column_int64(stmt, index);
+    identity->ino = (uint64_t) sqlite3_column_int64(stmt, index + 1);
+    identity->follow_symlinks = (int) follow;
+    identity->valid = FLB_TRUE;
+}
+
 static int prepare_stmts(struct flb_blob_db *context)
 {
     int result;
@@ -234,7 +557,7 @@ int flb_blob_db_open(struct flb_blob_db *context,
         return FLB_BLOB_DB_ERROR_INVALID_DATABASE_PATH;
     }
 
-    db = flb_sqldb_open(path, "", config);
+    db = flb_blob_db_open_queue(path, "s3", config, &context->queue_owner);
 
     if (db == NULL) {
         return FLB_BLOB_DB_ERROR_SQLDB_OPEN_FAILURE;
@@ -243,7 +566,7 @@ int flb_blob_db_open(struct flb_blob_db *context,
     result = flb_sqldb_query(db, SQL_CREATE_BLOB_FILES, NULL, NULL);
 
     if (result != FLB_OK) {
-        flb_sqldb_close(db);
+        flb_blob_db_close_queue(db, &context->queue_owner);
 
         return FLB_BLOB_DB_ERROR_FILE_TABLE_CREATION;
     }
@@ -251,15 +574,20 @@ int flb_blob_db_open(struct flb_blob_db *context,
     result = flb_sqldb_query(db, SQL_CREATE_BLOB_PARTS, NULL, NULL);
 
     if (result != FLB_OK) {
-        flb_sqldb_close(db);
+        flb_blob_db_close_queue(db, &context->queue_owner);
 
         return FLB_BLOB_DB_ERROR_PART_TABLE_CREATION;
+    }
+
+    if (flb_blob_db_ensure_identity(db, "blob_files", "blob_parts") != 0) {
+        flb_blob_db_close_queue(db, &context->queue_owner);
+        return FLB_BLOB_DB_ERROR_FILE_TABLE_CREATION;
     }
 
     result = flb_sqldb_query(db, SQL_PRAGMA_FOREIGN_KEYS, NULL, NULL);
 
     if (result != FLB_OK) {
-        flb_sqldb_close(db);
+        flb_blob_db_close_queue(db, &context->queue_owner);
 
         return FLB_BLOB_DB_ERROR_SQLDB_FK_INIT_FAILURE;
     }
@@ -267,7 +595,7 @@ int flb_blob_db_open(struct flb_blob_db *context,
     result = flb_lock_init(&context->global_lock);
 
     if (result != 0) {
-        flb_sqldb_close(db);
+        flb_blob_db_close_queue(db, &context->queue_owner);
 
         return FLB_BLOB_DB_ERROR_LOCK_INIT;
     }
@@ -278,7 +606,7 @@ int flb_blob_db_open(struct flb_blob_db *context,
 
     if (result != FLB_BLOB_DB_SUCCESS) {
         flb_lock_destroy(&context->global_lock);
-        flb_sqldb_close(db);
+        flb_blob_db_close_queue(db, &context->queue_owner);
 
         context->db = NULL;
     }
@@ -324,7 +652,7 @@ int flb_blob_db_close(struct flb_blob_db *context)
 
     flb_lock_destroy(&context->global_lock);
 
-    result = flb_sqldb_close(context->db);
+    result = flb_blob_db_close_queue(context->db, &context->queue_owner);
 
     context->db = NULL;
 
@@ -390,7 +718,8 @@ int64_t flb_blob_db_file_insert(struct flb_blob_db *context,
                                 char *source,
                                 char *destination,
                                 char *path,
-                                size_t size)
+                                size_t size,
+                                const struct flb_blob_identity *identity)
 {
     sqlite3_stmt *statement;
     time_t        created;
@@ -398,8 +727,6 @@ int64_t flb_blob_db_file_insert(struct flb_blob_db *context,
     int64_t       id;
 
     statement = context->stmt_insert_file;
-
-    flb_sqldb_lock(context->db);
 
     created = time(NULL);
 
@@ -409,8 +736,10 @@ int64_t flb_blob_db_file_insert(struct flb_blob_db *context,
     sqlite3_bind_text(statement,  4, path, -1, 0);
     sqlite3_bind_int64(statement, 5, size);
     sqlite3_bind_int64(statement, 6, created);
-
-    result = sqlite3_step(statement);
+    result = flb_blob_db_bind_identity(statement, 7, identity);
+    if (result == SQLITE_OK) {
+        result = sqlite3_step(statement);
+    }
 
     sqlite3_clear_bindings(statement);
     sqlite3_reset(statement);
@@ -424,8 +753,6 @@ int64_t flb_blob_db_file_insert(struct flb_blob_db *context,
 
         id = FLB_BLOB_DB_ERROR_FILE_INSERT;
     }
-
-    flb_sqldb_unlock(context->db);
 
     return id;
 }
@@ -444,8 +771,8 @@ int flb_blob_db_file_delete(struct flb_blob_db *context,
 
     result = sqlite3_step(statement);
 
-    if (result != SQLITE_DONE) {
-        context->last_error = result;
+    if (result != SQLITE_DONE || sqlite3_changes(context->db->handler) != 1) {
+        context->last_error = result == SQLITE_DONE ? SQLITE_NOTFOUND : result;
 
         result = FLB_BLOB_DB_ERROR_FILE_DELETE;
     }
@@ -477,43 +804,10 @@ int flb_blob_db_file_set_aborted_state(struct flb_blob_db *context,
 
     result = sqlite3_step(statement);
 
-    if (result != SQLITE_DONE) {
-        context->last_error = result;
+    if (result != SQLITE_DONE || sqlite3_changes(context->db->handler) != 1) {
+        context->last_error = result == SQLITE_DONE ? SQLITE_NOTFOUND : result;
 
         result = FLB_BLOB_DB_ERROR_FILE_ABORT;
-    }
-    else {
-        result = FLB_BLOB_DB_SUCCESS;
-    }
-
-    sqlite3_clear_bindings(statement);
-    sqlite3_reset(statement);
-
-    flb_sqldb_unlock(context->db);
-
-    return result;
-}
-
-int flb_blob_file_update_remote_id(struct flb_blob_db *context,
-                                   uint64_t id,
-                                   cfl_sds_t remote_id)
-{
-    sqlite3_stmt *statement;
-    int           result;
-
-    statement = context->stmt_update_file_remote_id;
-
-    flb_sqldb_lock(context->db);
-
-    sqlite3_bind_text(statement, 1, remote_id, -1, 0);
-    sqlite3_bind_int64(statement, 2, id);
-
-    result = sqlite3_step(statement);
-
-    if (result != SQLITE_DONE) {
-        context->last_error = result;
-
-        result = FLB_BLOB_DB_ERROR_FILE_REMOTE_ID_UPDATE;
     }
     else {
         result = FLB_BLOB_DB_SUCCESS;
@@ -560,37 +854,107 @@ int flb_blob_file_change_destination(struct flb_blob_db *context,
     return result;
 }
 
-int flb_blob_db_file_delivery_attempts(struct flb_blob_db *context,
-                                       uint64_t id,
-                                       uint64_t attempts)
+/* Run a bound update inside the caller's transaction. A trigger can
+ * suppress a write without returning an SQLite error. */
+static int queue_update(struct flb_blob_db *context, sqlite3_stmt *stmt, int ret)
 {
-    sqlite3_stmt *statement;
-    int           result;
-
-    statement = context->stmt_update_file_delivery_attempt_count;
-
-    flb_sqldb_lock(context->db);
-
-    sqlite3_bind_int64(statement, 1, attempts);
-    sqlite3_bind_int64(statement, 2, id);
-
-    result = sqlite3_step(statement);
-
-    if (result != SQLITE_DONE) {
-        context->last_error = result;
-
-        result = FLB_BLOB_DB_ERROR_FILE_DELIVERY_ATTEMPT_UPDATE;
+    if (ret == SQLITE_OK) {
+        ret = sqlite3_step(stmt);
     }
-    else {
-        result = FLB_BLOB_DB_SUCCESS;
+    sqlite3_clear_bindings(stmt);
+    sqlite3_reset(stmt);
+    if (ret != SQLITE_DONE || sqlite3_changes(context->db->handler) == 0) {
+        context->last_error = ret == SQLITE_DONE ? SQLITE_NOTFOUND : ret;
+        return -1;
+    }
+    return 0;
+}
+
+static int save_upload_id(struct flb_blob_db *context, uint64_t file_id, const char *remote_id)
+{
+    sqlite3_stmt *stmt = context->stmt_update_file_remote_id;
+    int ret;
+
+    ret = sqlite3_bind_text(stmt, 1, remote_id, -1, SQLITE_STATIC);
+    if (ret == SQLITE_OK) {
+        ret = sqlite3_bind_int64(stmt, 2, file_id);
+    }
+    return queue_update(context, stmt, ret);
+}
+
+int flb_blob_file_update_remote_id(struct flb_blob_db *context, uint64_t id,
+                                   const char *remote_id)
+{
+    if (flb_blob_db_begin(context->db) != 0) {
+        return -1;
+    }
+    return flb_blob_db_finish(context->db, save_upload_id(context, id, remote_id));
+}
+
+static int set_attempts(struct flb_blob_db *context, uint64_t file_id, uint64_t part_id,
+                        uint64_t file_attempts, uint64_t part_attempts, int update_file)
+{
+    sqlite3_stmt *stmt;
+    int ret;
+
+    if (update_file) {
+        stmt = context->stmt_update_file_delivery_attempt_count;
+        ret = sqlite3_bind_int64(stmt, 1, file_attempts);
+        if (ret == SQLITE_OK) {
+            ret = sqlite3_bind_int64(stmt, 2, file_id);
+        }
+        if (queue_update(context, stmt, ret) != 0) {
+            return -1;
+        }
     }
 
-    sqlite3_clear_bindings(statement);
-    sqlite3_reset(statement);
+    stmt = context->stmt_update_file_part_delivery_attempt_count;
+    ret = sqlite3_bind_int64(stmt, 1, part_attempts);
+    if (ret == SQLITE_OK) {
+        ret = sqlite3_bind_int64(stmt, 2, file_id);
+    }
+    if (ret == SQLITE_OK) {
+        ret = sqlite3_bind_int64(stmt, 3, part_id);
+    }
+    return queue_update(context, stmt, ret);
+}
 
-    flb_sqldb_unlock(context->db);
+int flb_blob_db_record_attempt(struct flb_blob_db *context, uint64_t file_id,
+                               uint64_t part_id, uint64_t file_attempts,
+                               uint64_t part_attempts)
+{
+    int ret;
 
-    return result;
+    if (flb_blob_db_begin(context->db) != 0) {
+        return -1;
+    }
+    /* Only the first attempt of the first part starts a file attempt. */
+    ret = set_attempts(context, file_id, part_id, file_attempts + 1, part_attempts + 1,
+                       part_id == 0 && part_attempts == 0);
+    return flb_blob_db_finish(context->db, ret);
+}
+
+/* CreateMultipartUpload succeeded but no part was sent. Save the upload ID,
+ * restore the original budget and release part zero in one transaction. */
+int flb_blob_db_resume_upload(struct flb_blob_db *context, uint64_t file_id, uint64_t id,
+                              const char *remote_id, uint64_t file_attempts, uint64_t part_attempts)
+{
+    sqlite3_stmt *stmt;
+    int ret;
+
+    if (flb_blob_db_begin(context->db) != 0) {
+        return -1;
+    }
+    if (save_upload_id(context, file_id, remote_id) != 0 ||
+        set_attempts(context, file_id, 0, file_attempts, part_attempts, FLB_TRUE) != 0) {
+        return flb_blob_db_finish(context->db, -1);
+    }
+    stmt = context->stmt_update_file_part_in_progress;
+    ret = sqlite3_bind_int(stmt, 1, 0);
+    if (ret == SQLITE_OK) {
+        ret = sqlite3_bind_int64(stmt, 2, id);
+    }
+    return flb_blob_db_finish(context->db, queue_update(context, stmt, ret));
 }
 
 int flb_blob_db_file_get_next_stale(struct flb_blob_db *context,
@@ -704,7 +1068,9 @@ int flb_blob_db_file_get_next_aborted(struct flb_blob_db *context,
                                       cfl_sds_t *source,
                                       cfl_sds_t *remote_id,
                                       cfl_sds_t *file_tag,
-                                      int *part_count)
+                                      int *part_count,
+                                      struct flb_blob_identity *identity,
+                                      int *rejected)
 {
     char         *tmp_remote_id;
     char         *tmp_source;
@@ -726,6 +1092,12 @@ int flb_blob_db_file_get_next_aborted(struct flb_blob_db *context,
     result = sqlite3_step(statement);
 
     if (result == SQLITE_ROW) {
+        flb_blob_db_get_identity(statement, 6, identity);
+        *rejected = sqlite3_column_int(statement, 10) == FLB_BLOB_FILE_REJECTED;
+        if (sqlite3_column_int(statement, 10) == FLB_BLOB_FILE_READ_FAILED) {
+            /* A local access error must never authorize failure cleanup. */
+            identity->valid = FLB_FALSE;
+        }
         exists = FLB_TRUE;
 
         *id = sqlite3_column_int64(statement, 0);
@@ -761,7 +1133,7 @@ int flb_blob_db_file_get_next_aborted(struct flb_blob_db *context,
                     else {
                         *part_count = flb_blob_db_file_fetch_part_count(context, *id);
 
-                        if (*part_count <= 0) {
+                        if (*part_count < 0 || (*part_count == 0 && !*rejected)) {
                             exists = -1;
                         }
                         else {
@@ -815,67 +1187,23 @@ int flb_blob_db_file_get_next_aborted(struct flb_blob_db *context,
 }
 
 
-static int flb_blob_db_file_reset_part_upload_states(struct flb_blob_db *context,
-                                                     uint64_t id)
-{
-    sqlite3_stmt *statement;
-    int           result;
-
-    statement = context->stmt_reset_file_part_upload_states;
-
-    flb_sqldb_lock(context->db);
-
-    sqlite3_bind_int64(statement, 1, id);
-
-    result = sqlite3_step(statement);
-
-    if (result != SQLITE_DONE) {
-        context->last_error = result;
-
-        result = FLB_BLOB_DB_ERROR_PART_UPLOAD_STATE_RESET;
-    }
-    else {
-        result = FLB_BLOB_DB_SUCCESS;
-    }
-
-    sqlite3_clear_bindings(statement);
-
-    sqlite3_reset(statement);
-
-    flb_sqldb_unlock(context->db);
-
-    return result;
-}
-
 int flb_blob_db_file_reset_upload_states(struct flb_blob_db *context,
                                          uint64_t id)
 {
-    sqlite3_stmt *statement;
-    int           result;
+    sqlite3_stmt *stmt;
+    int ret;
 
-    statement = context->stmt_reset_file_upload_states;
-
-    flb_sqldb_lock(context->db);
-
-    sqlite3_bind_int64(statement, 1, id);
-
-    result = sqlite3_step(statement);
-
-    sqlite3_clear_bindings(statement);
-    sqlite3_reset(statement);
-
-    flb_sqldb_unlock(context->db);
-
-    if (result != SQLITE_DONE) {
-        context->last_error = result;
-
-        result = FLB_BLOB_DB_ERROR_FILE_UPLOAD_STATE_RESET;
+    if (flb_blob_db_begin(context->db) != 0) {
+        return -1;
     }
-    else {
-        result = flb_blob_db_file_reset_part_upload_states(context, id);
+    stmt = context->stmt_reset_file_part_upload_states;
+    ret = sqlite3_bind_int64(stmt, 1, id);
+    if (queue_update(context, stmt, ret) != 0) {
+        return flb_blob_db_finish(context->db, -1);
     }
-
-    return result;
+    stmt = context->stmt_reset_file_upload_states;
+    ret = sqlite3_bind_int64(stmt, 1, id);
+    return flb_blob_db_finish(context->db, queue_update(context, stmt, ret));
 }
 
 int flb_blob_db_file_part_insert(struct flb_blob_db *context,
@@ -889,8 +1217,6 @@ int flb_blob_db_file_part_insert(struct flb_blob_db *context,
     int           result;
 
     statement = context->stmt_insert_file_part;
-
-    flb_sqldb_lock(context->db);
 
     sqlite3_bind_int64(statement, 1, file_id);
     sqlite3_bind_int64(statement, 2, part_id);
@@ -915,8 +1241,6 @@ int flb_blob_db_file_part_insert(struct flb_blob_db *context,
     sqlite3_clear_bindings(statement);
     sqlite3_reset(statement);
 
-    flb_sqldb_unlock(context->db);
-
     return result;
 }
 
@@ -936,8 +1260,8 @@ int flb_blob_db_file_part_in_progress(struct flb_blob_db *context,
 
     result = sqlite3_step(statement);
 
-    if (result != SQLITE_DONE) {
-        context->last_error = result;
+    if (result != SQLITE_DONE || sqlite3_changes(context->db->handler) != 1) {
+        context->last_error = result == SQLITE_DONE ? SQLITE_NOTFOUND : result;
 
         result = FLB_BLOB_DB_ERROR_FILE_PART_IN_PROGRESS_UPDATE;
     }
@@ -965,7 +1289,8 @@ int flb_blob_db_file_part_get_next(struct flb_blob_db *context,
                                    cfl_sds_t *destination,
                                    cfl_sds_t *remote_file_id,
                                    cfl_sds_t *tag,
-                                   int *part_count)
+                                   int *part_count,
+                                   struct flb_blob_identity *identity)
 {
     cfl_sds_t     local_remote_file_id;
     char         *tmp_remote_file_id;
@@ -999,6 +1324,7 @@ int flb_blob_db_file_part_get_next(struct flb_blob_db *context,
     result = sqlite3_step(statement);
 
     if (result == SQLITE_ROW) {
+        flb_blob_db_get_identity(statement, 12, identity);
         *id = sqlite3_column_int64(statement, 0);
         *file_id = sqlite3_column_int64(statement, 1);
         *part_id = sqlite3_column_int64(statement, 2);
@@ -1042,7 +1368,7 @@ int flb_blob_db_file_part_get_next(struct flb_blob_db *context,
             local_remote_file_id == NULL) {
             result = FLB_BLOB_DB_ERROR_ALLOCATOR_FAILURE;
         }
-        else{
+        else {
             inner_result = flb_blob_db_file_part_in_progress(context, 1, *id);
 
             if (inner_result == FLB_BLOB_DB_SUCCESS) {
@@ -1073,106 +1399,36 @@ int flb_blob_db_file_part_get_next(struct flb_blob_db *context,
         }
     }
 
-    return result;
+    /* SQLITE_ROW alone does not mean that this worker acquired the part. */
+    if (result == 0) {
+        return 0;
+    }
+    return inner_result == FLB_BLOB_DB_SUCCESS ? 1 : -1;
 }
 
-int flb_blob_db_file_part_update_remote_id(struct flb_blob_db *context,
-                                           uint64_t id,
-                                           cfl_sds_t remote_id)
+/* Never expose an uploaded part without the ETag needed to commit it. */
+int flb_blob_db_file_part_uploaded(struct flb_blob_db *context, uint64_t id,
+                                   const char *etag)
 {
-    sqlite3_stmt *statement;
-    int           result;
+    sqlite3_stmt *stmt;
+    int ret;
 
-    statement = context->stmt_update_file_part_remote_id;
-
-    flb_sqldb_lock(context->db);
-
-    sqlite3_bind_text(statement, 1, remote_id, -1, 0);
-    sqlite3_bind_int64(statement, 2, id);
-
-    result = sqlite3_step(statement);
-
-    if (result != SQLITE_DONE) {
-        context->last_error = result;
-
-        result = FLB_BLOB_DB_ERROR_PART_REMOTE_ID_UPDATE;
+    if (flb_blob_db_begin(context->db) != 0) {
+        return -1;
     }
-    else {
-        result = FLB_BLOB_DB_SUCCESS;
+    if (etag) {
+        stmt = context->stmt_update_file_part_remote_id;
+        ret = sqlite3_bind_text(stmt, 1, etag, -1, SQLITE_STATIC);
+        if (ret == SQLITE_OK) {
+            ret = sqlite3_bind_int64(stmt, 2, id);
+        }
+        if (queue_update(context, stmt, ret) != 0) {
+            return flb_blob_db_finish(context->db, -1);
+        }
     }
-
-    sqlite3_clear_bindings(statement);
-    sqlite3_reset(statement);
-
-    flb_sqldb_unlock(context->db);
-
-    return result;
-}
-
-int flb_blob_db_file_part_uploaded(struct flb_blob_db *context,
-                                   uint64_t id)
-{
-    sqlite3_stmt *statement;
-    int           result;
-
-    statement = context->stmt_update_file_part_uploaded;
-
-    flb_sqldb_lock(context->db);
-
-    sqlite3_bind_int64(statement, 1, id);
-
-    result = sqlite3_step(statement);
-
-    if (result != SQLITE_DONE) {
-        context->last_error = result;
-
-        result = FLB_BLOB_DB_ERROR_PART_UPLOAD_STATE_UPDATE;
-    }
-    else {
-        result = FLB_BLOB_DB_SUCCESS;
-    }
-
-    sqlite3_clear_bindings(statement);
-    sqlite3_reset(statement);
-
-    flb_sqldb_unlock(context->db);
-
-    return result;
-}
-
-int flb_blob_db_file_part_update_delivery_attempt_counter(
-        struct flb_blob_db *context,
-        uint64_t file_id,
-        uint64_t part_id,
-        uint64_t attempts)
-{
-    sqlite3_stmt *statement;
-    int           result;
-
-    statement = context->stmt_update_file_part_delivery_attempt_count;
-
-    flb_sqldb_lock(context->db);
-
-    sqlite3_bind_int64(statement, 1, attempts);
-    sqlite3_bind_int64(statement, 2, file_id);
-    sqlite3_bind_int64(statement, 3, part_id);
-
-    result = sqlite3_step(statement);
-
-    sqlite3_clear_bindings(statement);
-    sqlite3_reset(statement);
-
-    flb_sqldb_unlock(context->db);
-
-    if (result != SQLITE_DONE) {
-        result = FLB_BLOB_DB_ERROR_PART_DELIVERY_ATTEMPT_COUNTER_UPDATE;
-    }
-    else {
-        result = FLB_BLOB_DB_SUCCESS;
-
-    }
-
-    return result;
+    stmt = context->stmt_update_file_part_uploaded;
+    ret = sqlite3_bind_int64(stmt, 1, id);
+    return flb_blob_db_finish(context->db, queue_update(context, stmt, ret));
 }
 
 int flb_blob_db_file_fetch_oldest_ready(struct flb_blob_db *context,
@@ -1182,7 +1438,8 @@ int flb_blob_db_file_fetch_oldest_ready(struct flb_blob_db *context,
                                         cfl_sds_t *source,
                                         cfl_sds_t *file_remote_id,
                                         cfl_sds_t *file_tag,
-                                        int *part_count)
+                                        int *part_count,
+                                        struct flb_blob_identity *identity)
 {
     sqlite3_stmt *statement;
     int           result;
@@ -1203,6 +1460,7 @@ int flb_blob_db_file_fetch_oldest_ready(struct flb_blob_db *context,
     ret = sqlite3_step(statement);
 
     if (ret == SQLITE_ROW) {
+        flb_blob_db_get_identity(statement, 6, identity);
         /* file_id */
         *file_id = sqlite3_column_int64(statement, 0);
 
@@ -1374,8 +1632,6 @@ int flb_blob_db_file_fetch_part_count(struct flb_blob_db *context,
 
     statement = context->stmt_get_file_part_count;
 
-    flb_sqldb_lock(context->db);
-
     sqlite3_bind_int64(statement, 1, file_id);
 
     result = sqlite3_step(statement);
@@ -1391,8 +1647,6 @@ int flb_blob_db_file_fetch_part_count(struct flb_blob_db *context,
 
     sqlite3_clear_bindings(statement);
     sqlite3_reset(statement);
-
-    flb_sqldb_unlock(context->db);
 
     return result;
 }
@@ -1423,7 +1677,8 @@ int64_t flb_blob_db_file_insert(struct flb_blob_db *context,
                                 char *source,
                                 char *destination,
                                 char *path,
-                                size_t size)
+                                size_t size,
+                                const struct flb_blob_identity *identity)
 {
     return FLB_BLOB_DB_ERROR_NO_BACKEND_AVAILABLE;
 }
@@ -1448,9 +1703,9 @@ int flb_blob_file_change_destination(struct flb_blob_db *context,
     return FLB_BLOB_DB_ERROR_NO_BACKEND_AVAILABLE;
 }
 
-int flb_blob_db_file_delivery_attempts(struct flb_blob_db *context,
-                                       uint64_t id,
-                                       uint64_t attempts)
+int flb_blob_db_record_attempt(struct flb_blob_db *context, uint64_t file_id,
+                               uint64_t part_id, uint64_t file_attempts,
+                               uint64_t part_attempts)
 {
     return FLB_BLOB_DB_ERROR_NO_BACKEND_AVAILABLE;
 }
@@ -1462,7 +1717,9 @@ int flb_blob_db_file_get_next_aborted(struct flb_blob_db *context,
                                       cfl_sds_t *source,
                                       cfl_sds_t *remote_id,
                                       cfl_sds_t *file_tag,
-                                      int *part_count)
+                                      int *part_count,
+                                      struct flb_blob_identity *identity,
+                                      int *rejected)
 {
     return FLB_BLOB_DB_ERROR_NO_BACKEND_AVAILABLE;
 }
@@ -1513,22 +1770,27 @@ int flb_blob_db_file_part_get_next(struct flb_blob_db *context,
                                    cfl_sds_t *destination,
                                    cfl_sds_t *remote_file_id,
                                    cfl_sds_t *tag,
-                                   int *part_count)
+                                   int *part_count,
+                                   struct flb_blob_identity *identity)
 {
     return FLB_BLOB_DB_ERROR_NO_BACKEND_AVAILABLE;
 }
 
 
-int flb_blob_db_file_part_uploaded(struct flb_blob_db *context, uint64_t id)
+int flb_blob_file_update_remote_id(struct flb_blob_db *context, uint64_t id,
+                                   const char *remote_id)
 {
     return FLB_BLOB_DB_ERROR_NO_BACKEND_AVAILABLE;
 }
 
-int flb_blob_db_file_part_update_delivery_attempt_counter(
-        struct flb_blob_db *context,
-        uint64_t file_id,
-        uint64_t part_id,
-        uint64_t attempts)
+int flb_blob_db_resume_upload(struct flb_blob_db *context, uint64_t file_id, uint64_t id,
+                              const char *remote_id, uint64_t file_attempts, uint64_t part_attempts)
+{
+    return FLB_BLOB_DB_ERROR_NO_BACKEND_AVAILABLE;
+}
+
+int flb_blob_db_file_part_uploaded(struct flb_blob_db *context, uint64_t id,
+                                   const char *etag)
 {
     return FLB_BLOB_DB_ERROR_NO_BACKEND_AVAILABLE;
 }
@@ -1540,7 +1802,8 @@ int flb_blob_db_file_fetch_oldest_ready(struct flb_blob_db *context,
                                         cfl_sds_t *source,
                                         cfl_sds_t *file_remote_id,
                                         cfl_sds_t *file_tag,
-                                        int *part_count)
+                                        int *part_count,
+                                        struct flb_blob_identity *identity)
 {
     return FLB_BLOB_DB_ERROR_NO_BACKEND_AVAILABLE;
 }

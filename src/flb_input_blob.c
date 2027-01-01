@@ -28,18 +28,59 @@
 
 #include <sys/stat.h>
 
-int flb_input_blob_file_get_info(msgpack_object map, cfl_sds_t *source, cfl_sds_t *file_path, size_t *size)
+static int blob_uint64(msgpack_object_kv *field, const char *name, uint64_t *value)
+{
+    if (field->key.type != MSGPACK_OBJECT_STR || field->key.via.str.size != strlen(name) ||
+        memcmp(field->key.via.str.ptr, name, strlen(name)) != 0 ||
+        field->val.type != MSGPACK_OBJECT_POSITIVE_INTEGER) {
+        return -1;
+    }
+    *value = field->val.via.u64;
+    return 0;
+}
+
+static int blob_decode_identity(msgpack_object map, struct flb_blob_identity *identity)
+{
+    uint64_t follow;
+    msgpack_object_kv *generation;
+
+    if (map.via.map.size < 7 ||
+        blob_uint64(&map.via.map.ptr[3], "dev", &identity->dev) != 0 ||
+        blob_uint64(&map.via.map.ptr[4], "ino", &identity->ino) != 0 ||
+        blob_uint64(&map.via.map.ptr[5], "follow_symlinks", &follow) != 0 || follow > 1) {
+        return -1;
+    }
+
+    generation = &map.via.map.ptr[6];
+    if (generation->key.type != MSGPACK_OBJECT_STR || generation->key.via.str.size != 10 ||
+        memcmp(generation->key.via.str.ptr, "generation", 10) != 0 ||
+        generation->val.type != MSGPACK_OBJECT_BIN || generation->val.via.bin.size == 0 ||
+        generation->val.via.bin.size > sizeof(identity->file_id)) {
+        return -1;
+    }
+    identity->file_id_size = generation->val.via.bin.size;
+    memcpy(identity->file_id, generation->val.via.bin.ptr, identity->file_id_size);
+
+    identity->follow_symlinks = (int) follow;
+    identity->valid = FLB_TRUE;
+    return 0;
+}
+
+int flb_input_blob_file_get_info(msgpack_object map, cfl_sds_t *source,
+                                 cfl_sds_t *file_path, size_t *size,
+                                 struct flb_blob_identity *identity)
 {
     cfl_sds_t tmp_source;
     cfl_sds_t tmp_file_path;
     msgpack_object o;
     size_t tmp_size;
 
+    memset(identity, 0, sizeof(*identity));
     if (map.type != MSGPACK_OBJECT_MAP) {
         return -1;
     }
-
-    if (map.via.map.size < 3) {
+    /* Three-field backlog records can only be queued for failure notification. */
+    if (map.via.map.size != 3 && blob_decode_identity(map, identity) != 0) {
         return -1;
     }
 
@@ -114,29 +155,13 @@ int flb_input_blob_file_get_info(msgpack_object map, cfl_sds_t *source, cfl_sds_
 int flb_input_blob_file_register(struct flb_input_instance *ins,
                                  struct flb_log_event_encoder *encoder,
                                  const char *tag, size_t tag_len,
-                                 char *file_path, size_t size)
+                                 char *file_path, size_t size,
+                                 const struct flb_blob_identity *identity)
 {
     int ret;
-    struct stat st;
 
-    /* check if the file is readable */
-    ret = access(file_path, R_OK);
-    if (ret == -1) {
-        flb_plg_error(ins, "file %s is not readable", file_path);
-        return -1;
-    }
-
-    /* get file information */
-    ret = stat(file_path, &st);
-    if (ret == -1) {
-        flb_errno();
-        return -1;
-    }
-
-    /* is the requested file size valid ? */
-    if (size > st.st_size) {
-        flb_error("[blob file registration] requested size %zu for file %s is greater than the file size %zu",
-                  size, file_path, st.st_size);
+    if (!identity->valid || identity->file_id_size == 0 ||
+        identity->file_id_size > sizeof(identity->file_id)) {
         return -1;
     }
 
@@ -193,6 +218,22 @@ int flb_input_blob_file_register(struct flb_input_instance *ins,
     ret = flb_log_event_encoder_append_body_cstring(encoder, (char *) flb_input_name(ins));
     if (ret != FLB_EVENT_ENCODER_SUCCESS) {
         flb_error("[blob file registration] could not append source plugin name");
+        flb_log_event_encoder_reset(encoder);
+        return -1;
+    }
+
+    ret = flb_log_event_encoder_append_body_values(
+            encoder,
+            FLB_LOG_EVENT_CSTRING_VALUE("dev"),
+            FLB_LOG_EVENT_UINT64_VALUE(identity->dev),
+            FLB_LOG_EVENT_CSTRING_VALUE("ino"),
+            FLB_LOG_EVENT_UINT64_VALUE(identity->ino),
+            FLB_LOG_EVENT_CSTRING_VALUE("follow_symlinks"),
+            FLB_LOG_EVENT_UINT64_VALUE((uint64_t) identity->follow_symlinks),
+            FLB_LOG_EVENT_CSTRING_VALUE("generation"),
+            FLB_LOG_EVENT_BINARY_VALUE(identity->file_id, identity->file_id_size));
+    if (ret != FLB_EVENT_ENCODER_SUCCESS) {
+        flb_error("[blob file registration] could not append file identity");
         flb_log_event_encoder_reset(encoder);
         return -1;
     }

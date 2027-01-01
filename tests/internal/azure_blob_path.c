@@ -7,8 +7,13 @@
 #include <fluent-bit/flb_time.h>
 #include <fluent-bit/flb_record_accessor.h>
 #include <fluent-bit/flb_config.h>
+#include <fluent-bit/flb_input_blob.h>
+#include <fluent-bit/flb_pack.h>
 
 #include "../../plugins/out_azure_blob/azure_blob.h"
+#ifdef FLB_HAVE_SQLDB
+#include "../../plugins/out_azure_blob/azure_blob_db.h"
+#endif
 #include "../../plugins/out_azure_blob/azure_blob_uri.h"
 #include "../../plugins/out_azure_blob/azure_blob_blockblob.h"
 #include "flb_tests_internal.h"
@@ -327,7 +332,6 @@ void test_blocklist_uri_requires_resolved_prefix(void)
     int ret;
     const char *tag = "service.app";
     const char *block_id = "Zmx1ZW50LWJsb2NrLWlk";
-    const char *random_id = "RANDOMID";
 
     ret = ctx_init_with_path(&ctx, "logs/%S/$UUID", FLB_TRUE);
     TEST_CHECK(ret == 0);
@@ -350,8 +354,7 @@ void test_blocklist_uri_requires_resolved_prefix(void)
 
     TEST_CHECK(strcmp(prefix_first, prefix_second) != 0);
 
-    uri_upload = azb_block_blob_uri(&ctx, prefix_first, "blob.log",
-                                    (char *) block_id, 0, (char *) random_id);
+    uri_upload = azb_block_blob_uri(&ctx, prefix_first, "blob.log", block_id, 0, NULL);
     TEST_CHECK(uri_upload != NULL);
     if (uri_upload) {
         TEST_CHECK(strstr(uri_upload, prefix_first) != NULL);
@@ -367,6 +370,10 @@ void test_blocklist_uri_requires_resolved_prefix(void)
     TEST_CHECK(uri_correct != NULL);
     if (uri_correct) {
         TEST_CHECK(strstr(uri_correct, prefix_first) != NULL);
+        if (uri_upload) {
+            TEST_CHECK(strcspn(uri_upload, "?") == strcspn(uri_correct, "?"));
+            TEST_CHECK(strncmp(uri_upload, uri_correct, strcspn(uri_correct, "?")) == 0);
+        }
     }
 
 cleanup:
@@ -518,7 +525,375 @@ void test_block_blob_id_uses_sha256_in_fips_mode(void)
     flb_free(fips_id);
 }
 
+#ifdef FLB_HAVE_SQLDB
+static void check_blob_identity(const struct flb_blob_identity *actual,
+                                const struct flb_blob_identity *expected,
+                                const char *prefix)
+{
+    if (prefix) {
+        TEST_CHECK(strcmp(prefix, "prefix") == 0);
+    }
+    TEST_CHECK(actual->valid && actual->dev == expected->dev && actual->ino == expected->ino);
+    TEST_CHECK(actual->follow_symlinks == expected->follow_symlinks);
+    TEST_CHECK(actual->file_id_size == expected->file_id_size);
+    TEST_CHECK(memcmp(actual->file_id, expected->file_id, expected->file_id_size) == 0);
+}
+
+static int queue_value(struct flb_sqldb *db, const char *sql)
+{
+    sqlite3_stmt *stmt;
+    int value;
+
+    TEST_ASSERT(sqlite3_prepare_v2(db->handler, sql, -1, &stmt, NULL) == SQLITE_OK);
+    TEST_ASSERT(sqlite3_step(stmt) == SQLITE_ROW);
+    value = sqlite3_column_int(stmt, 0);
+    sqlite3_finalize(stmt);
+    return value;
+}
+
+static void test_azure_blob_queue_owner(void)
+{
+    struct flb_config config = {0};
+    struct flb_output_instance ins = {0};
+    struct flb_azure_blob owner = {0};
+    struct flb_azure_blob other = {0};
+    struct flb_blob_identity identity = {12, 34, FLB_FALSE, FLB_TRUE, 1, {1}};
+    int64_t file_id;
+    int64_t part;
+#ifndef FLB_SYSTEM_WINDOWS
+    char path[] = "/tmp/flb-azure-XXXXXX";
+    char lock_path[sizeof(path) + sizeof(".flb-blob.lock")];
+    char alias[sizeof(path) + sizeof(".alias")];
+    int fd;
+
+    fd = mkstemp(path);
+    TEST_ASSERT(fd >= 0);
+    close(fd);
+#else
+    char path[] = ":memory:";
+#endif
+
+    mk_list_init(&config.sqldb_list);
+    mk_list_init(&config.outputs);
+    strcpy(ins.name, "azure_blob.0");
+    owner.config = &config;
+    owner.ins = &ins;
+    owner.real_endpoint = "original";
+    other.config = &config;
+    other.ins = &ins;
+    other.real_endpoint = "changed";
+
+    owner.db = azb_db_open(&owner, path);
+    TEST_ASSERT(owner.db != NULL);
+    TEST_ASSERT(flb_blob_db_begin(owner.db) == 0);
+    file_id = azb_db_file_insert(&owner, "input", "original", "queued", NULL, 3, &identity);
+    TEST_ASSERT(file_id > 0);
+    TEST_ASSERT(azb_db_file_part_insert(&owner, file_id, 0, 0, 3, &part) == 0);
+    TEST_ASSERT(flb_blob_db_finish(owner.db, 0) == 0);
+    part = queue_value(owner.db, "SELECT id FROM out_azure_blob_parts");
+    TEST_ASSERT(azb_db_file_part_in_progress(&owner, 1, part) == 0);
+
+    /* Reject the competing open before resetting any live claim or destination. */
+    TEST_ASSERT(azb_db_open(&other, path) == NULL);
+#ifndef FLB_SYSTEM_WINDOWS
+    /* The alias has a different lock filename but still refers to this queue. */
+    snprintf(alias, sizeof(alias), "%s.alias", path);
+    TEST_ASSERT(link(path, alias) == 0);
+    TEST_ASSERT(azb_db_open(&other, alias) == NULL);
+    TEST_ASSERT(unlink(alias) == 0);
+#endif
+    TEST_CHECK(queue_value(owner.db, "SELECT destination='original' FROM out_azure_blob_files") == 1);
+    TEST_CHECK(queue_value(owner.db, "SELECT in_progress FROM out_azure_blob_parts") == 1);
+    azb_db_close(&owner);
+
+    other.db = azb_db_open(&other, path);
+    TEST_ASSERT(other.db != NULL);
+#ifndef FLB_SYSTEM_WINDOWS
+    TEST_CHECK(queue_value(other.db, "SELECT destination='changed' FROM out_azure_blob_files") == 1);
+    TEST_CHECK(queue_value(other.db, "SELECT in_progress FROM out_azure_blob_parts") == 0);
+#endif
+    azb_db_close(&other);
+#ifndef FLB_SYSTEM_WINDOWS
+    snprintf(lock_path, sizeof(lock_path), "%s.flb-blob.lock", path);
+    TEST_CHECK(unlink(lock_path) == 0);
+    TEST_CHECK(unlink(path) == 0);
+#endif
+}
+
+static void test_azure_blob_file_identity(void)
+{
+    struct flb_config config = {0};
+    struct flb_output_instance ins = {0};
+    struct flb_azure_blob ctx = {0};
+    struct flb_blob_identity expected = {12, UINT64_MAX - 2, FLB_FALSE, FLB_TRUE, 16, {1}};
+    struct flb_blob_identity actual;
+    const char *legacy = "{\"file_path\":\"backlog\",\"size\":3,\"source\":\"in\"}";
+    msgpack_unpacked record;
+    size_t offset = 0;
+    size_t size;
+    size_t bytes;
+    char *data;
+    int type;
+    struct flb_blob_identity invalid;
+    int ret;
+    struct flb_sqldb *db;
+    int64_t inserted;
+    int64_t part;
+    uint64_t id;
+    uint64_t file_id;
+    uint64_t part_id;
+    uint64_t part_attempts;
+    uint64_t file_attempts;
+    off_t start;
+    off_t end;
+    cfl_sds_t path;
+    cfl_sds_t destination;
+    cfl_sds_t prefix;
+    cfl_sds_t source;
+    cfl_sds_t parts;
+    int abort_state;
+
+    mk_list_init(&config.sqldb_list);
+    mk_list_init(&config.outputs);
+    strcpy(ins.name, "azure_blob.0");
+    ctx.config = &config;
+    ctx.ins = &ins;
+
+    expected.file_id[15] = 42;
+
+    /* Migrate a queue from before identity and path prefix were recorded. */
+    db = flb_sqldb_open(":memory:", "old", &config);
+    TEST_ASSERT(db != NULL);
+    ret = flb_sqldb_query(db,
+                          "CREATE TABLE out_azure_blob_files (id INTEGER PRIMARY KEY, source TEXT, "
+                          "destination TEXT, path TEXT, size INTEGER, created INTEGER, "
+                          "delivery_attempts INTEGER DEFAULT 0, aborted INTEGER DEFAULT 0, "
+                          "last_delivery_attempt INTEGER DEFAULT 0);"
+                          "INSERT INTO out_azure_blob_files(source,destination,path,size,created) "
+                          "VALUES('in','out','old',1,0);", NULL, NULL);
+    TEST_ASSERT(ret == FLB_OK);
+    TEST_ASSERT(flb_sqldb_query(db, SQL_CREATE_AZURE_BLOB_PARTS, NULL, NULL) == FLB_OK);
+    ret = flb_sqldb_query(db,
+                          "INSERT INTO out_azure_blob_parts(file_id,part_id,offset_start,"
+                          "offset_end,in_progress) "
+                          "VALUES(1,0,0,1,1); UPDATE out_azure_blob_parts SET uploaded=1;", NULL, NULL);
+    TEST_ASSERT(ret == FLB_OK);
+
+    /* A failed upgrade must leave the previous schema usable for another attempt. */
+    ret = flb_sqldb_query(db,
+                          "CREATE TRIGGER block_upgrade BEFORE UPDATE ON out_azure_blob_parts "
+                          "BEGIN SELECT RAISE(ABORT, 'upgrade blocked'); END;", NULL, NULL);
+    TEST_ASSERT(ret == FLB_OK);
+    TEST_CHECK(flb_blob_db_ensure_identity(db, "out_azure_blob_files", "out_azure_blob_parts") == -1);
+    TEST_CHECK(sqlite3_table_column_metadata(db->handler, NULL, "out_azure_blob_files", "dev",
+                                             NULL, NULL, NULL, NULL, NULL) == SQLITE_ERROR);
+    TEST_ASSERT(flb_sqldb_query(db, "DROP TRIGGER block_upgrade", NULL, NULL) == FLB_OK);
+
+    ctx.db = azb_db_open(&ctx, ":memory:");
+    TEST_ASSERT(ctx.db != NULL);
+    TEST_ASSERT(azb_db_file_part_get_next(&ctx, &id, &file_id, &part_id, &start, &end,
+                                          &part_attempts, &file_attempts, &path,
+                                          &destination, &prefix, &actual) == 0);
+    TEST_ASSERT(azb_db_file_get_next_aborted(&ctx, &file_id, &file_attempts, &path, &source,
+                                            &actual, &abort_state) == 1);
+    TEST_CHECK(abort_state == FLB_BLOB_FILE_REJECTED && !actual.valid);
+    TEST_CHECK(queue_value(db, "SELECT uploaded FROM out_azure_blob_parts") == 0);
+    TEST_CHECK(strcmp(path, "old") == 0);
+    cfl_sds_destroy(path);
+    cfl_sds_destroy(source);
+    TEST_ASSERT(azb_db_file_delete(&ctx, file_id, "old") == 0);
+
+    /* A pre-upgrade backlog event receives the same terminal handling as a legacy row. */
+    TEST_ASSERT(flb_pack_json(legacy, strlen(legacy), &data, &bytes, &type, NULL) == 0);
+    msgpack_unpacked_init(&record);
+    TEST_ASSERT(msgpack_unpack_next(&record, data, bytes, &offset) == MSGPACK_UNPACK_SUCCESS);
+    TEST_ASSERT(flb_input_blob_file_get_info(record.data, &source, &path, &size, &actual) == 0);
+    TEST_CHECK(!actual.valid && size == 3 && strcmp(path, "backlog") == 0);
+    TEST_ASSERT(azb_db_file_insert(&ctx, source, "out", path, NULL, size, &actual) > 0);
+    cfl_sds_destroy(path);
+    cfl_sds_destroy(source);
+    record.data.via.map.size = 2;
+    TEST_CHECK(flb_input_blob_file_get_info(record.data, &source, &path, &size, &actual) == -1);
+    msgpack_unpacked_destroy(&record);
+    flb_free(data);
+    TEST_ASSERT(azb_db_file_get_next_aborted(&ctx, &file_id, &file_attempts, &path, &source,
+                                            &actual, &abort_state) == 1);
+    TEST_CHECK(abort_state == FLB_BLOB_FILE_REJECTED && !actual.valid && strcmp(path, "backlog") == 0);
+    TEST_ASSERT(azb_db_file_delete(&ctx, file_id, path) == 0);
+    cfl_sds_destroy(path);
+    cfl_sds_destroy(source);
+
+    /* A later bind failure must roll back earlier records and their parts. */
+    TEST_ASSERT(flb_blob_db_begin(ctx.db) == 0);
+    inserted = azb_db_file_insert(&ctx, "in", "out", "earlier", "prefix", 3, &expected);
+    TEST_ASSERT(inserted > 0);
+    TEST_ASSERT(azb_db_file_part_insert(&ctx, inserted, 0, 0, 3, &part) == 0);
+    invalid = expected;
+    invalid.file_id_size = 0;
+    inserted = azb_db_file_insert(&ctx, "in", "out", "new", "prefix", 3, &invalid);
+    TEST_CHECK(inserted == -1);
+    TEST_CHECK(flb_blob_db_finish(ctx.db, inserted < 0 ? -1 : 0) == -1);
+    TEST_CHECK(queue_value(db, "SELECT count(*) FROM out_azure_blob_files") == 0);
+    TEST_CHECK(queue_value(db, "SELECT count(*) FROM out_azure_blob_parts") == 0);
+
+    TEST_ASSERT(flb_blob_db_begin(ctx.db) == 0);
+    inserted = azb_db_file_insert(&ctx, "in", "out", "new", "prefix", 3, &expected);
+    TEST_ASSERT(inserted > 0);
+    TEST_ASSERT(azb_db_file_part_insert(&ctx, inserted, 0, 0, 3, &part) == 0);
+    TEST_ASSERT(flb_blob_db_finish(ctx.db, 0) == 0);
+    TEST_ASSERT(azb_db_file_part_get_next(&ctx, &id, &file_id, &part_id, &start, &end,
+                                          &part_attempts, &file_attempts, &path,
+                                          &destination, &prefix, &actual) == 1);
+    TEST_ASSERT(prefix != NULL);
+    check_blob_identity(&actual, &expected, prefix);
+    cfl_sds_destroy(path);
+    cfl_sds_destroy(destination);
+    cfl_sds_destroy(prefix);
+
+    /* The part write must roll back the file count, and vice versa. */
+    ret = flb_sqldb_query(db, "CREATE TRIGGER block_part BEFORE UPDATE OF delivery_attempts "
+                          "ON out_azure_blob_parts BEGIN SELECT RAISE(ABORT, 'part blocked'); END;",
+                          NULL, NULL);
+    TEST_ASSERT(ret == FLB_OK);
+    TEST_CHECK(azb_db_record_attempt(&ctx, file_id, part_id, 0) == -1);
+    TEST_CHECK(queue_value(db, "SELECT delivery_attempts FROM out_azure_blob_files") == 0);
+    TEST_CHECK(queue_value(db, "SELECT delivery_attempts FROM out_azure_blob_parts") == 0);
+    ret = flb_sqldb_query(db, "DROP TRIGGER block_part;"
+                          "CREATE TRIGGER block_file BEFORE UPDATE OF delivery_attempts "
+                          "ON out_azure_blob_files BEGIN SELECT RAISE(IGNORE); END;", NULL, NULL);
+    TEST_ASSERT(ret == FLB_OK);
+    TEST_CHECK(azb_db_record_attempt(&ctx, file_id, part_id, 0) == -1);
+    TEST_CHECK(queue_value(db, "SELECT delivery_attempts FROM out_azure_blob_parts") == 0);
+    TEST_ASSERT(flb_sqldb_query(db, "DROP TRIGGER block_file", NULL, NULL) == FLB_OK);
+    TEST_ASSERT(azb_db_record_attempt(&ctx, file_id, part_id, 0) == 0);
+    TEST_ASSERT(azb_db_record_attempt(&ctx, file_id, part_id, 1) == 0);
+    TEST_CHECK(queue_value(db, "SELECT delivery_attempts FROM out_azure_blob_files") == 1);
+    TEST_CHECK(queue_value(db, "SELECT delivery_attempts FROM out_azure_blob_parts") == 2);
+    TEST_ASSERT(azb_db_file_part_uploaded(&ctx, id) == 0);
+
+    /* A late worker cannot convert local read exhaustion to remote failure. */
+    TEST_ASSERT(azb_db_file_set_aborted_state(&ctx, file_id, FLB_BLOB_FILE_READ_FAILED) == 0);
+    TEST_ASSERT(azb_db_file_set_aborted_state(&ctx, file_id, 1) == 0);
+    ret = flb_sqldb_query(db, "CREATE TRIGGER block_reset BEFORE UPDATE OF aborted "
+                          "ON out_azure_blob_files BEGIN SELECT RAISE(ABORT, 'reset blocked'); END;",
+                          NULL, NULL);
+    TEST_ASSERT(ret == FLB_OK);
+    TEST_CHECK(azb_db_file_reset_upload_states(&ctx, file_id) == -1);
+    TEST_CHECK(queue_value(db, "SELECT delivery_attempts FROM out_azure_blob_parts") == 2);
+    TEST_CHECK(queue_value(db, "SELECT uploaded FROM out_azure_blob_parts") == 1);
+    TEST_ASSERT(azb_db_file_get_next_aborted(&ctx, &file_id, &file_attempts, &path, &source,
+                                            &actual, &abort_state) == 1);
+    TEST_CHECK(abort_state == FLB_BLOB_FILE_READ_FAILED && file_attempts == 1);
+    cfl_sds_destroy(path);
+    cfl_sds_destroy(source);
+    TEST_ASSERT(flb_sqldb_query(db, "DROP TRIGGER block_reset", NULL, NULL) == FLB_OK);
+    TEST_ASSERT(azb_db_file_reset_upload_states(&ctx, file_id) == 0);
+    TEST_CHECK(queue_value(db, "SELECT aborted FROM out_azure_blob_files") == 0);
+    TEST_CHECK(queue_value(db, "SELECT delivery_attempts FROM out_azure_blob_parts") == 0);
+    TEST_CHECK(queue_value(db, "SELECT uploaded FROM out_azure_blob_parts") == 0);
+    TEST_ASSERT(azb_db_file_part_uploaded(&ctx, id) == 0);
+    TEST_ASSERT(flb_sqldb_query(db, "UPDATE out_azure_blob_files SET last_delivery_attempt=1",
+                                NULL, NULL) == FLB_OK);
+    TEST_ASSERT(azb_db_file_part_in_progress(&ctx, 1, id) == 0);
+    TEST_CHECK(azb_db_file_get_next_stale(&ctx, &file_id) == 0);
+    TEST_ASSERT(azb_db_file_part_in_progress(&ctx, 0, id) == 0);
+    TEST_ASSERT(azb_db_file_get_next_stale(&ctx, &file_id) == 1);
+
+    /* Matching destinations keep completed parts. Changed destinations must
+     * restart, even when every old block was ready to commit. */
+    azb_db_close(&ctx);
+    ctx.real_endpoint = "other";
+    ret = flb_sqldb_query(db, "CREATE TRIGGER skip_part BEFORE UPDATE OF uploaded "
+                          "ON out_azure_blob_parts BEGIN SELECT RAISE(IGNORE); END;",
+                          NULL, NULL);
+    TEST_ASSERT(ret == FLB_OK);
+    TEST_ASSERT(azb_db_open(&ctx, ":memory:") == NULL);
+    TEST_CHECK(queue_value(db, "SELECT destination='out' FROM out_azure_blob_files") == 1);
+    TEST_CHECK(queue_value(db, "SELECT uploaded FROM out_azure_blob_parts") == 1);
+    ret = flb_sqldb_query(db, "DROP TRIGGER skip_part; CREATE TRIGGER skip_file "
+                          "BEFORE UPDATE OF destination ON out_azure_blob_files "
+                          "BEGIN SELECT RAISE(IGNORE); END;", NULL, NULL);
+    TEST_ASSERT(ret == FLB_OK);
+    TEST_ASSERT(azb_db_open(&ctx, ":memory:") == NULL);
+    TEST_CHECK(queue_value(db, "SELECT destination='out' FROM out_azure_blob_files") == 1);
+    TEST_CHECK(queue_value(db, "SELECT uploaded FROM out_azure_blob_parts") == 1);
+    TEST_ASSERT(flb_sqldb_query(db, "DROP TRIGGER skip_file", NULL, NULL) == FLB_OK);
+
+    ctx.db = azb_db_open(&ctx, ":memory:");
+    TEST_ASSERT(ctx.db != NULL);
+    TEST_ASSERT(azb_db_file_oldest_ready(&ctx, &file_id, &path, &parts, &source,
+                                         &prefix, &actual) == 0);
+    TEST_ASSERT(azb_db_file_part_get_next(&ctx, &id, &file_id, &part_id, &start, &end,
+                                          &part_attempts, &file_attempts, &path,
+                                          &destination, &prefix, &actual) == 1);
+    TEST_CHECK(strcmp(destination, "other") == 0 && part_attempts == 0 && file_attempts == 0);
+    TEST_ASSERT(prefix != NULL);
+    check_blob_identity(&actual, &expected, prefix);
+    cfl_sds_destroy(path);
+    cfl_sds_destroy(destination);
+    cfl_sds_destroy(prefix);
+    TEST_ASSERT(azb_db_file_part_uploaded(&ctx, id) == 0);
+    azb_db_close(&ctx);
+    ctx.db = azb_db_open(&ctx, ":memory:");
+    TEST_ASSERT(ctx.db != NULL);
+    TEST_ASSERT(azb_db_file_oldest_ready(&ctx, &file_id, &path, &parts, &source,
+                                         &prefix, &actual) == 1);
+    TEST_ASSERT(prefix != NULL);
+    check_blob_identity(&actual, &expected, prefix);
+    cfl_sds_destroy(path);
+    cfl_sds_destroy(parts);
+    cfl_sds_destroy(source);
+    cfl_sds_destroy(prefix);
+
+    TEST_ASSERT(azb_db_file_set_aborted_state(&ctx, file_id, 1) == 0);
+    TEST_ASSERT(azb_db_file_get_next_aborted(&ctx, &file_id, &file_attempts, &path, &source,
+                                            &actual, &abort_state) == 1);
+    TEST_CHECK(abort_state == 1);
+    check_blob_identity(&actual, &expected, NULL);
+    cfl_sds_destroy(path);
+    cfl_sds_destroy(source);
+
+    /* A second worker finishing a failed request cannot downgrade a rejection. */
+    TEST_ASSERT(azb_db_file_set_aborted_state(&ctx, file_id, FLB_BLOB_FILE_REJECTED) == 0);
+    TEST_ASSERT(azb_db_file_set_aborted_state(&ctx, file_id, 1) == 0);
+    TEST_ASSERT(azb_db_file_set_aborted_state(&ctx, file_id, 0) == 0);
+    TEST_ASSERT(azb_db_file_get_next_aborted(&ctx, &file_id, &file_attempts, &path, &source,
+                                            &actual, &abort_state) == 1);
+    TEST_CHECK(abort_state == FLB_BLOB_FILE_REJECTED);
+    TEST_CHECK(queue_value(db, "SELECT uploaded FROM out_azure_blob_parts") == 1);
+    check_blob_identity(&actual, &expected, NULL);
+    cfl_sds_destroy(path);
+    cfl_sds_destroy(source);
+    /* Restart after rejection but before the previous worker released its claim. */
+    TEST_ASSERT(azb_db_file_part_in_progress(&ctx, 1, id) == 0);
+    TEST_ASSERT(flb_blob_db_ensure_identity(db, "out_azure_blob_files", "out_azure_blob_parts") == 0);
+    TEST_ASSERT(azb_db_file_get_next_aborted(&ctx, &file_id, &file_attempts, &path, &source,
+                                            &actual, &abort_state) == 1);
+    TEST_CHECK(abort_state == FLB_BLOB_FILE_REJECTED);
+    TEST_CHECK(queue_value(db, "SELECT uploaded FROM out_azure_blob_parts") == 0);
+    check_blob_identity(&actual, &expected, NULL);
+    cfl_sds_destroy(path);
+    cfl_sds_destroy(source);
+    /* Reconciliation must agree with the decoder before committing parts. */
+    TEST_ASSERT(flb_sqldb_query(db, "UPDATE out_azure_blob_files SET aborted=0, follow_symlinks=2;"
+                                "UPDATE out_azure_blob_parts SET uploaded=1", NULL, NULL) == FLB_OK);
+    TEST_ASSERT(flb_blob_db_ensure_identity(db, "out_azure_blob_files", "out_azure_blob_parts") == 0);
+    TEST_ASSERT(azb_db_file_get_next_aborted(&ctx, &file_id, &file_attempts, &path, &source,
+                                            &actual, &abort_state) == 1);
+    TEST_CHECK(abort_state == FLB_BLOB_FILE_REJECTED && !actual.valid);
+    TEST_CHECK(queue_value(db, "SELECT uploaded FROM out_azure_blob_parts") == 0);
+    cfl_sds_destroy(path);
+    cfl_sds_destroy(source);
+    azb_db_close(&ctx);
+    flb_sqldb_close(db);
+}
+#endif
+
 TEST_LIST = {
+#ifdef FLB_HAVE_SQLDB
+    {"azure_blob_queue_owner", test_azure_blob_queue_owner},
+    {"azure_blob_file_identity", test_azure_blob_file_identity},
+#endif
     {"resolve_path_basic_tag", test_resolve_path_basic_tag},
     {"resolve_path_custom_delimiter", test_resolve_path_custom_delimiter},
     {"resolve_path_time_tokens", test_resolve_path_time_tokens},

@@ -837,6 +837,13 @@ int flb_sched_destroy(struct flb_sched *sched)
         c++; /* evil counter */
     }
 
+    /* The event loop may stop before processing the last coroutine returns. */
+    if (!cfl_list_is_empty(&sched->timer_coro_list)) {
+        cfl_list_cat(&sched->timer_coro_list, &sched->timer_coro_list_drop);
+        cfl_list_init(&sched->timer_coro_list);
+    }
+    c += flb_sched_timer_coro_cleanup(sched);
+
     /* Delete timers */
     mk_list_foreach_safe(head, tmp, &sched->timers) {
         timer = mk_list_entry(head, struct flb_sched_timer, _head);

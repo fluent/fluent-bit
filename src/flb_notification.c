@@ -223,24 +223,30 @@ int flb_notification_enqueue(int plugin_type,
         (plugin_type == FLB_PLUGIN_INPUT ||
          plugin_type == -1)) {
         plugin_instance.input = find_input_instance(instance_name, config);
-        notification_channel = plugin_instance.input->notification_channel;
-        plugin_type = FLB_PLUGIN_INPUT;
+        if (plugin_instance.input) {
+            notification_channel = plugin_instance.input->notification_channel;
+            plugin_type = FLB_PLUGIN_INPUT;
+        }
     }
 
     if (plugin_instance.generic == NULL &&
         (plugin_type == FLB_PLUGIN_OUTPUT ||
          plugin_type == -1)) {
         plugin_instance.output = find_output_instance(instance_name, config);
-        notification_channel = plugin_instance.output->notification_channel;
-        plugin_type = FLB_PLUGIN_OUTPUT;
+        if (plugin_instance.output) {
+            notification_channel = plugin_instance.output->notification_channel;
+            plugin_type = FLB_PLUGIN_OUTPUT;
+        }
     }
 
     if (plugin_instance.generic == NULL &&
         (plugin_type == FLB_PLUGIN_FILTER ||
          plugin_type == -1)) {
         plugin_instance.filter = find_filter_instance(instance_name, config);
-        notification_channel = plugin_instance.filter->notification_channel;
-        plugin_type = FLB_PLUGIN_FILTER;
+        if (plugin_instance.filter) {
+            notification_channel = plugin_instance.filter->notification_channel;
+            plugin_type = FLB_PLUGIN_FILTER;
+        }
     }
 
     if (plugin_instance.generic == NULL &&

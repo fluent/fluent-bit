@@ -19,6 +19,7 @@
  */
 
 #include <fluent-bit/flb_file.h>
+#include <fluent-bit/flb_blob_identity.h>
 #include <fluent-bit/flb_compat.h>
 #include <fluent-bit/flb_mem.h>
 
@@ -183,7 +184,7 @@ static wchar_t *file_absolute_path(const char *root, const char *path, UINT code
     while (*component != L'\0') {
         length = (DWORD) wcscspn(component, L"\\");
         if (length == 2 && wcsncmp(component, L"..", 2) == 0) {
-            errno = EACCES;
+            errno = EINVAL;
             goto done;
         }
         if (length > 0 && (length != 1 || *component != L'.') &&
@@ -296,7 +297,7 @@ static HANDLE file_check_type(HANDLE handle, int directory)
                 !!(attributes & FILE_ATTRIBUTE_DIRECTORY) == directory) {
                 return handle;
             }
-            errno = EACCES;
+            errno = (attributes & FILE_ATTRIBUTE_REPARSE_POINT) ? ELOOP : EINVAL;
         }
         CloseHandle(handle);
     }
@@ -504,12 +505,51 @@ int flb_file_mkdir_safe(const char *path, int mode)
     return 0;
 }
 
-int flb_file_rename_safe(const char *source, const char *destination)
+int flb_blob_identity_from_handle(void *handle, struct flb_blob_identity *identity)
+{
+    FILE_ID_INFO info;
+    uint64_t high;
+
+    if (!GetFileInformationByHandleEx(handle, FileIdInfo, &info, sizeof(info))) {
+        errno = EIO;
+        return -1;
+    }
+    memcpy(&identity->ino, info.FileId.Identifier, sizeof(identity->ino));
+    memcpy(&high, info.FileId.Identifier + sizeof(identity->ino), sizeof(high));
+    if ((identity->ino == 0 && high == 0) ||
+        (identity->ino == UINT64_MAX && (high == 0 || high == UINT64_MAX))) {
+        errno = EINVAL;
+        return -1;
+    }
+    identity->dev = info.VolumeSerialNumber;
+    identity->file_id_size = sizeof(info.FileId.Identifier);
+    memcpy(identity->file_id, info.FileId.Identifier, identity->file_id_size);
+    return 0;
+}
+
+static int blob_handle_matches(HANDLE handle, const struct flb_blob_identity *identity)
+{
+    struct flb_blob_identity actual;
+    DWORD attributes;
+
+    if (file_type(handle, &attributes) != 0 ||
+        (attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) ||
+        flb_blob_identity_from_handle(handle, &actual) != 0) {
+        return 0;
+    }
+    return identity->dev == actual.dev && identity->ino == actual.ino &&
+           identity->file_id_size == actual.file_id_size &&
+           memcmp(identity->file_id, actual.file_id, actual.file_id_size) == 0;
+}
+
+static int file_rename_safe(const char *source, const char *destination,
+                            const struct flb_blob_identity *identity)
 {
     wchar_t *absolute;
     wchar_t *source_path;
     wchar_t *leaf;
     wchar_t *source_leaf;
+    wchar_t first;
     HANDLE source_handle;
     HANDLE source_parent;
     HANDLE parent;
@@ -520,6 +560,7 @@ int flb_file_rename_safe(const char *source, const char *destination)
     size_t size;
     size_t parent_length;
     int same_parent;
+    ACCESS_MASK access = DELETE;
     int ret = -1;
 
     absolute = file_absolute_path(NULL, destination, CP_ACP);
@@ -542,7 +583,18 @@ int flb_file_rename_safe(const char *source, const char *destination)
     same_parent = (size_t) (source_leaf - source_path) == parent_length &&
                   wcsncmp(source_path, absolute, parent_length) == 0;
 
-    parent = file_walk(absolute, &leaf, 0);
+    if (identity && identity->follow_symlinks && same_parent) {
+        /* Follow the parent only. Open the final entry relative to this handle. */
+        leaf++;
+        first = *leaf;
+        *leaf = L'\0';
+        parent = CreateFileW(absolute, FILE_READ_ATTRIBUTES, FILE_SAFE_SHARE, NULL,
+                             OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        *leaf = first;
+    }
+    else {
+        parent = file_walk(absolute, &leaf, 0);
+    }
     if (parent == INVALID_HANDLE_VALUE) {
         goto release_path;
     }
@@ -562,7 +614,10 @@ int flb_file_rename_safe(const char *source, const char *destination)
             goto release_parent;
         }
     }
-    source_handle = file_open_at(source_parent, source_leaf, DELETE, FILE_OPEN,
+    if (identity) {
+        access |= FILE_READ_ATTRIBUTES;
+    }
+    source_handle = file_open_at(source_parent, source_leaf, access, FILE_OPEN,
                                  FILE_NON_DIRECTORY_FILE);
     if (!same_parent) {
         CloseHandle(source_parent);
@@ -571,11 +626,16 @@ int flb_file_rename_safe(const char *source, const char *destination)
         goto release_parent;
     }
 
+    if (identity && !blob_handle_matches(source_handle, identity)) {
+        CloseHandle(source_handle);
+        goto release_parent;
+    }
+
     bytes = wcslen(leaf) * sizeof(wchar_t);
     size = sizeof(*rename_info) + bytes;
     rename_info = flb_calloc(1, size);
     if (rename_info != NULL) {
-        rename_info->replace_if_exists = TRUE;
+        rename_info->replace_if_exists = identity == NULL;
         /* A simple name is relative to the source directory when this field is NULL. */
         rename_info->root_directory = same_parent ? NULL : parent;
         rename_info->file_name_length = (ULONG) bytes;
@@ -599,6 +659,11 @@ release_path:
     return ret;
 }
 
+int flb_file_rename_safe(const char *source, const char *destination)
+{
+    return file_rename_safe(source, destination, NULL);
+}
+
 static int file_delete(HANDLE handle)
 {
     FILE_DISPOSITION_INFO disposition = {TRUE};
@@ -609,6 +674,48 @@ static int file_delete(HANDLE handle)
         return -1;
     }
     return 0;
+}
+
+int flb_blob_file_cleanup(const char *path, const char *suffix,
+                          const struct flb_blob_identity *identity)
+{
+    HANDLE handle;
+    char *destination;
+    int ret = -1;
+
+    if (!identity->valid || path == NULL) {
+        return -1;
+    }
+    if (suffix) {
+        if (strpbrk(suffix, "/\\:")) {
+            return -1;
+        }
+        destination = flb_malloc(strlen(path) + strlen(suffix) + 1);
+        if (destination == NULL) {
+            return -1;
+        }
+        sprintf(destination, "%s%s", path, suffix);
+        ret = file_rename_safe(path, destination, identity);
+        flb_free(destination);
+        return ret;
+    }
+
+    if (identity->follow_symlinks) {
+        handle = CreateFileA(path, DELETE | FILE_READ_ATTRIBUTES, FILE_SAFE_SHARE, NULL,
+                             OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    }
+    else {
+        handle = file_open_path(NULL, path, CP_ACP, DELETE | FILE_READ_ATTRIBUTES,
+                                FILE_OPEN, FILE_NON_DIRECTORY_FILE, 0);
+    }
+    if (handle == INVALID_HANDLE_VALUE) {
+        return -1;
+    }
+    if (blob_handle_matches(handle, identity)) {
+        ret = file_delete(handle);
+    }
+    CloseHandle(handle);
+    return ret;
 }
 
 int flb_file_unlink_safe(const char *path)

@@ -177,6 +177,7 @@ struct flb_s3 {
 
     struct flb_blob_db blob_db;
     flb_sds_t blob_database_file;
+    flb_sds_t blob_destination;
     size_t part_size;
     time_t upload_parts_timeout;
     time_t upload_parts_freshness_threshold;
@@ -222,6 +223,18 @@ struct flb_s3 {
     struct mk_list upload_claims;
     uint64_t upload_scan_id;
     int blob_upload_in_progress;
+    /* A different worker may own the next serialized upload tick. */
+    uint64_t blob_pending_file;
+    uint64_t blob_pending_part;
+    int blob_pending_abort;
+    /* A successful request can outlive its first database write. */
+    int blob_pending_uploaded;
+    flb_sds_t blob_pending_etag;
+    flb_sds_t blob_pending_upload_id;
+    uint64_t blob_pending_file_attempts;
+    uint64_t blob_pending_part_attempts;
+    uint64_t blob_completed_file;
+    time_t blob_local_retry_at;
     int blob_refund_pending;
     int blob_claims_initialized;
     sqlite3 *uploader_db;

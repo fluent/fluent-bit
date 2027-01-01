@@ -533,8 +533,9 @@ int complete_multipart_upload(struct flb_s3 *ctx,
                          "for %s, UploadId=%s", m_upload->s3_key,
                          m_upload->upload_id);
             flb_http_client_destroy(c);
-            /* remove this upload from the file system */
-            remove_upload_from_fs(ctx, m_upload);
+            if (!m_upload->blob) {
+                remove_upload_from_fs(ctx, m_upload);
+            }
             return 0;
         }
         flb_sds_destroy(error);
@@ -684,6 +685,7 @@ int create_multipart_upload(struct flb_s3 *ctx,
     if (deferred) {
         return S3_UPLOAD_DEFERRED;
     }
+    ret = -1;
     if (c) {
         flb_plg_debug(ctx->ins, "CreateMultipartUpload http status=%d",
                       c->resp.status);
@@ -716,11 +718,14 @@ int create_multipart_upload(struct flb_s3 *ctx,
             flb_plg_debug(ctx->ins, "Raw CreateMultipartUpload response: %s",
                           c->resp.payload);
         }
+        if (m_upload->blob && c->resp.status >= 300) {
+            ret = S3_UPLOAD_REJECTED;
+        }
         flb_http_client_destroy(c);
     }
 
     flb_plg_error(ctx->ins, "CreateMultipartUpload request failed");
-    return -1;
+    return ret;
 }
 
 /* gets the ETag value from response headers */
@@ -832,6 +837,7 @@ int upload_part(struct flb_s3 *ctx, struct multipart_upload *m_upload,
     if (deferred) {
         return S3_UPLOAD_DEFERRED;
     }
+    ret = -1;
     if (c) {
         flb_plg_info(ctx->ins, "UploadPart http status=%d",
                       c->resp.status);
@@ -851,14 +857,10 @@ int upload_part(struct flb_s3 *ctx, struct multipart_upload *m_upload,
             flb_http_client_destroy(c);
             /* Blob parts are persisted by their caller in the blob database. */
             ret = 0;
-            if (!ctx->uploader_gate_initialized || !m_upload->blob) {
+            if (!m_upload->blob) {
                 ret = save_upload(ctx, m_upload, tmp);
             }
-            if (ret == 0) {
-                flb_plg_debug(ctx->ins, "Successfully persisted upload data, UploadId=%s",
-                              m_upload->upload_id);
-            }
-            else {
+            if (ret != 0) {
                 flb_plg_warn(ctx->ins, "Was not able to persisted upload data to disk; "
                             "if fluent bit dies without completing this upload the part "
                             "could be lost, UploadId=%s, ETag=%s",
@@ -890,9 +892,12 @@ int upload_part(struct flb_s3 *ctx, struct multipart_upload *m_upload,
             flb_plg_debug(ctx->ins, "Raw UploadPart response: %s",
                           c->resp.payload);
         }
+        if (m_upload->blob && c->resp.status >= 300) {
+            ret = S3_UPLOAD_REJECTED;
+        }
         flb_http_client_destroy(c);
     }
 
     flb_plg_error(ctx->ins, "UploadPart request failed");
-    return -1;
+    return ret;
 }

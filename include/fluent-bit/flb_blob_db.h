@@ -20,6 +20,8 @@
 #ifndef FLB_BLOB_DB_H
 #define FLB_BLOB_DB_H
 
+#include <fluent-bit/flb_blob_identity.h>
+
 #include <stdint.h>
 #include <sys/types.h>
 #include <cfl/cfl_sds.h>
@@ -35,6 +37,10 @@ struct flb_config;
     "  tag                   TEXT NOT NULL DEFAULT '',"                   \
     "  source                TEXT NOT NULL,"                              \
     "  destination           TEXT NOT NULL,"                              \
+    "  dev                   INTEGER,"                                    \
+    "  ino                   INTEGER,"                                    \
+    "  follow_symlinks       INTEGER,"                                    \
+    "  generation            BLOB,"                                       \
     "  path                  TEXT NOT NULL,"                              \
     "  remote_id             TEXT NOT NULL DEFAULT '',"                   \
     "  size                  INTEGER,"                                    \
@@ -60,14 +66,16 @@ struct flb_config;
     ");"
 
 #define SQL_INSERT_FILE                                                   \
-    "INSERT INTO blob_files (tag, source, destination, path, size, created)"   \
-    "  VALUES (@tag, @source, @destination, @path, @size, @created);"
+    "INSERT INTO blob_files (tag, source, destination, path, size, created, " \
+    "dev, ino, follow_symlinks, generation, aborted)"                                   \
+    "  VALUES (@tag, @source, @destination, @path, @size, @created, "     \
+    "@dev, @ino, @follow_symlinks, @generation, CASE WHEN @generation IS NULL THEN 2 ELSE 0 END);"
 
 #define SQL_DELETE_FILE                                                   \
     "DELETE FROM blob_files WHERE id=@id;"
 
 #define SQL_SET_FILE_ABORTED_STATE                                        \
-    "UPDATE blob_files SET aborted=@state WHERE id=@id;"
+    "UPDATE blob_files SET aborted=@state WHERE id=@id AND aborted != 2;"
 
 #define SQL_UPDATE_FILE_REMOTE_ID                                         \
     "UPDATE blob_files SET remote_id=@remote_id WHERE id=@id;"
@@ -91,9 +99,9 @@ struct flb_config;
 
 #define SQL_GET_NEXT_ABORTED_FILE                                    \
     "SELECT id, bf.delivery_attempts, source, path, remote_id, "     \
-    "       tag "                                                    \
+    "       tag, dev, ino, follow_symlinks, generation, aborted "    \
     "  FROM blob_files bf "                                          \
-    " WHERE aborted = 1 "                                            \
+    " WHERE aborted IN (1, 2, 3) "                                   \
     "   AND (SELECT COUNT(*) "                                       \
     "          FROM blob_parts bp "                                  \
     "         WHERE bp.file_id = bf.id "                             \
@@ -105,6 +113,10 @@ struct flb_config;
     "SELECT id, path, remote_id, tag "                             \
     "  FROM blob_files "                                           \
     " WHERE aborted = 0 "                                          \
+    "   AND remote_id != '' "                                      \
+    "   AND NOT EXISTS (SELECT 1 FROM blob_parts p "               \
+    "                   WHERE p.file_id=blob_files.id "            \
+    "                     AND p.in_progress=1) "                   \
     "   AND last_delivery_attempt > 0 "                            \
     "   AND last_delivery_attempt < @freshness_threshold "         \
     "ORDER BY id DESC "                                            \
@@ -120,7 +132,7 @@ struct flb_config;
 #define SQL_GET_FILE_PART_REMOTE_ID                                       \
     "SELECT remote_id "                                                   \
     "  FROM blob_parts "                                                  \
-    " WHERE file_id=@id;"
+    " WHERE file_id=@id ORDER BY part_id;"
 
 #define SQL_UPDATE_FILE_PART_UPLOADED                                     \
     "UPDATE blob_parts SET uploaded=1, in_progress=0 WHERE id=@id;"
@@ -136,14 +148,17 @@ struct flb_config;
 
 #define SQL_RESET_FILE_UPLOAD_STATES                                       \
     "UPDATE blob_files "                                                   \
-    "   SET last_delivery_attempt=0 "                                      \
-    " WHERE id=@id;"
+    "   SET last_delivery_attempt=0, remote_id='', aborted=0 "             \
+    " WHERE id=@id AND aborted IN (0, 1, 3) "                              \
+    "   AND NOT EXISTS (SELECT 1 FROM blob_parts WHERE file_id=@id "       \
+    "                   AND (delivery_attempts!=0 OR uploaded!=0 "         \
+    "                        OR remote_id!='' OR in_progress!=0));"
 
 #define SQL_RESET_FILE_PART_UPLOAD_STATES                                  \
     "UPDATE blob_parts "                                                   \
     "   SET delivery_attempts=0, "                                         \
     "       uploaded=0, "                                                  \
-    "       in_progress=0 "                                                \
+    "       remote_id='', in_progress=0 "                                  \
     " WHERE file_id=@id;"
 
 #define SQL_GET_NEXT_FILE_PART                         \
@@ -158,7 +173,7 @@ struct flb_config;
     "         f.last_delivery_attempt, "               \
     "         f.destination, "                         \
     "         f.remote_id, "                           \
-    "         f.tag "                                  \
+    "         f.tag, f.dev, f.ino, f.follow_symlinks, f.generation " \
     "    FROM blob_parts p "                           \
     "    JOIN blob_files f "                           \
     "      ON p.file_id = f.id "                       \
@@ -188,10 +203,10 @@ struct flb_config;
  */
 #define SQL_GET_OLDEST_FILE_WITH_PARTS_CONCAT                                                     \
     "SELECT f.id, f.path, GROUP_CONCAT(p.part_id ORDER BY p.part_id ASC) AS part_ids, f.source, " \
-    "       f.remote_id, f.tag "                                                                  \
+    "       f.remote_id, f.tag, f.dev, f.ino, f.follow_symlinks, f.generation "                          \
     "FROM blob_files f "                                                                          \
     "JOIN blob_parts p ON f.id = p.file_id "                                                      \
-    "WHERE p.uploaded = 1 "                                                                       \
+    "WHERE p.uploaded = 1 AND f.aborted = 0 "                                                     \
     "GROUP BY f.id "                                                                              \
     "HAVING COUNT(p.id) = (SELECT COUNT(p2.id) FROM blob_parts p2 WHERE p2.file_id = f.id) "      \
     "ORDER BY f.created ASC "                                                                     \
@@ -309,6 +324,7 @@ typedef void __internal_sqlite3_stmt;
 struct flb_blob_db {
     /* database context */
     __internal_flb_sqldb    *db;
+    struct flb_blob_db_owner *queue_owner;
     int                      last_error;
     flb_lock_t               global_lock;
 
@@ -353,12 +369,14 @@ int flb_blob_db_file_exists(struct flb_blob_db *context,
                             char *path,
                             uint64_t *id);
 
+/* Caller holds the queue transaction lock. */
 int64_t flb_blob_db_file_insert(struct flb_blob_db *context,
                                 char *tag,
                                 char *source,
                                 char *destination,
                                 char *path,
-                                size_t size);
+                                size_t size,
+                                const struct flb_blob_identity *identity);
 
 int flb_blob_db_file_delete(struct flb_blob_db *context,
                             uint64_t id);
@@ -371,13 +389,14 @@ int flb_blob_file_change_destination(struct flb_blob_db *context,
                                      uint64_t id,
                                      cfl_sds_t destination);
 
-int flb_blob_db_file_delivery_attempts(struct flb_blob_db *context,
-                                       uint64_t id,
-                                       uint64_t attempts);
+int flb_blob_db_record_attempt(struct flb_blob_db *context, uint64_t file_id,
+                               uint64_t part_id, uint64_t file_attempts,
+                               uint64_t part_attempts);
 
-int flb_blob_file_update_remote_id(struct flb_blob_db *context,
-                                   uint64_t id,
-                                   cfl_sds_t remote_id);
+int flb_blob_file_update_remote_id(struct flb_blob_db *context, uint64_t id,
+                                   const char *remote_id);
+int flb_blob_db_resume_upload(struct flb_blob_db *context, uint64_t file_id, uint64_t id,
+                              const char *remote_id, uint64_t file_attempts, uint64_t part_attempts);
 
 int flb_blob_db_file_get_next_aborted(struct flb_blob_db *context,
                                       uint64_t *id,
@@ -386,7 +405,9 @@ int flb_blob_db_file_get_next_aborted(struct flb_blob_db *context,
                                       cfl_sds_t *source,
                                       cfl_sds_t *remote_id,
                                       cfl_sds_t *file_tag,
-                                      int *part_count);
+                                      int *part_count,
+                                      struct flb_blob_identity *identity,
+                                      int *rejected);
 
 int flb_blob_db_file_get_next_stale(struct flb_blob_db *context,
                                     uint64_t *id,
@@ -399,6 +420,7 @@ int flb_blob_db_file_get_next_stale(struct flb_blob_db *context,
 int flb_blob_db_file_reset_upload_states(struct flb_blob_db *context,
                                          uint64_t id);
 
+/* Caller holds the queue transaction lock. */
 int flb_blob_db_file_part_insert(struct flb_blob_db *context,
                                  uint64_t file_id,
                                  uint64_t part_id,
@@ -422,19 +444,11 @@ int flb_blob_db_file_part_get_next(struct flb_blob_db *context,
                                    cfl_sds_t *destination,
                                    cfl_sds_t *remote_file_id,
                                    cfl_sds_t *tag,
-                                   int *part_count);
+                                   int *part_count,
+                                   struct flb_blob_identity *identity);
 
-int flb_blob_db_file_part_update_remote_id(struct flb_blob_db *context,
-                                           uint64_t id,
-                                           cfl_sds_t remote_id);
-
-int flb_blob_db_file_part_uploaded(struct flb_blob_db *context, uint64_t id);
-
-int flb_blob_db_file_part_update_delivery_attempt_counter(
-        struct flb_blob_db *context,
-        uint64_t file_id,
-        uint64_t part_id,
-        uint64_t attempts);
+int flb_blob_db_file_part_uploaded(struct flb_blob_db *context, uint64_t id,
+                                   const char *etag);
 
 int flb_blob_db_file_fetch_oldest_ready(struct flb_blob_db *context,
                                         uint64_t *file_id,
@@ -443,7 +457,8 @@ int flb_blob_db_file_fetch_oldest_ready(struct flb_blob_db *context,
                                         cfl_sds_t *source,
                                         cfl_sds_t *file_remote_id,
                                         cfl_sds_t *file_tag,
-                                        int *part_count);
+                                        int *part_count,
+                                        struct flb_blob_identity *identity);
 
 int flb_blob_db_file_fetch_part_ids(struct flb_blob_db *context,
                                     uint64_t file_id,
@@ -451,6 +466,7 @@ int flb_blob_db_file_fetch_part_ids(struct flb_blob_db *context,
                                     size_t remote_id_list_size,
                                     int *remote_id_count);
 
+/* Called by selectors with the database lock already held. */
 int flb_blob_db_file_fetch_part_count(struct flb_blob_db *context,
                                       uint64_t file_id);
 #endif

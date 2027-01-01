@@ -54,7 +54,19 @@
 #define AZURE_BLOB_AUTH_KEY 0
 #define AZURE_BLOB_AUTH_SAS 1
 
+struct azb_worker_info {
+    int active_upload;
+    uint64_t pending_file;
+    uint64_t pending_part;
+    int pending_abort;
+    int pending_uploaded;
+};
+
 struct flb_azure_blob {
+    /* Non-threaded outputs share a thread, but each owns a separate queue. */
+    struct azb_worker_info main_worker;
+    uint64_t completed_file;
+    cfl_sds_t completed_path;
     int follow_symlinks;
     int auto_create_container;
     int emulator_mode;
@@ -142,6 +154,7 @@ struct flb_azure_blob {
 
     /* database context */
     struct flb_sqldb *db;
+    struct flb_blob_db_owner *queue_owner;
 
     /* prepared statements: files  */
     sqlite3_stmt *stmt_insert_file;
