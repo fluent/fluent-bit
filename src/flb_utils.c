@@ -29,6 +29,10 @@
 
 #include <sys/types.h>
 #include <sys/stat.h>
+#ifdef FLB_HAVE_FORK
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <errno.h>
 #include <msgpack.h>
 
@@ -213,6 +217,7 @@ void flb_utils_warn_c(const char *msg)
 /* Run current process in background mode */
 int flb_utils_set_daemon(struct flb_config *config)
 {
+    int null_fd;
     pid_t pid;
 
     if ((pid = fork()) < 0){
@@ -237,9 +242,26 @@ int flb_utils_set_daemon(struct flb_config *config)
 
     /* Our last STDOUT messages */
     flb_info("switching to background mode (PID=%ld)", (long) getpid());
+    fflush(stdout);
+    fflush(stderr);
 
-    fclose(stderr);
-    fclose(stdout);
+    null_fd = open("/dev/null", O_RDWR);
+    if (null_fd == -1) {
+        flb_error("Unable to open /dev/null: %s", strerror(errno));
+        exit(EXIT_FAILURE);
+    }
+
+    if (dup2(null_fd, STDIN_FILENO) == -1 ||
+        dup2(null_fd, STDOUT_FILENO) == -1 ||
+        dup2(null_fd, STDERR_FILENO) == -1) {
+        flb_error("Unable to redirect standard streams to /dev/null: %s",
+                  strerror(errno));
+        exit(EXIT_FAILURE);
+    }
+
+    if (null_fd > STDERR_FILENO) {
+        close(null_fd);
+    }
 
     return 0;
 }
