@@ -700,7 +700,7 @@ static int elasticsearch_format(struct flb_config *config,
     char *es_index;
     char logstash_index[256];
     char time_formatted[256];
-    char index_formatted[256];
+    char index_formatted[256] = {0};
     char es_uuid[37];
     flb_sds_t out_buf;
     size_t out_buf_len = 0;
@@ -876,7 +876,8 @@ static int elasticsearch_format(struct flb_config *config,
      * The header stored in 'j_index' will be used for the all records on
      * this payload.
      */
-    if (logstash_format == FLB_FALSE && generate_id == FLB_FALSE) {
+    if (logstash_format == FLB_FALSE &&
+        (generate_id == FLB_FALSE || index[0] != '\0')) {
         flb_time_get(&tms);
         gmtime_r(&tms.tm.tv_sec, &tm);
         if (strftime(index_formatted, sizeof(index_formatted), index, &tm) == 0) {
@@ -1019,6 +1020,9 @@ static int elasticsearch_format(struct flb_config *config,
             }
             es_index = index_formatted;
         }
+        else if (index_formatted[0] != '\0') {
+            es_index = index_formatted;
+        }
 
         /* Tag Key */
         if (ctx->include_tag_key == FLB_TRUE) {
@@ -1098,7 +1102,7 @@ static int elasticsearch_format(struct flb_config *config,
                 msgpack_sbuffer_destroy(&tmp_sbuf);
                 continue;
             }
-            else if (generate_id == FLB_FALSE && id_key_str) {
+            else if (generate_id == FLB_FALSE) {
                 if (suppress_type_name == FLB_TRUE) {
                     index_len = flb_sds_snprintf(&j_index,
                                                  flb_sds_alloc(j_index),
