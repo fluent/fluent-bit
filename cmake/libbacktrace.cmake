@@ -246,40 +246,62 @@ if(NOT LIBBACKTRACE_FOUND)
     # ============================================================
     message(STATUS "libbacktrace: building with autoconf/configure")
 
-    # Handle macOS SDK path for C compiler
+    # Keep required compiler arguments (e.g. the compiler after a wrapper).
+    set(DEPS_C_COMPILER "${CMAKE_C_COMPILER}")
+    if(CMAKE_C_COMPILER_ARG1)
+      string(STRIP "${CMAKE_C_COMPILER_ARG1}" libbacktrace_cc_args)
+      string(APPEND DEPS_C_COMPILER " ${libbacktrace_cc_args}")
+    endif()
     if(CMAKE_OSX_SYSROOT)
-      # From macOS Mojave, /usr/include does not store C SDK headers.
-      # For libbacktrace building on macOS, we have to tell C headers where they are located.
-      set(DEPS_C_COMPILER "${CMAKE_C_COMPILER} -isysroot ${CMAKE_OSX_SYSROOT}")
-    else()
-      set(DEPS_C_COMPILER "${CMAKE_C_COMPILER}")
+      string(APPEND DEPS_C_COMPILER " -isysroot ${CMAKE_OSX_SYSROOT}")
     endif()
 
-    # Set up build paths
-    set(FLB_LIBBACKTRACE_PATH "${CMAKE_CURRENT_BINARY_DIR}/backtrace-prefix/lib/libbacktrace.a")
+    add_library(libbacktrace STATIC IMPORTED GLOBAL)
+    set(libbacktrace_prefix "${CMAKE_CURRENT_BINARY_DIR}/backtrace-prefix")
+    set(libbacktrace_chdir "")
+    set(libbacktrace_cflags "${CMAKE_C_FLAGS}")
+    if(CMAKE_CONFIGURATION_TYPES)
+      # Autoconf stores the flags in the generated Makefile. Keep it and
+      # the installed headers and archive separate for each configuration.
+      foreach(config IN LISTS CMAKE_CONFIGURATION_TYPES)
+        string(TOUPPER "${config}" config_upper)
+        string(APPEND libbacktrace_cflags "$<$<CONFIG:${config}>: ${CMAKE_C_FLAGS_${config_upper}}>")
+        file(MAKE_DIRECTORY "${libbacktrace_prefix}/${config}/build")
+        set_target_properties(libbacktrace PROPERTIES
+          IMPORTED_LOCATION_${config_upper} "${libbacktrace_prefix}/${config}/lib/libbacktrace.a")
+      endforeach()
+      string(APPEND libbacktrace_prefix "/$<CONFIG>")
+      set(libbacktrace_chdir ${CMAKE_COMMAND} -E chdir "${libbacktrace_prefix}/build")
+    else()
+      string(TOUPPER "${CMAKE_BUILD_TYPE}" config_upper)
+      string(APPEND libbacktrace_cflags " ${CMAKE_C_FLAGS_${config_upper}}")
+      set_target_properties(libbacktrace PROPERTIES
+        IMPORTED_LOCATION "${libbacktrace_prefix}/lib/libbacktrace.a")
+    endif()
+
+    set(FLB_LIBBACKTRACE_PATH "${libbacktrace_prefix}/lib/libbacktrace.a")
+    if(CMAKE_CONFIGURATION_TYPES AND CMAKE_VERSION VERSION_LESS 3.20)
+      # Older CMake versions cannot evaluate generator expressions in BYPRODUCTS.
+      string(REPLACE "$<CONFIG>" "${CMAKE_CFG_INTDIR}" FLB_LIBBACKTRACE_PATH
+             "${FLB_LIBBACKTRACE_PATH}")
+    endif()
 
     # Build using ExternalProject with autoconf/configure
     ExternalProject_Add(backtrace
       SOURCE_DIR ${LIBBACKTRACE_SOURCE_DIR}
-      CONFIGURE_COMMAND ${LIBBACKTRACE_SOURCE_DIR}/configure
+      CONFIGURE_COMMAND ${libbacktrace_chdir} ${LIBBACKTRACE_SOURCE_DIR}/configure
                         ${AUTOCONF_HOST_OPT}
-                        --prefix=<INSTALL_DIR>
+                        "CC=${DEPS_C_COMPILER}"
+                        "CFLAGS=${libbacktrace_cflags}"
+                        "--prefix=${libbacktrace_prefix}"
                         --enable-shared=no
                         --enable-static=yes
-      BUILD_COMMAND ${EXTERNAL_BUILD_TOOL}
-      BUILD_BYPRODUCTS ${FLB_LIBBACKTRACE_PATH}
-      INSTALL_COMMAND ${EXTERNAL_BUILD_TOOL} DESTDIR= install
-    )
-
-    # Create imported target for the built library
-    add_library(libbacktrace STATIC IMPORTED GLOBAL)
-    set_target_properties(libbacktrace PROPERTIES
-      IMPORTED_LOCATION ${FLB_LIBBACKTRACE_PATH}
+      BUILD_COMMAND ${libbacktrace_chdir} ${EXTERNAL_BUILD_TOOL}
+      BUILD_BYPRODUCTS "${FLB_LIBBACKTRACE_PATH}"
+      INSTALL_COMMAND ${libbacktrace_chdir} ${EXTERNAL_BUILD_TOOL} DESTDIR= install
     )
     add_dependencies(libbacktrace backtrace)
-
-    # Include directories
-    include_directories("${CMAKE_CURRENT_BINARY_DIR}/backtrace-prefix/include/")
+    include_directories("${libbacktrace_prefix}/include")
 
     set(LIBBACKTRACE_LIBRARIES "libbacktrace")
     set(LIBBACKTRACE_FOUND TRUE)
