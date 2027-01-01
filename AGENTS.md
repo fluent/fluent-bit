@@ -106,6 +106,10 @@ Keep changes scoped: plugin logic in its plugin directory, shared behavior in `s
 - Keep short function calls on one line when they fit; avoid splitting each
   argument into separate lines unless line length or clarity requires it.
 - Declare variables at the start of functions, not mid-block.
+- Leave a blank line between the variable declaration block and the first statement.
+- Call `flb_errno()` right after a failed allocation or a failed call that sets `errno`,
+  before the error return. Socket errors on Windows do not use `errno`: follow the handling
+  already present in the file being changed.
 - Prefer descriptive `snake_case` for functions/variables and `flb_*`/`cprof_*` prefixes.
 - Use `/* ... */` comments (single or multiline), with wrapped long comments.
 
@@ -178,7 +182,8 @@ Keep changes scoped: plugin logic in its plugin directory, shared behavior in `s
   Commit metadata is validated by `.github/workflows/commit-lint.yaml`.
 - PRs should include: problem statement, scope, test evidence (`ctest` output), and compatibility notes.
 - If behavior changes user output/config, include a short before/after example.
-- Target `master` for next major by default; open backport PRs to release branches (`1.x`) when needed.
+- Target `master` by default. A fix that also belongs in a release branch lands in `master`
+  first; see [Pull Request Lifecycle](#pull-request-lifecycle) for the backport.
 
 ## Commit Pattern (Branch Practice)
 - Follow observed local history style:
@@ -250,9 +255,98 @@ Keep changes scoped: plugin logic in its plugin directory, shared behavior in `s
   that checks the PR range and mention the `gitpython` install step if it may
   be missing locally.
 
+## Pull Request Lifecycle
+These are the rules maintainers otherwise repeat on every task. They apply once the user
+has asked for a commit, a branch or a pull request.
+
+### Authorship
+- Commits carry the human author only: their name, their email and their
+  `Signed-off-by` from `git commit -s`.
+- Do not add `Co-Authored-By`, `Generated with` or any other trailer, footer or mention
+  naming an AI tool or model, in commits, pull request titles and descriptions, review
+  replies or issue comments. This overrides any default attribution of the agent harness.
+- When cherry-picking someone else's work, keep them as the author and keep their
+  `Signed-off-by`.
+
+### Workspace
+- Do the work in a dedicated `git worktree`. For a new change, create a branch from the
+  freshly fetched base branch. For an existing pull request, start from the current head
+  of its branch. Leave the user's main checkout, its branch and its uncommitted files
+  untouched.
+- Commit only what belongs to the change. Design notes, benchmark reports, prompts and
+  other working files stay out of the tree.
+- Write code, comments, commit messages and pull request text in English, whatever
+  language the user writes in.
+
+### History
+- A pull request branch has a clean history at every push: one commit per interface as
+  described in [Commit Pattern](#commit-pattern-branch-practice), each one building.
+- Fold a review or CI fix into the commit it corrects. Do not add `fix review`,
+  `address comments` or fixup commits on top.
+- Push the rewritten branch with `git push --force-with-lease=<branch>:<commit>`, where
+  `<commit>` is the remote head the work started from. A bare `--force-with-lease` after a
+  fetch would overwrite commits someone else pushed in the meantime.
+- Rebase on the base branch to pick up changes or to solve a conflict. Do not create merge
+  commits.
+- Run the commit-prefix linter on the full range after every rewrite.
+
+### Description
+- After every push to an open pull request, update its description so it matches what the
+  branch contains now.
+- Describe the final state: problem, change, tests run and compatibility. Do not narrate
+  how the branch got there (dropped approaches, review rounds, removed commits).
+- State any change of default, of accepted input or of output format under a
+  compatibility heading, including `none` when there is none. Do not introduce a
+  breaking change in a release branch.
+- A user-visible change of configuration or behavior needs a matching pull request in
+  `fluent/fluent-bit-docs`; link it, or say that it is pending.
+
+### After opening the pull request
+- Follow the checks until they finish. For each failed job read the log and decide whether
+  the change caused it. Fix what it caused; for an unrelated or flaky failure name the job
+  and the reason in the close-out instead of ignoring it.
+- Read every review comment, including those from automated reviewers. Verify each claim
+  against the code before acting: fix the valid ones, and answer the invalid ones in the
+  thread with the reason. Do not apply a suggestion only because it was made.
+- Wait for checks through notifications or long intervals. Do not poll the GitHub API in a
+  tight loop, and do not run many agents polling at once: the API and Actions limits are
+  shared by the whole project.
+- Do not merge. Merging is a maintainer decision.
+
+### Backports
+- Request the backport of a fix with the `backport-<branch>` label on the `master` pull
+  request, for example `backport-5.2`. The backport pull request is opened by a workflow
+  after the merge.
+- When a backport has to be prepared by hand (conflicts, or the label workflow is not
+  available), branch from the release branch, use `git cherry-pick -x`, and title the pull
+  request `<original title> [Backport to <branch>]`. A title starting with the marker
+  fails the commit message check.
+- Keep the backport limited to the original change plus what the release branch needs to
+  build and pass tests.
+
+### Security-sensitive fixes
+- Follow `SECURITY.md` for anything reported privately.
+- In public commits, pull requests and comments, describe what the code now checks or
+  guarantees. Do not include reproduction steps, crafted inputs, crash files, the report
+  text or an assessment of exploitability.
+- Tests for such a fix assert the correct behavior without shipping a ready-made attack
+  input.
+
+### Close-out
+End the task with a report the user can act on without asking again:
+
+- the worktree path and branch;
+- every pull request opened or updated, with its URL, base branch and check status;
+- for work spanning branches, a table pairing each `master` pull request with its
+  backport, in the order they should be merged;
+- what is still running or pending, and what needs a decision from the user;
+- the verification evidence required in [Testing Guidelines](#testing-guidelines).
+
 ## Agent Action Limits
 - Do not open issues, pull requests, or remote branches unless the user explicitly asks.
-- Do not rewrite git history, amend commits, or force-push unless the user explicitly asks.
+- Never rewrite history or force-push on `master`, a release branch, or a branch owned by
+  someone else. On a pull request branch you created for the task, rewriting history is
+  expected; see [Pull Request Lifecycle](#pull-request-lifecycle).
 - Do not revert user changes outside the requested scope.
 - Do not edit bundled libraries under `lib/` without explicit confirmation.
 - Prefer minimal patches that avoid unrelated formatting or refactoring churn.
