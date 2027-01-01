@@ -761,7 +761,8 @@ int splunk_prot_authorize_ng(struct flb_http_request *request,
 
     if (request->method == HTTP_METHOD_GET) {
         /* Handle health monitoring of splunk hec endpoint for load balancers */
-        if (strcasecmp(request->path, "/services/collector/health") == 0) {
+        if (strcasecmp(request->path, "/services/collector/health/1.0") == 0 ||
+            strcasecmp(request->path, "/services/collector/health") == 0) {
             send_json_message_response_ng(response, 200, "{\"text\":\"Success\",\"code\":200}");
         }
         else {
