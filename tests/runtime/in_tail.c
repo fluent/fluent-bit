@@ -3217,12 +3217,19 @@ void flb_test_db_compare_filename()
  * rotate_wait and refresh_interval so the rotated file is purged and found
  * again by the scan, and check that no line is delivered twice.
  */
-void flb_test_db_rotated_file_not_reread()
+/*
+ * A rotated file that 'path' still matches is not read again once
+ * rotate_wait expires. With 'renamed_again', the rotated file is renamed a
+ * second time (log.1 to log.2) before rotate_wait expires.
+ */
+static void db_rotated_file_not_reread(int renamed_again)
 {
     struct flb_lib_out_cb cb_data;
     struct test_tail_ctx *ctx;
     char *file[] = {"test_db_rotated.log"};
-    char *rotated = "test_db_rotated.log.1";
+    char *rotated_1 = "test_db_rotated.log.1";
+    char *rotated_2 = "test_db_rotated.log.2";
+    char *rotated;
     char *db = "test_db_rotated.db";
     char *msg = "hello rotated";
     int ret;
@@ -3230,7 +3237,8 @@ void flb_test_db_rotated_file_not_reread()
     int unused;
 
     unlink(db);
-    unlink(rotated);
+    unlink(rotated_1);
+    unlink(rotated_2);
 
     clear_output_num();
 
@@ -3247,7 +3255,7 @@ void flb_test_db_rotated_file_not_reread()
                         "path", "test_db_rotated.log*",
                         "db", db,
                         "read_from_head", "on",
-                        "rotate_wait", "1",
+                        "rotate_wait", renamed_again ? "2" : "1",
                         "refresh_interval", "1",
                         NULL);
     TEST_CHECK(ret == 0);
@@ -3265,8 +3273,16 @@ void flb_test_db_rotated_file_not_reread()
         TEST_MSG("lines before rotation: expect=2 got=%d", num);
     }
 
-    ret = rename(file[0], rotated);
+    ret = rename(file[0], rotated_1);
     TEST_CHECK(ret == 0);
+    rotated = rotated_1;
+
+    if (renamed_again) {
+        flb_time_msleep(1000);
+        ret = rename(rotated_1, rotated_2);
+        TEST_CHECK(ret == 0);
+        rotated = rotated_2;
+    }
 
     /* rotate_wait expires, the file is purged, then a scan finds it again */
     flb_time_msleep(5000);
@@ -3279,6 +3295,16 @@ void flb_test_db_rotated_file_not_reread()
     test_tail_ctx_destroy(ctx);
     unlink(rotated);
     unlink(db);
+}
+
+void flb_test_db_rotated_file_not_reread()
+{
+    db_rotated_file_not_reread(FLB_FALSE);
+}
+
+void flb_test_db_rotated_file_renamed_again_not_reread()
+{
+    db_rotated_file_not_reread(FLB_TRUE);
 }
 #endif /* FLB_HAVE_SQLDB */
 
@@ -3379,6 +3405,8 @@ TEST_LIST = {
     {"db_delete_stale_file", flb_test_db_delete_stale_file},
     {"db_compare_filename", flb_test_db_compare_filename},
     {"db_rotated_file_not_reread", flb_test_db_rotated_file_not_reread},
+    {"db_rotated_file_renamed_again_not_reread",
+     flb_test_db_rotated_file_renamed_again_not_reread},
 #endif
 
 #ifdef FLB_HAVE_UNICODE_ENCODER
