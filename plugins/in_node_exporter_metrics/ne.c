@@ -58,7 +58,26 @@ static int cb_ne_collect(struct flb_input_instance *ins,
                          struct flb_config *config, void *in_context)
 {
     int ret;
+    struct mk_list *head;
+    struct flb_ne_collector *coll;
     struct flb_ne *ctx = in_context;
+
+    /*
+     * With 'sync_updates', the collectors at the main scrape_interval have
+     * no timer of their own: they are updated here, so every append carries
+     * a fresh sample of each of them. Separate timers at the same interval
+     * drift against this one, and an append that runs just before a
+     * collector's update sends that collector's previous sample again.
+     */
+    if (ctx->sync_updates) {
+        mk_list_foreach(head, &ctx->collectors) {
+            coll = mk_list_entry(head, struct flb_ne_collector, _head);
+            if (coll->activated == FLB_TRUE && coll->coll_fd < 0 &&
+                coll->cb_update != NULL) {
+                coll->cb_update(ins, config, ctx);
+            }
+        }
+    }
 
     /* Append the updated metrics */
     ret = flb_input_metrics_append(ins, NULL, 0, ctx->cmt);
@@ -136,7 +155,7 @@ static int get_interval_property(struct flb_ne *ctx, flb_sds_t name)
 static int activate_collector(struct flb_ne *ctx, struct flb_config *config,
                               struct flb_ne_collector *coll, flb_sds_t name)
 {
-    int interval;
+    int interval = 0;
     int ret;
 
     if (coll == NULL) {
@@ -156,6 +175,14 @@ static int activate_collector(struct flb_ne *ctx, struct flb_config *config,
         if (interval < 0) {
             return -1;
         }
+    }
+
+    if (coll->cb_update && ctx->sync_updates &&
+        interval == ctx->scrape_interval) {
+        /* updated by cb_ne_collect(), just before each append */
+        coll->coll_fd = -1;
+    }
+    else if (coll->cb_update) {
         ret = flb_input_set_collector_time(ctx->ins,
                                            coll->cb_update,
                                            interval, 0, config);
@@ -329,7 +356,7 @@ static void in_ne_pause(void *data, struct flb_config *config)
 
     mk_list_foreach(head, &ctx->collectors) {
         coll = mk_list_entry(head, struct flb_ne_collector, _head);
-        if (coll->activated == FLB_FALSE) {
+        if (coll->activated == FLB_FALSE || coll->coll_fd < 0) {
             continue;
         }
         flb_input_collector_pause(coll->coll_fd, ctx->ins);
@@ -348,7 +375,7 @@ static void in_ne_resume(void *data, struct flb_config *config)
     }
     mk_list_foreach(head, &ctx->collectors) {
         coll = mk_list_entry(head, struct flb_ne_collector, _head);
-        if (coll->activated == FLB_FALSE) {
+        if (coll->activated == FLB_FALSE || coll->coll_fd < 0) {
             continue;
         }
         flb_input_collector_resume(coll->coll_fd, ctx->ins);
@@ -368,6 +395,13 @@ static struct flb_config_map config_map[] = {
      0, FLB_TRUE, offsetof(struct flb_ne, scrape_on_start),
      "scrape metrics upon start, useful to avoid waiting for 'scrape_interval' "
      "for the first round of metrics."
+    },
+
+    {
+     FLB_CONFIG_MAP_BOOL, "sync_updates", "false",
+     0, FLB_TRUE, offsetof(struct flb_ne, sync_updates),
+     "update the collectors that run at 'scrape_interval' just before each "
+     "append, instead of on timers of their own that drift against it."
     },
 
     {
