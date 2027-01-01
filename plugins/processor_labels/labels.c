@@ -701,7 +701,10 @@ int metrics_data_point_remove_label_value(struct cmt_metric *metric,
         index++;
     }
 
-    return FLB_FALSE;
+    /* Sparse sample: the label is absent, so there is nothing to remove.
+     * Reporting failure here stops the caller halfway through the map and
+     * leaves later samples with more values than label keys. */
+    return FLB_TRUE;
 }
 
 int metrics_data_point_transform_label_value(struct cmt_metric *metric,
@@ -724,7 +727,8 @@ int metrics_data_point_transform_label_value(struct cmt_metric *metric,
         index++;
     }
 
-    return FLB_FALSE;
+    /* Sparse sample without this label: nothing to transform. */
+    return FLB_TRUE;
 }
 
 int metrics_data_point_set_label_value(struct cmt_metric *metric,
@@ -738,22 +742,49 @@ int metrics_data_point_set_label_value(struct cmt_metric *metric,
     cfl_sds_t             result;
     size_t                index;
     struct cmt_map_label *label;
+    int                   found;
 
     label = NULL;
     index = 0;
+    found = FLB_FALSE;
 
     cfl_list_foreach(iterator, &metric->labels) {
         label = cfl_list_entry(iterator, struct cmt_map_label, _head);
 
         if (label_index == index) {
+            found = FLB_TRUE;
             break;
         }
 
         index++;
     }
 
-    if (label_index != index) {
-        return FLB_FALSE;
+    if (found == FLB_FALSE) {
+        /* Sparse sample: it carries fewer values than the map has label
+         * keys, so the target position does not exist yet. Pad the missing
+         * positions with empty values and append the new one, instead of
+         * overwriting the last existing value or failing halfway through
+         * the map. */
+        while (index < label_index) {
+            new_label = cmt_map_label_create("");
+
+            if (new_label == NULL) {
+                return FLB_FALSE;
+            }
+
+            cfl_list_add(&new_label->_head, &metric->labels);
+            index++;
+        }
+
+        new_label = cmt_map_label_create(label_value);
+
+        if (new_label == NULL) {
+            return FLB_FALSE;
+        }
+
+        cfl_list_add(&new_label->_head, &metric->labels);
+
+        return FLB_TRUE;
     }
 
     if (insert == FLB_TRUE) {
@@ -1584,7 +1615,7 @@ static int update_labels(struct cmt *metrics_context,
                                                         pair->key);
         value = get_label_value(pair, tag, tag_len, &destroy_buf);
         if (value == NULL) {
-            return FLB_FALSE;
+            return FLB_PROCESSOR_FAILURE;
         }
 
         if (result == FLB_TRUE) {
@@ -1597,7 +1628,7 @@ static int update_labels(struct cmt *metrics_context,
                 if (destroy_buf == FLB_TRUE) {
                     flb_sds_destroy(value);
                 }
-                return FLB_FALSE;
+                return FLB_PROCESSOR_FAILURE;
             }
         }
 
@@ -1613,7 +1644,7 @@ static int update_labels(struct cmt *metrics_context,
                 if (destroy_buf == FLB_TRUE) {
                     flb_sds_destroy(value);
                 }
-                return FLB_FALSE;
+                return FLB_PROCESSOR_FAILURE;
             }
         }
     }
@@ -1640,7 +1671,7 @@ static int insert_labels(struct cmt *metrics_context,
 
         value = get_label_value(pair, tag, tag_len, &destroy_buf);
         if (value == NULL) {
-            return FLB_FALSE;
+            return FLB_PROCESSOR_FAILURE;
         }
 
         /* check if the label exists in the metrics labels list (dynamic) */
@@ -1656,7 +1687,7 @@ static int insert_labels(struct cmt *metrics_context,
                 if (destroy_buf == FLB_TRUE) {
                     flb_sds_destroy(value);
                 }
-                return FLB_FALSE;
+                return FLB_PROCESSOR_FAILURE;
             }
         }
 
@@ -1674,7 +1705,7 @@ static int insert_labels(struct cmt *metrics_context,
                 if (destroy_buf == FLB_TRUE) {
                     flb_sds_destroy(value);
                 }
-                return FLB_FALSE;
+                return FLB_PROCESSOR_FAILURE;
             }
         }
     }
@@ -1702,7 +1733,7 @@ static int upsert_labels(struct cmt *metrics_context,
 
         value = get_label_value(pair, tag, tag_len, &destroy_buf);
         if (value == NULL) {
-            return FLB_FALSE;
+            return FLB_PROCESSOR_FAILURE;
         }
 
         result = metrics_context_contains_dynamic_label(metrics_context,
@@ -1717,7 +1748,7 @@ static int upsert_labels(struct cmt *metrics_context,
                 if (destroy_buf == FLB_TRUE) {
                     flb_sds_destroy(value);
                 }
-                return FLB_FALSE;
+                return FLB_PROCESSOR_FAILURE;
             }
         }
         else {
@@ -1729,7 +1760,7 @@ static int upsert_labels(struct cmt *metrics_context,
                 if (destroy_buf == FLB_TRUE) {
                     flb_sds_destroy(value);
                 }
-                return FLB_FALSE;
+                return FLB_PROCESSOR_FAILURE;
             }
         }
     }
@@ -1759,7 +1790,7 @@ static int delete_labels(struct cmt *metrics_context,
                                                           entry->str);
 
             if (result == FLB_FALSE) {
-                return FLB_FALSE;
+                return FLB_PROCESSOR_FAILURE;
             }
         }
         else {
@@ -1771,7 +1802,7 @@ static int delete_labels(struct cmt *metrics_context,
                                                              entry->str);
 
                 if (result == FLB_FALSE) {
-                    return FLB_FALSE;
+                    return FLB_PROCESSOR_FAILURE;
                 }
             }
         }
@@ -1825,7 +1856,7 @@ static int hash_labels(struct cmt *metrics_context,
                                                              hash_transformer);
 
             if (result == FLB_FALSE) {
-                return FLB_FALSE;
+                return FLB_PROCESSOR_FAILURE;
             }
         }
         else {
@@ -1838,7 +1869,7 @@ static int hash_labels(struct cmt *metrics_context,
                                                                 hash_transformer);
 
                 if (result == FLB_FALSE) {
-                    return FLB_FALSE;
+                    return FLB_PROCESSOR_FAILURE;
                 }
             }
         }
@@ -1897,6 +1928,8 @@ static int cb_process_metrics(struct flb_processor_instance *processor_instance,
     }
 
     if (result != FLB_PROCESSOR_SUCCESS) {
+        cmt_destroy(out_cmt);
+
         return FLB_PROCESSOR_FAILURE;
     }
 
