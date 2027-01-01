@@ -4518,13 +4518,12 @@ release_blob_metadata:
 
     put_object_required = FLB_FALSE;
 
-
-    if (part_id == 0) {
-        if (part_count == 1) {
-            if (out_size <=  MIN_CHUNKED_UPLOAD_SIZE) {
-                put_object_required = FLB_TRUE;
-            }
-        }
+    /*
+     * The commit path only completes multipart uploads for files with more
+     * than one part, so a single part file must always use PutObject.
+     */
+    if (part_id == 0 && part_count == 1) {
+        put_object_required = FLB_TRUE;
     }
 
     if (put_object_required == FLB_TRUE) {
@@ -4534,19 +4533,7 @@ release_blob_metadata:
                         out_buf,
                         out_size);
 
-        if (ctx->uploader_gate_initialized) {
-            goto blob_send_result;
-        }
-        if (ret != 0) {
-            flb_free(out_buf);
-
-            cfl_sds_destroy(file_tag);
-            cfl_sds_destroy(file_path);
-            cfl_sds_destroy(file_remote_id);
-            cfl_sds_destroy(file_destination);
-
-            return -1;
-        }
+        goto blob_send_result;
     }
     else {
         m_upload = create_blob_upload(ctx, file_tag, cfl_sds_len(file_tag), file_path);
