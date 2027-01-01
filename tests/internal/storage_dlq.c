@@ -4,6 +4,10 @@
 #include <errno.h>
 #include <assert.h>
 #include <sys/stat.h>
+#ifndef _WIN32
+#include <signal.h>
+#include <sys/resource.h>
+#endif
 
 #include <fluent-bit/flb_compat.h>
 #include <fluent-bit/flb_info.h>
@@ -14,6 +18,7 @@
 #include <fluent-bit/flb_utils.h>
 
 #include <chunkio/chunkio.h>
+#include <chunkio/cio_file_st.h>
 
 #include "flb_tests_internal.h"
 
@@ -211,6 +216,58 @@ static int find_latest_flb(const char *dir, char *out, size_t out_sz)
 #endif
 }
 
+/* count the *.flb files in dir */
+#if FLB_SYSTEM_WINDOWS
+static int count_flb_files(const char *dir)
+{
+    int count = 0;
+    char pattern[1024];
+    HANDLE h;
+    WIN32_FIND_DATAA ffd;
+
+    _snprintf(pattern, sizeof(pattern), "%s\\*.flb", dir);
+    pattern[sizeof(pattern)-1] = '\0';
+
+    h = FindFirstFileA(pattern, &ffd);
+    if (h == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+
+    do {
+        if (!(ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            count++;
+        }
+    } while (FindNextFileA(h, &ffd));
+
+    FindClose(h);
+
+    return count;
+}
+#else
+static int count_flb_files(const char *dir)
+{
+    int count = 0;
+    size_t len;
+    DIR *d;
+    struct dirent *e;
+
+    d = opendir(dir);
+    if (!d) {
+        return 0;
+    }
+
+    while ((e = readdir(d)) != NULL) {
+        len = strlen(e->d_name);
+        if (len >= 5 && strcmp(e->d_name + (len - 4), ".flb") == 0) {
+            count++;
+        }
+    }
+    closedir(d);
+
+    return count;
+}
+#endif
+
 static void free_ctx(struct flb_config *ctx)
 {
     if (!ctx) {
@@ -373,6 +430,18 @@ static void test_cleanup_with_cio(struct flb_config *ctx, const char *root)
     rm_rf_best_effort(root);
 }
 
+/*
+ * qsort() must get a comparator. The MSVC debug runtime rejects NULL even
+ * when there is a single item, which aborts the test process.
+ */
+static int sort_chunk_by_name(const void *a_arg, const void *b_arg)
+{
+    struct cio_chunk *a = *(struct cio_chunk **) a_arg;
+    struct cio_chunk *b = *(struct cio_chunk **) b_arg;
+
+    return strcmp(a->name, b->name);
+}
+
 static struct flb_config *make_ctx_fs(const char *root, const char *rejected)
 {
     struct cio_options opts;
@@ -393,7 +462,7 @@ static struct flb_config *make_ctx_fs(const char *root, const char *rejected)
 
     /* mimic engine behavior: load + qsort */
     TEST_CHECK(cio_load(ctx->cio, NULL) == 0);
-    cio_qsort(ctx->cio, NULL);
+    cio_qsort(ctx->cio, sort_chunk_by_name);
 
     return ctx;
 }
@@ -574,10 +643,13 @@ static void test_dlq_preserves_chunk_state_when_initially_up(void)
     }
     TEST_CHECK(cio_chunk_is_up(src) == CIO_TRUE);
 
+    /* The source holds the only up slot throughout the copy. */
+    TEST_CHECK(cio_set_max_chunks_up(ctx->cio, 1) == CIO_OK);
     rc = flb_storage_quarantine_chunk(ctx, src,
                                       "tag.up", 502, "out_es");
     TEST_CHECK(rc == 0);
-
+    TEST_CHECK(count_flb_files(rejdir) == 1);
+    TEST_CHECK(((struct cio_ctx *) ctx->cio)->total_chunks_up == 1);
     TEST_CHECK(cio_chunk_is_up(src) == CIO_TRUE);
 
     cio_chunk_close(src, CIO_FALSE);
@@ -616,11 +688,246 @@ static void test_dlq_respects_size_limit(void)
     test_cleanup_with_cio(ctx, root);
 }
 
+/*
+ * Restart with a rejected chunk already on disk and release its up slot the
+ * same way in_storage_backlog does. The size limit must still account for the
+ * content of the recovered chunk even though ChunkIO no longer maps it.
+ */
+static struct flb_config *restart_with_down_dlq_chunk(const char *root,
+                                                      const char *payload,
+                                                      struct cio_chunk **out)
+{
+    int rc;
+    struct flb_config *ctx;
+    struct cio_chunk *src;
+    struct cio_chunk *dlq_chunk;
+    struct cio_stream *dlq;
+
+    *out = NULL;
+
+    /* First run: store one rejected chunk in the DLQ */
+    ctx = make_ctx_fs(root, "rejected");
+    src = make_src_chunk(ctx, FLB_STORAGE_FS,
+                         "in_tail",
+                         "recovered-0-0000000000.000000000.flb",
+                         payload);
+    TEST_CHECK(src != NULL);
+    rc = flb_storage_quarantine_chunk(ctx, src, "tag.recovered", 500, "out_http");
+    TEST_CHECK(rc == 0);
+    cio_chunk_close(src, CIO_TRUE);
+    free_ctx(ctx);
+
+    /* Second run: ChunkIO recovers the DLQ chunk while loading the stream */
+    ctx = make_ctx_fs(root, "rejected");
+    dlq = cio_stream_get(ctx->cio, "rejected");
+    TEST_CHECK(dlq != NULL);
+    if (!dlq) {
+        return ctx;
+    }
+    TEST_CHECK(mk_list_size(&dlq->chunks) == 1);
+    if (mk_list_size(&dlq->chunks) != 1) {
+        return ctx;
+    }
+
+    dlq_chunk = mk_list_entry_first(&dlq->chunks, struct cio_chunk, _head);
+    TEST_CHECK(cio_chunk_is_up(dlq_chunk) == CIO_TRUE);
+    TEST_CHECK(cio_chunk_get_content_size(dlq_chunk) == (ssize_t) strlen(payload));
+
+    /* Mimic sb_segregate_chunks(): keep the file but free its up slot */
+    TEST_CHECK(cio_chunk_down(dlq_chunk) == CIO_OK);
+    TEST_CHECK(cio_chunk_is_up(dlq_chunk) == CIO_FALSE);
+    TEST_CHECK(((struct cio_ctx *) ctx->cio)->total_chunks_up == 0);
+
+    *out = dlq_chunk;
+
+    return ctx;
+}
+
+static void check_dlq_limit_counts_recovered_down_chunks(int legacy)
+{
+    FILE *fp;
+    char path[512];
+    unsigned char zero_length[4] = {0};
+    char root[256], rejdir[256], limit[32];
+    struct flb_config *ctx = NULL;
+    struct cio_chunk *src = NULL;
+    struct cio_chunk *dlq_chunk = NULL;
+    int rc;
+    const char *payload = "{\"msg\":\"recovered rejected chunk\"}\n";
+    const char *small_payload = "{}\n";
+
+    tmpdir_for(root, sizeof(root), "recovered-limit");
+    snprintf(rejdir, sizeof(rejdir), "%s/%s", root, "rejected");
+    mkpath(rejdir);
+
+    ctx = restart_with_down_dlq_chunk(root, payload, &dlq_chunk);
+    TEST_CHECK(dlq_chunk != NULL);
+    TEST_CHECK(count_flb_files(rejdir) == 1);
+
+    if (legacy) {
+        /* Model a down chunk whose legacy header has no stored length. */
+        TEST_ASSERT(dlq_chunk != NULL);
+        join_path(path, sizeof(path), rejdir, dlq_chunk->name);
+        fp = fopen(path, "r+b");
+        TEST_ASSERT(fp != NULL);
+        TEST_ASSERT(fseek(fp, CIO_FILE_CONTENT_LENGTH_OFFSET, SEEK_SET) == 0);
+        TEST_ASSERT(fwrite(zero_length, 1, sizeof(zero_length), fp) == sizeof(zero_length));
+        TEST_ASSERT(fclose(fp) == 0);
+    }
+
+    /* The recovered content alone reaches the limit */
+    snprintf(limit, sizeof(limit), "%zu", strlen(payload));
+    ctx->storage_rejected_limit = flb_strdup(limit);
+    TEST_CHECK(ctx->storage_rejected_limit != NULL);
+
+    src = make_src_chunk(ctx, FLB_STORAGE_FS,
+                         "in_tail",
+                         "next-0-0000000000.000000000.flb",
+                         small_payload);
+    TEST_CHECK(src != NULL);
+
+    rc = flb_storage_quarantine_chunk(ctx, src, "tag.next", 500, "out_http");
+    TEST_CHECK(rc != 0);
+    TEST_CHECK(count_flb_files(rejdir) == 1);
+
+    /* Enforcing the limit must not bring the recovered chunk back up */
+    if (dlq_chunk) {
+        TEST_CHECK(cio_chunk_is_up(dlq_chunk) == CIO_FALSE);
+    }
+    TEST_CHECK(((struct cio_ctx *) ctx->cio)->total_chunks_up == 1);
+
+    cio_chunk_close(src, CIO_FALSE);
+    test_cleanup_with_cio(ctx, root);
+}
+
+static void test_dlq_limit_counts_recovered_down_chunks(void)
+{
+    check_dlq_limit_counts_recovered_down_chunks(FLB_FALSE);
+}
+
+static void test_dlq_limit_counts_legacy_down_chunks(void)
+{
+    check_dlq_limit_counts_recovered_down_chunks(FLB_TRUE);
+}
+
+static void test_dlq_limit_uses_content_size_of_down_chunks(void)
+{
+    char root[256], rejdir[256], limit[32];
+    struct flb_config *ctx = NULL;
+    struct cio_chunk *src = NULL;
+    struct cio_chunk *dlq_chunk = NULL;
+    int rc;
+    const char *payload = "{\"msg\":\"recovered rejected chunk\"}\n";
+    const char *small_payload = "{}\n";
+
+    tmpdir_for(root, sizeof(root), "recovered-room");
+    snprintf(rejdir, sizeof(rejdir), "%s/%s", root, "rejected");
+    mkpath(rejdir);
+
+    ctx = restart_with_down_dlq_chunk(root, payload, &dlq_chunk);
+    TEST_CHECK(dlq_chunk != NULL);
+
+    /*
+     * Leave exactly enough room for the next copy. Counting the on-disk file
+     * size (header plus preallocated space) instead of content would reject it.
+     */
+    snprintf(limit, sizeof(limit), "%zu", strlen(payload) + strlen(small_payload));
+    ctx->storage_rejected_limit = flb_strdup(limit);
+    TEST_CHECK(ctx->storage_rejected_limit != NULL);
+
+    src = make_src_chunk(ctx, FLB_STORAGE_FS,
+                         "in_tail",
+                         "room-0-0000000000.000000000.flb",
+                         small_payload);
+    TEST_CHECK(src != NULL);
+
+    rc = flb_storage_quarantine_chunk(ctx, src, "tag.room", 500, "out_http");
+    TEST_CHECK(rc == 0);
+    TEST_CHECK(count_flb_files(rejdir) == 2);
+
+    /* Closing the successful copy must not free its share of the limit. */
+    rc = flb_storage_quarantine_chunk(ctx, src, "tag.full", 500, "out_http");
+    TEST_CHECK(rc != 0);
+    TEST_CHECK(count_flb_files(rejdir) == 2);
+    if (dlq_chunk) {
+        TEST_CHECK(cio_chunk_is_up(dlq_chunk) == CIO_FALSE);
+    }
+
+    cio_chunk_close(src, CIO_FALSE);
+    test_cleanup_with_cio(ctx, root);
+}
+
+#ifndef _WIN32
+static void test_dlq_failed_mapping(void)
+{
+    char root[256];
+    char dir[512];
+    char path[768];
+    struct flb_config *ctx;
+    struct cio_chunk *src;
+    struct rlimit saved;
+    struct rlimit limit;
+    void (*handler)(int);
+    FILE *file;
+    int rc;
+    int existing;
+
+    tmpdir_for(root, sizeof(root), "mapping");
+    join_path(dir, sizeof(dir), root, "rejected");
+    TEST_ASSERT(mkpath(dir) == 0);
+    ctx = make_ctx_fs(root, "rejected");
+    src = make_src_chunk(ctx, FLB_STORAGE_FS, "input",
+                         "mapping-0-0000000000.000000000.flb", "payload");
+    TEST_ASSERT(src != NULL);
+    TEST_ASSERT(cio_set_max_chunks_up(ctx->cio, 1) == CIO_OK);
+    snprintf(path, sizeof(path), "%s/tag_502_out_%p.flb", dir, (void *) src);
+
+    /* Allow creation but fail the initial allocation after opening the file. */
+    TEST_ASSERT(getrlimit(RLIMIT_FSIZE, &saved) == 0);
+    limit = saved;
+    limit.rlim_cur = 0;
+    for (existing = 0; existing <= 1; existing++) {
+        if (existing) {
+            file = fopen(path, "wb");
+            TEST_ASSERT(file != NULL);
+            fclose(file);
+        }
+
+        handler = signal(SIGXFSZ, SIG_IGN);
+        TEST_ASSERT(handler != SIG_ERR);
+        if (setrlimit(RLIMIT_FSIZE, &limit) != 0) {
+            signal(SIGXFSZ, handler);
+            TEST_CHECK(0);
+            break;
+        }
+        rc = flb_storage_quarantine_chunk(ctx, src, "tag", 502, "out");
+        TEST_ASSERT(setrlimit(RLIMIT_FSIZE, &saved) == 0);
+        signal(SIGXFSZ, handler);
+
+        TEST_CHECK(rc == -1);
+        TEST_CHECK(count_flb_files(dir) == existing);
+        TEST_CHECK(cio_chunk_is_up(src) == CIO_TRUE);
+    }
+    FLB_UNLINK(path);
+    cio_chunk_close(src, CIO_FALSE);
+    test_cleanup_with_cio(ctx, root);
+}
+#endif
+
 TEST_LIST = {
+#ifndef _WIN32
+    { "dlq_failed_mapping", test_dlq_failed_mapping },
+#endif
     { "dlq_copy_from_fs_chunk",  test_dlq_copy_from_fs_chunk },
     { "dlq_disabled_no_copy",    test_dlq_disabled_no_copy },
     { "dlq_restores_chunk_state_when_initially_down",   test_dlq_restores_chunk_state_when_initially_down },
     { "dlq_preserves_chunk_state_when_initially_up",    test_dlq_preserves_chunk_state_when_initially_up },
     { "dlq_respects_size_limit", test_dlq_respects_size_limit },
+    { "dlq_limit_counts_recovered_down_chunks",
+      test_dlq_limit_counts_recovered_down_chunks },
+    { "dlq_limit_counts_legacy_down_chunks",
+      test_dlq_limit_counts_legacy_down_chunks },
+    { "dlq_limit_uses_content_size_of_down_chunks",
+      test_dlq_limit_uses_content_size_of_down_chunks },
     { NULL, NULL }
 };
