@@ -2047,11 +2047,32 @@ err_close_fd:
     return -1;
 }
 
+#ifdef FLB_HAVE_SQLDB
+/* Check whether the file still has a name on disk (it was not unlinked). */
+static int file_still_exists(struct flb_tail_file *file)
+{
+    struct stat st;
+
+    if (file->fd == FLB_TAIL_FILE_INVALID_HANDLE) {
+        return FLB_FALSE;
+    }
+
+    if (tail_file_fstat(file->fd, &st) == -1) {
+        return FLB_FALSE;
+    }
+
+    return st.st_nlink > 0 ? FLB_TRUE : FLB_FALSE;
+}
+#endif
+
 void flb_tail_file_remove(struct flb_tail_file *file)
 {
     uint64_t ts;
     char *name;
     struct flb_tail_config *ctx;
+#ifdef FLB_HAVE_SQLDB
+    int keep_db_entry;
+#endif
 
     ctx = file->config;
 
@@ -2082,11 +2103,21 @@ void flb_tail_file_remove(struct flb_tail_file *file)
     if (file->rotated > 0) {
 #ifdef FLB_HAVE_SQLDB
         /*
-         * Make sure to remove a the file entry from the database if the file
-         * was rotated and it's not longer being monitored.
+         * Remove the database entry of a rotated file that is no longer
+         * monitored. On purge, the entry of a file that still exists is kept,
+         * unchanged, for the scan that follows: when 'path' also matches the
+         * rotated name (e.g. app.log*), that scan picks the file up again and
+         * resumes from the entry instead of reading it from the start.
          */
         if (ctx->db) {
-            flb_tail_db_file_delete(file, file->config);
+            keep_db_entry = FLB_FALSE;
+            if (file->db_keep_on_remove == FLB_TRUE &&
+                file_still_exists(file) == FLB_TRUE) {
+                keep_db_entry = flb_tail_db_rotated_pending_add(file, ctx) == 0;
+            }
+            if (keep_db_entry == FLB_FALSE) {
+                flb_tail_db_file_delete(file, file->config);
+            }
         }
 #endif
         mk_list_del(&file->_rotate_head);
@@ -2889,10 +2920,22 @@ int flb_tail_file_purge(struct flb_input_instance *ins,
                               file->inode, file->name, file->offset);
             }
 
+            file->db_keep_on_remove = FLB_TRUE;
             flb_tail_file_remove(file);
             count++;
         }
     }
+
+#ifdef FLB_HAVE_SQLDB
+    /*
+     * Scan now, so that a purged rotated file that still matches 'path'
+     * resumes from its kept entry, then delete the entries left unclaimed.
+     */
+    if (ctx->db && mk_list_is_empty(&ctx->db_rotated_pending) != 0) {
+        flb_tail_scan(ctx->path_list, ctx);
+        flb_tail_db_rotated_pending_flush(ctx);
+    }
+#endif
 
     /*
      * Deleted files: under high load scenarios, exists the chances that in
