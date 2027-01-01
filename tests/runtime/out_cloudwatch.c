@@ -2,6 +2,7 @@
 #include <time.h>
 #include <fluent-bit.h>
 #include <fluent-bit/flb_output.h>
+#include <fluent-bit/flb_pthread.h>
 #include <fluent-bit/flb_thread_pool.h>
 #include "flb_tests_runtime.h"
 
@@ -836,6 +837,297 @@ cleanup:
     flb_destroy(ctx);
 }
 
+/*
+ * Creates two log streams in a log group that already exists (the mocked
+ * CreateLogStream does not return ResourceNotFoundException) and returns the
+ * number of PutRetentionPolicy calls.
+ */
+static int count_retention_calls(const char *enforce, const char *days,
+                                 char *stream_error, char *retention_error)
+{
+    int i;
+    int ret;
+    int calls;
+    int out_id;
+    flb_ctx_t *ctx;
+    struct flb_cloudwatch *cw;
+    struct log_stream stream;
+    char *names[] = {"stream-a", "stream-b"};
+
+    setenv("FLB_CLOUDWATCH_PLUGIN_UNDER_TEST", "true", 1);
+    unsetenv("TEST_CREATE_LOG_STREAM_ERROR");
+    unsetenv("TEST_PUT_RETENTION_POLICY_ERROR");
+    if (stream_error) {
+        setenv("TEST_CREATE_LOG_STREAM_ERROR", stream_error, 1);
+    }
+    if (retention_error) {
+        setenv("TEST_PUT_RETENTION_POLICY_ERROR", retention_error, 1);
+    }
+
+    ctx = flb_create();
+    TEST_CHECK(ctx != NULL);
+    out_id = flb_output(ctx, "cloudwatch_logs", NULL);
+    TEST_CHECK(out_id >= 0);
+    flb_service_set(ctx, "Grace", "1", NULL);
+    flb_output_set(ctx, out_id, "match", "*", "region", "us-east-1",
+                   "log_group_name", "fluent", "log_stream_prefix", "prefix-",
+                   "log_retention_days", days, NULL);
+    if (enforce) {
+        flb_output_set(ctx, out_id, "log_retention_enforce", enforce, NULL);
+    }
+
+    calls = -1;
+    ret = flb_start(ctx);
+    TEST_CHECK(ret == 0);
+    if (ret == 0) {
+        cw = flb_output_get_instance(ctx->config, out_id)->context;
+        cloudwatch_mock_call_count_reset();
+
+        for (i = 0; i < 2; i++) {
+            memset(&stream, 0, sizeof(stream));
+            stream.group = flb_sds_create("fluent");
+            stream.name = flb_sds_create(names[i]);
+            /* retention errors must not fail the log stream */
+            TEST_CHECK(create_log_stream(cw, &stream, FLB_TRUE) == 0);
+            flb_sds_destroy(stream.group);
+            flb_sds_destroy(stream.name);
+        }
+        calls = cloudwatch_mock_call_count_get("PutRetentionPolicy");
+        flb_stop(ctx);
+    }
+    flb_destroy(ctx);
+
+    unsetenv("TEST_CREATE_LOG_STREAM_ERROR");
+    unsetenv("TEST_PUT_RETENTION_POLICY_ERROR");
+    return calls;
+}
+
+static void check_retention_calls(int calls, int expected)
+{
+    TEST_CHECK(calls == expected);
+    TEST_MSG("PutRetentionPolicy calls: expected %d, got %d", expected, calls);
+}
+
+void flb_test_cloudwatch_retention_enforce_default_off(void)
+{
+    check_retention_calls(count_retention_calls(NULL, "14", NULL, NULL), 0);
+}
+
+void flb_test_cloudwatch_retention_enforce_existing_group(void)
+{
+    /* the policy is set once per log group, not once per log stream */
+    check_retention_calls(count_retention_calls("On", "14", NULL, NULL), 1);
+}
+
+void flb_test_cloudwatch_retention_enforce_existing_stream(void)
+{
+    check_retention_calls(count_retention_calls("On", "14",
+                                                CLOUDWATCH_ERROR_ALREADY_EXISTS,
+                                                NULL), 1);
+}
+
+void flb_test_cloudwatch_retention_enforce_without_days(void)
+{
+    check_retention_calls(count_retention_calls("On", "0", NULL, NULL), 0);
+}
+
+void flb_test_cloudwatch_retention_enforce_error(void)
+{
+    /* a failed call is attempted again with the next log stream */
+    check_retention_calls(count_retention_calls("On", "14", NULL, ERROR_UNKNOWN), 2);
+}
+
+#define RETENTION_THREADS 4
+#define RETENTION_ROUNDS  200
+
+struct retention_thread {
+    struct flb_cloudwatch *cw;
+    pthread_mutex_t *gate;
+    char *group;
+    int create_group;
+    int ret;
+    pthread_t tid;
+};
+
+static flb_ctx_t *create_retention_context(struct flb_cloudwatch **cw)
+{
+    int ret;
+    int out_id;
+    flb_ctx_t *ctx;
+
+    setenv("FLB_CLOUDWATCH_PLUGIN_UNDER_TEST", "true", 1);
+
+    ctx = flb_create();
+    TEST_CHECK(ctx != NULL);
+    out_id = flb_output(ctx, "cloudwatch_logs", NULL);
+    TEST_CHECK(out_id >= 0);
+    flb_service_set(ctx, "Grace", "1", "Log_Level", "error", NULL);
+    flb_output_set(ctx, out_id, "match", "*", "region", "us-east-1",
+                   "log_group_name", "fluent", "log_stream_prefix", "prefix-",
+                   "log_retention_days", "14", "log_retention_enforce", "On", NULL);
+    ret = flb_start(ctx);
+    TEST_CHECK(ret == 0);
+    if (ret != 0) {
+        flb_destroy(ctx);
+        return NULL;
+    }
+
+    *cw = flb_output_get_instance(ctx->config, out_id)->context;
+    return ctx;
+}
+
+static void *retention_thread_run(void *data)
+{
+    struct log_stream stream;
+    struct retention_thread *thread = data;
+
+    memset(&stream, 0, sizeof(stream));
+    stream.group = flb_sds_create(thread->group);
+    stream.name = flb_sds_create("stream");
+
+    /* wait until all the threads of this round exist */
+    pthread_mutex_lock(thread->gate);
+    pthread_mutex_unlock(thread->gate);
+
+    if (thread->create_group == FLB_TRUE) {
+        thread->ret = create_log_group(thread->cw, &stream);
+    }
+    else {
+        thread->ret = create_log_stream(thread->cw, &stream, FLB_TRUE);
+    }
+
+    flb_sds_destroy(stream.group);
+    flb_sds_destroy(stream.name);
+    return NULL;
+}
+
+static void check_concurrent_retention_calls(int create_group)
+{
+    int i;
+    int round;
+    int duplicated = 0;
+    char group[32];
+    flb_ctx_t *ctx;
+    pthread_mutex_t gate;
+    struct flb_cloudwatch *cw;
+    struct retention_thread threads[RETENTION_THREADS];
+
+    ctx = create_retention_context(&cw);
+    if (!ctx) {
+        return;
+    }
+    pthread_mutex_init(&gate, NULL);
+
+    /* every round uses a new log group, shared by all the threads */
+    for (round = 0; round < RETENTION_ROUNDS; round++) {
+        snprintf(group, sizeof(group), "group-%d", round);
+        cloudwatch_mock_call_count_reset();
+
+        pthread_mutex_lock(&gate);
+        for (i = 0; i < RETENTION_THREADS; i++) {
+            threads[i].cw = cw;
+            threads[i].gate = &gate;
+            threads[i].group = group;
+            threads[i].create_group = create_group;
+            threads[i].ret = -1;
+            TEST_ASSERT(pthread_create(&threads[i].tid, NULL,
+                                       retention_thread_run, &threads[i]) == 0);
+        }
+        pthread_mutex_unlock(&gate);
+
+        for (i = 0; i < RETENTION_THREADS; i++) {
+            pthread_join(threads[i].tid, NULL);
+            TEST_CHECK(threads[i].ret == 0);
+        }
+        if (cloudwatch_mock_call_count_get("PutRetentionPolicy") != 1) {
+            duplicated++;
+        }
+    }
+    TEST_CHECK(duplicated == 0);
+    TEST_MSG("%d of %d log groups did not get exactly one PutRetentionPolicy call",
+             duplicated, RETENTION_ROUNDS);
+
+    pthread_mutex_destroy(&gate);
+    flb_stop(ctx);
+    flb_destroy(ctx);
+}
+
+void flb_test_cloudwatch_retention_enforce_concurrent(void)
+{
+    check_concurrent_retention_calls(FLB_FALSE);
+}
+
+void flb_test_cloudwatch_retention_enforce_concurrent_create_group(void)
+{
+    /* all the workers find out that the group was created in the meantime */
+    setenv("TEST_CREATE_LOG_GROUP_ERROR", CLOUDWATCH_ERROR_ALREADY_EXISTS, 1);
+    check_concurrent_retention_calls(FLB_TRUE);
+    unsetenv("TEST_CREATE_LOG_GROUP_ERROR");
+}
+
+void flb_test_cloudwatch_retention_enforce_create_group_race(void)
+{
+    flb_ctx_t *ctx;
+    struct flb_cloudwatch *cw;
+    struct log_stream stream;
+
+    ctx = create_retention_context(&cw);
+    if (!ctx) {
+        return;
+    }
+    memset(&stream, 0, sizeof(stream));
+    stream.group = flb_sds_create("fluent");
+    stream.name = flb_sds_create("stream");
+    cloudwatch_mock_call_count_reset();
+
+    /* one worker creates the group */
+    TEST_CHECK(create_log_group(cw, &stream) == 0);
+    TEST_CHECK(cloudwatch_mock_call_count_get("PutRetentionPolicy") == 1);
+
+    /* another one tried to create it too, and must not repeat the call */
+    setenv("TEST_CREATE_LOG_GROUP_ERROR", CLOUDWATCH_ERROR_ALREADY_EXISTS, 1);
+    TEST_CHECK(create_log_group(cw, &stream) == 0);
+    TEST_CHECK(cloudwatch_mock_call_count_get("PutRetentionPolicy") == 1);
+    unsetenv("TEST_CREATE_LOG_GROUP_ERROR");
+
+    flb_sds_destroy(stream.group);
+    flb_sds_destroy(stream.name);
+    flb_stop(ctx);
+    flb_destroy(ctx);
+}
+
+void flb_test_cloudwatch_retention_enforce_recreated_group(void)
+{
+    flb_ctx_t *ctx;
+    struct flb_cloudwatch *cw;
+    struct log_stream stream;
+
+    ctx = create_retention_context(&cw);
+    if (!ctx) {
+        return;
+    }
+    memset(&stream, 0, sizeof(stream));
+    stream.group = flb_sds_create("fluent");
+    stream.name = flb_sds_create("stream");
+    cloudwatch_mock_call_count_reset();
+
+    TEST_CHECK(create_log_stream(cw, &stream, FLB_TRUE) == 0);
+    TEST_CHECK(cloudwatch_mock_call_count_get("PutRetentionPolicy") == 1);
+
+    /* the group was deleted: creating it again has to set the policy again */
+    TEST_CHECK(create_log_group(cw, &stream) == 0);
+    TEST_CHECK(cloudwatch_mock_call_count_get("PutRetentionPolicy") == 2);
+
+    /* and the log stream that follows does not repeat the call */
+    TEST_CHECK(create_log_stream(cw, &stream, FLB_TRUE) == 0);
+    TEST_CHECK(cloudwatch_mock_call_count_get("PutRetentionPolicy") == 2);
+
+    flb_sds_destroy(stream.group);
+    flb_sds_destroy(stream.name);
+    flb_stop(ctx);
+    flb_destroy(ctx);
+}
+
 /* Test list */
 TEST_LIST = {
     {"stream_cache_no_workers", flb_test_cloudwatch_stream_cache_no_workers},
@@ -852,6 +1144,15 @@ TEST_LIST = {
     {"put_retention_policy_success", flb_test_cloudwatch_put_retention_policy_success },
     {"already_exists_create_group_put_retention_policy", flb_test_cloudwatch_already_exists_create_group_put_retention_policy },
     {"error_put_retention_policy", flb_test_cloudwatch_error_put_retention_policy },
+    {"retention_enforce_default_off", flb_test_cloudwatch_retention_enforce_default_off },
+    {"retention_enforce_existing_group", flb_test_cloudwatch_retention_enforce_existing_group },
+    {"retention_enforce_existing_stream", flb_test_cloudwatch_retention_enforce_existing_stream },
+    {"retention_enforce_without_days", flb_test_cloudwatch_retention_enforce_without_days },
+    {"retention_enforce_error", flb_test_cloudwatch_retention_enforce_error },
+    {"retention_enforce_concurrent", flb_test_cloudwatch_retention_enforce_concurrent },
+    {"retention_enforce_concurrent_create_group", flb_test_cloudwatch_retention_enforce_concurrent_create_group },
+    {"retention_enforce_create_group_race", flb_test_cloudwatch_retention_enforce_create_group_race },
+    {"retention_enforce_recreated_group", flb_test_cloudwatch_retention_enforce_recreated_group },
     {"create_stream_escapes_json", flb_test_cloudwatch_create_stream_escapes_json },
     {"put_events_escapes_stream_name", flb_test_cloudwatch_put_events_escapes_stream_name },
     {"event_size_at_limit", flb_test_cloudwatch_event_size_at_limit },

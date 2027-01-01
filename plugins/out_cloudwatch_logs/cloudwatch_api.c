@@ -100,32 +100,51 @@ static struct flb_aws_header put_log_events_header[] = {
     },
 };
 
+/* the mocked API can be called by several workers at the same time */
+static pthread_mutex_t mock_calls_lock = PTHREAD_MUTEX_INITIALIZER;
 static int mock_create_log_stream_calls;
 static int mock_put_log_events_calls;
+static int mock_put_retention_policy_calls;
 static int mock_create_log_stream_after_put_calls;
 
 void cloudwatch_mock_call_count_reset(void)
 {
+    pthread_mutex_lock(&mock_calls_lock);
     mock_create_log_stream_calls = 0;
     mock_put_log_events_calls = 0;
+    mock_put_retention_policy_calls = 0;
     mock_create_log_stream_after_put_calls = 0;
+    pthread_mutex_unlock(&mock_calls_lock);
 }
 
 int cloudwatch_mock_call_count_get(const char *api)
 {
+    int calls = 0;
+
+    pthread_mutex_lock(&mock_calls_lock);
     if (strcmp(api, "CreateLogStream") == 0) {
-        return mock_create_log_stream_calls;
+        calls = mock_create_log_stream_calls;
     }
     else if (strcmp(api, "PutLogEvents") == 0) {
-        return mock_put_log_events_calls;
+        calls = mock_put_log_events_calls;
     }
+    else if (strcmp(api, "PutRetentionPolicy") == 0) {
+        calls = mock_put_retention_policy_calls;
+    }
+    pthread_mutex_unlock(&mock_calls_lock);
 
-    return 0;
+    return calls;
 }
 
 int cloudwatch_mock_create_after_put_count_get(void)
 {
-    return mock_create_log_stream_after_put_calls;
+    int calls;
+
+    pthread_mutex_lock(&mock_calls_lock);
+    calls = mock_create_log_stream_after_put_calls;
+    pthread_mutex_unlock(&mock_calls_lock);
+
+    return calls;
 }
 
 int plugin_under_test()
@@ -166,6 +185,7 @@ struct flb_http_client *mock_http_call(char *error_env_var, char *api)
     struct flb_http_client *c = NULL;
     char *error = mock_error_response(error_env_var);
 
+    pthread_mutex_lock(&mock_calls_lock);
     if (strcmp(api, "CreateLogStream") == 0) {
         mock_create_log_stream_calls++;
         if (mock_put_log_events_calls > 0) {
@@ -175,6 +195,10 @@ struct flb_http_client *mock_http_call(char *error_env_var, char *api)
     else if (strcmp(api, "PutLogEvents") == 0) {
         mock_put_log_events_calls++;
     }
+    else if (strcmp(api, "PutRetentionPolicy") == 0) {
+        mock_put_retention_policy_calls++;
+    }
+    pthread_mutex_unlock(&mock_calls_lock);
 
     c = flb_calloc(1, sizeof(struct flb_http_client));
     if (!c) {
@@ -1817,13 +1841,61 @@ struct log_stream *get_log_stream(struct flb_cloudwatch *ctx, flb_sds_t tag,
 }
 
 
-static int set_log_group_retention(struct flb_cloudwatch *ctx, struct log_stream *stream)
+/*
+ * Reserve a log group before setting its retention policy, so that concurrent
+ * workers do not send duplicate requests. Returns FLB_FALSE if the group is
+ * already reserved.
+ */
+static int reserve_retention_group(struct flb_cloudwatch *ctx, const char *group)
 {
-    if (ctx->log_retention_days <= 0) {
-        /* no need to set */
-        return 0;
+    int ret = 0;
+    int found = FLB_FALSE;
+    struct mk_list *head;
+    struct flb_slist_entry *entry;
+
+    pthread_mutex_lock(&ctx->retention_groups_lock);
+    mk_list_foreach(head, &ctx->retention_groups) {
+        entry = mk_list_entry(head, struct flb_slist_entry, _head);
+        if (strcmp(entry->str, group) == 0) {
+            found = FLB_TRUE;
+            break;
+        }
+    }
+    if (found == FLB_FALSE) {
+        ret = flb_slist_add(&ctx->retention_groups, group);
+    }
+    pthread_mutex_unlock(&ctx->retention_groups_lock);
+
+    if (ret == -1) {
+        /* not fatal: the policy is set again with the next log stream */
+        flb_plg_warn(ctx->ins, "Could not track retention policy of log group %s",
+                     group);
     }
 
+    return found == FLB_FALSE;
+}
+
+static void release_retention_group(struct flb_cloudwatch *ctx, const char *group)
+{
+    struct mk_list *tmp;
+    struct mk_list *head;
+    struct flb_slist_entry *entry;
+
+    pthread_mutex_lock(&ctx->retention_groups_lock);
+    mk_list_foreach_safe(head, tmp, &ctx->retention_groups) {
+        entry = mk_list_entry(head, struct flb_slist_entry, _head);
+        if (strcmp(entry->str, group) == 0) {
+            mk_list_del(&entry->_head);
+            flb_sds_destroy(entry->str);
+            flb_free(entry);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&ctx->retention_groups_lock);
+}
+
+static int put_retention_policy(struct flb_cloudwatch *ctx, struct log_stream *stream)
+{
     struct flb_http_client *c = NULL;
     struct flb_aws_client *cw_client;
     flb_sds_t body;
@@ -1883,6 +1955,56 @@ static int set_log_group_retention(struct flb_cloudwatch *ctx, struct log_stream
     flb_sds_destroy(body);
 
     return -1;
+}
+
+static int set_log_group_retention(struct flb_cloudwatch *ctx, struct log_stream *stream)
+{
+    int ret;
+
+    if (ctx->log_retention_days <= 0) {
+        /* no need to set */
+        return 0;
+    }
+
+    if (ctx->log_retention_enforce == FLB_TRUE) {
+        /*
+         * The result is ignored: a log group that was deleted and created again
+         * is already reserved, but its retention policy has to be set.
+         */
+        reserve_retention_group(ctx, stream->group);
+    }
+
+    ret = put_retention_policy(ctx, stream);
+    if (ret < 0 && ctx->log_retention_enforce == FLB_TRUE) {
+        release_retention_group(ctx, stream->group);
+    }
+
+    return ret;
+}
+
+/*
+ * Set the retention policy of a log group that is known to exist, once per
+ * group. A failure must not prevent the delivery of logs, so it is only
+ * reported; it is attempted again when the next log stream is created.
+ */
+static void enforce_log_group_retention(struct flb_cloudwatch *ctx,
+                                        struct log_stream *stream)
+{
+    int ret;
+
+    if (ctx->log_retention_enforce == FLB_FALSE || ctx->log_retention_days <= 0) {
+        return;
+    }
+
+    if (reserve_retention_group(ctx, stream->group) == FLB_FALSE) {
+        return;
+    }
+
+    ret = set_log_group_retention(ctx, stream);
+    if (ret < 0) {
+        flb_plg_warn(ctx->ins, "Could not enforce retention policy on log group %s, "
+                     "logs will still be sent", stream->group);
+    }
 }
 
 int create_log_group(struct flb_cloudwatch *ctx, struct log_stream *stream)
@@ -1971,6 +2093,11 @@ int create_log_group(struct flb_cloudwatch *ctx, struct log_stream *stream)
                     flb_sds_destroy(body);
                     flb_sds_destroy(error);
                     flb_http_client_destroy(c);
+                    if (ctx->log_retention_enforce == FLB_TRUE) {
+                        /* another worker may have created the group just now */
+                        enforce_log_group_retention(ctx, stream);
+                        return 0;
+                    }
                     ret = set_log_group_retention(ctx, stream);
                     return ret;
                 }
@@ -2103,6 +2230,7 @@ int create_log_stream(struct flb_cloudwatch *ctx, struct log_stream *stream,
             flb_plg_info(ctx->ins, "Created log stream %s", stream->name);
             flb_sds_destroy(body);
             flb_http_client_destroy(c);
+            enforce_log_group_retention(ctx, stream);
             return 0;
         }
 
@@ -2116,6 +2244,7 @@ int create_log_stream(struct flb_cloudwatch *ctx, struct log_stream *stream,
                     flb_sds_destroy(body);
                     flb_sds_destroy(error);
                     flb_http_client_destroy(c);
+                    enforce_log_group_retention(ctx, stream);
                     return 0;
                 }
 
