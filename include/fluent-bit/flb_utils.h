@@ -77,6 +77,7 @@ int flb_utils_read_file_offset_safe(char *path, off_t offset_start, off_t offset
                                     char **out_buf, size_t *out_size);
 char *flb_utils_get_os_name();
 int flb_utils_uuid_v4_gen(char *buf);
+int flb_utils_read_machine_id(char *path, char **out_id, size_t *out_size);
 int flb_utils_get_machine_id(char **out_id, size_t *out_size);
 void flb_utils_set_plugin_string_property(const char *name,
                                           flb_sds_t *field_storage,
