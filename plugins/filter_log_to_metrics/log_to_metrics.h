@@ -22,6 +22,7 @@
 
 #include <fluent-bit/flb_info.h>
 #include <fluent-bit/flb_filter_plugin.h>
+#include <fluent-bit/flb_emitter.h>
 #include <fluent-bit/flb_sds.h>
 #include <fluent-bit/flb_record_accessor.h>
 
@@ -60,6 +61,7 @@ struct log_to_metrics_ctx {
     struct flb_filter_instance *ins;
     struct cmt *cmt;
     struct flb_input_instance *input_ins;
+    struct flb_emitter_callbacks emitter_callbacks;
 
     char **label_keys;
     char **label_accessors;
