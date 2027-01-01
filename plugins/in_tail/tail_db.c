@@ -466,6 +466,112 @@ error:
     return -1;
 }
 
+/*
+ * When rotate_wait expires, the entry of a rotated file that still exists is
+ * kept until the scan that follows the purge. If that scan finds the file
+ * again under the same name, it resumes from the entry's offset; otherwise
+ * the entry is deleted, as it was before.
+ */
+struct tail_db_rotated_pending {
+    uint64_t db_id;
+    flb_sds_t name;
+    struct mk_list _head;
+};
+
+static void rotated_pending_destroy(struct tail_db_rotated_pending *entry)
+{
+    mk_list_del(&entry->_head);
+    flb_sds_destroy(entry->name);
+    flb_free(entry);
+}
+
+int flb_tail_db_rotated_pending_add(struct flb_tail_file *file,
+                                    struct flb_tail_config *ctx)
+{
+    char *name;
+    struct tail_db_rotated_pending *entry;
+
+    name = file->real_name ? file->real_name : file->name;
+
+    entry = flb_calloc(1, sizeof(struct tail_db_rotated_pending));
+    if (!entry) {
+        flb_errno();
+        return -1;
+    }
+
+    entry->db_id = file->db_id;
+    entry->name = flb_sds_create(name);
+    if (!entry->name) {
+        flb_free(entry);
+        return -1;
+    }
+
+    mk_list_add(&entry->_head, &ctx->db_rotated_pending);
+    return 0;
+}
+
+/*
+ * Decide whether 'file' may resume from the kept entry 'id'. An entry that is
+ * not kept for the purge scan is always usable. A kept entry is usable only
+ * if the file has the same name: the same inode under another name may be a
+ * different file. The caller holds the database lock.
+ */
+static int rotated_pending_claim(struct flb_tail_config *ctx, uint64_t id,
+                                 struct flb_tail_file *file)
+{
+    int ret = FLB_TRUE;
+    struct mk_list *tmp;
+    struct mk_list *head;
+    struct tail_db_rotated_pending *entry;
+
+    mk_list_foreach_safe(head, tmp, &ctx->db_rotated_pending) {
+        entry = mk_list_entry(head, struct tail_db_rotated_pending, _head);
+        if (entry->db_id != id) {
+            continue;
+        }
+
+        if (flb_tail_target_file_name_cmp(entry->name, file) != 0) {
+            ret = FLB_FALSE;
+        }
+        rotated_pending_destroy(entry);
+        break;
+    }
+
+    return ret;
+}
+
+/* Delete the kept entries that the purge scan did not claim. */
+void flb_tail_db_rotated_pending_flush(struct flb_tail_config *ctx)
+{
+    int locked;
+    struct mk_list *tmp;
+    struct mk_list *head;
+    struct tail_db_rotated_pending *entry;
+
+    if (mk_list_is_empty(&ctx->db_rotated_pending) == 0) {
+        return;
+    }
+
+    locked = tail_db_lock(ctx) == 0;
+    if (!locked) {
+        flb_plg_error(ctx->ins, "db: could not acquire lock");
+    }
+
+    mk_list_foreach_safe(head, tmp, &ctx->db_rotated_pending) {
+        entry = mk_list_entry(head, struct tail_db_rotated_pending, _head);
+        if (locked) {
+            flb_tail_db_file_delete_by_id(ctx, entry->db_id);
+            flb_plg_debug(ctx->ins, "db: rotated file not picked up again, "
+                          "entry deleted: %s", entry->name);
+        }
+        rotated_pending_destroy(entry);
+    }
+
+    if (locked) {
+        tail_db_unlock(ctx);
+    }
+}
+
 int flb_tail_db_file_set(struct flb_tail_file *file,
                          struct flb_tail_config *ctx)
 {
@@ -493,6 +599,13 @@ int flb_tail_db_file_set(struct flb_tail_file *file,
                       file->inode);
         tail_db_unlock(ctx);
         return -1;
+    }
+
+    if (ret == FLB_TRUE && rotated_pending_claim(ctx, id, file) == FLB_FALSE) {
+        /* Kept entry of a rotated file, but found under another name */
+        flb_tail_db_file_delete_by_id(ctx, id);
+        ret = FLB_FALSE;
+        id = 0;
     }
 
     if (ret == FLB_FALSE) {

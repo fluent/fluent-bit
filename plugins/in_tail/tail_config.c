@@ -307,6 +307,9 @@ struct flb_tail_config *flb_tail_config_create(struct flb_input_instance *ins,
     mk_list_init(&ctx->files_event);
     mk_list_init(&ctx->files_retry);
     mk_list_init(&ctx->files_rotated);
+#ifdef FLB_HAVE_SQLDB
+    mk_list_init(&ctx->db_rotated_pending);
+#endif
 
     /* hash table for files lookups */
     ctx->static_hash = flb_hash_table_create(FLB_HASH_TABLE_EVICT_NONE, 1000, 0);
@@ -580,6 +583,7 @@ int flb_tail_config_destroy(struct flb_tail_config *config)
 
 #ifdef FLB_HAVE_SQLDB
     if (config->db != NULL) {
+        flb_tail_db_rotated_pending_flush(config);
         sqlite3_finalize(config->stmt_get_file);
         sqlite3_finalize(config->stmt_insert_file);
         sqlite3_finalize(config->stmt_delete_file);

@@ -134,6 +134,7 @@ struct flb_tail_config {
     sqlite3_stmt *stmt_delete_file;
     sqlite3_stmt *stmt_rotate_file;
     sqlite3_stmt *stmt_offset;
+    struct mk_list db_rotated_pending; /* entries kept for the purge scan */
 #endif
 
     /* Parser / Format */
