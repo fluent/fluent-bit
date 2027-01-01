@@ -30,7 +30,7 @@ struct flb_api *flb_api_create()
 {
     struct flb_api *api;
 
-    api = flb_malloc(sizeof(struct flb_api));
+    api = flb_calloc(1, sizeof(struct flb_api));
     if (!api) {
         flb_errno();
         return NULL;
