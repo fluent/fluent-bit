@@ -1368,7 +1368,6 @@ struct flb_input_chunk *flb_input_chunk_map(struct flb_input_instance *in,
     int direct_status;
     int direct_loaded;
     int direct_index;
-    int direct_missing;
     uint32_t missing_id;
     uint16_t missing_label_length;
     struct flb_chunk_direct_route *direct_routes;
@@ -1568,12 +1567,12 @@ struct flb_input_chunk *flb_input_chunk_map(struct flb_input_instance *in,
     direct_routes = NULL;
     direct_count = 0;
     direct_loaded = FLB_FALSE;
-    missing_label = NULL;
-    missing_label_length = 0;
     direct_status = flb_input_chunk_get_direct_routes(ic, &direct_routes, &direct_count);
     if (direct_status == 0 && direct_count > 0) {
-        direct_missing = FLB_FALSE;
-        missing_id = 0;
+        /* Build the mask as we resolve each route. If any route is missing,
+         * flb_routes_mask_set_by_tag() clears the partial mask below.
+         */
+        direct_loaded = FLB_TRUE;
         for (direct_index = 0; direct_index < direct_count; direct_index++) {
             direct_matches = NULL;
             direct_match_count = 0;
@@ -1588,7 +1587,7 @@ struct flb_input_chunk *flb_input_chunk_map(struct flb_input_instance *in,
             }
 
             if (ret != 0 || direct_match_count == 0) {
-                direct_missing = FLB_TRUE;
+                direct_loaded = FLB_FALSE;
                 missing_id = direct_routes[direct_index].id;
                 missing_label = direct_routes[direct_index].label;
                 missing_label_length = direct_routes[direct_index].label_length;
@@ -1598,52 +1597,23 @@ struct flb_input_chunk *flb_input_chunk_map(struct flb_input_instance *in,
                 if (direct_matches != NULL) {
                     flb_free(direct_matches);
                 }
+                flb_plg_warn(in,
+                             "direct route output id=%u label=%.*s not found for chunk %s, falling back to tag routing",
+                             (unsigned int) missing_id,
+                             (int) missing_label_length,
+                             missing_label ? missing_label : "",
+                             flb_input_chunk_get_name(ic));
                 break;
             }
 
-            if (direct_matches != NULL) {
-                flb_free(direct_matches);
+            for (direct_match_index = 0;
+                 direct_match_index < direct_match_count;
+                 direct_match_index++) {
+                flb_routes_mask_set_bit(ic->routes_mask,
+                                        direct_matches[direct_match_index]->id,
+                                        in->config->router);
             }
-        }
-
-        if (direct_missing == FLB_FALSE) {
-            memset(ic->routes_mask, 0,
-                   sizeof(flb_route_mask_element) * mask_size);
-            has_routes = 0;
-            for (direct_index = 0; direct_index < direct_count; direct_index++) {
-                direct_matches = NULL;
-                direct_match_count = 0;
-                ret = input_chunk_collect_output_references(in->config,
-                                                            &direct_routes[direct_index],
-                                                            &direct_matches,
-                                                            &direct_match_count);
-                if (ret != 0 || direct_match_count == 0 || direct_matches == NULL) {
-                    if (direct_matches != NULL) {
-                        flb_free(direct_matches);
-                    }
-                    continue;
-                }
-
-                for (direct_match_index = 0;
-                     direct_match_index < direct_match_count;
-                     direct_match_index++) {
-                    flb_routes_mask_set_bit(ic->routes_mask,
-                                            direct_matches[direct_match_index]->id,
-                                            in->config->router);
-                    has_routes++;
-                }
-
-                flb_free(direct_matches);
-            }
-            direct_loaded = FLB_TRUE;
-        }
-        else {
-            flb_plg_warn(in,
-                         "direct route output id=%u label=%.*s not found for chunk %s, falling back to tag routing",
-                         (unsigned int) missing_id,
-                         (int) missing_label_length,
-                         missing_label ? missing_label : "",
-                         flb_input_chunk_get_name(ic));
+            flb_free(direct_matches);
         }
     }
     else if (direct_status == -2) {
@@ -1666,16 +1636,6 @@ struct flb_input_chunk *flb_input_chunk_map(struct flb_input_instance *in,
     }
 
     if (direct_loaded == FLB_FALSE) {
-        has_routes = flb_routes_mask_set_by_tag(ic->routes_mask, tag_buf, tag_len, in);
-        if (has_routes == 0) {
-            flb_warn("[input chunk] no matching route for backoff log chunk %s",
-                     flb_input_chunk_get_name(ic));
-        }
-    }
-    else if (has_routes == 0) {
-        flb_plg_warn(in,
-                     "direct routing metadata for chunk %s produced no routes, falling back to tag routing",
-                     flb_input_chunk_get_name(ic));
         has_routes = flb_routes_mask_set_by_tag(ic->routes_mask, tag_buf, tag_len, in);
         if (has_routes == 0) {
             flb_warn("[input chunk] no matching route for backoff log chunk %s",

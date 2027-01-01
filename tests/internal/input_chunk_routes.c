@@ -589,7 +589,7 @@ static void test_chunk_metadata_direct_routes()
     flb_free(stream_path);
 }
 
-static void test_chunk_restore_alias_plugin_match_multiple()
+static void check_chunk_restore_alias_plugin_match(int missing_route)
 {
     struct cio_options opts;
     struct cio_ctx *ctx;
@@ -604,7 +604,7 @@ static void test_chunk_restore_alias_plugin_match_multiple()
     struct flb_output_instance http_out;
     struct flb_output_plugin stdout_plugin;
     struct flb_output_plugin http_plugin;
-    struct flb_chunk_direct_route route;
+    struct flb_chunk_direct_route routes[2];
     char *stream_path;
     const char *tag_string;
     int tag_len;
@@ -673,20 +673,27 @@ static void test_chunk_restore_alias_plugin_match_multiple()
         goto cleanup;
     }
 
-    memset(&route, 0, sizeof(route));
-    route.id = 25;
-    route.label = "shared";
-    route.label_length = 6;
-    route.label_is_alias = FLB_TRUE;
-    route.plugin_name = "stdout";
-    route.plugin_name_length = 6;
+    memset(routes, 0, sizeof(routes));
+    routes[0].id = 25;
+    routes[0].label = "shared";
+    routes[0].label_length = 6;
+    routes[0].label_is_alias = FLB_TRUE;
+    routes[0].plugin_name = "stdout";
+    routes[0].plugin_name_length = 6;
+
+    if (missing_route) {
+        routes[1].id = 26;
+        routes[1].label = "removed";
+        routes[1].label_length = 7;
+        routes[1].label_is_alias = FLB_TRUE;
+    }
 
     ret = flb_input_chunk_write_header_v2(chunk,
                                           FLB_INPUT_LOGS,
                                           (char *) tag_string,
                                           tag_len,
-                                          &route,
-                                          1);
+                                          routes,
+                                          missing_route ? 2 : 1);
     TEST_CHECK(ret == 0);
     if (ret != 0) {
         goto cleanup;
@@ -734,6 +741,10 @@ static void test_chunk_restore_alias_plugin_match_multiple()
         goto cleanup;
     }
 
+    /* Only the HTTP output matches the tag. A missing second route must
+     * discard both stdout matches from the first route before accounting.
+     */
+    http_out.match = "test.*";
     ic = flb_input_chunk_map(&in, FLB_INPUT_LOGS, chunk);
     TEST_CHECK(ic != NULL);
     if (!ic) {
@@ -741,6 +752,16 @@ static void test_chunk_restore_alias_plugin_match_multiple()
     }
 
     chunk = NULL;
+
+    if (missing_route) {
+        TEST_CHECK(flb_routes_mask_get_bit(ic->routes_mask, stdout_one.id, config.router) == 0);
+        TEST_CHECK(flb_routes_mask_get_bit(ic->routes_mask, stdout_two.id, config.router) == 0);
+        TEST_CHECK(flb_routes_mask_get_bit(ic->routes_mask, http_out.id, config.router) == 1);
+        TEST_CHECK(stdout_one.fs_chunks_size == 0);
+        TEST_CHECK(stdout_two.fs_chunks_size == 0);
+        TEST_CHECK(http_out.fs_chunks_size > 0);
+        goto cleanup;
+    }
 
     TEST_CHECK(flb_routes_mask_get_bit(ic->routes_mask,
                                        stdout_one.id,
@@ -772,6 +793,16 @@ cleanup:
                                   &in, &config, chunk, ctx, config_ready,
                                   stream_path);
     flb_free(stream_path);
+}
+
+static void test_chunk_restore_alias_plugin_match_multiple(void)
+{
+    check_chunk_restore_alias_plugin_match(FLB_FALSE);
+}
+
+static void test_chunk_restore_missing_second_route(void)
+{
+    check_chunk_restore_alias_plugin_match(FLB_TRUE);
 }
 
 static void test_chunk_restore_alias_plugin_null_matches_all()
@@ -1128,6 +1159,7 @@ static void test_chunk_accounting_underflow_guard(void)
 TEST_LIST = {
     { "chunk_metadata_direct_routes", test_chunk_metadata_direct_routes },
     { "chunk_restore_alias_plugin_match_multiple", test_chunk_restore_alias_plugin_match_multiple },
+    { "chunk_restore_missing_second_route", test_chunk_restore_missing_second_route },
     { "chunk_restore_alias_plugin_null_matches_all", test_chunk_restore_alias_plugin_null_matches_all },
     { "chunk_map_grouped_logs_total_records", test_chunk_map_grouped_logs_total_records },
     { "chunk_accounting_underflow_guard", test_chunk_accounting_underflow_guard },
