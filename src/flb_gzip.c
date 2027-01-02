@@ -1003,7 +1003,7 @@ int flb_gzip_decompressor_dispatch(struct flb_decompression_context *context,
 
     if (context == NULL ||
         context->inner_context == NULL) {
-        status = FLB_DECOMPRESSOR_FAILURE;
+        return FLB_DECOMPRESSOR_FAILURE;
     }
 
     if (context->input_buffer_length == 0) {

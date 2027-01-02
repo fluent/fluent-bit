@@ -830,6 +830,11 @@ static int add_host_and_content_length(struct flb_http_client *c)
         out_host = (char *) c->host;
     }
 
+    if (!out_host) {
+        flb_error("[http_client] missing target host");
+        return -1;
+    }
+
     len = strlen(out_host);
     host = flb_sds_create_size(len + 32);
     if (!host) {
@@ -851,7 +856,7 @@ static int add_host_and_content_length(struct flb_http_client *c)
 
     /* Check if out_host is an unbracketed IPv6 address */
     struct in6_addr addr;
-    char *zone_id;
+    char *zone_id = NULL;
     char addr_buf[INET6_ADDRSTRLEN];
     int is_ipv6 = 0;
     int is_https_default_port;
