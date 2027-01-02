@@ -312,11 +312,12 @@ static int http2_frame_recv_callback(nghttp2_session *inner_session,
             break;
     }
 
-    if ((frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0) {
+    if ((frame->hd.type == NGHTTP2_HEADERS || frame->hd.type == NGHTTP2_DATA) &&
+        (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0) {
         stream->status = HTTP_STREAM_STATUS_READY;
 
-        if (!cfl_list_entry_is_orphan(&stream->request._head)) {
-            cfl_list_del(&stream->request._head);
+        if (!cfl_list_entry_is_orphan(&stream->response._head)) {
+            cfl_list_del(&stream->response._head);
         }
 
         parent_session = (struct flb_http_client_session *) stream->parent;
@@ -342,6 +343,15 @@ static int http2_stream_close_callback(nghttp2_session *session,
     stream = nghttp2_session_get_stream_user_data(session, stream_id);
 
     if (stream == NULL) {
+        return 0;
+    }
+
+    if (error_code != NGHTTP2_NO_ERROR || stream->status != HTTP_STREAM_STATUS_READY) {
+        if (!cfl_list_entry_is_orphan(&stream->response._head)) {
+            cfl_list_del(&stream->response._head);
+        }
+
+        stream->status = HTTP_STREAM_STATUS_ERROR;
         return 0;
     }
 
@@ -416,26 +426,6 @@ static int http2_data_chunk_recv_callback(nghttp2_session *inner_session,
 
     stream->response.body = resized_buffer;
     stream->response.body_read_offset += len;
-
-    if (stream->status == HTTP_STREAM_STATUS_RECEIVING_DATA) {
-        if (stream->response.content_length >=
-            stream->response.body_read_offset) {
-            stream->status = HTTP_STREAM_STATUS_READY;
-
-            if (!cfl_list_entry_is_orphan(&stream->response._head)) {
-                cfl_list_del(&stream->response._head);
-            }
-
-            parent_session = (struct flb_http_client_session *) stream->parent;
-
-            if (parent_session == NULL) {
-                return -1;
-            }
-
-            cfl_list_add(&stream->response._head,
-                         &parent_session->response_queue);
-        }
-    }
 
     return 0;
 }
