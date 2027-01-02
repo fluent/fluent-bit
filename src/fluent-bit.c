@@ -77,6 +77,17 @@ volatile sig_atomic_t exit_signal = 0;
 volatile sig_atomic_t flb_bin_restarting = FLB_RELOAD_IDLE;
 volatile sig_atomic_t dump_requested = 0;
 
+/*
+ * Set by flb_signal_handler() and consumed by the main loop. The handler must
+ * stay async-signal-safe: printing the timestamped status line calls
+ * localtime(), which takes a libc lock and deadlocks if the signal interrupts
+ * a thread that already holds it, e.g. the main thread while it prints the
+ * exit status line.
+ */
+volatile sig_atomic_t caught_sighup = 0;
+volatile sig_atomic_t caught_sigcont = 0;
+volatile sig_atomic_t reload_busy_requested = 0;
+
 #ifdef FLB_HAVE_LIBBACKTRACE
 struct flb_stacktrace flb_st;
 #endif
@@ -622,7 +633,7 @@ static void flb_signal_handler_break_loop(int signal)
     exit_signal = signal;
 }
 
-static void flb_signal_exit(int signal)
+static void flb_signal_print(int signal)
 {
     int len;
     char ts[32];
@@ -680,15 +691,41 @@ static void flb_signal_handler_status_line(struct flb_cf *cf_opts)
 
 static void flb_signal_handler(int signal)
 {
-    struct flb_cf *cf_opts = flb_cf_context_get();
+    struct flb_cf *cf_opts;
+
+#ifndef FLB_SYSTEM_WINDOWS
+    /*
+     * Non-fatal signals: only record them here. The main loop prints the
+     * status line and acts on them (see flb_signal_process_pending()).
+     */
+    switch (signal) {
+    case SIGCONT:
+        caught_sigcont = 1;
+        dump_requested = 1;
+        flb_signal_init();
+        return;
+    case SIGHUP:
+        caught_sighup = 1;
+#ifndef FLB_HAVE_STATIC_CONF
+        if (flb_bin_restarting == FLB_RELOAD_IDLE) {
+            flb_bin_restarting = FLB_RELOAD_IN_PROGRESS;
+        }
+        else {
+            reload_busy_requested = 1;
+        }
+#endif
+        flb_signal_init();
+        return;
+    }
+#endif
+
+    cf_opts = flb_cf_context_get();
     flb_signal_handler_status_line(cf_opts);
 
     switch (signal) {
         flb_print_signal(SIGINT);
 #ifndef FLB_SYSTEM_WINDOWS
         flb_print_signal(SIGQUIT);
-        flb_print_signal(SIGHUP);
-        flb_print_signal(SIGCONT);
 #endif
         flb_print_signal(SIGTERM);
         flb_print_signal(SIGSEGV);
@@ -705,23 +742,27 @@ static void flb_signal_handler(int signal)
         flb_stacktrace_print(&flb_st);
 #endif
         abort();
-#ifndef FLB_SYSTEM_WINDOWS
-    case SIGCONT:
-        dump_requested = 1;
-        break;
-#ifndef FLB_HAVE_STATIC_CONF
-    case SIGHUP:
-        if (flb_bin_restarting == FLB_RELOAD_IDLE) {
-            flb_bin_restarting = FLB_RELOAD_IN_PROGRESS;
-        }
-        else {
-            flb_utils_error(FLB_ERR_RELOADING_IN_PROGRESS);
-        }
-        break;
-#endif
-#endif
     }
 }
+
+#ifndef FLB_SYSTEM_WINDOWS
+/* Runs in the main loop: report and handle signals recorded by the handler */
+static void flb_signal_process_pending(void)
+{
+    if (caught_sighup) {
+        caught_sighup = 0;
+        flb_signal_print(SIGHUP);
+    }
+    if (caught_sigcont) {
+        caught_sigcont = 0;
+        flb_signal_print(SIGCONT);
+    }
+    if (reload_busy_requested) {
+        reload_busy_requested = 0;
+        flb_utils_error(FLB_ERR_RELOADING_IN_PROGRESS);
+    }
+}
+#endif
 
 #ifdef FLB_SYSTEM_WINDOWS
 #include <ConsoleApi.h>
@@ -1895,6 +1936,8 @@ static int flb_main_run(int argc, char **argv)
 
 #ifdef FLB_SYSTEM_WINDOWS
         flb_console_handler_set_ctx(ctx, cf_opts);
+#else
+        flb_signal_process_pending();
 #endif
         if (dump_requested &&
             ctx != NULL && ctx->config != NULL) {
@@ -1938,8 +1981,11 @@ static int flb_main_run(int argc, char **argv)
         }
     }
 
+#ifndef FLB_SYSTEM_WINDOWS
+    flb_signal_process_pending();
+#endif
     if (exit_signal) {
-        flb_signal_exit(exit_signal);
+        flb_signal_print(exit_signal);
     }
 
     cf_opts = flb_cf_context_get();
