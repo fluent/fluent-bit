@@ -32,6 +32,9 @@
 
 #include <ctype.h>
 
+/* Seconds between two warnings about the same missing key */
+#define RA_MISSING_KEY_WARN_INTERVAL 60
+
 static struct flb_ra_parser *ra_parse_string(struct flb_record_accessor *ra,
                                              flb_sds_t buf, int start, int end)
 {
@@ -633,6 +636,30 @@ flb_sds_t flb_ra_translate(struct flb_record_accessor *ra,
 }
 
 /*
+ * A missing key usually affects every record, and Fluent Bit may be collecting
+ * its own log: warn once per key and interval in each worker thread.
+ */
+static void warn_missing_key(flb_sds_t key)
+{
+    if (flb_log_check(FLB_LOG_WARN) == FLB_FALSE) {
+        return;
+    }
+
+    /*
+     * The suppression cache only compares the first half of a message. Repeat the
+     * key so that half holds the whole name and different keys don't hide each other.
+     */
+    if (flb_log_suppress_check(RA_MISSING_KEY_WARN_INTERVAL,
+                               "[ra] %s\n[ra] %s\n", key, key) == FLB_TRUE) {
+        return;
+    }
+
+    flb_warn("[record accessor] translation failed, root key=%s "
+             "(repeats are suppressed for %i seconds)",
+             key, RA_MISSING_KEY_WARN_INTERVAL);
+}
+
+/*
  * Translate a record accessor buffer, tag and records are optional
  * parameters.
  *
@@ -666,7 +693,7 @@ flb_sds_t flb_ra_translate_check(struct flb_record_accessor *ra,
         else if (rp->type == FLB_RA_PARSER_KEYMAP) {
             tmp = ra_translate_keymap(rp, buf, map, &found);
             if (check == FLB_TRUE && found == FLB_FALSE) {
-                flb_warn("[record accessor] translation failed, root key=%s", rp->key->name);
+                warn_missing_key(rp->key->name);
                 flb_sds_destroy(buf);
                 return NULL;
             }
